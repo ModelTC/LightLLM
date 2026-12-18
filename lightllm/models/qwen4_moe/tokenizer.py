@@ -28,11 +28,6 @@ class Qwen4MoeTokenizer:
         # The shared template check handles thinking support for custom Jinja templates.
         return not self.tokenizer.chat_template
 
-    @property
-    def fast_text_tokenizer(self):
-        """纯文本模型可直接透传底层快速分词器进行文本编码加速。"""
-        return self.tokenizer if self._vision_tokenizer is None else None
-
     def __getattr__(self, name):
         return getattr(self._vision_tokenizer or self.tokenizer, name)
 

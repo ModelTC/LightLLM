@@ -29,11 +29,6 @@ class DeepSeekV4Tokenizer:
     def __getattr__(self, name):
         return getattr(self.tokenizer, name)
 
-    @property
-    def fast_text_tokenizer(self):
-        """无视觉分支时可直接透传底层快速分词器进行纯文本加速。"""
-        return None if self.has_vision else self.tokenizer
-
     def get_added_vocab(self):
         if self._added_vocab is None:
             self._added_vocab = self.tokenizer.get_added_vocab()

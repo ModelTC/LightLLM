@@ -86,21 +86,20 @@ class FastTokenizerAccelerator:
     def get_or_create(cls, tokenizer: Any) -> Optional["FastTokenizerAccelerator"]:
         """获取或延迟构建 ``tokenizer`` 对应的加速器实例。
 
-        仅加速底层为未覆写 ``encode`` 的原生 ``PreTrainedTokenizerFast``，且要求未启用
+        仅加速未覆写 ``encode`` 的最底层原生 ``PreTrainedTokenizerFast``，且要求未启用
         ``split_special_tokens=True``（该模式下 added token 可能被二次拆词，不满足切段独立性）。
-        模型封装类可通过声明 ``fast_text_tokenizer`` 属性显式暴露内部快分词器。
+        外层模型包装类在各自 ``encode`` 内对底层 ``self.tokenizer`` 调用 ``encode_to_numpy`` 即可复用加速。
         """
         if _DISABLE_ACCEL:
             return None
-        fast_tok = _unwrap_text_fast_tokenizer(tokenizer=tokenizer)
-        if fast_tok is None or getattr(fast_tok, "split_special_tokens", False):
+        if not _is_plain_fast_tokenizer(tokenizer=tokenizer) or getattr(tokenizer, "split_special_tokens", False):
             return None
 
         with cls._instances_lock:
-            accel = cls._instances.get(fast_tok)
+            accel = cls._instances.get(tokenizer)
             if accel is None:
-                accel = cls(tokenizer=fast_tok)
-                cls._instances[fast_tok] = accel
+                accel = cls(tokenizer=tokenizer)
+                cls._instances[tokenizer] = accel
             return accel
 
     def __init__(self, tokenizer: PreTrainedTokenizerFast):
@@ -499,17 +498,6 @@ def _is_plain_fast_tokenizer(tokenizer: Any) -> bool:
         and tok_cls._encode_plus is _FastTokenizerBase._encode_plus
         and isinstance(getattr(tokenizer, "_tokenizer", None), RustTokenizer)
     )
-
-
-def _unwrap_text_fast_tokenizer(tokenizer: Any) -> Optional[PreTrainedTokenizerFast]:
-    """提取可直接加速纯文本编码的底层 ``PreTrainedTokenizerFast``。"""
-    if _is_plain_fast_tokenizer(tokenizer=tokenizer):
-        return tokenizer
-    # 由各模型分词器包装类通过 fast_text_tokenizer 属性显式声明可透传的底层分词器，避免耦合模型目录
-    inner = getattr(tokenizer, "fast_text_tokenizer", None)
-    if inner is not None and _is_plain_fast_tokenizer(tokenizer=inner):
-        return inner
-    return None
 
 
 def _concat_int64_parts(parts: List[np.ndarray]) -> np.ndarray:

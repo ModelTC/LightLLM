@@ -120,7 +120,8 @@ def test_encode_to_numpy_deepseek_wrapper_and_concurrency():
     wrapper = DeepSeekV32Tokenizer(base_tok)
     turns = [f"<|im_start|>user\nMessage {i}: " + ("hello world " * 400) + "<|im_end|>\n" for i in range(6)]
     prompt = "".join(turns)
-    expected = wrapper.encode(prompt, add_special_tokens=False)
+    expected = base_tok.encode(prompt, add_special_tokens=False)
+    assert fast_tokenizer.FastTokenizerAccelerator.get_or_create(tokenizer=wrapper) is None
 
     def run_once(idx):
         sub_prompt = "".join(turns[: (idx % len(turns)) + 1])
@@ -131,8 +132,9 @@ def test_encode_to_numpy_deepseek_wrapper_and_concurrency():
 
     for idx, res in enumerate(results):
         sub_prompt = "".join(turns[: (idx % len(turns)) + 1])
-        assert res.tolist() == wrapper.encode(sub_prompt, add_special_tokens=False)
+        assert res.tolist() == base_tok.encode(sub_prompt, add_special_tokens=False)
     assert encode_to_numpy(wrapper, prompt, add_special_tokens=False).tolist() == expected
+    assert wrapper.encode(prompt, add_special_tokens=False).tolist() == expected
 
 
 def test_segment_lru_cache_eviction_and_immutability():
@@ -174,9 +176,9 @@ def test_qwen4_and_fast_tokenizer_subclass_support(monkeypatch):
     assert fast_tokenizer.FastTokenizerAccelerator.get_or_create(tokenizer=qwen_like) is not None
     assert fast_tokenizer.FastTokenizerAccelerator.get_or_create(tokenizer=custom_tok) is None
 
-    # Qwen4 纯文本路径支持 FastTokenizerAccelerator
+    # Qwen4 纯文本与视觉路径均不绕过外层包装，而在内部底层 qwen_like 上自动走 FastTokenizerAccelerator
     qwen4_text = Qwen4MoeTokenizer(qwen_like, model_path="", model_cfg={})
-    assert fast_tokenizer.FastTokenizerAccelerator.get_or_create(tokenizer=qwen4_text) is not None
+    assert fast_tokenizer.FastTokenizerAccelerator.get_or_create(tokenizer=qwen4_text) is None
     prompt = "<|im_start|>user\n" + ("hello world! " * 300) + "<|im_end|>\n"
     expected = base_tok.encode(prompt, add_special_tokens=False)
     assert encode_to_numpy(tokenizer=qwen4_text, prompt=prompt, add_special_tokens=False).tolist() == expected
