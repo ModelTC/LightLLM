@@ -51,8 +51,6 @@ class Qwen3DFlash2TransformerLayerInfer(Qwen3DFlashTransformerLayerInfer):
             state_class=FullAttentionState,
         )
         keys, values = state.get_layer_view(logical_layer_id=self.layer_num_)
-        keys = keys.view(keys.shape[0], self.tp_k_head_num_, self.head_dim_)
-        values = values.view(values.shape[0], self.tp_k_head_num_, self.head_dim_)
         config = backend.att_config
         query = q.view(-1, config.num_heads, config.head_dim)
         inputs = gqa_att_inputs(
