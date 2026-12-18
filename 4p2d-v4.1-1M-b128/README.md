@@ -1,5 +1,7 @@
 # 4P2D · 1M · FP8 B128
 
+[12 月 18 日 · 16 worker 与 Cluster L2 的 2.0× 一小时对照](replay-cluster-l2-20261218.md)记录了复现参数、TTFT 和跨组缓存命中情况。下方启动脚本保留 8 worker 默认值。
+
 六台 H100，每台八卡。两组 Prefill 各跨两台，一组 Decode 跨两台。每组 TP16、DP16，最大上下文 1,048,576 tokens。**P 和 D 的主模型路由专家默认开启 FlashInfer CuTeDSL MegaMoE（NCCL GIN）**。D 端的 DSpark Draft 也使用 GIN，P 端仅提交 Draft KV。D 端启用动态 DSpark5、提前提交、异步输出、DP Max Free Fill 和 CUDA MPS。**当前 8 worker 配置在 2.0× 一小时回放中 TTFT P50 为 2.75 秒，OTPS P50 为 90.42。响应头超时增至 317 条。** [一小时对照](#http8-20261217)
 
 **此前 4 worker 配置的 1.7× 两轮 15 分钟回放 OTPS P50 为 93.94、93.97，TTFT P50 为 2.40、2.41 秒。** [12 月 17 日逐项实验与报告](#decode-otps-20261217)
