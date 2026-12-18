@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+import weakref
+from anyio import CancelScope
 import librosa
 import base64
 import numpy as np
@@ -12,12 +14,89 @@ from PIL import Image, ImageFile
 from fastapi import Request
 from lightllm.server.embed_cache.utils import read_shm, get_shm_name_data
 from lightllm.utils.error_utils import ClientDisconnected
-from lightllm.utils.multimodal_utils import fetch_resource
+from lightllm.utils.multimodal_utils import (
+    fetch_resource,
+    get_lightllm_multimodal_max_bytes,
+    get_lightllm_multimodal_request_max_bytes,
+    get_lightllm_multimodal_max_concurrent_fetches,
+)
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_env_start_args
 
 
 logger = init_logger(__name__)
+
+
+_DEFAULT_MAX_DECODE_PIXELS = 89_478_485  # Matches PIL.Image.MAX_IMAGE_PIXELS default
+_DEFAULT_MAX_AUDIO_SECONDS = 600.0
+
+
+def _get_max_decode_pixels(max_image_pixels: Optional[int] = None) -> int:
+    raw = os.getenv("LIGHTLLM_MULTIMODAL_MAX_DECODE_PIXELS", "").strip()
+    if raw:
+        val = int(raw)
+        if val < 1:
+            raise ValueError(f"LIGHTLLM_MULTIMODAL_MAX_DECODE_PIXELS must be >= 1, got {raw!r}")
+        return val
+    base = _DEFAULT_MAX_DECODE_PIXELS
+    if isinstance(max_image_pixels, int) and max_image_pixels > 0:
+        return max(base, max_image_pixels * 16)
+    return base
+
+
+def _get_max_audio_seconds() -> float:
+    raw = os.getenv("LIGHTLLM_MULTIMODAL_MAX_AUDIO_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_AUDIO_SECONDS
+    val = float(raw)
+    if val <= 0:
+        raise ValueError(f"LIGHTLLM_MULTIMODAL_MAX_AUDIO_SECONDS must be > 0, got {raw!r}")
+    return val
+
+
+class _RequestByteBudget:
+    """Tracks aggregate raw bytes across all multimodal items in a single request."""
+
+    def __init__(self, limit_bytes: int) -> None:
+        self.limit_bytes = limit_bytes
+        self.used_bytes = 0
+
+    def remaining(self) -> int:
+        return max(0, self.limit_bytes - self.used_bytes)
+
+    def consume(self, nbytes: int) -> None:
+        self.used_bytes += nbytes
+        if self.used_bytes > self.limit_bytes:
+            raise ValueError(
+                f"Total multimodal payload exceeds request limit ({self.limit_bytes} bytes)"
+            )
+
+
+# A single limit across concurrent requests in this HTTP worker. Never pickle
+# event-loop state with MultimodalParams, which travels from Master to Prefill.
+_fetch_slots = weakref.WeakValueDictionary()
+
+
+def _worker_slots(limit):
+    loop_id = id(asyncio.get_running_loop())
+    slots = _fetch_slots.get(loop_id)
+    if slots is None:
+        slots = _fetch_slots[loop_id] = asyncio.Semaphore(limit)
+    return slots
+
+
+def _decode_base64(data, byte_budget):
+    limit = get_lightllm_multimodal_max_bytes()
+    if byte_budget is not None:
+        limit = min(limit, byte_budget.remaining())
+    if len(data) > 4 * ((limit + 2) // 3):
+        raise ValueError(f"Base64 multimodal item exceeds limit ({limit} bytes)")
+    decoded = base64.b64decode(data)
+    if len(decoded) > limit:
+        raise ValueError(f"Base64 multimodal item exceeds limit ({limit} bytes)")
+    if byte_budget is not None:
+        byte_budget.consume(len(decoded))
+    return decoded
 
 
 class AudioItem:
@@ -42,22 +121,33 @@ class AudioItem:
         self._preload_data = None
         self.extra_params = {}
 
-    async def preload(self, request: Request):
+    async def preload(self, request: Request, *, byte_budget=None):
         if self._preload_data is not None:
+            if byte_budget is not None:
+                byte_budget.consume(len(self._preload_data))
             return
 
         try:
             if self._type == "url":
                 timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
                 proxy = os.getenv("REQUEST_PROXY", None)
-                audio_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
+                audio_data = await fetch_resource(
+                    self._data, request, timeout=timeout, proxy=proxy, byte_budget=byte_budget
+                )
             elif self._type == "base64":
-                audio_data = base64.b64decode(self._data)
+                audio_data = _decode_base64(self._data, byte_budget)
             else:
                 raise ValueError(f"cannot read audio which type is {self._type}!")
 
             # check if valid audio bytes
-            audio_values, _ = await asyncio.to_thread(librosa.load, BytesIO(audio_data), sr=16000)
+            max_samples = int(_get_max_audio_seconds() * 16000)
+            if byte_budget is not None:
+                max_samples = min(max_samples, (byte_budget.remaining() + len(audio_data)) // 4)
+            audio_values, _ = await asyncio.to_thread(
+                librosa.load, BytesIO(audio_data), sr=16000, duration=(max_samples + 1) / 16000
+            )
+            if len(audio_values) > max_samples:
+                raise ValueError("Audio exceeds duration or request byte limit")
             audio_values = np.asarray(audio_values, dtype=np.float32)
 
             from lightllm.models.whisper.defaults import MIN_AUDIO_LEN
@@ -68,6 +158,8 @@ class AudioItem:
                 )
                 logger.warning(f"audio length is too short, pad to {MIN_AUDIO_LEN}")
 
+            if byte_budget is not None:
+                byte_budget.consume(max(0, audio_values.nbytes - len(audio_data)))
             self.audio_length = int(audio_values.shape[0])
             self._preload_data = audio_values.tobytes()
             return
@@ -138,8 +230,10 @@ class ImageItem:
         self._preload_data = None
         self.extra_params = {}
 
-    async def preload(self, request: Request):
+    async def preload(self, request: Request, *, byte_budget=None):
         if self._preload_data is not None:
+            if byte_budget is not None:
+                byte_budget.consume(len(self._preload_data))
             return
 
         start_args = get_env_start_args()
@@ -150,9 +244,11 @@ class ImageItem:
             if self._type == "url":
                 timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
                 proxy = os.getenv("REQUEST_PROXY", None)
-                img_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
+                img_data = await fetch_resource(
+                    self._data, request, timeout=timeout, proxy=proxy, byte_budget=byte_budget
+                )
             elif self._type == "base64":
-                img_data = base64.b64decode(self._data)
+                img_data = _decode_base64(self._data, byte_budget)
             elif self._type == "image_size":
                 # image_size 代表直接传入图片的 width，height，主要是用于一些场景
                 # 的 token 计数判断, 所以只需要图片长宽信息，不需要具体图片的内容信息
@@ -175,8 +271,11 @@ class ImageItem:
             # Decoding is mainly done in the C libraries (libjpeg/libpng/libwebp), which releases the GIL,
             # and multiple threads can achieve true parallelism.
             loop = asyncio.get_running_loop()
+            input_bytes = len(img_data)
             # 1) Verify original input bytes first.
-            src_w, src_h = await loop.run_in_executor(_IMAGE_VERIFY_POOL, _verify_image_bytes, img_data)
+            src_w, src_h = await loop.run_in_executor(
+                _IMAGE_VERIFY_POOL, _verify_image_bytes, img_data, _get_max_decode_pixels(max_image_pixels)
+            )
             # 2) Resize after verification unless --disable_image_resize is set.
             if disable_image_resize:
                 self.image_w, self.image_h = src_w, src_h
@@ -196,6 +295,8 @@ class ImageItem:
                         f" resized to {self.image_w}x{self.image_h}"
                     )
 
+            if byte_budget is not None:
+                byte_budget.consume(max(0, len(img_data) - input_bytes))
             self._preload_data = img_data
             return
 
@@ -245,12 +346,38 @@ class MultimodalParams:
         return
 
     async def verify_and_preload(self, request: Request):
-        tasks = [image.preload(request) for image in self.images]
-        tasks += [audio.preload(request) for audio in self.audios]
+        if not self.images and not self.audios:
+            return
+        self.verify_resource_limits()
+        limit = get_lightllm_multimodal_max_concurrent_fetches()
+        slots = _worker_slots(limit)
+        byte_budget = _RequestByteBudget(get_lightllm_multimodal_request_max_bytes())
+        pending = iter([*self.images, *self.audios])
 
-        if tasks:
+        async def preload_items():
+            for item in pending:
+                async with slots:
+                    await item.preload(request, byte_budget=byte_budget)
+
+        count = min(limit, len(self.images) + len(self.audios))
+        tasks = [asyncio.create_task(preload_items()) for _ in range(count)]
+        try:
             await asyncio.gather(*tasks)
-        return
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self.release_preloaded()
+            raise
+
+    def release_preloaded(self):
+        for item in (*self.images, *self.audios):
+            item._preload_data = None
+
+    def preloaded_bytes(self):
+        return sum(len(item._preload_data or b"") for item in (*self.images, *self.audios))
 
     def verify_resource_limits(self):
         """校验多模态资源数量与 vision/audio 开关是否满足启动配置。
@@ -293,7 +420,7 @@ _IMAGE_VERIFY_POOL = ThreadPoolExecutor(
 )
 
 
-def _verify_image_bytes(img_data: bytes) -> Tuple[int, int]:
+def _verify_image_bytes(img_data: bytes, pixel_limit: Optional[int] = None) -> Tuple[int, int]:
     """
     Verify image bytes in a thread pool to find truncated/corrupted images.
     image.verify() only does header-level verification and cannot find truncated images;
@@ -305,6 +432,8 @@ def _verify_image_bytes(img_data: bytes) -> Tuple[int, int]:
 
     with Image.open(BytesIO(img_data)) as image:
         w, h = image.size
+        if w * h > (pixel_limit or _get_max_decode_pixels()):
+            raise ValueError("Image exceeds decode pixel limit")
         image.load()
     return w, h
 
