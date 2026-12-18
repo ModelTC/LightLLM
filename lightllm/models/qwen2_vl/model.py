@@ -138,24 +138,23 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
         pad_id: int,
         modality: str = "image",
     ):
-        """扫描并校验全部 ``[start_id, pad_id..., end_id]`` 区间，返回 ``(start_pos, end_pos)`` 列表。"""
+        """扫描并校验全部 ``[start_id, pad_id..., end_id]`` 区间，返回 ``(start_pos, end_pos)`` 列表。
+
+        注：文本中允许出现孤立的 ``end_id``，因此为每个 ``start_id`` 匹配其右侧最近的 ``end_id``。
+        """
         start_positions = np.flatnonzero(token_ids == start_id)
         if start_positions.size == 0:
             return []
+
         end_positions = np.flatnonzero(token_ids == end_id)
-        spans = []
-        scan_pos = 0
-        for start_pos in start_positions.tolist():
-            if start_pos < scan_pos:
-                continue
-            end_idx = int(np.searchsorted(end_positions, start_pos + 1, side="left"))
-            if end_idx >= end_positions.size:
+        matched_end_indices = np.searchsorted(end_positions, start_positions, side="right")
+        if matched_end_indices[-1] >= end_positions.size:
+            raise InvalidRequestError(f"invalid {modality} token sequence")
+
+        spans = list(zip(start_positions.tolist(), end_positions[matched_end_indices].tolist()))
+        for start_pos, end_pos in spans:
+            if not np.all(token_ids[start_pos + 1 : end_pos] == pad_id):
                 raise InvalidRequestError(f"invalid {modality} token sequence")
-            end_pos = int(end_positions[end_idx])
-            if end_pos > start_pos + 1 and not np.all(token_ids[start_pos + 1 : end_pos] == pad_id):
-                raise InvalidRequestError(f"invalid {modality} token sequence")
-            spans.append((start_pos, end_pos))
-            scan_pos = end_pos + 1
         return spans
 
 
