@@ -6,6 +6,8 @@ import time
 import datetime
 import ujson as json
 import pickle
+import hashlib
+import psutil
 from array import array
 import httpx
 from contextlib import aclosing
@@ -30,6 +32,7 @@ from ..httpserver.req_id_generator_client import ReqIDGenerator
 from ..httpserver.req_id_generator_server import convert_sub_id_to_group_id
 from fastapi import Request
 from lightllm.utils.log_utils import init_logger
+from lightllm.utils.multimodal_utils import URL_RESOURCE_POOL, get_lightllm_multimodal_max_concurrent_fetches
 from lightllm.server.metrics.manager import MetricClient
 from lightllm.utils.statics_utils import MovingAverage
 from lightllm.server.httpserver.manager import AsyncQueue
@@ -78,6 +81,12 @@ class HttpServerManagerForPDMaster:
         self.health_timeout = int(os.getenv("HEALTH_TIMEOUT", "200"))
         self.latest_success_infer_time = time.time()
         self.running_request_count = 0
+        self._active_media = {}
+        self._media_slots = asyncio.Semaphore(get_lightllm_multimodal_max_concurrent_fetches())
+        self._media_owners = set()
+        self._replay_digests = {}
+        self._media_bytes_total = 0
+        self._media_bytes_peak = 0
         self.next_request_queue_metric_time = 0.0
         self.next_pd_handshake_metric_time = 0.0
         self._abort_notify_tasks = set()
@@ -205,12 +214,20 @@ class HttpServerManagerForPDMaster:
         if was_idle:
             self.latest_success_infer_time = time.time()
         try:
+            if isinstance(multimodal_params, MultimodalParams) and (
+                multimodal_params.images or multimodal_params.audios
+            ):
+                self._active_media[id(multimodal_params)] = multimodal_params
             generator = self._generate_choices(prompt, sampling_params, multimodal_params, request)
             async with aclosing(generator):
                 async for result in generator:
                     yield result
         finally:
             self.running_request_count -= 1
+            if isinstance(multimodal_params, MultimodalParams):
+                if getattr(self, "_active_media", {}).pop(id(multimodal_params), None) is not None:
+                    self._release_media(multimodal_params)
+                    self._replay_digests.pop(id(multimodal_params), None)
 
     def _encode_pure_text_for_prefill(self, prompt, add_special_tokens):
         ids = self.tokenizer.encode(prompt, None, add_special_tokens=add_special_tokens)
@@ -232,7 +249,16 @@ class HttpServerManagerForPDMaster:
     ):
         assert isinstance(prompt, str), "prompt must be str"
         start_time = time.time()
-        await multimodal_params.verify_and_preload(request)
+        if id(multimodal_params) in getattr(self, "_active_media", {}):
+            await self._load_media(multimodal_params, request)
+            # Concurrent choices share the same payload. Only a single-choice
+            # request can drop it without racing another send.
+            if sampling_params.n == 1:
+                self._replay_digests[id(multimodal_params)] = await asyncio.to_thread(
+                    self._media_digest, multimodal_params
+                )
+        else:
+            await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
         # sampling_params 的参数进行修正。
         prompt_ids_for_p = None
@@ -650,6 +676,43 @@ class HttpServerManagerForPDMaster:
         )
         return
 
+    @staticmethod
+    def _media_digest(media):
+        return tuple(hashlib.sha256(item._preload_data or b"").digest() for item in (*media.images, *media.audios))
+
+    async def _load_media(self, media, request):
+        # A download semaphore alone cannot bound completed payloads waiting
+        # for a Prefill node. Keep a request slot until the bytes are dropped.
+        await self._media_slots.acquire()
+        self._media_owners.add(id(media))
+        try:
+            await media.verify_and_preload(request)
+            self._media_bytes_total += media.preloaded_bytes()
+            current = sum(mm.preloaded_bytes() for mm in self._active_media.values())
+            self._media_bytes_peak = max(self._media_bytes_peak, current)
+        except BaseException:
+            self._release_media(media)
+            raise
+
+    def _release_media(self, media):
+        media.release_preloaded()
+        if id(media) in self._media_owners:
+            self._media_owners.remove(id(media))
+            self._media_slots.release()
+
+    async def _send_prefill(self, p_node, prompt, sampling_params, media, request):
+        digest = getattr(self, "_replay_digests", {}).get(id(media))
+        try:
+            if digest is not None and id(media) not in self._media_owners:
+                # A busy retry or continuation must see exactly the same input.
+                await self._load_media(media, request)
+                if await asyncio.to_thread(self._media_digest, media) != digest:
+                    raise InvalidRequestError("Multimodal content changed during PD replay")
+            await p_node.send_control_message(pickle.dumps((ObjType.REQ, (prompt, sampling_params, media))))
+        finally:
+            if digest is not None:
+                self._release_media(media)
+
     async def fetch_pd_stream(
         self,
         p_node: PD_Client_Obj,
@@ -675,7 +738,7 @@ class HttpServerManagerForPDMaster:
 
         old_max_new_tokens = sampling_params.max_new_tokens
         sampling_params.max_new_tokens = 1
-        await p_node.send_control_message(pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params))))
+        await self._send_prefill(p_node, prompt, sampling_params, multimodal_params, request)
 
         try:
             await self._wait_for_event_or_disconnect(
@@ -691,7 +754,9 @@ class HttpServerManagerForPDMaster:
         req_status.raise_if_error()
 
         prompt_ids = prefill_prompt_ids_event.prompt_ids
-        logger.debug(f"group_request_id: {group_request_id} get prefill prompt ids len {len(prompt_ids)}")
+        prefill_prompt_ids_event.prompt_ids = None
+        prompt_ids_len = len(prompt_ids)
+        logger.debug(f"group_request_id: {group_request_id} get prefill prompt ids len {prompt_ids_len}")
 
         if deferred:
             await self._wait_for_event_or_disconnect(
@@ -708,9 +773,13 @@ class HttpServerManagerForPDMaster:
         if sample_handshake:
             self.next_pd_handshake_metric_time = dispatch_time + 1.0
         sampling_params.max_new_tokens = old_max_new_tokens
-        await d_node.send_control_message(
-            pickle.dumps((ObjType.REQ, (prompt_ids, sampling_params, MultimodalParams())))
-        )
+        try:
+            await d_node.send_control_message(
+                pickle.dumps((ObjType.REQ, (prompt_ids, sampling_params, MultimodalParams())))
+            )
+        finally:
+            # The decode handshake and usage accounting need only the length.
+            prompt_ids = None
 
         try:
             await self._wait_for_event_or_disconnect(
@@ -743,7 +812,7 @@ class HttpServerManagerForPDMaster:
                 isinstance(accounting, tuple)
                 and len(accounting) == 4
                 and all(isinstance(n, int) for n in accounting)
-                and accounting[1] == len(prompt_ids)
+                and accounting[1] == prompt_ids_len
                 and 0 <= accounting[0] <= accounting[1]
                 and min(accounting[2:]) >= 0
                 and accounting[2] + accounting[3] <= accounting[1]
@@ -754,7 +823,7 @@ class HttpServerManagerForPDMaster:
 
         first_token_gen = False
         first_release_time = None
-        needs_prefill_first_token = deferred or decode_node_info.ready_kv_len != len(prompt_ids) - 1
+        needs_prefill_first_token = deferred or decode_node_info.ready_kv_len != prompt_ids_len - 1
         prompt_cache_len_from_prefill = await self._wait_for_prefill_token_if_needed(
             req_status=req_status,
             request=request,
@@ -1049,6 +1118,14 @@ class HttpServerManagerForPDMaster:
     async def timer_log(self):
         while True:
             await asyncio.sleep(30)
+            logger.info(
+                f"pd_master_memory pid={os.getpid()} rss_bytes={psutil.Process().memory_info().rss} "
+                f"running={self.running_request_count} inflight_segments={len(self.req_id_to_out_inf)} "
+                f"media_requests={len(self._active_media)} media_slots_used={len(self._media_owners)} "
+                f"preloaded_bytes={sum(mm.preloaded_bytes() for mm in self._active_media.values())} "
+                f"preloaded_peak_bytes={self._media_bytes_peak} preloaded_total_bytes={self._media_bytes_total} "
+                f"url_cache_bytes={URL_RESOURCE_POOL.total_bytes}"
+            )
             self.first_time_costs.print_log("mean first cost")
             self.per_token_costs.print_log("mean per token cost")
 
@@ -1141,6 +1218,9 @@ class HttpServerManagerForPDMaster:
                         logger.error(f"recevie error obj {obj}")
             except BaseException as e:
                 logger.exception(str(e))
+            finally:
+                # Do not retain the last batch (including prompt IDs) while idle.
+                objs = obj = prompt_ids = req_status = None
         return
 
 
