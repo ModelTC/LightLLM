@@ -11,7 +11,7 @@ from PIL import Image, ImageFile
 from fastapi import Request
 from lightllm.server.embed_cache.utils import read_shm, get_shm_name_data
 from lightllm.utils.error_utils import ClientDisconnected
-from lightllm.utils.multimodal_utils import fetch_resource
+from lightllm.utils.multimodal_utils import fetch_resource, format_fetch_error
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_env_start_args
 
@@ -47,7 +47,7 @@ class AudioItem:
 
         try:
             if self._type == "url":
-                timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
+                timeout = float(os.getenv("REQUEST_TIMEOUT", "15"))
                 proxy = os.getenv("REQUEST_PROXY", None)
                 audio_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
             elif self._type == "base64":
@@ -76,6 +76,8 @@ class AudioItem:
             # without the noisy 'Failed to read audio' error logs.
             raise e
         except Exception as e:
+            if self._type == "url":
+                raise ValueError(f"Failed to read audio type=url: {format_fetch_error(e)}!") from None
             raise ValueError(f"Failed to read audio type={self._type}, data[:100]={self._data[:100]}: {e}!")
 
     def read(self):
@@ -147,7 +149,7 @@ class ImageItem:
 
         try:
             if self._type == "url":
-                timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
+                timeout = float(os.getenv("REQUEST_TIMEOUT", "15"))
                 proxy = os.getenv("REQUEST_PROXY", None)
                 img_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
             elif self._type == "base64":
@@ -203,6 +205,8 @@ class ImageItem:
             # without the noisy 'Failed to read image' error logs.
             raise e
         except Exception as e:
+            if self._type == "url":
+                raise ValueError(f"Failed to read image type=url: {format_fetch_error(e)}!") from None
             raise ValueError(f"Failed to read image type={self._type}, data[:100]={self._data[:100]}: {e}!")
 
     def read(self):
