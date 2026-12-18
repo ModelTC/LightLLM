@@ -35,21 +35,24 @@ def _fwd_kernel_flash_normal_decode_stage2(
     max_logic = -float("inf")
     acc = tl.zeros([BLOCK_DMODEL], dtype=tl.float32)
 
-    offs_v = cur_batch * stride_mid_ob + cur_head * stride_mid_oh + offs_d
+    offs_v = cur_batch * stride_mid_ob + cur_head * stride_mid_oh + offs_d * stride_mid_od
     offs_logic = cur_batch * stride_mid_o_eb + cur_head * stride_mid_o_eh
     for block_index in range(0, block_num, 1):
         tv = tl.load(Mid_O + offs_v + block_index * stride_mid_os)
-        tlogic = tl.load(Mid_O_LogExpSum + offs_logic + block_index)
+        tlogic = tl.load(Mid_O_LogExpSum + offs_logic + block_index * stride_mid_o_es)
         new_max_logic = tl.maximum(tlogic, max_logic)
 
-        old_scale = tl.exp(max_logic - new_max_logic)
+        # An empty prefix has two -inf scores. Use a finite shift so both weights are zero.
+        shift = tl.where(new_max_logic == -float("inf"), 0.0, new_max_logic)
+        old_scale = tl.exp(max_logic - shift)
         acc *= old_scale
-        exp_logic = tl.exp(tlogic - new_max_logic)
-        acc += exp_logic * tv
+        exp_logic = tl.exp(tlogic - shift)
+        acc += exp_logic * tl.where(tlogic == -float("inf"), 0.0, tv)
         sum_exp = sum_exp * old_scale + exp_logic
         max_logic = new_max_logic
 
-    tl.store(O + cur_batch * stride_obs + cur_head * stride_oh + offs_d, acc / sum_exp)
+    sum_exp = tl.where(sum_exp == 0.0, 1.0, sum_exp)
+    tl.store(O + cur_batch * stride_obs + cur_head * stride_oh + offs_d * stride_od, acc / sum_exp)
     return
 
 
