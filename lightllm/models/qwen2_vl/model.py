@@ -63,49 +63,70 @@ class QWen2VLTokenizer(BaseMultiModalTokenizer):
     def expand_multimodal_token_ids(
         self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
     ) -> np.ndarray:
-        """在已编码的一维 ``np.int64`` ``np.ndarray`` 中校验并替换图像占位区间为虚拟 token ID。"""
-        assert isinstance(prompt_ids, np.ndarray)
-        origin_ids = prompt_ids
-        image_spans = self._find_image_spans(token_ids=origin_ids)
+        """校验并将已编码文本中的视觉标签区间展开为连续的虚拟图像 token ID。
 
+        多模态 token 格式：
+        - 文本中每张图像由成对起止标签包裹 0 个或多个占位符组成：
+          ``[image_start_id, image_token_id..., image_end_id]``
+          （对应 ``<|vision_start|><|image_pad|>...<|vision_end|>``）。
+        - 展开时保留左右边界标签 ``image_start_id`` 与 ``image_end_id``，仅替换二者之间的内容：
+          - 有 ``multimodal_params``：替换为 ``[image.token_id, image.token_id + image.token_num)``；
+          - 无 ``multimodal_params``：剥除中间占位符（保留空标签对 ``[image_start_id, image_end_id]``）。
+
+        样例（假设 ``image_start_id=10, image_token_id=12, image_end_id=11``，图片 ``token_id=100, token_num=3``）：
+        - 有图像输入 ``[1, 10, 12, 12, 11, 2]`` → ``image.start_idx = 2``，输出 ``[1, 10, 100, 101, 102, 11, 2]``；
+        - 无图像输入 ``[1, 10, 12, 11, 2]`` → 剥除中间占位，输出 ``[1, 10, 11, 2]``。
+        """
+        assert isinstance(prompt_ids, np.ndarray)
+
+        # 阶段 1：扫描并校验所有成对的 [image_start_id, ..., image_end_id] 区间，核对图像数量
+        image_spans = self._find_image_spans(token_ids=prompt_ids)
         if multimodal_params is not None and len(multimodal_params.images) != len(image_spans):
             raise InvalidRequestError(
                 f"invalid image tag num: {len(multimodal_params.images)} images vs {len(image_spans)} tags"
             )
-
         if not image_spans:
-            return origin_ids
+            return prompt_ids
 
-        replacements = []
-        offset = 0
-        dst = 0
-        for image_id, (start, end) in enumerate(image_spans):
-            # 保留 origin_ids[offset : start + 1]（含 image_start_id），将 [start + 1 : end] 替换为图像占位段
-            dst += start + 1 - offset
+        # 阶段 2：规划每个标签内部区间 [replace_start, replace_end) 的虚拟 ID 替换，回填 image.start_idx
+        expand_plans = []
+        read_pos = 0
+        write_pos = 0
+        for image_idx, (start_tag_pos, end_tag_pos) in enumerate(image_spans):
+            replace_start = start_tag_pos + 1
+            # 保留 prompt_ids[read_pos : replace_start]（含左侧 image_start_id 标签）
+            write_pos += replace_start - read_pos
             if multimodal_params is not None:
-                image = multimodal_params.images[image_id]
-                image.start_idx = dst
-                replacements.append((start + 1, end, image.token_id, image.token_num))
-                dst += image.token_num
+                image = multimodal_params.images[image_idx]
+                image.start_idx = write_pos
+                expand_plans.append((replace_start, end_tag_pos, image.token_id, image.token_num))
+                write_pos += image.token_num
             else:
-                replacements.append((start + 1, end, 0, 0))
-            offset = end
-        out = np.empty(dst + (origin_ids.size - offset), dtype=np.int64)
-        src = 0
-        dst = 0
-        for start, end, token_id, token_num in replacements:
-            prefix_len = start - src
-            if prefix_len > 0:
-                out[dst : dst + prefix_len] = origin_ids[src:start]
-                dst += prefix_len
-            if token_num > 0:
-                out[dst : dst + token_num] = np.arange(token_id, token_id + token_num, dtype=np.int64)
-                dst += token_num
-            src = end
-        tail_len = origin_ids.size - src
+                expand_plans.append((replace_start, end_tag_pos, 0, 0))
+            # 跳过原占位内容，从右侧 image_end_id 位置继续读取
+            read_pos = end_tag_pos
+
+        # 阶段 3：一次性预分配目标数组，依次拷贝文本（含起止标签）、填入虚拟图像 ID、拷贝末尾文本
+        total_len = write_pos + (prompt_ids.size - read_pos)
+        expanded_ids = np.empty(total_len, dtype=np.int64)
+        read_pos = 0
+        write_pos = 0
+        for replace_start, replace_end, virtual_start_id, virtual_len in expand_plans:
+            text_len = replace_start - read_pos
+            if text_len > 0:
+                expanded_ids[write_pos : write_pos + text_len] = prompt_ids[read_pos:replace_start]
+                write_pos += text_len
+            if virtual_len > 0:
+                expanded_ids[write_pos : write_pos + virtual_len] = np.arange(
+                    virtual_start_id, virtual_start_id + virtual_len, dtype=np.int64
+                )
+                write_pos += virtual_len
+            read_pos = replace_end
+
+        tail_len = prompt_ids.size - read_pos
         if tail_len > 0:
-            out[dst : dst + tail_len] = origin_ids[src:]
-        return out
+            expanded_ids[write_pos : write_pos + tail_len] = prompt_ids[read_pos:]
+        return expanded_ids
 
     def _find_image_spans(self, token_ids: np.ndarray):
         starts = np.flatnonzero(token_ids == self.image_start_id)

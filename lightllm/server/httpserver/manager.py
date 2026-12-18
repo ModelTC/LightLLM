@@ -273,7 +273,9 @@ class HttpServerManager(HttpRlManagerHelper, object):
         kwargs: Optional[Dict] = None,
     ) -> int:
         kwargs = {} if kwargs is None else kwargs
-        prompt_ids = self.tokenizer.encode(prompt, None, **kwargs) if isinstance(prompt, str) else prompt
+        prompt_ids = (
+            encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs) if isinstance(prompt, str) else prompt
+        )
         image_tokens = 0
         audio_tokens = 0
         audio_count = 0

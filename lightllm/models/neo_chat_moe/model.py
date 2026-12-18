@@ -100,59 +100,76 @@ class NeoChatTokenizer(BaseMultiModalTokenizer):
         if not isinstance(prompt, str):
             raise ValueError(f"Unsupported prompt type: {type(prompt)}")
         image_count = len(multimodal_params.images)
-        if not kwargs.get("already_tokenized", False):
-            prompt = prompt.replace(IMG_TOKEN, image_tokens, image_count)
+        prompt = prompt.replace(IMG_TOKEN, image_tokens, image_count)
         origin_ids = encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, add_special_tokens=add_special_tokens)
         return self.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=multimodal_params)
 
     def expand_multimodal_token_ids(
         self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
     ) -> np.ndarray:
-        """在已编码的一维 ``np.int64`` ``np.ndarray`` 中将 ``<img></img>`` 占位替换为图像虚拟 token ID。"""
+        """在已编码文本的相邻 ``<img></img>`` 标签之间插入连续的虚拟图像 token ID。
+
+        多模态 token 格式：
+        - ``encode()`` 阶段已将文本中的 ``<image>`` 替换为紧邻的空标签对 ``<img></img>``，
+          对应编码后的相邻 ID 对 ``[image_start_id, image_end_id]``（中间无额外 pad token）。
+        - 展开时保留左右标签 ``image_start_id`` 与 ``image_end_id``，在两者之间（``start_tag_pos + 1``）
+          直接插入 ``[image.token_id, image.token_id + image.token_num)``。
+
+        样例（假设 ``image_start_id=10, image_end_id=11``，图片 ``token_id=1000, token_num=3``）：
+        - 输入 ``prompt_ids``：``[1, 10, 11, 2]``
+        - 匹配 ``[10, 11]`` 于下标 1 → 插入点 ``insert_pos = 2``，回填 ``image.start_idx = 2``
+        - 输出 ``expanded_ids``：``[1, 10, 1000, 1001, 1002, 11, 2]``
+        """
         assert isinstance(prompt_ids, np.ndarray)
-        origin_ids = prompt_ids
         if multimodal_params is None:
-            return origin_ids
+            return prompt_ids
 
-        # <img></img> --> <img>id,id+1...id+num</img>
-        starts = np.flatnonzero(origin_ids == self.image_start_id)
-        replacements = []
-        image_id = 0
-        offset = 0
-        dst = 0
-        for start in starts.tolist():
-            if start < offset:
+        # 阶段 1：扫描所有 image_start_id，校验其紧邻 image_end_id 并规划插入点与 image.start_idx
+        start_tag_positions = np.flatnonzero(prompt_ids == self.image_start_id)
+        insert_plans = []
+        image_idx = 0
+        read_pos = 0
+        write_pos = 0
+        for start_tag_pos in start_tag_positions.tolist():
+            if start_tag_pos < read_pos:
                 continue
-            if start + 1 >= origin_ids.size:
+            if start_tag_pos + 1 >= prompt_ids.size:
                 break
-            if origin_ids[start + 1] != self.image_end_id:
+            if prompt_ids[start_tag_pos + 1] != self.image_end_id:
                 raise ValueError("image token error")
-            dst += start + 1 - offset
-            image = multimodal_params.images[image_id]
-            image.start_idx = dst
-            replacements.append((start + 1, start + 1, image.token_id, image.token_num))
-            dst += image.token_num
-            image_id += 1
-            offset = start + 1
-        if not replacements:
-            return origin_ids.copy()
+            insert_pos = start_tag_pos + 1
+            write_pos += insert_pos - read_pos
+            image = multimodal_params.images[image_idx]
+            image.start_idx = write_pos
+            insert_plans.append((insert_pos, image.token_id, image.token_num))
+            write_pos += image.token_num
+            image_idx += 1
+            read_pos = insert_pos
 
-        out = np.empty(dst + (origin_ids.size - offset), dtype=np.int64)
-        src = 0
-        dst = 0
-        for start, end, token_id, token_num in replacements:
-            prefix_len = start - src
-            if prefix_len > 0:
-                out[dst : dst + prefix_len] = origin_ids[src:start]
-                dst += prefix_len
-            if token_num > 0:
-                out[dst : dst + token_num] = np.arange(token_id, token_id + token_num, dtype=np.int64)
-                dst += token_num
-            src = end
-        tail_len = origin_ids.size - src
+        if not insert_plans:
+            return prompt_ids.copy()
+
+        # 阶段 2：一次性预分配目标数组，依次拷贝前置文本（含 <img>）、插入虚拟图像 ID、拷贝末尾剩余文本
+        total_len = write_pos + (prompt_ids.size - read_pos)
+        expanded_ids = np.empty(total_len, dtype=np.int64)
+        read_pos = 0
+        write_pos = 0
+        for insert_pos, virtual_start_id, virtual_len in insert_plans:
+            text_len = insert_pos - read_pos
+            if text_len > 0:
+                expanded_ids[write_pos : write_pos + text_len] = prompt_ids[read_pos:insert_pos]
+                write_pos += text_len
+            if virtual_len > 0:
+                expanded_ids[write_pos : write_pos + virtual_len] = np.arange(
+                    virtual_start_id, virtual_start_id + virtual_len, dtype=np.int64
+                )
+                write_pos += virtual_len
+            read_pos = insert_pos
+
+        tail_len = prompt_ids.size - read_pos
         if tail_len > 0:
-            out[dst : dst + tail_len] = origin_ids[src:]
-        return out
+            expanded_ids[write_pos : write_pos + tail_len] = prompt_ids[read_pos:]
+        return expanded_ids
 
     def _build_t2i_query(self, msg, thinking_content=""):
         prompt = self.tokenizer.apply_chat_template(

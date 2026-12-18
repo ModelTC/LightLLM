@@ -3,6 +3,7 @@ import json
 import librosa
 import copy
 from functools import lru_cache
+import numpy as np
 from io import BytesIO
 from lightllm.common.build_utils import repair_config
 from lightllm.models.qwen3_moe.model import Qwen3MOEModel
@@ -84,7 +85,19 @@ class QWen3OmniTokenizer(QWen3VLTokenizer):
 
     def encode(self, prompt, multimodal_params: MultimodalParams = None, **kwargs):
         origin_ids = self._encode_prompt_text(prompt)
-        origin_ids = copy.deepcopy(origin_ids)
+        return self._expand_audio_and_image_ids(
+            origin_ids=copy.deepcopy(origin_ids), multimodal_params=multimodal_params
+        )
+
+    def expand_multimodal_token_ids(
+        self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
+    ) -> np.ndarray:
+        """在已编码的一维 ``np.int64`` ``np.ndarray`` 中依次展开音频与图像占位符为虚拟 token ID。"""
+        assert isinstance(prompt_ids, np.ndarray)
+        expanded = self._expand_audio_and_image_ids(origin_ids=prompt_ids.tolist(), multimodal_params=multimodal_params)
+        return np.asarray(expanded, dtype=np.int64)
+
+    def _expand_audio_and_image_ids(self, origin_ids, multimodal_params: MultimodalParams = None):
 
         # <img><image_pad></img> -> <img></img>
         origin_ids = [token for token in origin_ids if token not in (self.image_token_id, self.audio_token_id)]

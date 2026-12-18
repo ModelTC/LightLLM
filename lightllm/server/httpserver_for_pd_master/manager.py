@@ -18,7 +18,7 @@ from lightllm.server.core.objs import FinishStatus
 from ..pd_io_struct import PD_Client_Obj, PDUpKVStatus, ObjType
 from lightllm.server.core.objs import SamplingParams, StartArgs
 from ..multimodal_params import MultimodalParams
-from ..tokenizer import get_tokenizer
+from ..tokenizer import encode_to_numpy, get_tokenizer
 from ..httpserver.req_id_generator_client import ReqIDGenerator
 from ..httpserver.req_id_generator_server import convert_sub_id_to_group_id
 from fastapi import Request
@@ -168,7 +168,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         kwargs: Optional[Dict] = None,
     ) -> int:
         kwargs = {"add_special_tokens": sampling_params.add_special_tokens, **(kwargs or {})}
-        prompt_ids = self.tokenizer.encode(prompt, None, **kwargs) if isinstance(prompt, str) else prompt
+        prompt_ids = (
+            encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs) if isinstance(prompt, str) else prompt
+        )
         image_tokens = 0
         audio_tokens = 0
         audio_count = 0

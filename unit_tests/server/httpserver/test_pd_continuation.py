@@ -41,7 +41,7 @@ def test_master_counts_prompt_tokens_and_prefill_preserves_output_ids(multimodal
     tokenizer.post_processor = processors.TemplateProcessing(single="<bos> $A", special_tokens=[("<bos>", 3)])
     master = object.__new__(HttpServerManagerForPDMaster)
     master.tokenizer = SimpleNamespace(
-        encode=Mock(side_effect=lambda text, _, **kwargs: tokenizer.encode(text, **kwargs).ids)
+        encode=Mock(side_effect=lambda text, **kwargs: tokenizer.encode(text, **kwargs).ids)
     )
     params = SamplingParams()
     params.init(None, add_special_tokens=add_special_tokens)
@@ -49,7 +49,7 @@ def test_master_counts_prompt_tokens_and_prefill_preserves_output_ids(multimodal
     token_count = master.tokens("P", resources, params)
     prompt_ids = ([3] if add_special_tokens else []) + [0]
     assert token_count == len(prompt_ids)
-    master.tokenizer.encode.assert_called_once_with("P", None, add_special_tokens=add_special_tokens)
+    master.tokenizer.encode.assert_called_once_with("P", add_special_tokens=add_special_tokens)
 
     manager = object.__new__(HttpServerManager)
     manager.enable_multimodal = multimodal

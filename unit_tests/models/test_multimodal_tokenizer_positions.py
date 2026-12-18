@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from lightllm.models.gemma3.model import Gemma3Tokenizer
@@ -88,3 +89,15 @@ def test_positions_refer_to_final_input_after_both_modalities_expand(
         assert input_ids[item.start_idx : item.start_idx + item.token_num] == list(
             range(item.token_id, item.token_id + item.token_num)
         )
+
+
+def test_qwen3_omni_expand_multimodal_token_ids_expands_audio_and_image():
+    origin_ids = np.array([1, 20, 22, 21, 2, 10, 12, 11, 3], dtype=np.int64)
+    tokenizer = make_tokenizer(QWen3OmniTokenizer, origin_ids.tolist())
+    params = make_params(images=[(100, 3)], audios=[(200, 2)])
+
+    expanded = tokenizer.expand_multimodal_token_ids(prompt_ids=origin_ids, multimodal_params=params)
+    assert isinstance(expanded, np.ndarray) and expanded.dtype == np.int64
+    assert expanded.tolist() == [1, 20, 200, 201, 21, 2, 10, 100, 101, 102, 11, 3]
+    assert [audio.start_idx for audio in params.audios] == [2]
+    assert [image.start_idx for image in params.images] == [7]

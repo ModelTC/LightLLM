@@ -135,6 +135,16 @@ def test_encode_to_numpy_deepseek_wrapper_and_concurrency():
         assert res.tolist() == base_tok.encode(sub_prompt, add_special_tokens=False)
     assert encode_to_numpy(wrapper, prompt, add_special_tokens=False).tolist() == expected
     assert wrapper.encode(prompt, add_special_tokens=False).tolist() == expected
+    # 验证 HttpServerManager.tokens() 走 encode_to_numpy 可正常兼容 DeepSeekV32Tokenizer
+    from lightllm.server.core.objs import SamplingParams
+    from lightllm.server.httpserver.manager import HttpServerManager
+    from lightllm.server.multimodal_params import MultimodalParams
+
+    mgr = HttpServerManager.__new__(HttpServerManager)
+    mgr.tokenizer = wrapper
+    params = SamplingParams()
+    params.init(None, add_special_tokens=False)
+    assert mgr.tokens(prompt, MultimodalParams(), params, kwargs={"add_special_tokens": False}) == len(expected)
 
 
 def test_segment_lru_cache_eviction_and_immutability():
