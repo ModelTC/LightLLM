@@ -278,6 +278,14 @@ def test_added_token_segmenter_min_segment_chars_and_prefix_invariance(monkeypat
     assert segs_after[: len(segs_before) - 1] == segs_before[:-1]
     assert "".join(segs_after) == turn1 + turn2 + turn3
 
-    # 3. 合并微碎段后编码结果仍与原生 tokenizer.encode 严格等价
+    # 3. 合并微碎段后编码结果仍与原生 tokenizer.encode 严格等价，且短文本与短尾段不污染 LRU 缓存
     prompt = turn1 + turn2 + turn3
-    assert encode_to_numpy(tok, prompt, add_special_tokens=True).tolist() == tok.encode(prompt, add_special_tokens=True)
+    accel = fast_tokenizer.FastTokenizerAccelerator(tokenizer=tok)
+    assert accel.encode_to_numpy(prompt="short text", add_special_tokens=True) is None
+    assert len(accel.cache._entries) == 0
+
+    out = accel.encode_to_numpy(prompt=prompt, add_special_tokens=True)
+    assert out is not None and out.tolist() == tok.encode(prompt, add_special_tokens=True)
+    # 所有写入 LRU 的分段都满足 >= _MIN_SEGMENT_CHARS，末尾短尾段（< 64 字符）被跳过不写入缓存
+    assert len(accel.cache._entries) > 0
+    assert all(len(seg_key) >= 64 for seg_key in accel.cache._entries)

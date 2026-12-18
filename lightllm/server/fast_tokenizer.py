@@ -48,8 +48,8 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # 分段 LRU 缓存总内存上限（MB），设为 0 可关闭缓存
 _DEFAULT_CACHE_MB = int(os.getenv("LIGHTLLM_TOKENIZER_CACHE_MB", "256"))
-# 分段 LRU 缓存最大条目数，避免大量短片段导致哈希表膨胀
-_DEFAULT_CACHE_MAX_ENTRIES = int(os.getenv("LIGHTLLM_TOKENIZER_CACHE_MAX_ENTRIES", "4096"))
+# 分段 LRU 缓存最大条目数（默认 16384，使 256MB 预算在 16K 字符分段下可充分用满）
+_DEFAULT_CACHE_MAX_ENTRIES = int(os.getenv("LIGHTLLM_TOKENIZER_CACHE_MAX_ENTRIES", "16384"))
 # 分段切分的最小字符长度（默认 16K 字符 ≈ 4K token），合并过短片段避免微碎段刷爆 LRU 条目
 _MIN_SEGMENT_CHARS = max(1, int(os.getenv("LIGHTLLM_TOKENIZER_MIN_SEGMENT_CHARS", "16384")))
 # 扫描正则允许包含的 added token 上限，防止极端词表构造超大正则拖慢扫描
@@ -120,11 +120,9 @@ class FastTokenizerAccelerator:
         if not self._can_accelerate(add_special_tokens=add_special_tokens):
             return None
 
-        if not prompt:
-            # 空文本的 post_processor（例如是否仍补 BOS/EOS）交由 HF 原逻辑处理以保证完全一致
-            if add_special_tokens and (len(self._post_spec.prefix_ids) or len(self._post_spec.suffix_ids)):
-                return None
-            return np.empty(0, dtype=np.int64)
+        # 短文本（含空文本）单核原生编码极快，直接回退原生路径，避免额外调度并防止一次性短请求污染 LRU 槽位
+        if len(prompt) < _MIN_SEGMENT_CHARS:
+            return None
 
         segments = self.segmenter.split(text=prompt)
         # 仅单段且未启用缓存时，直接回退单次原生调用避免额外封装开销
@@ -179,7 +177,10 @@ class FastTokenizerAccelerator:
             ids = enc.ids
             seg_arr = np.fromiter(ids, dtype=np.int64, count=len(ids))
             cached_arrays[seg_idx] = seg_arr
-            to_cache.append((segments[seg_idx], seg_arr))
+            seg_text = segments[seg_idx]
+            # 仅缓存达到最小段长的稳定历史段；末尾过短的临时尾段下轮就会被追加改写，跳过写入避免污染 LRU
+            if len(seg_text) >= _MIN_SEGMENT_CHARS:
+                to_cache.append((seg_text, seg_arr))
         self.cache.put_many(items=to_cache)
 
 
@@ -367,7 +368,7 @@ class _SegmentLRUCache:
     """线程安全的“字节容量 + 条数”双限文本分段 LRU 缓存。
 
     设计要点与样例：
-    - **双维度淘汰**：同时受 ``max_bytes``（如 256MB）与 ``max_entries``（如 4096）约束，
+    - **双维度淘汰**：同时受 ``max_bytes``（如 256MB）与 ``max_entries``（如 16384）约束，
       先满哪个即从队头（最久未使用）开始淘汰。
     - **单条上限保护（``max(4096, max_bytes // 4)``）**：
       假设缓存上限 256MB（约存 32M 个 ``int64`` token），单条允许上限 64MB（约 8M token）。
