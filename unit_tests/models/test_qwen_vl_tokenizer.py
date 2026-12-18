@@ -106,3 +106,27 @@ def test_unpaired_image_end_tokens(tokenizer):
         11,
     ]
     assert tokenizer.expand_multimodal_token_ids(prompt, None) is prompt
+
+
+def test_qwen2_vl_and_omni_image_processor_size_compat():
+    from lightllm.models.qwen3_omni_moe_thinker.model import QWen3OmniTokenizer
+
+    cfg = {
+        "vision_start_token_id": 10,
+        "vision_end_token_id": 11,
+        "image_token_id": 12,
+        "audio_start_token_id": 20,
+        "audio_end_token_id": 21,
+        "audio_token_id": 22,
+    }
+    ip_v4 = SimpleNamespace(min_pixels=3136, max_pixels=1605632, patch_size=14, merge_size=2)
+    ip_v5 = SimpleNamespace(size={"shortest_edge": 3136, "longest_edge": 1605632}, patch_size=14, merge_size=2)
+    fe = SimpleNamespace(sampling_rate=16000, n_samples=480000, hop_length=160)
+
+    for ip in (ip_v4, ip_v5):
+        t_vl = QWen2VLTokenizer(tokenizer=None, image_processor=ip, model_cfg=cfg)
+        assert (t_vl.min_pixel, t_vl.max_pixel) == (3136, 1605632)
+        t_omni = QWen3OmniTokenizer(
+            tokenizer=None, processor=SimpleNamespace(image_processor=ip, feature_extractor=fe), model_cfg=cfg
+        )
+        assert (t_omni.min_pixel, t_omni.max_pixel) == (3136, 1605632)
