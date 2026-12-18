@@ -13,6 +13,7 @@ _GQA_KV_QUANT = {
     "int4kv": "int4_group",
     "fp8kv_sph": "fp8_per_head",
     "fp8kv_spt": "fp8_per_tensor",
+    "nvfp4kv": "nvfp4_block16",
 }
 
 
@@ -67,6 +68,7 @@ def gqa_att_config(
     from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv import FP8KVAttConfig
     from lightllm.common.attention.backend.backends.gqa.gqa_intxkv import IntXKVAttConfig
     from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4 import NVFP4AttConfig
 
     quant = gqa_kv_quant_fields(
         llm_kv_type=llm_kv_type,
@@ -74,8 +76,9 @@ def gqa_att_config(
         has_q_scale=has_q_scale,
     )
     kv_quant = quant["kv_quant"]
-    if kv_quant is None:
-        return GQAAttConfig(
+    if kv_quant is None or kv_quant == "nvfp4_block16":
+        config = GQAAttConfig if kv_quant is None else NVFP4AttConfig
+        return config(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,

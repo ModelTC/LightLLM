@@ -27,6 +27,10 @@ from .backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBacke
 from .backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
 from .backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
 from .backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
+from .backends.gqa.gqa_nvfp4 import NVFP4AttConfig
+from .backends.gqa.gqa_nvfp4.fa3 import NVFP4FA3PrefillBackend
+from .backends.gqa.gqa_nvfp4.flashinfer import NVFP4FlashInferDecodeBackend, NVFP4FlashInferPrefillBackend
+from .backends.gqa.gqa_nvfp4.triton import NVFP4TritonDecodeBackend, NVFP4TritonPrefillBackend
 from .backends.gqa.gqa_fp8kv import FP8KVAttConfig
 from .backends.gqa.gqa_intxkv import IntXKVAttConfig
 from .backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
@@ -52,6 +56,7 @@ from .backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeBackend
 from .backends.sparse_mla.rope.flashmla_decode import RopeFP8SparseMLADecodeBackend
 from .backends.sparse_mla.rope.flashmla_prefill import RopeFlashMLASparsePrefillBackend
 from .backends.cx_swa import CxSWAAttConfig
+from .backends.cx_swa.nvfp4 import NVFP4CxSWAAttConfig, NVFP4CxSWADecodeBackend, NVFP4CxSWAPrefillBackend
 from .backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from .backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
 from .backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
@@ -132,6 +137,23 @@ _REGISTRY: dict[type, Family] = {
         prefill_auto_priority=("triton",),
         decode_auto_priority=("triton",),
     ),
+    NVFP4AttConfig: Family(
+        "gqa",
+        {
+            "prefill": {
+                "triton": (NVFP4TritonPrefillBackend,),
+                "fa3": (NVFP4FA3PrefillBackend,),
+                "flashinfer": (NVFP4FlashInferPrefillBackend,),
+            },
+            "decode": {
+                "triton": (NVFP4TritonDecodeBackend,),
+                "flashinfer": (NVFP4FlashInferDecodeBackend,),
+            },
+        },
+        prefill_auto_priority=("fa3", "flashinfer", "triton"),
+        decode_auto_priority=("flashinfer", "triton"),
+        mtp_decode_auto_priority=("triton",),
+    ),
     FP8KVAttConfig: Family(
         "gqa",
         {
@@ -208,6 +230,12 @@ _REGISTRY: dict[type, Family] = {
         decode_auto_priority=("flashmla_sparse", "fa3", "flashmla"),
     ),
     # CxSWA：x 是 compress_ratio。命令行用 cx_swa.prefill / cx_swa.decode。
+    NVFP4CxSWAAttConfig: Family(
+        "cx_swa",
+        {"prefill": {"fa3": (NVFP4CxSWAPrefillBackend,)}, "decode": {"fa3": (NVFP4CxSWADecodeBackend,)}},
+        prefill_auto_priority=("fa3",),
+        decode_auto_priority=("fa3",),
+    ),
     CxSWAAttConfig: Family(
         "cx_swa",
         {
