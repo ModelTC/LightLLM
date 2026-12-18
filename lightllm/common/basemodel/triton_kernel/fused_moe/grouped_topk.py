@@ -123,7 +123,7 @@ def grouped_topk_kernel(
     token_index = tl.program_id(axis=0)
     offs_n = tl.arange(0, EXPERT_BLOCK_SIZE)
     hidden_states = tl.load(
-        gating_output_ptr + token_index * gating_output_stride_m + offs_n,
+        gating_output_ptr + token_index * gating_output_stride_m + offs_n * gating_output_stride_n,
         mask=offs_n < total_expert_num,
         other=-10000000.0,
     ).to(tl.float32)
@@ -225,9 +225,9 @@ def triton_grouped_topk(
     else:
         dtype = torch.float32
 
-    scores_buffer = torch.empty((token_num, total_expert_num), dtype=dtype, device="cuda")
-    out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device="cuda")
-    out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device="cuda")
+    scores_buffer = torch.empty((token_num, total_expert_num), dtype=dtype, device=gating_output.device)
+    out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device=gating_output.device)
+    out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device=gating_output.device)
 
     assert total_expert_num % num_expert_group == 0
 
