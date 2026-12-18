@@ -40,6 +40,12 @@ class MultiLevelKVCacheManager:
         self.send_to_router.connect(f"{args.zmq_mode}127.0.0.1:{ports.router_port}")
         logger.info(f"send_to_router sendhwm {self.send_to_router.getsockopt(zmq.SNDHWM)}")
         self.cpu_cache_client = CpuKvCacheClient(only_create_meta_data=False, init_shm_data=True)
+        self.cluster_l2 = None
+        if os.getenv("LIGHTLLM_CLUSTER_L2_NODES") and args.run_mode == "prefill":
+            from .cluster_l2 import CpuClusterL2
+
+            self.cluster_l2 = CpuClusterL2.from_env(args, self.cpu_cache_client)
+            logger.info("Cluster L2 peers in probe order %s", self.cluster_l2.peers)
         self.shm_req_manager = ShmReqManager()
         self.only_cpu_cache_enable = args.enable_cpu_cache and not args.enable_disk_cache
         # 磁盘io在NVMe SSD上需要大量并发才能发挥性能
@@ -209,6 +215,22 @@ class MultiLevelKVCacheManager:
                     logger.exception(f"calculate disk prompt cache len has exception {str(e)}")
                     raise e
 
+            cluster = getattr(self, "cluster_l2", None)
+            if (
+                cluster
+                and not req.is_aborted
+                and cluster.track_text(
+                    group_req_indexes.multimodal_params, token_hash_list, req.token_hash_page_len_list.get_all()
+                )
+                and len(finded_page_indexes) < len(token_hash_list)
+            ):
+                remaining = self.cpu_cache_time_out - (time.time() - start_time)
+                cluster.extend(
+                    token_hash_list,
+                    req.token_hash_page_len_list.get_all(),
+                    finded_page_indexes,
+                    budget=min(0.1, remaining),
+                )
             req.cpu_cache_match_page_indexes.fill(finded_page_indexes)
 
         for req in reqs:
@@ -289,5 +311,9 @@ def start_multi_level_kv_cache_manager(args, instance_disk_cache_dir, pipe_write
         raise
 
     pipe_writer.send("init ok")
-    manager.recv_loop()
+    try:
+        manager.recv_loop()
+    finally:
+        if manager.cluster_l2:
+            manager.cluster_l2.close()
     return

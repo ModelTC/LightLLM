@@ -65,7 +65,7 @@ class CpuKvCacheClient(object):
                 self._registration_executor = None
             logger.info(f"CPU KV registration remaining startup wait: {time.monotonic() - started:.3f}s")
 
-    def _reserve_unmapped_page(self, hash_key: int, disk_offload_enable: bool) -> Optional[int]:
+    def _take_free_page(self, disk_offload_enable: bool) -> Optional[int]:
         head = self.page_items.head
         tail = self.page_items.tail
         cur_page: _CpuPageStatus = head.get_next_item()
@@ -76,16 +76,60 @@ class CpuKvCacheClient(object):
             page_index = cur_page.self_index
             if not cur_page.is_empty():
                 self.page_hash_dict.remove(cur_page.hash_key)
-            cur_page.hash_key = hash_key
+            cur_page.hash_key = 0
             cur_page.status = cur_page.LOADING
             assert cur_page.ref_count == 0
             cur_page.ref_count += 1
             if cur_page.ref_count == 1:
                 cur_page.del_self_from_list()
-            self.page_hash_dict.put(hash_key, page_index)
             return page_index
         else:
             return None
+
+    def _reserve_unmapped_page(self, hash_key: int, disk_offload_enable: bool) -> Optional[int]:
+        index = self._take_free_page(disk_offload_enable)
+        if index is not None:
+            self.page_items.linked_items[index].hash_key = hash_key
+            self.page_hash_dict.put(hash_key, index)
+        return index
+
+    def import_ready_page(self, key: int, data) -> Optional[int]:
+        """Publish a complete remote page, returning one held reference or None.
+
+        A private slot is invisible to concurrent disk/GPU writers until the copy
+        finishes. A local writer always wins, including while it is still loading.
+        """
+        self.lock.acquire_sleep1ms()
+        try:
+            if self.page_hash_dict.get(key) is not None:
+                return self.query_one_page(key)[0]
+            index = self._take_free_page(False)
+        finally:
+            self.lock.release()
+        if index is None:
+            return None
+
+        copied = False
+        try:
+            self.cpu_kv_cache_tensor[index].view(-1).numpy()[:] = data
+            copied = True
+        finally:
+            self.lock.acquire_sleep1ms()
+            try:
+                item = self.page_items.linked_items[index]
+                if copied and self.page_hash_dict.get(key) is None:
+                    item.hash_key = key
+                    item.status = item.READY
+                    self.page_hash_dict.put(key, index)
+                else:
+                    item.status = item.EMPTY
+                    item.ref_count = 0
+                    self.page_items.add_item_to_head(index)
+                    if copied:
+                        index = self.query_one_page(key)[0]
+            finally:
+                self.lock.release()
+        return index
 
     def allocate_pages(
         self, hash_keys: List[int], disk_offload_enable: bool, *, return_ownership: bool = False

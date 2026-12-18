@@ -88,7 +88,7 @@ def test_finished_batch_routes_cpu_and_disk_offloads_separately(monkeypatch):
 
     module = MultiLevelKvCacheModule.__new__(MultiLevelKvCacheModule)
     module.args = SimpleNamespace(cpu_cache_token_page_size=64, linear_att_hash_page_size=64)
-    module.backend = SimpleNamespace(radix_cache=object())
+    module.backend = SimpleNamespace(radix_cache=object(), is_deepseek_v4=False)
     module.cpu_cache_handle_queue = deque()
     module.need_sync_compute_stream = lambda: False
     offload_calls = []
@@ -222,6 +222,7 @@ def test_cpu_cache_load_uses_exact_aligned_size(monkeypatch):
     monkeypatch.setattr(multi_level_kv_cache_impl.dist, "barrier", lambda group: None)
     monkeypatch.setattr(torch.Tensor, "cuda", lambda self, **kwargs: self)
 
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(synchronize=lambda: None))
     module.load_cpu_cache_to_reqs([req])
 
     assert alloc_sizes == [128]
