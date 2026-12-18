@@ -73,8 +73,8 @@ class Deepseek2TpPartModel(LlamaTpPartModel):
         logical_layer_groups = tuple((layer_id,) for layer_id in model_logical_layer_ids)
         if not logical_layer_groups:
             return []
-        if args.llm_kv_type != "None":
-            raise ValueError(f"{cls.__name__} requires --llm_kv_type None for dense MLA, got {args.llm_kv_type!r}")
+        if args.llm_kv_type not in ("None", "nvfp4kv"):
+            raise ValueError(f"{cls.__name__} requires unquantized or NVFP4 dense MLA, got {args.llm_kv_type!r}")
         state = create_mla_state(
             config=MLAConfig(
                 logical_layer_groups=logical_layer_groups,
@@ -85,5 +85,7 @@ class Deepseek2TpPartModel(LlamaTpPartModel):
             ),
             page_size=args.page_size,
             device="meta",
+            kv_type=args.llm_kv_type,
+            rope_dim=config["qk_rope_head_dim"],
         )
         return [state]

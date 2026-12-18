@@ -2,6 +2,7 @@ from lightllm.common.attention.state.full_att import FullAttentionState
 import torch
 import triton
 from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Deepseek2TransformerLayerWeight
+from lightllm.common.attention.backend.backends.mla.nvfp4 import NVFP4MLAAttConfig, NVFP4MLAPrefillInputs
 from lightllm.common.attention.backend.backends.mla import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
@@ -74,6 +75,9 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             softmax_scale=self.softmax_scale,
             dtype=model.data_type,
         )
+        if model.args.llm_kv_type == "nvfp4kv":
+            config = NVFP4MLAAttConfig(kv_lora_rank=self.kv_lora_rank, **common)
+            return LayerAttentionConfig(config, config)
         return LayerAttentionConfig(
             MLAPrefillAttConfig(qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, **common),
             MLADecodeAttConfig(kv_lora_rank=self.kv_lora_rank, **common),
@@ -82,6 +86,11 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
     def _bind_func(self):
         super()._bind_func()
         self._bind_ffn()
+        self._context_attention_impl = (
+            self._context_attention_kernel_nvfp4
+            if get_env_start_args().llm_kv_type == "nvfp4kv"
+            else self._context_attention_kernel_decompressed
+        )
         return
 
     def _bind_ffn(self):
@@ -95,6 +104,43 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             self._ffn = partial(LlamaTransformerLayerInfer._ffn, self)
 
     def _context_attention_kernel(
+        self,
+        q: torch.Tensor,
+        kv,
+        infer_state: Deepseek2InferStateInfo,
+        layer_weight: Deepseek2TransformerLayerWeight,
+        out=None,
+    ) -> torch.Tensor:
+        return self._context_attention_impl(q, kv, infer_state, layer_weight, out=out)
+
+    def _context_attention_kernel_nvfp4(
+        self,
+        q: torch.Tensor,
+        kv,
+        infer_state: Deepseek2InferStateInfo,
+        layer_weight: Deepseek2TransformerLayerWeight,
+        out=None,
+    ) -> torch.Tensor:
+        q_nope, q_rope = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        q_nope = layer_weight.k_b_proj_.bmm(q_nope.transpose(0, 1)).transpose(0, 1)
+        state = infer_state.att_state_manager.get_state(
+            model_role=infer_state.att_state_role,
+            state_type_filter="mla",
+            logical_layer_id=self.layer_num_,
+            state_class=FullAttentionState,
+        )
+        backend = infer_state.attention_backend_manager.get_backend(
+            infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
+        )
+        return backend.forward(
+            infer_state,
+            infer_state.att_metadata[backend.att_config],
+            NVFP4MLAPrefillInputs(q_nope, q_rope, state.get_layer_view(self.layer_num_), kv),
+            out=self.alloc_tensor(q_nope.shape, dtype=q_nope.dtype, device=q_nope.device) if out is None else out,
+            alloc_func=self.alloc_tensor,
+        )
+
+    def _context_attention_kernel_decompressed(
         self,
         q: torch.Tensor,
         kv,

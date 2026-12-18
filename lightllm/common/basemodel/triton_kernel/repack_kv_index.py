@@ -27,7 +27,7 @@ def _fwd_kernel_repack_kv_index(
     block_end_page = tl.minimum((page_block_idx + 1) * PAGE_BLOCK, cur_page_len)
     # 每个逻辑页只读取页首 token 的物理索引。
     physical_token_index = tl.load(
-        req_to_token_indexs + req_to_token_stride_0 * cur_batch_req_idx + page_offsets * PAGE_SIZE,
+        req_to_token_indexs + req_to_token_stride_0 * cur_batch_req_idx.to(tl.int64) + page_offsets * PAGE_SIZE,
         mask=page_offsets < block_end_page,
         other=0,
     )

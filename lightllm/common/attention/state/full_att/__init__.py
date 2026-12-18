@@ -1,4 +1,5 @@
 from .mla.create_mla_state import create_mla_state
+from .mla.nvfp4_state import NVFP4MLAConfig, NVFP4MLAState
 from .packed_mla.create_packed_mla_state import create_packed_mla_state
 from .gqa.create_gqa_state import create_gqa_state
 from .base_state import FullAttentionState

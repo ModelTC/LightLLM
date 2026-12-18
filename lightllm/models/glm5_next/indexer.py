@@ -60,12 +60,13 @@ class Glm5NextNsaInfer:
             logical_layer_id=self.layer_idx,
             state_class=FullAttentionState,
         )
-        indexer_k = full_att_state.get_layer_view(logical_layer_id=self.layer_idx).indexer_k
+        view = full_att_state.get_layer_view(logical_layer_id=self.layer_idx)
         q_kv_seq_len, _ = self._query_row_tensors(infer_state=infer_state, nsa_metadata=nsa_metadata)
         compress_pools(
             k_and_gate=k_and_gate,
             indexer_tail=indexer_tail,
-            indexer_k=indexer_k,
+            indexer_k=view.indexer_k,
+            indexer_token_stride=view.indexer_token_stride,
             index_kpool_compress_ape=layer_weight.index_kpool_compress_ape.weight,
             q_kv_seq_len=q_kv_seq_len,
             mem_index=infer_state.mem_index,
@@ -75,10 +76,10 @@ class Glm5NextNsaInfer:
             max_q_seq_len=infer_state.max_q_seq_len,
             b_mtp_index=None if infer_state.is_prefill else infer_state.b_mtp_index,
         )
-        return indexer_k
+        return view
 
-    def _get_indices(self, hidden_states, q_lora, infer_state, layer_weight, nsa_metadata=None):
-        indexer_k = self.write_k_pools(
+    def _get_indices(self, hidden_states, q_lora, infer_state, layer_weight, nsa_metadata=None, *, return_logical=True):
+        view = self.write_k_pools(
             hidden_states=hidden_states,
             infer_state=infer_state,
             layer_weight=layer_weight,
@@ -94,6 +95,7 @@ class Glm5NextNsaInfer:
                 infer_state.req_manager.req_to_token_indexs,
                 self.index_topk,
                 dense=True,
+                return_logical=return_logical,
             )
 
         # The small indexer is replicated: no all-gather of query heads and
@@ -107,13 +109,14 @@ class Glm5NextNsaInfer:
         # Decode has few queries, so paged MQA also splits K across SMs for parallelism.
         if infer_state.is_prefill:
             topk_pool_indices = self._get_prefill_indices(
-                q_fp8, weights, indexer_k, infer_state, nsa_metadata, max_pools
+                q_fp8, weights, view.indexer_k, infer_state, nsa_metadata, max_pools, view.indexer_token_stride
             )
         else:
             topk_pool_indices = self._get_decode_indices(
                 q_fp8=q_fp8,
                 weights=weights,
-                indexer_k=indexer_k,
+                indexer_k=view.indexer_k,
+                indexer_token_stride=view.indexer_token_stride,
                 infer_state=infer_state,
                 max_pools=max_pools,
             )
@@ -123,6 +126,7 @@ class Glm5NextNsaInfer:
             q_req_idx,
             infer_state.req_manager.req_to_token_indexs,
             self.index_topk,
+            return_logical=return_logical,
         )
 
     def _get_prefill_chunk_size(self, max_pools):
@@ -132,13 +136,16 @@ class Glm5NextNsaInfer:
         query_tiles = max(1, 512 * 1024 ** 2 // (query_tile * logits_row_bytes))
         return query_tiles * query_tile
 
-    def _get_prefill_indices(self, q_fp8, weights, indexer_k, infer_state, nsa_metadata, max_pools):
+    def _get_prefill_indices(
+        self, q_fp8, weights, indexer_k, infer_state, nsa_metadata, max_pools, indexer_token_stride=1
+    ):
         k_fp8_and_scale = gather_pools(
             indexer_k,
             infer_state.req_manager.req_to_token_indexs,
             infer_state.b_req_idx,
             infer_state.b_seq_len,
             max_pools,
+            indexer_token_stride=indexer_token_stride,
         )
         ks, ke, q_pool_seq_len = get_pool_ranges(
             nsa_metadata.q_kv_seq_len, infer_state.b1_cu_q_seq_len, infer_state.max_q_seq_len, max_pools
@@ -163,7 +170,7 @@ class Glm5NextNsaInfer:
             del logits
         return topk_pool_indices
 
-    def _get_decode_indices(self, q_fp8, weights, indexer_k, infer_state, max_pools):
+    def _get_decode_indices(self, q_fp8, weights, indexer_k, infer_state, max_pools, indexer_token_stride=1):
         import deep_gemm
 
         q_pool_seq_len = (infer_state.b_seq_len // 4).view(-1, 1)
@@ -173,6 +180,7 @@ class Glm5NextNsaInfer:
             infer_state.b_req_idx,
             q_pool_seq_len,
             max_pools,
+            indexer_token_stride=indexer_token_stride,
         )
         mqa_logits_metadata = deep_gemm.get_paged_mqa_logits_metadata(q_pool_seq_len, 64, deep_gemm.get_num_sms())
         # Each MTP position has its own pool length; HOLD rows have no valid pools.

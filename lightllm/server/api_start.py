@@ -175,6 +175,9 @@ def _launch_subprocesses(args: StartArgs):
         assert (
             args.kv_quant_calibration_config_path is not None
         ), "fp8kv inference mode requires --kv_quant_calibration_config_path. "
+    if args.llm_kv_type == "nvfp4kv":
+        if args.kv_quant_calibration_config_path is not None:
+            raise ValueError("nvfp4kv uses dynamic scales and does not accept a calibration file")
 
     if args.enable_prefill_microbatch_overlap or args.enable_decode_microbatch_overlap:
         args.enable_tpsp_mix_mode = True
@@ -368,6 +371,8 @@ def _launch_subprocesses(args: StartArgs):
 
         args.data_type = get_dtype(args.model_dir)
         assert args.data_type in ["fp16", "float16", "bf16", "bfloat16", "fp32", "float32"]
+    if args.llm_kv_type == "nvfp4kv" and args.data_type not in ("bf16", "bfloat16", "fp16", "float16"):
+        raise ValueError("nvfp4kv requires float16 or bfloat16")
 
     set_unique_server_name(args)
 
