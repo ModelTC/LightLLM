@@ -468,6 +468,12 @@ class DeepSeekV4Tokenizer:
             add_default_bos_token=kwargs.get("add_default_bos_token", True),
             reasoning_effort=effort,
         )
+        if type(prompt) is not str and not isinstance(prompt, SegmentedPrompt):
+            special_spans = getattr(prompt, "special_spans", None)
+            if special_spans is not None:
+                prompt = SegmentedPrompt(str(prompt), special_spans)
+            else:
+                prompt = str(prompt)
 
         if tokenize:
             return self.encode(prompt, add_special_tokens=False)
