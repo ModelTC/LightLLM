@@ -167,8 +167,8 @@ def encode_to_numpy(tokenizer: Any, prompt: str, multimodal_params: Any = None, 
     """编码文本 ``prompt``（仅支持 ``str``）并返回连续一维 ``np.int64`` 数组。
 
     对于仅含标准 ``add_special_tokens`` 参数的纯文本编码，优先尝试
-    ``FastTokenizerAccelerator``（分段 LRU 缓存 + 多核分块并行）；否则回退到
-    ``tokenizer.encode`` 并统一规整为连续 ``np.int64`` 数组。
+    ``FastTokenizerAccelerator``（安全 special token 分段 + 分段 LRU 缓存 + 多段批量并行）；
+    否则回退到 ``tokenizer.encode`` 并统一规整为连续 ``np.int64`` 数组。
     """
     if not isinstance(prompt, str):
         raise ValueError(f"Unsupported prompt type: {type(prompt)}")

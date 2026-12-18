@@ -193,20 +193,66 @@ def test_qwen4_and_fast_tokenizer_subclass_support(monkeypatch):
     assert qwen4_vl.encode(prompt=prompt, add_special_tokens=False).tolist() == expected
 
 
-def test_parallel_chunk_splitter_respects_min_chars_and_max_chunks(monkeypatch):
-    tok = _make_bytelevel_chat_tokenizer()
-    splitter = fast_tokenizer.ParallelChunkSplitter(backend=tok._tokenizer)
-    text = "hello world " * 600  # 7200 chars
+def test_added_token_segmenter_exact_equivalence_traps():
+    # 1. 短 added token ("<|", len=2) 与安全长 token ("|im|", len=4) 首尾交错重叠：必须按 LeftmostLongest 消费跳过
+    vocab_short = {"<unk>": 0, "<|": 1, "|im|": 2, "<": 3, "|": 4, "i": 5, "m": 6, ">": 7}
+    backend_short = Tokenizer(models.WordLevel(vocab=vocab_short, unk_token="<unk>"))
+    backend_short.add_special_tokens([AddedToken("<|", special=True), AddedToken("|im|", special=True)])
+    backend_short.pre_tokenizer = pre_tokenizers.Split("", "isolated")
+    tok_short = PreTrainedTokenizerFast(tokenizer_object=backend_short, unk_token="<unk>")
+    assert encode_to_numpy(tok_short, "<|im|>", add_special_tokens=False).tolist() == tok_short.encode(
+        "<|im|>", add_special_tokens=False
+    )
 
-    monkeypatch.setattr(fast_tokenizer, "_CHUNK_MIN_CHARS", 1000)
-    monkeypatch.setattr(fast_tokenizer, "_MAX_CHUNKS", 4)
-    assert splitter.num_chunks_for(seg_len=500) == 1
-    assert splitter.num_chunks_for(seg_len=1999) == 1
-    assert splitter.num_chunks_for(seg_len=2000) == 2
-    assert splitter.num_chunks_for(seg_len=len(text)) == 4
-    chunks = splitter.split(segment=text)
-    assert len(chunks) == 4
-    assert "".join(chunks) == text
+    # 2. 不安全 lstrip token ("<|a") 与安全 token ("a|>") 存在部分重叠（互不包含）：必须排除切分保证一致
+    vocab_overlap = {"<unk>": 0, "<|a": 1, "a|>": 2, "<": 3, "|": 4, "a": 5, ">": 6, " ": 7}
+    backend_overlap = Tokenizer(models.WordLevel(vocab=vocab_overlap, unk_token="<unk>"))
+    backend_overlap.add_special_tokens([AddedToken("<|a", special=True, lstrip=True), AddedToken("a|>", special=True)])
+    backend_overlap.pre_tokenizer = pre_tokenizers.Split("", "isolated")
+    tok_overlap = PreTrainedTokenizerFast(tokenizer_object=backend_overlap, unk_token="<unk>")
+    assert encode_to_numpy(tok_overlap, "  <|a|>", add_special_tokens=False).tolist() == tok_overlap.encode(
+        "  <|a|>", add_special_tokens=False
+    )
 
-    monkeypatch.setattr(fast_tokenizer, "_MAX_CHUNKS", 1)
-    assert splitter.split(segment=text) == [text]
+    # 3. single_word=True token ("def") 紧邻词字符开头的 added token ("abc") vs 非词字符开头的 special token ("<|im|>")
+    vocab_sw = {
+        "<unk>": 0,
+        "def": 1,
+        "abc": 2,
+        "<|im|>": 3,
+        "d": 4,
+        "e": 5,
+        "f": 6,
+        "a": 7,
+        "b": 8,
+        "c": 9,
+    }
+    backend_sw = Tokenizer(models.WordLevel(vocab=vocab_sw, unk_token="<unk>"))
+    backend_sw.add_special_tokens(
+        [
+            AddedToken("def", special=False, single_word=True),
+            AddedToken("abc", special=True),
+            AddedToken("<|im|>", special=True),
+        ]
+    )
+    backend_sw.pre_tokenizer = pre_tokenizers.Split("", "isolated")
+    tok_sw = PreTrainedTokenizerFast(tokenizer_object=backend_sw, unk_token="<unk>")
+    seg_sw = fast_tokenizer.AddedTokenSegmenter(backend=backend_sw)
+    assert seg_sw.split("defabc") == ["defabc"]
+    assert seg_sw.split("def<|im|>abc") == ["def", "<|im|>abc"]
+    for text in ("defabc", "def<|im|>abc", "abc<|im|>def"):
+        assert encode_to_numpy(tok_sw, text, add_special_tokens=False).tolist() == tok_sw.encode(
+            text, add_special_tokens=False
+        )
+
+    # 4. Prepend("▁") normalizer 与 Metaspace(first/always/never) 下在 special token 前切分严格等价
+    vocab_norm = {"<unk>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "▁hello": 3, "hello": 4, "▁world": 5, "world": 6}
+    backend_norm = Tokenizer(models.WordLevel(vocab=vocab_norm, unk_token="<unk>"))
+    backend_norm.add_special_tokens([AddedToken("<|im_start|>", special=True), AddedToken("<|im_end|>", special=True)])
+    backend_norm.normalizer = normalizers.Sequence([normalizers.Prepend("▁"), normalizers.Replace(" ", "▁")])
+    backend_norm.pre_tokenizer = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="never")
+    tok_norm = PreTrainedTokenizerFast(tokenizer_object=backend_norm, unk_token="<unk>")
+    sample = "hello<|im_start|>world<|im_end|>hello"
+    assert encode_to_numpy(tok_norm, sample, add_special_tokens=False).tolist() == tok_norm.encode(
+        sample, add_special_tokens=False
+    )
