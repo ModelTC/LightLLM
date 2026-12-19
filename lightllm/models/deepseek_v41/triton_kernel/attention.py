@@ -767,6 +767,15 @@ def _run_flashinfer_decode_topk(logits, lengths, out_indices, topk: int) -> bool
             _FI_TOPK_ZERO_OFFSETS[dev] = z_new
         z = z_new
     lens_i32 = lengths if (lengths.dtype == torch.int32 and lengths.is_contiguous()) else lengths.to(dtype=torch.int32).contiguous()
+    # DeepGEMM fp8_paged_mqa_logits pads row stride (e.g. capacity=1048607 -> stride=1048640)
+    # and returns a sliced view with is_contiguous()==False. Expose full padded width as a
+    # zero-copy contiguous view whenever backing storage covers it; lens_i32 bounds every row
+    # to <= logits.shape[1] so padding columns are never read.
+    if not logits.is_contiguous() and logits.stride(1) == 1 and logits.stride(0) >= cols:
+        needed_elems = logits.storage_offset() + num_rows * logits.stride(0)
+        avail_elems = logits.untyped_storage().nbytes() // logits.element_size()
+        if needed_elems <= avail_elems:
+            logits = torch.as_strided(logits, (num_rows, logits.stride(0)), (logits.stride(0), 1))
     if logits.is_contiguous():
         rs = _FI_TOPK_ROW_STATES.get(dev)
         if rs is None:
