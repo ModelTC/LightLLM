@@ -1,3 +1,5 @@
+import os
+import random
 import torch
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -27,6 +29,39 @@ class TopkLogprobRow:
 TopkLogprobRows = List[Optional[TopkLogprobRow]]
 
 
+def _use_flashinfer_seeded_sampling() -> bool:
+    return os.getenv("LIGHTLLM_FLASHINFER_SEEDED_SAMPLING", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _build_flashinfer_seed_offset(
+    reqs: List[InferReq], device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    unseeded_seed = random.getrandbits(63)
+    seeds = []
+    offsets = []
+    for i, req in enumerate(reqs):
+        gen = req.generator
+        if gen is not None:
+            seeds.append(int(gen.initial_seed()) & 0x7FFFFFFFFFFFFFFF)
+            off = getattr(req, "_fi_rng_offset", 0)
+            offsets.append(off)
+            req._fi_rng_offset = off + 32
+        else:
+            seeds.append(unseeded_seed)
+            offsets.append(i * 32)
+    if device.type == "cuda":
+        seed_t = g_pin_mem_manager.gen_from_list(
+            key="sample_fi_seeds", data=seeds, dtype=torch.int64
+        ).to(device=device, non_blocking=True)
+        offset_t = g_pin_mem_manager.gen_from_list(
+            key="sample_fi_offsets", data=offsets, dtype=torch.int64
+        ).to(device=device, non_blocking=True)
+    else:
+        seed_t = torch.tensor(seeds, dtype=torch.int64, device=device)
+        offset_t = torch.tensor(offsets, dtype=torch.int64, device=device)
+    return seed_t, offset_t
+
+
 def _flashinfer_softmax_with_temp(
     logits: torch.Tensor,
     b_temperatures: torch.Tensor,
@@ -34,7 +69,7 @@ def _flashinfer_softmax_with_temp(
 ) -> torch.Tensor:
     from flashinfer.sampling import softmax as flashinfer_softmax
 
-    return flashinfer_softmax(logits, 1.0 if all_temp_one else b_temperatures)
+    return flashinfer_softmax(logits, 1.0 if all_temp_one else b_temperatures, enable_pdl=True)
 
 
 def sample(
@@ -123,10 +158,11 @@ def sample(
 
     output_topk_logprobs: TopkLogprobRows = [None] * len(reqs)
     topk_logprobs_rows, max_topk = _collect_topk_logprobs_rows(reqs=reqs, has_output=has_output)
+    fi_seeded = _use_flashinfer_seeded_sampling()
     use_flashinfer_softmax = (
         not is_all_greedy
         and not topk_logprobs_rows
-        and not exist_req_use_random_seed
+        and (fi_seeded or not exist_req_use_random_seed)
         and all_temp_positive
         and logits.is_cuda
         and logits.dtype == torch.float32
@@ -155,7 +191,21 @@ def sample(
         else:
             probs = torch.softmax(logits, dim=-1)
         if skip_top_k and skip_top_p:
-            next_token_ids = _random_sample(probs, reqs, exist_req_use_random_seed)
+            if (
+                get_env_start_args().sampling_backend == "flashinfer"
+                and probs.is_cuda
+                and (not exist_req_use_random_seed or fi_seeded)
+            ):
+                from flashinfer.sampling import sampling_from_probs
+
+                if exist_req_use_random_seed:
+                    seed_t, offset_t = _build_flashinfer_seed_offset(reqs, probs.device)
+                    sampled = sampling_from_probs(probs, seed=seed_t, offset=offset_t, check_nan=False)
+                else:
+                    sampled = sampling_from_probs(probs, check_nan=False)
+                next_token_ids = sampled.to(dtype=torch.int64).view(-1)
+            else:
+                next_token_ids = _random_sample(probs, reqs, exist_req_use_random_seed)
             next_token_logprobs = probs.gather(1, next_token_ids.view(-1, 1)).log().view(-1)
         else:
             next_token_ids, next_token_logprobs = _top_p_top_k_sample(
@@ -246,15 +296,21 @@ def _flashinfer_top_p_top_k_sample(
     probs: torch.Tensor,
     b_top_ps: torch.Tensor,
     b_top_ks: torch.Tensor,
+    seed: Optional[torch.Tensor] = None,
+    offset: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     from flashinfer.sampling import top_k_top_p_sampling_from_probs
 
+    kwargs = {"filter_apply_order": "joint", "check_nan": False}
+    if seed is not None:
+        kwargs["seed"] = seed
+    if offset is not None:
+        kwargs["offset"] = offset
     batch_next_token_ids = top_k_top_p_sampling_from_probs(
         probs,
         b_top_ks,
         b_top_ps,
-        filter_apply_order="joint",
-        check_nan=False,
+        **kwargs,
     )
     int64_batch_next_token_ids = torch.empty_like(batch_next_token_ids, dtype=torch.int64)
     int64_batch_next_token_ids[:] = batch_next_token_ids
@@ -304,6 +360,9 @@ def _top_p_top_k_sample(
     sampling_backend = get_env_start_args().sampling_backend
 
     if sampling_backend == "flashinfer" and exist_req_use_random_seed:
+        if probs.is_cuda and _use_flashinfer_seeded_sampling():
+            seed_t, offset_t = _build_flashinfer_seed_offset(reqs, probs.device)
+            return _flashinfer_top_p_top_k_sample(probs, b_top_ps, b_top_ks, seed=seed_t, offset=offset_t)
         # Split seeded vs unseeded rows so a single seeded request with large/default top_k
         # does not force the entire batch out of FlashInfer into full-vocab probs.sort().
         seeded_indices = [i for i, req in enumerate(reqs) if req.generator is not None]
