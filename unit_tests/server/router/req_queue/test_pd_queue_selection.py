@@ -362,3 +362,73 @@ def test_chunk_cost_ranking_never_discounts_kv(monkeypatch, case, expected):
     balancer.assign_reqs_to_dp(SimpleNamespace(reqs=running), groups)
     assert new.sample_params.suggested_dp_index == expected
     assert not groups
+
+
+@pytest.mark.parametrize("reason", ["release", "abort", "deadline", "priority", "multi", "disabled", "tp", "paused"])
+def test_pd_deferred_binding_rechecks_space_and_preserves_groups(monkeypatch, reason):
+    from lightllm.server.router.req_queue.dp_base_queue import DpQueue
+
+    args = SimpleNamespace(tp=16, dp=16, enable_cpu_cache=True, diverse_mode=False)
+    if reason == "tp":
+        args.tp = 32
+
+    def make(n, dp=-1):
+        return SimpleNamespace(
+            input_len=n,
+            shm_cur_kv_len=0,
+            shm_prompt_ids=np.arange(n),
+            get_prompt_ids_numpy=lambda: np.arange(n),
+            get_tuple_tokens=lambda *a: (n, 1),
+            is_aborted=False,
+            is_paused=reason == "paused",
+            router_arrival_time=2.0,
+            sample_params=SimpleNamespace(
+                max_new_tokens=1,
+                suggested_dp_index=dp,
+                disable_prompt_cache=False,
+                high_priority_request=reason == "priority",
+            ),
+        )
+
+    def queue():
+        w = []
+        return SimpleNamespace(
+            args=args,
+            waiting_req_list=w,
+            extend=w.extend,
+            max_total_tokens=100,
+            running_max_req_size=8,
+            get_wait_req_num=lambda: len(w),
+        )
+
+    q = DpQueue.__new__(DpQueue)
+    q.inner_queues = [queue(), queue()]
+    bal = DpCacheAwareBalancer(2, q.inner_queues, "prefill")
+    q.dp_balancer = bal
+    bal.prefer_fit, bal.defer_binding, bal.cost_aware = True, reason != "disabled", False
+    batch = SimpleNamespace(reqs=[make(85, 0), make(95, 1)])
+    req = make(30)
+    group = [req, make(31)] if reason == "multi" else [req]
+    q.reqs_waiting_for_dp_index = groups = [group]
+    monkeypatch.setattr("lightllm.server.router.req_queue.dp_balancer.cache_aware.time.monotonic", lambda: 2.1)
+    bal.assign_reqs_to_dp(batch, groups)
+    assert q.get_wait_req_num() == len(group)
+    if reason in ("release", "abort", "deadline"):
+        assert groups == [group] and req.sample_params.suggested_dp_index == -1
+        if reason == "release":
+            small = make(9)
+            groups.append([small])
+            bal.assign_reqs_to_dp(batch, groups)
+            assert groups == [group] and small.sample_params.suggested_dp_index == 0
+            batch.reqs.pop()
+        elif reason == "abort":
+            req.is_aborted = True
+        else:
+            req.router_arrival_time = 0.1
+        bal.assign_reqs_to_dp(batch, groups)
+        if reason == "release":
+            assert req.sample_params.suggested_dp_index == 1
+    assert not groups
+    rank = req.sample_params.suggested_dp_index
+    assert rank >= 0 and all(r.sample_params.suggested_dp_index == rank for r in group)
+    assert q.inner_queues[rank].waiting_req_list == group

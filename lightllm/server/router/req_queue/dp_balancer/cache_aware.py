@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import random
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -107,6 +108,7 @@ class DpCacheAwareBalancer(DpBalancer):
         self.run_mode = run_mode
         self.config = config or DpCacheAwareConfig()
         self.prefer_fit = os.getenv("LIGHTLLM_PD_PREFER_FIT") == "1"
+        self.defer_binding = os.getenv("LIGHTLLM_PD_DEFER_BINDING") == "1"
         self.cost_aware = os.getenv("LIGHTLLM_PD_CHUNK_COST") == "1"
         self.prefix_cache = TokenPrefixCache(
             block_size=self.config.block_size,
@@ -169,6 +171,14 @@ class DpCacheAwareBalancer(DpBalancer):
                 for dp_index in range(self.dp_size_in_node)
             ]
 
+        # Keep non-fitting groups in the router's existing unbound FIFO for a
+        # bounded period. Never migrate a group once it has been assigned.
+        pending = []
+        late = bool(remaining is not None and self.defer_binding and self.dp_size_in_node > 1)
+        if late:
+            args = self.inner_queues[0].args
+            late = args.tp == args.dp and not args.diverse_mode and args.enable_cpu_cache
+        now = time.monotonic() if late else 0.0
         for req_group in reqs_waiting_for_dp_index:
             first_req = req_group[0]
             group_size = len(req_group)
@@ -187,6 +197,22 @@ class DpCacheAwareBalancer(DpBalancer):
                     # Prefer a rank with room now. Only the queue may bypass a
                     # blocked request, and it enforces the existing age/priority rules.
                     fits = [dp for dp in dp_indexes if immediate[dp] > required]
+                if (
+                    late
+                    and not fits
+                    and group_size == 1
+                    and not first_req.sample_params.high_priority_request
+                    and first_req.sample_params.max_new_tokens == 1
+                    and not first_req.is_aborted
+                    and not first_req.is_paused
+                    and 0.0 <= now - first_req.router_arrival_time < 2.0
+                ):
+                    # No rank can take the whole request. Retry before hashing
+                    # or touching DP affinity. Aborts use normal queue cleanup;
+                    # timeout restores the ordinary placement/backfill policy.
+                    first_req._pd_deferred = True
+                    pending.append(req_group)
+                    continue
                 dp_indexes = fits or dp_indexes
             linked_prompt_ids = False
             if not hasattr(first_req, "shm_prompt_ids"):
@@ -229,7 +255,13 @@ class DpCacheAwareBalancer(DpBalancer):
 
             for req in req_group:
                 req.sample_params.suggested_dp_index = selected_dp_index
-            self.inner_queues[selected_dp_index].extend(req_group)
+            dest = self.inner_queues[selected_dp_index]
+            if late and getattr(first_req, "_pd_deferred", False):
+                del first_req._pd_deferred
+                if hasattr(dest, "_observe"):
+                    dest._observe("binding_deferred")
+                    dest._observe("binding_delay_us", round((now - first_req.router_arrival_time) * 1e6))
+            dest.extend(req_group)
             total_load_per_dp[selected_dp_index] += group_load
             if prefill:
                 free_req_slots[selected_dp_index] -= group_size
@@ -243,4 +275,4 @@ class DpCacheAwareBalancer(DpBalancer):
                 insert_start_index = (matched_token_count + self.config.block_size - 1) // self.config.block_size
             self.prefix_cache.insert(prefix_hashes, selected_dp_index, start_index=insert_start_index)
 
-        reqs_waiting_for_dp_index.clear()
+        reqs_waiting_for_dp_index[:] = pending

@@ -33,7 +33,10 @@ class DpQueue:
         return self.inner_queues[dp_index]
 
     def get_wait_req_num(self):
-        return sum(queue.get_wait_req_num() for queue in self.inner_queues)
+        count = sum(queue.get_wait_req_num() for queue in self.inner_queues)
+        if getattr(self.dp_balancer, "defer_binding", False):
+            count += sum(len(group) for group in self.reqs_waiting_for_dp_index)
+        return count
 
     # @calculate_time(show=True, min_cost_ms=10)
     def generate_new_batch(self, current_batch: Batch):
