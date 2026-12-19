@@ -196,6 +196,40 @@ class _ForwardAffineEstimator:
         self._cached_params = (a0, slope)
         return self._cached_params
 
+    def get_bucket_residual(self, graph_size: int) -> Optional[float]:
+        """Return piecewise-linear rolling-median residual_ms at graph_size (captures non-linear HW knees)."""
+        points = [
+            (b, self._median(samples))
+            for b, samples in sorted(self._samples_by_graph.items())
+            if len(samples) >= self._min_samples
+        ]
+        if not points:
+            return None
+        b_target = int(graph_size)
+        for b, m in points:
+            if b == b_target:
+                return float(m)
+        if b_target < points[0][0]:
+            # Extrapolate down gently using affine fit or first bucket scaled
+            a0, slope = self.get()
+            if a0 > 0.0 or slope > 0.0:
+                return max(0.0, a0 + slope * b_target)
+            return float(points[0][1])
+        if b_target > points[-1][0]:
+            if len(points) >= 2:
+                b0, m0 = points[-2]
+                b1, m1 = points[-1]
+                local_slope = max(0.0, (m1 - m0) / max(1, b1 - b0))
+                return float(m1) + local_slope * (b_target - b1)
+            return float(points[-1][1])
+        for i in range(len(points) - 1):
+            b0, m0 = points[i]
+            b1, m1 = points[i + 1]
+            if b0 < b_target < b1:
+                t = float(b_target - b0) / float(b1 - b0)
+                return float(m0) * (1.0 - t) + float(m1) * t
+        return None
+
 
 def _select_best_throughput_index(expected: Sequence[float], times: Sequence[float]) -> int:
     best_throughput = 0.0
@@ -253,6 +287,20 @@ class DSparkPlanner(BaseMtpPlanner):
         if not (0.0 <= self.min_survival_prob < 1.0) or not math.isfinite(self.min_survival_prob):
             raise ValueError(f"LIGHTLLM_DSPARK_MIN_SURVIVAL_PROB must be in [0.0, 1.0), got {raw_min_surv!r}")
 
+        self.enable_bucket_cost = os.getenv("LIGHTLLM_DSPARK_BUCKET_COST", "0") == "1"
+        self.adaptive_min_surv_cfg: Optional[Tuple[float, int, float, int]] = None
+        raw_adapt_surv = os.getenv("LIGHTLLM_DSPARK_ADAPTIVE_MIN_SURV", "").strip()
+        if raw_adapt_surv:
+            parts = raw_adapt_surv.split(":")
+            if len(parts) != 4:
+                raise ValueError(
+                    f"LIGHTLLM_DSPARK_ADAPTIVE_MIN_SURV must be p_lo:r_lo:p_hi:r_hi, got {raw_adapt_surv!r}"
+                )
+            p_lo, r_lo, p_hi, r_hi = float(parts[0]), int(parts[1]), float(parts[2]), int(parts[3])
+            if not (0.0 <= p_lo < 1.0 and 0.0 <= p_hi < 1.0 and r_hi >= r_lo >= 0):
+                raise ValueError(f"Invalid LIGHTLLM_DSPARK_ADAPTIVE_MIN_SURV: {raw_adapt_surv!r}")
+            self.adaptive_min_surv_cfg = (p_lo, r_lo, p_hi, r_hi)
+
         raw_min_span = os.getenv("LIGHTLLM_DSPARK_MIN_BUCKET_SPAN", "16").strip()
         try:
             self.affine_min_bucket_span = int(raw_min_span) if raw_min_span else 16
@@ -298,7 +346,11 @@ class DSparkPlanner(BaseMtpPlanner):
 
     @property
     def needs_runtime_timing(self) -> bool:
-        return bool(getattr(self, "enable_adaptive_cost", False) or getattr(self, "enable_affine_cost", False))
+        return bool(
+            getattr(self, "enable_adaptive_cost", False)
+            or getattr(self, "enable_affine_cost", False)
+            or getattr(self, "enable_bucket_cost", False)
+        )
 
     def _resolve_dp_size(self) -> int:
         dp_size = getattr(self.backend, "dp_size", None)
@@ -369,6 +421,11 @@ class DSparkPlanner(BaseMtpPlanner):
     def _estimate_target_cost_ms(self, batch_size: int) -> float:
         batch_size = int(batch_size)
         baseline_ms = self.target_infer_costs.estimate(batch_size)
+        if getattr(self, "enable_bucket_cost", False):
+            graph_size = self._snap_to_graph_bucket(batch_size)
+            bucket_res = self._forward_affine_estimator.get_bucket_residual(graph_size)
+            if bucket_res is not None:
+                return max(0.1, baseline_ms + bucket_res)
         if getattr(self, "enable_affine_cost", False):
             a0, slope_ms = self._forward_affine_estimator.get()
             if a0 <= 0.0 and slope_ms <= 0.0:
@@ -429,7 +486,7 @@ class DSparkPlanner(BaseMtpPlanner):
             # Ignore tiny batches (e.g. C=1 prompts) and non-finite timings.
             if graph_size is not None and graph_size >= 16 and math.isfinite(target_ms) and target_ms > 0.0:
                 residual_ms = float(target_ms) - baseline_ms
-                if getattr(self, "enable_affine_cost", False):
+                if getattr(self, "enable_affine_cost", False) or getattr(self, "enable_bucket_cost", False):
                     self._forward_affine_estimator.update(graph_size, residual_ms)
                 if getattr(self, "enable_adaptive_cost", False):
                     self._forward_slope_estimator.update(graph_size, residual_ms / graph_size)
@@ -833,6 +890,16 @@ class DSparkPlanner(BaseMtpPlanner):
     ) -> int:
         """Cap verify batch size to draft rows meeting ``self.min_survival_prob`` (opt-in)."""
         min_survival_prob = float(getattr(self, "min_survival_prob", 0.0))
+        adapt_cfg = getattr(self, "adaptive_min_surv_cfg", None)
+        if adapt_cfg is not None and req_num > 0:
+            p_lo, r_lo, p_hi, r_hi = adapt_cfg
+            if req_num <= r_lo or r_hi <= r_lo:
+                min_survival_prob = p_lo
+            elif req_num >= r_hi:
+                min_survival_prob = p_hi
+            else:
+                frac = float(req_num - r_lo) / float(r_hi - r_lo)
+                min_survival_prob = p_lo + frac * (p_hi - p_lo)
         if min_survival_prob <= 0.0 or sorted_survival_scores is None or req_num <= 0:
             return int(max_batch_size)
         if sorted_survival_scores.size == 0:
