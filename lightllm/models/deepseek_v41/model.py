@@ -67,6 +67,11 @@ def compute_yoco_decoder_tail_window(
         num_decoder_layers = max(1, total_layers - decoder_start)
     else:
         num_decoder_layers = 1
+    raw_keep = os.getenv("LIGHTLLM_YOCO_PREFILL_KEEP_TOKENS", "").strip()
+    if raw_keep:
+        keep_tokens = int(raw_keep)
+        if keep_tokens > 0:
+            return max(sliding_window, keep_tokens)
     return sliding_window + (num_decoder_layers - 1) * (sliding_window - 1)
 
 
