@@ -194,3 +194,81 @@ def get_paged_mqa_logits_metadata_sm103(
             mod.paged_mqa_metadata(lens_1d, meta, ws)
             return meta
     return deep_gemm.get_paged_mqa_logits_metadata(context_lens, block_kv, num_sms)
+
+
+_MHC_MIX_SO_PATH = Path(__file__).resolve().parent / "mhc_mix_sinkhorn_sm103.so"
+_MHC_MIX_MODULE = None
+_MHC_MIX_LOAD_FAILED = False
+
+
+def _load_mhc_mix_module():
+    global _MHC_MIX_MODULE, _MHC_MIX_LOAD_FAILED
+    if _MHC_MIX_MODULE is not None:
+        return _MHC_MIX_MODULE
+    if _MHC_MIX_LOAD_FAILED:
+        return None
+    if not _MHC_MIX_SO_PATH.is_file() or not is_dsv4_sm103_available():
+        _MHC_MIX_LOAD_FAILED = True
+        return None
+    try:
+        import tvm_ffi
+        _MHC_MIX_MODULE = tvm_ffi.load_module(str(_MHC_MIX_SO_PATH))
+        return _MHC_MIX_MODULE
+    except Exception:
+        _MHC_MIX_LOAD_FAILED = True
+        return None
+
+
+def is_mhc_mix_sm103_available() -> bool:
+    if os.getenv("LIGHTLLM_MHC_MIX_SM103", "1").strip() == "0":
+        return False
+    return _load_mhc_mix_module() is not None
+
+
+def pack_hc_weight_sm103(fn_f32: torch.Tensor) -> torch.Tensor:
+    """Pack [24, 20480] float32 mHC weight into SM103a 128-slice BF16x2 compensated TMA layout."""
+    with torch.no_grad():
+        w_hi = fn_f32.to(torch.bfloat16)
+        w_mid = (fn_f32 - w_hi.float()).to(torch.bfloat16)
+        packed = torch.zeros((128, 48, 168), dtype=torch.bfloat16, device=fn_f32.device)
+        packed[:, :24, :160] = w_hi.view(24, 128, 160).permute(1, 0, 2)
+        packed[:, 24:48, :160] = w_mid.view(24, 128, 160).permute(1, 0, 2)
+    return packed
+
+
+def mhc_mix_sinkhorn_sm103(
+    x: torch.Tensor,
+    fn_f32: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+):
+    mod = _load_mhc_mix_module()
+    if mod is None:
+        return None
+    w_packed = getattr(fn_f32, "_sm103_mhc_w_packed", None)
+    if w_packed is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        w_packed = pack_hc_weight_sm103(fn_f32)
+        fn_f32._sm103_mhc_w_packed = w_packed
+    m = x.shape[0]
+    pre = torch.empty((m, 4), dtype=torch.float32, device=x.device)
+    post = torch.empty((m, 4), dtype=torch.float32, device=x.device)
+    comb = torch.empty((m, 4, 4), dtype=torch.float32, device=x.device)
+    part_buf = torch.empty((m, 128, 32), dtype=torch.float32, device=x.device)
+    mod.mhc_mix_sinkhorn_sm103(
+        x,
+        w_packed,
+        part_buf,
+        scale,
+        base,
+        pre,
+        post,
+        comb,
+        1.0 / 20480.0,
+        float(rms_eps),
+        float(hc_eps),
+    )
+    return comb, post, pre

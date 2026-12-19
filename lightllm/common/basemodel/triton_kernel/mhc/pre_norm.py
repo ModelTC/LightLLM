@@ -993,60 +993,40 @@ def hc_post_pre_norm(
                 if moe_sf_i32 is not None:
                     layer_input._sm103_moe_sf = moe_sf_i32.view(torch.uint8)
 
-            use_overlap = overlap_stats and os.getenv("LIGHTLLM_MHC_STATS_OVERLAP", "1").strip() != "0"
-            if use_overlap:
-                main_stream = torch.cuda.current_stream(layer_output.device)
-                dev_idx, (stats_stream, ev_fork, ev_done) = _get_mhc_stats_state(layer_output.device)
-                ev_fork.record(main_stream)
-                stats_stream.wait_event(ev_fork)
-                updated.record_stream(stats_stream)
-                with torch.cuda.stream(stats_stream):
-                    gemm_partial, sqrsum_partial = _project_pre_norm_inputs(updated, fn, streams)
-                    n_splits = gemm_partial.shape[0]
-                    next_post = torch.empty((tokens, streams), dtype=torch.float32, device=layer_output.device)
-                    next_residual_mix = torch.empty((tokens, streams, streams), dtype=torch.float32, device=layer_output.device)
-                    next_pre = torch.empty_like(previous_pre)
-                    _hc_sinkhorn_only_kernel[(tokens,)](
-                        gemm_partial,
-                        sqrsum_partial,
-                        scale,
-                        base,
-                        next_post,
-                        next_residual_mix,
-                        next_pre,
-                        gemm_stride_s=gemm_partial.stride(0),
-                        gemm_stride_m=gemm_partial.stride(1),
-                        sqrsum_stride_s=sqrsum_partial.stride(0),
-                        sqrsum_stride_m=sqrsum_partial.stride(1),
-                        FLATTENED_HIDDEN=streams * hidden,
-                        RMS_EPS=rms_eps,
-                        STREAMS=streams,
-                        HC_EPS=hc_eps,
-                        POST_MULTIPLIER=post_multiplier,
-                        SINKHORN_ITERS=sinkhorn_iters,
-                        N_SPLITS=n_splits,
-                        BLOCK_SPLITS=triton.next_power_of_2(n_splits),
-                        num_warps=1,
-                    )
-                    ev_done.record(stats_stream)
-                next_post.record_stream(main_stream)
-                next_residual_mix.record_stream(main_stream)
-                next_pre.record_stream(main_stream)
-                _MHC_STATS_PENDING[dev_idx] = True
-            else:
+            from lightllm.common.basemodel.cuda_kernel.dsv4_sm103 import (
+                is_mhc_mix_sm103_available,
+                mhc_mix_sinkhorn_sm103,
+            )
+
+            can_use_sm103_mix = (
+                1 <= tokens <= 256
+                and sinkhorn_iters == 20
+                and post_multiplier == 2.0
+                and fn.dtype == torch.float32
+                and fn.shape == (24, 20480)
+                and scale.is_contiguous()
+                and base.is_contiguous()
+                and is_mhc_mix_sm103_available()
+            )
+
+            def _compute_stats():
+                if can_use_sm103_mix:
+                    sm_out = mhc_mix_sinkhorn_sm103(updated, fn, scale, base, rms_eps, hc_eps)
+                    if sm_out is not None:
+                        return sm_out
                 gemm_partial, sqrsum_partial = _project_pre_norm_inputs(updated, fn, streams)
                 n_splits = gemm_partial.shape[0]
-                next_post = torch.empty((tokens, streams), dtype=torch.float32, device=layer_output.device)
-                next_residual_mix = torch.empty((tokens, streams, streams), dtype=torch.float32, device=layer_output.device)
-                next_pre = torch.empty_like(previous_pre)
+                n_post = torch.empty((tokens, streams), dtype=torch.float32, device=layer_output.device)
+                n_rmix = torch.empty((tokens, streams, streams), dtype=torch.float32, device=layer_output.device)
+                n_pre = torch.empty_like(previous_pre)
                 _hc_sinkhorn_only_kernel[(tokens,)](
                     gemm_partial,
                     sqrsum_partial,
                     scale,
                     base,
-                    next_post,
-                    next_residual_mix,
-                    next_pre,
+                    n_post,
+                    n_rmix,
+                    n_pre,
                     gemm_stride_s=gemm_partial.stride(0),
                     gemm_stride_m=gemm_partial.stride(1),
                     sqrsum_stride_s=sqrsum_partial.stride(0),
@@ -1061,6 +1041,24 @@ def hc_post_pre_norm(
                     BLOCK_SPLITS=triton.next_power_of_2(n_splits),
                     num_warps=1,
                 )
+                return n_rmix, n_post, n_pre
+
+            use_overlap = overlap_stats and os.getenv("LIGHTLLM_MHC_STATS_OVERLAP", "1").strip() != "0"
+            if use_overlap:
+                main_stream = torch.cuda.current_stream(layer_output.device)
+                dev_idx, (stats_stream, ev_fork, ev_done) = _get_mhc_stats_state(layer_output.device)
+                ev_fork.record(main_stream)
+                stats_stream.wait_event(ev_fork)
+                updated.record_stream(stats_stream)
+                with torch.cuda.stream(stats_stream):
+                    next_residual_mix, next_post, next_pre = _compute_stats()
+                    ev_done.record(stats_stream)
+                next_post.record_stream(main_stream)
+                next_residual_mix.record_stream(main_stream)
+                next_pre.record_stream(main_stream)
+                _MHC_STATS_PENDING[dev_idx] = True
+            else:
+                next_residual_mix, next_post, next_pre = _compute_stats()
             return layer_input, updated, next_residual_mix, next_post, next_pre
 
     # Tuned H200 mhc_post_pre_norm_decode beats separate hc_post + DeepGEMM up to 16 rows
