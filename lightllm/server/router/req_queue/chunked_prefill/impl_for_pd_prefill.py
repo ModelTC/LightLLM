@@ -27,7 +27,15 @@ class PDPrefillQueue(BaseQueue):
             self.stage = StagedReservation(
                 limit, args, self.max_total_tokens, adaptive=os.getenv("LIGHTLLM_PD_ADAPTIVE_STAGE") == "1"
             )
-        if os.getenv("LIGHTLLM_PD_BOUNDED_BACKFILL") == "1":
+        backfill = os.getenv("LIGHTLLM_PD_BOUNDED_BACKFILL")
+        if backfill == "short8":
+            # A long head may already have waited several seconds when it
+            # reaches the front. Bound bypasses by count, independent of age.
+            # Never change KV or slot admission, or bypass a priority head.
+            self._ADMISSION_LOOKAHEAD = 48
+            self._bypass_limit = 8
+            self._bypass_age = 0.0
+        elif backfill == "1":
             self._ADMISSION_LOOKAHEAD = 32
             self._bypass_limit = 4
             self._bypass_age = 5.0

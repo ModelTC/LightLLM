@@ -432,3 +432,56 @@ def test_pd_deferred_binding_rechecks_space_and_preserves_groups(monkeypatch, re
     rank = req.sample_params.suggested_dp_index
     assert rank >= 0 and all(r.sample_params.suggested_dp_index == rank for r in group)
     assert q.inner_queues[rank].waiting_req_list == group
+
+
+@pytest.mark.parametrize("setting,limit,lookahead", [("short8", 8, 48), ("1", 4, 32), ("0", 1, 8)])
+def test_pd_short_backfill_boundaries(monkeypatch, setting, limit, lookahead):
+    import time
+    from lightllm.server.router.req_queue.base_queue import BaseQueue
+
+    monkeypatch.setenv("LIGHTLLM_PD_BOUNDED_BACKFILL", setting)
+    for var in ("LIGHTLLM_PD_ADMISSION_STATS", "LIGHTLLM_PD_STAGED_KV_TOKENS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(BaseQueue, "__init__", lambda *a: None)
+    q = PDPrefillQueue(None, None, 0, 1)
+    q.dp_index, q.dp_size_in_node = 0, 1
+    q.max_total_tokens, q.running_max_req_size = 100, 6
+    q.args = SimpleNamespace(
+        prefill_queue_strategy="cache_srpt", enable_cpu_cache=True, chunked_prefill_size=8, diverse_mode=False
+    )
+    q.is_busy = lambda: False
+    q.filter_aborted_reqs = lambda: None
+    q.router = SimpleNamespace(router_statics=SimpleNamespace(ema_req_out_len=10), shared_token_load=MagicMock())
+
+    def req(i, n, hit=0):
+        return SimpleNamespace(
+            request_id=i,
+            input_len=n,
+            router_arrival_time=time.monotonic() - 14,
+            sample_params=SimpleNamespace(suggested_dp_index=0, high_priority_request=False),
+            get_tuple_tokens=lambda *args: (n, 0),
+            get_host_cache_match_len=lambda: hit,
+        )
+
+    active = Batch(1, [req(-1, 50)], dp_size_in_node=1)
+    head = req(0, 60)
+    # A large hit still occupies its full KV. A smaller miss needs more than one chunk.
+    prefix = [req(1, 50, 48)] + [req(i, 9) for i in range(2, lookahead + 1)]
+    tail = [req(i, 18, 11) for i in range(100, 100 + limit + 1)]
+    q.waiting_req_list = [head, *prefix, *tail]
+    assert q.generate_new_batch(active) is None
+    q.waiting_req_list.pop(lookahead)
+    head.sample_params.high_priority_request = True
+    assert q.generate_new_batch(active) is None
+    head.sample_params.high_priority_request = False
+    if setting == "1":
+        assert q.generate_new_batch(active) is None
+        head.router_arrival_time = time.monotonic()
+    q.running_max_req_size = 1
+    assert q.generate_new_batch(active) is None
+    q.running_max_req_size = 6
+    for r in tail[:limit]:
+        assert q.generate_new_batch(active).reqs == [r]
+    assert q.generate_new_batch(active) is None
+    assert q.waiting_req_list[0] is head
+    assert q.generate_new_batch(None).reqs[0] is head
