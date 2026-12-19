@@ -24,7 +24,9 @@ class PDPrefillQueue(BaseQueue):
         self._bypassed_request_id = None
         limit = int(os.getenv("LIGHTLLM_PD_STAGED_KV_TOKENS", "0"))
         if limit:
-            self.stage = StagedReservation(limit, args, self.max_total_tokens)
+            self.stage = StagedReservation(
+                limit, args, self.max_total_tokens, adaptive=os.getenv("LIGHTLLM_PD_ADAPTIVE_STAGE") == "1"
+            )
         if os.getenv("LIGHTLLM_PD_BOUNDED_BACKFILL") == "1":
             self._ADMISSION_LOOKAHEAD = 32
             self._bypass_limit = 4

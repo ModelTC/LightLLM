@@ -37,7 +37,7 @@ def stage_blocks(req) -> bool:
 
 
 class StagedReservation:
-    def __init__(self, limit: int, args, capacity: int):
+    def __init__(self, limit: int, args, capacity: int, *, adaptive: bool = False):
         if limit not in (65536, 131072, 262144, 524288):
             raise ValueError("Unsupported PD staged KV token limit")
         if not (
@@ -56,6 +56,7 @@ class StagedReservation:
         ):
             raise ValueError("Staged KV requires single-rank chunked LAST_CHUNK prefill and <= 1/8 of KV")
         self.limit = limit
+        self.adaptive = adaptive
         self.page = args.page_size
         self.chunk = args.chunked_prefill_size
         self.guard = max(2 * self.chunk, 2 * self.page)
@@ -106,6 +107,12 @@ class StagedReservation:
 
         if not queue.waiting_req_list or batch is None or peak + self.limit < queue.max_total_tokens:
             return
+        if self.adaptive:
+            # Keep the one-shot offer for real pressure. The front request
+            # can change after dispatch, so eligibility is checked again later.
+            head = queue.waiting_req_list[0]
+            if peak + sum(head.get_tuple_tokens(True, 0)) < queue.max_total_tokens:
+                return
         best = None
         distance = 0
         for r in batch.reqs:
@@ -118,9 +125,20 @@ class StagedReservation:
             current = r.shm_cur_kv_len
             if current and r.input_len - current > distance:
                 best, distance = r, r.input_len - current
-        if best is None or distance < self.limit + 4 * self.chunk:
+        if best is None:
             return
-        self.end = (best.input_len - self.limit) // self.page * self.page
+        offer = self.limit
+        if self.adaptive:
+            # Leave at least eight full chunks before the stop page. Round
+            # available runway DOWN before choosing a whole-page tail.
+            runway = (best.input_len // self.page * self.page) - best.shm_cur_kv_len
+            offer = min(self.limit, (runway - 8 * self.chunk) // self.page * self.page)
+            if offer < max(65536, self.guard + self.page):
+                return
+            observe("stage_offered_tokens", offer)
+        elif distance < self.limit + 4 * self.chunk:
+            return
+        self.end = (best.input_len - offer) // self.page * self.page
         self.deadline = now + 1.0
         self.request_id = best.request_id
         best.pd_stage_end = self.end

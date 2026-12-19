@@ -178,3 +178,46 @@ def test_random_capacity_and_progress(limit):
             assert stage_blocks(w)
         q.stage.update(b, q, before - 64, 101)
         assert not stage_blocks(w)
+
+
+def test_adaptive_wait_for_kv_block_and_decline_late_cache_jump():
+    q, b, r, w, new = setup_stage(524288)
+    q.stage.adaptive = True
+    q.stage.update(b, q, CAP - 50000, 10)
+    assert not r.pd_stage_end
+    q.stage.update(b, q, CAP - 1000, 11)
+    assert r.pd_stage_end
+    w.hold_kv_len = r.pd_stage_end + 1
+    assert not stage_blocks(w)
+    q.stage.update(b, q, CAP - 1000, 11.05)
+    assert not q.stage.allowance and r.pd_stage_end == -1
+
+
+@pytest.mark.parametrize("limit", [65536, 131072, 262144, 524288])
+def test_adaptive_page_runway_and_actual_credit(limit):
+    rng = random.Random(1074)
+    for _ in range(350):
+        q, b, r, w, new = setup_stage(limit)
+        q.stage.adaptive = True
+        r.shm_cur_kv_len = w.cur_kv_len = w.hold_kv_len = rng.randint(1, r.input_len - 1)
+        full = CAP - 1
+        q.stage.update(b, q, full, 10)
+        end = r.pd_stage_end
+        if not end:
+            assert r.input_len - r.shm_cur_kv_len < 65536 + 8 * CHUNK + 256
+            continue
+        assert end % 256 == 0 and end - w.cur_kv_len >= 8 * CHUNK
+        assert 65536 <= r.input_len - end < limit + 256
+        assert not q.stage.permits(new, full + 1, CAP)
+        assert not stage_blocks(w)
+        q.stage.update(b, q, full, 10.05)
+        assert 0 < q.stage.allowance <= min(limit, r.input_len - end) - 2 * CHUNK
+        assert not q.stage.permits(new, CAP + q.stage.allowance, CAP)
+        ok, full, _ = q._can_add_new_req(new, full, 3)
+        assert ok and full - (r.input_len - end) + 2 * CHUNK < CAP
+        w.cur_kv_len = end
+        assert stage_blocks(w)
+        q.stage.update(b, q, full, 13)
+        assert stage_blocks(w) and not q.stage.allowance
+        q.stage.update(b, q, CAP - 1000, 14)
+        assert not stage_blocks(w)
