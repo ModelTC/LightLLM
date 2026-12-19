@@ -905,6 +905,13 @@ class ModeBackend:
                     if fitted is None:
                         continue
                     chunk_end, token_num, alloc_token_num = fitted
+                # Last check on the page-rounded allocation. An acknowledged
+                # tail is unavailable to this request until Router restores it.
+                if no_decode and getattr(req_obj.shm_req, "pd_stage_ack", 0) > 0:
+                    end = req_obj.shm_req.pd_stage_end
+                    if end > 0 and req_obj.hold_kv_len + alloc_token_num > end:
+                        req_obj.shm_req.pd_stage_waiting = True
+                        continue
                 if alloc_token_num <= can_alloc_token_num:
                     self._alloc_req_kv_mem(req_obj, alloc_token_num, no_blcoking_copy=True)
                     if chunk_end is not None:

@@ -109,6 +109,9 @@ class Req(ctypes.Structure):
         # Private model KV bytes held during PD delivery on one rank of the owning DP group.
         # A negative value means the request is outside the measured interval.
         ("pd_delivery_kv_bytes", ctypes.c_int64),
+        ("pd_stage_end", ctypes.c_int),
+        ("pd_stage_ack", ctypes.c_int),
+        ("pd_stage_waiting", ctypes.c_bool),
         ("shm_cur_kv_len", ctypes.c_int),  # 推理进程记录自己当前占用kv 显存长度
         ("shm_cur_output_len", ctypes.c_int),  # 推理进程记录自己输出长度的计数
         # candetoken_out_len 推理进程修改这个数据，让detokenization进程知道需要detoken的长度，
@@ -187,6 +190,8 @@ class Req(ctypes.Structure):
         self.is_aborted = False
         self.shm_infer_released = False
         self.pd_delivery_kv_bytes = -1
+        self.pd_stage_end = self.pd_stage_ack = 0
+        self.pd_stage_waiting = False
         self.shm_cur_kv_len = 0
         self.shm_cur_output_len = 0
         self.candetoken_out_len = 0

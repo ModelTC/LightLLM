@@ -4,6 +4,7 @@ import uuid
 from collections import Counter
 from typing import Tuple
 from ...batch import Batch, Req
+from ...pd_kv_stage import StagedReservation
 from lightllm.server.router.req_queue.base_queue import BaseQueue
 from lightllm.utils.log_utils import init_logger
 
@@ -16,10 +17,14 @@ class PDPrefillQueue(BaseQueue):
     _bypass_age = 0.0
     _bypass_count = 0
     _stats = None
+    stage = None
 
     def __init__(self, args, router, dp_index, dp_size_in_node) -> None:
         super().__init__(args, router, dp_index, dp_size_in_node)
         self._bypassed_request_id = None
+        limit = int(os.getenv("LIGHTLLM_PD_STAGED_KV_TOKENS", "0"))
+        if limit:
+            self.stage = StagedReservation(limit, args, self.max_total_tokens)
         if os.getenv("LIGHTLLM_PD_BOUNDED_BACKFILL") == "1":
             self._ADMISSION_LOOKAHEAD = 32
             self._bypass_limit = 4
@@ -41,13 +46,22 @@ class PDPrefillQueue(BaseQueue):
         a_len, b_len = req.get_tuple_tokens(self.is_busy(), self.router.router_statics.ema_req_out_len)
         estimated_peak_token_num = estimated_peak_token_num + (a_len + b_len)
         ok_token_num = estimated_peak_token_num < self.max_total_tokens
+        staged = (
+            not ok_token_num
+            and self.stage is not None
+            and self.stage.permits(req, estimated_peak_token_num, self.max_total_tokens)
+        )
         batch_req_num += 1
         ok_req_num = batch_req_num <= self.running_max_req_size
 
-        if ok_token_num and ok_req_num:
+        if (ok_token_num or staged) and ok_req_num:
+            if staged:
+                self.stage.used = True
+                self._observe("stage_admit")
+                self._observe("stage_extra_tokens", a_len + b_len)
             self.router.shared_token_load.set_estimated_peak_token_count(estimated_peak_token_num, self.dp_index)
             self.router.shared_token_load.set_dynamic_max_load(
-                estimated_peak_token_num / self.max_total_tokens,
+                min(1.0, estimated_peak_token_num / self.max_total_tokens),
                 self.dp_index,
             )
             return True, estimated_peak_token_num, batch_req_num
@@ -94,7 +108,9 @@ class PDPrefillQueue(BaseQueue):
         remaining = self.max_total_tokens - peak
         for req in self.waiting_req_list:
             need = sum(req.get_tuple_tokens(busy, self.router.router_statics.ema_req_out_len))
-            if need >= remaining:
+            if need >= remaining and not (
+                self.stage is not None and self.stage.permits(req, peak + need, self.max_total_tokens)
+            ):
                 self._waiting["own_kv_wait_us"] += 1
             elif req.input_len - req.get_host_cache_match_len() <= self.args.chunked_prefill_size:
                 self._waiting["fits_one_chunk_wait_us"] += 1
@@ -125,6 +141,10 @@ class PDPrefillQueue(BaseQueue):
             logger.info("PD admission dp=%d interval_counts=%s", self.dp_index, dict(self._stats))
             self._stats.clear()
             self._next_stats = time.monotonic() + 30
+        peak = None
+        if self.stage is not None and (self.waiting_req_list or self.stage.request_id is not None):
+            peak = self._caclu_batch_estimated_peak_token_num(current_batch)
+            self.stage.update(current_batch, self, peak, time.monotonic())
         if not self.waiting_req_list:
             return None
 
@@ -136,7 +156,9 @@ class PDPrefillQueue(BaseQueue):
                 self._sample_wait(exist_req_num, 0)
             return None
 
-        estimated_peak_token_num = self._caclu_batch_estimated_peak_token_num(current_batch)
+        estimated_peak_token_num = (
+            peak if peak is not None else self._caclu_batch_estimated_peak_token_num(current_batch)
+        )
         batch_req_num = exist_req_num
 
         can_run_list = []
@@ -195,4 +217,4 @@ class PDPrefillQueue(BaseQueue):
 
         estimated_peak_token_num = self._caclu_batch_estimated_peak_token_num(current_batch)
 
-        return (estimated_peak_token_num, estimated_peak_token_num / self.max_total_tokens)
+        return (estimated_peak_token_num, min(1.0, estimated_peak_token_num / self.max_total_tokens))

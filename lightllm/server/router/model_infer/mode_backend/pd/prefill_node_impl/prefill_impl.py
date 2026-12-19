@@ -13,6 +13,7 @@ from lightllm.server.pd_io_struct import (
     PDDecodeNodeInfo,
 )
 from lightllm.utils.log_utils import init_logger
+from lightllm.server.router.pd_kv_stage import stage_blocks
 from lightllm.utils.device_utils import kv_trans_use_p2p
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.server.router.model_infer.mode_backend.chunked_prefill.impl import ChunkedPrefillBackend
@@ -78,6 +79,8 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                     req_obj.pd_defer_token_publication = False
                 if self.is_master_in_dp and prefill_finished:
                     req_obj.shm_req.pd_delivery_kv_bytes = -1
+            elif stage_blocks(req_obj):
+                continue
             ans_list.append(req_obj)
         return ans_list
 
