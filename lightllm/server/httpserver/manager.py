@@ -67,7 +67,6 @@ class HttpServerManager(HttpRlManagerHelper, object):
         self.nnodes = args.nnodes
         self._shm_lock_pool = AtomicShmArrayLock("lightllm_resource_lock", 2)
         self._resource_lock = AsyncLock(self._shm_lock_pool.get_lock_context(0))
-        self._run_reqs_count_lock = AsyncLock(self._shm_lock_pool.get_lock_context(1))
         self.node_rank = args.node_rank
         self.is_multinode_tp = args.dp == 1 and args.nnodes > 1
         self.is_multinode_tp_master = args.dp == 1 and args.nnodes > 1 and args.node_rank == 0
@@ -144,7 +143,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
         self.rl_controller: Optional[HttpRlController] = HttpRlController(self) if args.enable_rl else None
 
         self.run_reqs_count_mark = SharedInt("run_reqs_count_mark")
-        self.run_reqs_count_mark.set_value(0)
+        # New service-scoped shared memory starts at zero. A joining HTTP
+        # worker must not reset the count of requests owned by its peers.
 
         # 用于记录真实的--max_total_token_num 参数，当这个参数在启动参数中没有设置的时候，其是在推理进程中被分析出来的，
         # 这个时候如果 --max_req_total_len >  --max_total_token_num 时，如果httpserver放过一些非法的输入进入后续的模块可能
@@ -571,10 +571,12 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 req_status = self.req_id_to_out_inf.get(group_request_id)
                 if req_status is not None:
                     req_status.output_consumer_closed = True
-                if self.rl_controller is not None:
-                    await self.rl_controller.unregister_generation_admission(group_request_id)
-                if running_request_registered:
-                    await self._unregister_running_request()
+                try:
+                    if self.rl_controller is not None:
+                        await self.rl_controller.unregister_generation_admission(group_request_id)
+                finally:
+                    if running_request_registered:
+                        await self._unregister_running_request()
         return
 
     def _count_multimodal_tokens(self, multimodal_params: MultimodalParams) -> Tuple[int, int]:
@@ -1170,16 +1172,15 @@ class HttpServerManager(HttpRlManagerHelper, object):
         当运行请求数从 0 变为 1 时，同时刷新健康检查时间，避免服务长时间空闲后
         刚开始处理新请求就被误判为推理超时。
         """
-        async with self._run_reqs_count_lock:
-            prev = self.run_reqs_count_mark.get_value()
-            self.run_reqs_count_mark.set_value(prev + 1)
-            if prev == 0:
-                self.latest_success_infer_time_mark.set_value(int(time.time()))
+        prev = self.run_reqs_count_mark.fetch_add(1)
+        if prev == 0:
+            self.latest_success_infer_time_mark.set_value(int(time.time()))
 
     async def _unregister_running_request(self):
         """注销一个结束运行的请求，必须在 finally 中与登记操作配对调用。"""
-        async with self._run_reqs_count_lock:
-            self.run_reqs_count_mark.set_value(self.run_reqs_count_mark.get_value() - 1)
+        # AnyIO shielding cannot defer a raw asyncio.Task.cancel() while
+        # waiting for a lock. Do not introduce a suspension point here.
+        self.run_reqs_count_mark.fetch_add(-1)
 
 
 class ReqStatus:

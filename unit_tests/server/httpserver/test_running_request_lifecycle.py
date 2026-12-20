@@ -56,8 +56,7 @@ def _make_manager(mode: NodeRole):
     manager._register_running_request = AsyncMock()
     manager._unregister_running_request = AsyncMock()
     manager.metric_client = MagicMock()
-    manager._run_reqs_count_lock = asyncio.Lock()
-    manager.run_reqs_count_mark = _ValueMark()
+    manager.run_reqs_count_mark = _shared_counter()
     manager.shm_req_manager = SimpleNamespace(
         async_alloc_req_indexes=AsyncMock(side_effect=RuntimeError("alloc failed"))
     )
@@ -630,8 +629,7 @@ def test_cancelled_batch_allocation_does_not_hold_slots():
 def test_running_request_helpers_are_atomic_and_refresh_timestamp_only_on_idle_to_running_transition():
     async def run():
         manager = HttpServerManager.__new__(HttpServerManager)
-        manager._run_reqs_count_lock = asyncio.Lock()
-        manager.run_reqs_count_mark = _ValueMark()
+        manager.run_reqs_count_mark = _shared_counter()
         manager.latest_success_infer_time_mark = _ValueMark(7)
 
         with patch("lightllm.server.httpserver.manager.time.time", side_effect=[1000, 2000]):
@@ -723,3 +721,86 @@ def test_closed_output_consumer_releases_shm_backpressure(closed):
         assert bool(status.out_token_info_list) is not closed
 
     asyncio.run(run())
+
+
+def _shared_counter():
+    import numpy as np
+    from lightllm.server.router.dynamic_prompt.shared_arr import SharedInt
+
+    value = SharedInt.__new__(SharedInt)
+    value.arr = np.zeros(1, dtype=np.int64)
+    return value
+
+
+def test_abort_during_contended_prefill_unregister_does_not_leak():
+    async def run():
+        manager = _make_manager(NodeRole.P)
+        del manager._register_running_request, manager._unregister_running_request
+        manager.run_reqs_count_mark = _shared_counter()
+        manager.latest_success_infer_time_mark = _ValueMark()
+        contended = asyncio.Lock()
+        manager._run_reqs_count_lock = contended
+        cleanup = asyncio.Event()
+
+        async def fail_allocation(*args, **kwargs):
+            assert manager.run_reqs_count_mark.get_value() == 1
+            await contended.acquire()
+            raise ServerBusyError("timed out")
+
+        manager._alloc_shm_req_indexes = fail_allocation
+        original = manager._unregister_running_request
+
+        async def release():
+            cleanup.set()
+            await original()
+
+        manager._unregister_running_request = release
+        task = asyncio.create_task(_drain_generate(manager, _sampling_params(), _multimodal_params()))
+        await asyncio.wait_for(cleanup.wait(), 2)
+        task.cancel()
+        (result,) = await asyncio.gather(task, return_exceptions=True)
+        assert isinstance(result, (asyncio.CancelledError, ServerBusyError))
+        assert manager.run_reqs_count_mark.get_value() == 0
+
+    asyncio.run(run())
+
+
+def test_running_count_released_when_admission_cleanup_raises():
+    async def run():
+        manager = _make_manager(NodeRole.P)
+        del manager._register_running_request, manager._unregister_running_request
+        manager.latest_success_infer_time_mark = _ValueMark()
+        manager.rl_controller = SimpleNamespace(
+            wait_if_generation_paused=AsyncMock(return_value=False),
+            unregister_generation_admission=AsyncMock(side_effect=RuntimeError("cleanup failed")),
+        )
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            await _drain_generate(manager, _sampling_params(), _multimodal_params())
+        assert manager.run_reqs_count_mark.get_value() == 0
+        assert manager.latest_success_infer_time_mark.get_value() > 0
+
+    asyncio.run(run())
+
+
+def _update_shared_count(buf, delta):
+    import numpy as np
+
+    mark = _shared_counter()
+    mark.arr = np.frombuffer(buf, dtype=np.int64)
+    for _ in range(1000):
+        mark.fetch_add(delta)
+
+
+def test_running_count_shared_across_processes():
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    buf = ctx.RawValue("q", 0)
+    for delta, expected in [(1, 4000), (-1, 0)]:
+        workers = [ctx.Process(target=_update_shared_count, args=(buf, delta)) for _ in range(4)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=90)
+            assert worker.exitcode == 0
+        assert buf.value == expected

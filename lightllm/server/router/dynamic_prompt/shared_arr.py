@@ -1,6 +1,7 @@
 # import faulthandler
 # faulthandler.enable()
 
+import atomics
 import numpy as np
 from multiprocessing import shared_memory
 from lightllm.utils.log_utils import init_logger
@@ -23,6 +24,11 @@ class SharedInt(SharedArray):
 
     def set_value(self, value):
         self.arr[0] = value
+
+    def fetch_add(self, delta: int) -> int:
+        """Update this aligned shared int64 without a cancellable lock acquisition."""
+        with atomics.atomicview(buffer=self.arr, atype=atomics.INT) as counter:
+            return counter.fetch_add(delta)
 
     def get_value(self):
         return self.arr[0]
