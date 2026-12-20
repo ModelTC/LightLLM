@@ -11,8 +11,12 @@ class AtomicShmLock:
     def __init__(self, lock_name: str):
         self.lock_name = lock_name
         self.dest_size = 4
-        # New shared memory is zero-filled. Attaching must preserve the current owner's lock.
-        self.shm = create_or_link_shm(self.lock_name, self.dest_size)
+        # Only initialize when creating a new segment; attaching must preserve the current owner's lock.
+        self.shm = create_or_link_shm(
+            name=self.lock_name,
+            expected_size=self.dest_size,
+            init_fn=lambda shm: shm.buf.cast("i").__setitem__(0, 0),
+        )
 
     def __enter__(self):
         with atomics.atomicview(buffer=self.shm.buf, atype=atomics.INT) as a:
