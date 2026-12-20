@@ -1,0 +1,388 @@
+{
+  "dataset": "4fc5fcae-5be4-444f-808c-ad46d21ed5ee",
+  "duration_seconds": 6300,
+  "static_launch_commit": "14dc7c462",
+  "runs": {
+    "old60": {
+      "task": "11db91e7-f988-48d0-a074-22bdacb27776",
+      "settings": {
+        "mode": "multiplier",
+        "factor": 1.0,
+        "session_ratio": 60,
+        "session_seed": "w75jN",
+        "session_grouping": "message_prefix",
+        "schedule_precision_ms": 50,
+        "infer_type": "openai_chat_completion",
+        "isolate_cache_prefix": true
+      },
+      "planned": 132654,
+      "requests": {
+        "sent": 132207,
+        "ok": 125141,
+        "errors": {
+          "http_error": 172,
+          "429": 4123,
+          "response_header_timeout": 2091,
+          "inflight_stop": 680
+        },
+        "pct429": 3.119,
+        "cache_pct": 83.284,
+        "input": 11350820860,
+        "miss": 1897390588,
+        "out": 128109602,
+        "avg_queue": 33.52
+      },
+      "ttft_seconds_p50_p90_p99": [
+        4.145,
+        22.109,
+        255.934
+      ],
+      "ttft_p50_per_15min_seconds": [
+        3.639,
+        4.044,
+        4.217,
+        4.169,
+        4.151,
+        4.216,
+        4.27
+      ],
+      "mean_tpm": 109323147,
+      "uncached_input_tpm": 18070387,
+      "output_tpm": 1220091,
+      "router": {
+        "selected": 128144,
+        "dispatched": 128144,
+        "wait_ms": 133607573,
+        "dispatch_wait_us": 65374440051,
+        "wait_ge_10s": 5933
+      },
+      "p_gpu_busy_pct": 69.68,
+      "mean_wait_ms": 1042.64,
+      "mean_dispatch_ms": 510.16,
+      "success_within_10s_pct_of_plan": 75.282,
+      "peak_fixed_minute_tpm": 140076202,
+      "peak_rolling_60s_tpm": 140076202
+    },
+    "fixed65": {
+      "task": "7e76377a-cb83-4cc5-a7c7-39a423ef65c9",
+      "settings": {
+        "mode": "multiplier",
+        "factor": 1.0,
+        "session_ratio": 65,
+        "session_seed": "w75jN",
+        "session_grouping": "message_prefix",
+        "schedule_precision_ms": 50,
+        "infer_type": "openai_chat_completion",
+        "isolate_cache_prefix": true
+      },
+      "planned": 143619,
+      "requests": {
+        "sent": 143088,
+        "ok": 131586,
+        "errors": {
+          "http_error": 185,
+          "429": 8197,
+          "response_header_timeout": 2318,
+          "inflight_stop": 802
+        },
+        "pct429": 5.729,
+        "cache_pct": 83.083,
+        "input": 11054086429,
+        "miss": 1870032669,
+        "out": 134874771,
+        "avg_queue": 67.8
+      },
+      "ttft_seconds_p50_p90_p99": [
+        4.547,
+        24.748,
+        258.764
+      ],
+      "ttft_p50_per_15min_seconds": [
+        4.509,
+        4.63,
+        4.445,
+        4.552,
+        4.567,
+        4.592,
+        4.525
+      ],
+      "mean_tpm": 106561535,
+      "uncached_input_tpm": 17809835,
+      "output_tpm": 1284522,
+      "router": {
+        "selected": 135383,
+        "dispatched": 135383,
+        "wait_ms": 276294646,
+        "dispatch_wait_us": 75735580400,
+        "wait_ge_10s": 12843
+      },
+      "p_gpu_busy_pct": 64.87,
+      "mean_wait_ms": 2040.84,
+      "mean_dispatch_ms": 559.42,
+      "idle_check": {
+        "counters": {
+          "P3": [
+            0,
+            0
+          ],
+          "D0": [
+            0,
+            0
+          ],
+          "P2": [
+            0,
+            0
+          ],
+          "P0": [
+            0,
+            0
+          ],
+          "D1": [
+            0,
+            0
+          ],
+          "P1": [
+            0,
+            0
+          ]
+        },
+        "idle_seconds": 241,
+        "last_epoch": 1797734482
+      },
+      "peak_fixed_minute_tpm": 138978908,
+      "peak_rolling_60s_tpm": 141325817
+    },
+    "new60": {
+      "task": "94247822-acfe-4847-ac34-d2070e4967eb",
+      "settings": {
+        "mode": "multiplier",
+        "factor": 1.0,
+        "session_ratio": 60,
+        "session_seed": "w75jN",
+        "session_grouping": "message_prefix",
+        "schedule_precision_ms": 50,
+        "infer_type": "openai_chat_completion",
+        "isolate_cache_prefix": true
+      },
+      "planned": 132654,
+      "requests": {
+        "sent": 132325,
+        "ok": 126029,
+        "errors": {
+          "http_error": 172,
+          "429": 3549,
+          "response_header_timeout": 1978,
+          "inflight_stop": 597
+        },
+        "pct429": 2.682,
+        "cache_pct": 83.033,
+        "input": 11811897506,
+        "miss": 2004069538,
+        "out": 128500107,
+        "avg_queue": 34.57
+      },
+      "ttft_seconds_p50_p90_p99": [
+        2.324,
+        18.674,
+        246.942
+      ],
+      "ttft_p50_per_15min_seconds": [
+        4.125,
+        2.783,
+        2.342,
+        2.266,
+        2.268,
+        2.167,
+        2.095
+      ],
+      "mean_tpm": 113718073,
+      "uncached_input_tpm": 19086377,
+      "output_tpm": 1223811,
+      "router": {
+        "selected": 128608,
+        "dispatched": 128608,
+        "wait_ms": 146683777,
+        "dispatch_wait_us": 2899801689,
+        "wait_ge_10s": 7040
+      },
+      "p_gpu_busy_pct": 76.92,
+      "mean_wait_ms": 1140.55,
+      "mean_dispatch_ms": 22.55,
+      "success_within_10s_pct_of_plan": 78.24,
+      "idle_check": {
+        "counters": {
+          "P2": [
+            0,
+            0
+          ],
+          "P0": [
+            0,
+            0
+          ],
+          "D0": [
+            0,
+            0
+          ],
+          "D1": [
+            0,
+            0
+          ],
+          "P1": [
+            0,
+            0
+          ],
+          "P3": [
+            0,
+            0
+          ]
+        },
+        "idle_seconds": 376,
+        "last_epoch": 1797743193
+      },
+      "peak_fixed_minute_tpm": 149329373,
+      "peak_rolling_60s_tpm": 154768339
+    }
+  },
+  "paired_successes": {
+    "n": 122564,
+    "base": {
+      "scheduled": 122564,
+      "states": {
+        "ok": 122564
+      },
+      "good10pct": 80.543,
+      "ttft": [
+        4.1089,
+        21.2259,
+        215.2347
+      ],
+      "inputs": 10512216720,
+      "miss": 1704771728,
+      "out": 125438107
+    },
+    "alt": {
+      "scheduled": 122564,
+      "states": {
+        "ok": 122564
+      },
+      "good10pct": 83.294,
+      "ttft": [
+        2.2764,
+        17.5431,
+        180.8104
+      ],
+      "inputs": 10512339284,
+      "miss": 1699832148,
+      "out": 124826415
+    },
+    "median_paired_difference": -1.647,
+    "faster_pct": 79.97
+  },
+  "new60_mid_ttft": {
+    "n": 2490,
+    "entry": [
+      0.42715,
+      0.31274,
+      0.96403,
+      2490
+    ],
+    "p_to_router": [
+      0.03745,
+      0.02519,
+      0.05325,
+      2490
+    ],
+    "p_wait": [
+      0.04692,
+      0.00214,
+      0.03484,
+      2490
+    ],
+    "p_to_d": [
+      1.2501,
+      1.29405,
+      1.81585,
+      2490
+    ],
+    "d_to_router": [
+      0.01896,
+      0.01934,
+      0.03126,
+      2490
+    ],
+    "d_wait": [
+      0.00291,
+      0.00084,
+      0.00157,
+      2490
+    ],
+    "d_finish": [
+      0.54108,
+      0.46345,
+      0.91657,
+      2490
+    ],
+    "ttft": [
+      2.32458,
+      2.32413,
+      2.36197,
+      2490
+    ],
+    "uncached": [
+      3131.11767,
+      1976.0,
+      7559,
+      2490
+    ],
+    "input": [
+      111711.71847,
+      69620.5,
+      301993,
+      2490
+    ],
+    "single": [
+      0.91847,
+      1.0,
+      1,
+      2490
+    ],
+    "short": [
+      0.22249,
+      0.0,
+      1,
+      2490
+    ],
+    "queue_major": [
+      0.00402,
+      0.0,
+      0,
+      2490
+    ],
+    "p_post": [
+      0.89306,
+      0.78056,
+      1.58538,
+      2490
+    ],
+    "p_progress": [
+      0.50457,
+      0.31701,
+      1.28547,
+      2490
+    ],
+    "p_done": [
+      1.4695,
+      1.50642,
+      2.04965,
+      2490
+    ],
+    "client": 2521
+  },
+  "new60_mid_ttft_arrays": [
+    "mean",
+    "median",
+    "p90",
+    "count"
+  ],
+  "new60_mid_ttft_single_definition": "Uncached input <= 8192 tokens. This historical grouping does not count 4096-token chunks."
+}
