@@ -414,6 +414,74 @@ def test_packed_scores_with_reordered_slots_and_short_drafts(
     assert torch.equal(input=actual_mask, other=expected_mask)
 
 
+@pytest.mark.parametrize(
+    argnames="max_draft_step,pre_draft_step,dynamic_batch_size",
+    argvalues=[(5, 2, 129), (4, 4, 129)],
+)
+def test_sample_dynamic_mtp_row_mask_multi_cta(
+    max_draft_step: int,
+    pre_draft_step: int,
+    dynamic_batch_size: int,
+):
+    req_num = 50
+    pool_size = 64
+    full_rows_per_req = max_draft_step + 1
+    packed_rows_per_req = pre_draft_step + 1
+
+    generator = torch.Generator(device="cuda")
+    generator.manual_seed(0)
+    raw_scores = (
+        torch.rand(
+            size=(pool_size, full_rows_per_req + 2),
+            generator=generator,
+            device="cuda",
+            dtype=torch.float32,
+        )
+        * 1.4
+        - 0.1
+    )
+    scores = raw_scores.clone()
+    req_slot_ids = torch.randperm(n=pool_size, generator=generator, device="cuda", dtype=torch.int32)[:req_num]
+    b_req_idx = req_slot_ids.repeat_interleave(repeats=full_rows_per_req)
+
+    expected_scores = _reference_cumprod_scores(
+        req_to_next_token_scores=raw_scores,
+        b_req_idx=b_req_idx,
+        max_draft_step=max_draft_step,
+    )
+    expected_flat_scores = expected_scores.index_select(dim=0, index=req_slot_ids.long())[
+        :, :packed_rows_per_req
+    ].flatten()
+
+    actual_mask = sample_dynamic_mtp_row_mask(
+        dynamic_batch_size=dynamic_batch_size,
+        b_req_idx=b_req_idx,
+        req_to_next_token_scores=scores,
+        max_draft_step=max_draft_step,
+        pre_draft_step=pre_draft_step,
+    )
+    actual_mask_repeat = sample_dynamic_mtp_row_mask(
+        dynamic_batch_size=dynamic_batch_size,
+        b_req_idx=b_req_idx,
+        req_to_next_token_scores=scores,
+        max_draft_step=max_draft_step,
+        pre_draft_step=pre_draft_step,
+    )
+
+    assert torch.equal(input=scores, other=raw_scores)
+    assert torch.equal(input=actual_mask, other=actual_mask_repeat)
+    assert int(actual_mask.sum().item()) == dynamic_batch_size
+    assert bool(torch.all((actual_mask == 0) | (actual_mask == 1)).item())
+    actual_mask_2d = actual_mask.view(req_num, full_rows_per_req)
+    if pre_draft_step < max_draft_step:
+        assert int(actual_mask_2d[:, packed_rows_per_req:].sum().item()) == 0
+    _assert_topk_mask(
+        select=actual_mask_2d[:, :packed_rows_per_req].flatten(),
+        flat_scores=expected_flat_scores,
+        dynamic_batch_size=dynamic_batch_size,
+    )
+
+
 def test_sample_single_request():
     max_draft_step = 2
     scores, b_req_idx = _make_batch_scores(1, max_draft_step, rows=[[1.0, 0.5, 0.25]])
