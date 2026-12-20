@@ -62,3 +62,39 @@ def test_probe(tmp_path, monkeypatch):
         if len(lines) == 2:
             break
     assert [line.split()[1] for line in lines] == ["start", "end"]
+
+
+def test_gpu_intervals_only_consume_completed_events(monkeypatch):
+    from types import SimpleNamespace
+    from lightllm.server import ttft_probe as probe
+
+    class Stamp:
+        def __init__(self, ms, ready=True):
+            self.ms, self.ready = ms, ready
+
+        def query(self):
+            return self.ready
+
+        def elapsed_time(self, end):
+            assert self.ready and end.ready
+            return end.ms - self.ms
+
+    marks = []
+    monkeypatch.setattr(probe, "mark", lambda *args: marks.append(args))
+    req = SimpleNamespace(req_id=7, _ttft_load=(Stamp(0), Stamp(1.5, False)))
+    stamps = [Stamp(t) for t in (0, 20, 23, 27, 33)]
+    stamps[-1].ready = False
+    probe.gpu_intervals([req], stamps)
+    assert not marks
+    stamps[-1].ready = True
+    probe.gpu_intervals([req], stamps)
+    assert marks == [
+        (7, "forward_us", 20000),
+        (7, "forward_gap_us", 3000),
+        (7, "sample_us", 4000),
+        (7, "draft_us", 6000),
+    ]
+    req._ttft_load[1].ready = True
+    probe.gpu_intervals([req], stamps)
+    assert marks[4] == (7, "restore_us", 1500)
+    assert req._ttft_load is None

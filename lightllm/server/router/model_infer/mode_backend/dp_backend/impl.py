@@ -272,6 +272,9 @@ class DPChunkedPrefillBackend(ModeBackend):
                     verify_rows=next_spec_plan.dynamic_batch_size if fill_peer else 0,
                 )
 
+                if probe.ROOT and self.classed_req_no_decode:
+                    for entry in prefill_reqs:
+                        probe.mark(entry.req_id, "dp_end")
                 stop = bool(self.dp_control_tensor[2])
                 queue_next = allow_early_target and has_decode and not (stop or has_prefill)
                 if self.queue_dspark_target and timelog is not None and has_decode:
@@ -591,8 +594,17 @@ class DPChunkedPrefillBackend(ModeBackend):
             is_chuncked_mode=not self.disable_chunked_prefill,
         )
         req_num = len(run_reqs)
+        traced = [r for r in run_reqs if probe.sampled(r.req_id)] if probe.ROOT and self.classed_req_no_decode else []
+        for r in traced:
+            probe.mark(r.req_id, "forward_host", req_num)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
+            if traced:
+                stamps = [probe.gpu_stamp()]
             model_output: ModelOutput = self.model.forward(model_input)
+            if traced:
+                stamps.append(probe.gpu_stamp())
+                for r in traced:
+                    probe.mark(r.req_id, "forward_sent")
             b_has_out_cpu = model_input.b_prefill_has_output_cpu
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
             b_req_idx = model_input.b_req_idx
@@ -602,6 +614,8 @@ class DPChunkedPrefillBackend(ModeBackend):
         event_pack.notify_post_handle_and_wait_pre_post_handle()
 
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
+            if traced:
+                stamps.append(probe.gpu_stamp())
             if req_num > 0:
                 (
                     next_token_ids,
@@ -621,6 +635,8 @@ class DPChunkedPrefillBackend(ModeBackend):
 
             # BaseModel 已负责空 batch 的内部 padding，这里直接把真实 target
             # 输出交给与非 DP 路径相同的 SpecEngine。
+            if traced:
+                stamps.append(probe.gpu_stamp())
             self.spec_engine.fill_draft_model_kv_state(
                 target_model_input=model_input,
                 target_model_output=model_output,
@@ -629,6 +645,8 @@ class DPChunkedPrefillBackend(ModeBackend):
             if req_num > 0:
                 g_infer_context.save_hybrid_state_to_cache(b_req_idx=b_req_idx, reqs=run_reqs)
 
+            if traced:
+                stamps.append(probe.gpu_stamp())
             sync_event = torch.cuda.Event()
             sync_event.record()
 
@@ -638,6 +656,10 @@ class DPChunkedPrefillBackend(ModeBackend):
             # 第三阶段
             event_pack.notify_forward_and_wait_post_handle()
             sync_event.synchronize()
+            if traced:
+                for r in traced:
+                    probe.mark(r.req_id, "sample_ready")
+                probe.gpu_intervals(traced, stamps)
 
             self._post_handle(
                 run_reqs=run_reqs,

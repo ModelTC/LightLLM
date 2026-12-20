@@ -930,6 +930,8 @@ class ModeBackend:
                         partial_chunk_scheduled = True
                         if req_obj.cur_kv_len > 0 and isinstance(policy, HRRNResumePrefillStrategy):
                             policy.record_overdue_resume_fit(req_obj, chunk_end, token_num, remaining)
+                    if probe.ROOT and no_decode:
+                        probe.mark(req_obj.req_id, "selected_tokens", token_num)
                     prefill_tokens += token_num
                     prefill_reqs.append(req_obj)
                     can_alloc_token_num -= alloc_token_num

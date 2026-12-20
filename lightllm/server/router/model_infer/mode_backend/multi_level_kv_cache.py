@@ -197,6 +197,9 @@ class MultiLevelKvCacheModule(object):
                     req.cur_kv_len = req.cur_kv_len + need_token_num
 
                     probe.mark(req.req_id, "h2d_start")
+                    timed = self.backend.is_deepseek_v4 and is_master_in_dp and probe.sampled(req.req_id)
+                    if timed:
+                        load_start = probe.gpu_stamp()
                     checkpoint_leases = mem_manager.operator.load_cpu_cache_to_gpu(
                         mem_indexes=mem_indexes_cuda,
                         page_indexes=page_indexes_cuda,
@@ -204,8 +207,12 @@ class MultiLevelKvCacheModule(object):
                         req=req,
                     )
                     if self.backend.is_deepseek_v4:
-                        load_event = torch.cuda.Event()
-                        load_event.record()
+                        if timed:
+                            load_event = probe.gpu_stamp()
+                            req._ttft_load = (load_start, load_event)
+                        else:
+                            load_event = torch.cuda.Event()
+                            load_event.record()
                         for pool, page_ids in checkpoint_leases:
                             pool.retain_state_cache_until_event(page_ids, load_event)
                         if is_master_in_dp:

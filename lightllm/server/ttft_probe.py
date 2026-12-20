@@ -71,3 +71,27 @@ def timed_encode(request, function, *args):
     ids = function(*args)
     remember(request, "token_end")
     return ids
+
+
+def gpu_stamp():
+    """Record on the caller's current CUDA stream, only for a sampled batch."""
+    import torch
+
+    event = torch.cuda.Event(enable_timing=True)
+    event.record()
+    return event
+
+
+def gpu_intervals(reqs, stamps):
+    """Read only completed events after the normal prefill synchronization."""
+    labels = ("forward_us", "forward_gap_us", "sample_us", "draft_us")
+    if not stamps[-1].query():
+        return
+    costs = [round(a.elapsed_time(b) * 1000) for a, b in zip(stamps, stamps[1:])]
+    for req in reqs:
+        pair = getattr(req, "_ttft_load", None)
+        if pair is not None and pair[1].query():
+            mark(req.req_id, "restore_us", round(pair[0].elapsed_time(pair[1]) * 1000))
+            req._ttft_load = None
+        for label, us in zip(labels, costs):
+            mark(req.req_id, label, us)
