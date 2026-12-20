@@ -508,6 +508,166 @@ def hybrid_tree():
     return tree, freed_big_states
 
 
+def test_hybrid_match_miss_restores_root_ref(hybrid_tree):
+    tree, _ = hybrid_tree
+    key = torch.arange(8)
+    tree.insert(
+        key,
+        key + 100,
+        block_hashs=[1, 2],
+        block_state_idxs=[None, None],
+        len_to_big_page_id=SortedDict({8: 5}),
+    )
+    big_page = tree.root_node.children[2]
+
+    for _ in range(5):
+        node, matched_len, values = tree.match_prefix(torch.arange(8), block_hashs=[7, 8], update_refs=True)
+        assert (node, matched_len, values) == (None, 0, None)
+        assert tree.root_node.ref_counter == 1
+        assert big_page.ref_counter == 0
+        assert tree.get_refed_tokens_num() == 0
+
+    node, matched_len, values = tree.match_prefix(key, block_hashs=[1, 2], update_refs=True)
+    assert node is big_page and matched_len == 8 and values.tolist() == list(range(100, 108))
+    assert tree.root_node.ref_counter == 2 and big_page.ref_counter == 1
+    assert tree.get_refed_tokens_num() == 8
+    tree.dec_node_ref_counter(node)
+    assert tree.root_node.ref_counter == 1 and big_page.ref_counter == 0
+    assert tree.get_refed_tokens_num() == 0
+
+
+def test_hybrid_match_all_trimmed_restores_root_ref():
+    freed = []
+    tree = HybridAttPagedRadixCache(
+        total_token_num=100,
+        rank_in_node=103,
+        hash_page_size=4,
+        big_page_num=2,
+        att_state_manager=hybrid_resources(freed_small=freed),
+    )
+    tree.insert(
+        torch.arange(4),
+        torch.arange(100, 104),
+        block_hashs=[1],
+        block_state_idxs=[7],
+        len_to_big_page_id=SortedDict(),
+    )
+    small_page = tree.root_node.children[1]
+    tree.free_one_small_page_buffer()
+    assert freed == [7] and small_page.small_page_buffer_idx is None
+
+    for _ in range(3):
+        node, matched_len, values = tree.match_prefix(torch.arange(4), block_hashs=[1], update_refs=True)
+        assert (node, matched_len, values) == (None, 0, None)
+        assert tree.root_node.ref_counter == 1 and small_page.ref_counter == 0
+        assert tree.get_refed_tokens_num() == 0
+
+    tree._evict(4, lambda *args: None)
+    assert tree.get_tree_total_tokens_num() == 0 and tree.root_node.ref_counter == 1
+
+
+def test_hybrid_match_empty_key_does_not_release_root_ref(hybrid_tree):
+    tree, _ = hybrid_tree
+    tree.insert(
+        torch.arange(4),
+        torch.arange(100, 104),
+        block_hashs=[1],
+        block_state_idxs=[7],
+        len_to_big_page_id=SortedDict(),
+    )
+    empty = torch.empty(0, dtype=torch.int64)
+    node, matched_len, values = tree.match_prefix(empty, block_hashs=[], update_refs=True)
+    assert (node, matched_len, values) == (None, 0, None)
+    assert tree.root_node.ref_counter == 1
+
+    held, _, _ = tree.match_prefix(torch.arange(4), block_hashs=[1], update_refs=True)
+    assert tree.root_node.ref_counter == 2
+    node, matched_len, values = tree.match_prefix(empty, block_hashs=[], update_refs=True)
+    assert (node, matched_len, values) == (None, 0, None)
+    assert tree.root_node.ref_counter == 2
+    tree.dec_node_ref_counter(held)
+    assert tree.root_node.ref_counter == 1
+
+
+@pytest.mark.parametrize("failure", ["concat_raises", "concat_short"])
+def test_hybrid_match_mem_value_failure_restores_refs(monkeypatch, hybrid_tree, failure):
+    from lightllm.server.router.dynamic_prompt import hybrid_att_radix_cache
+
+    tree, _ = hybrid_tree
+    key = torch.arange(8)
+    tree.insert(
+        key,
+        key + 100,
+        block_hashs=[1, 2],
+        block_state_idxs=[None, None],
+        len_to_big_page_id=SortedDict({8: 5}),
+    )
+    big_page = tree.root_node.children[2]
+    real_concat = torch.concat
+
+    def broken_concat(tensors, *args, **kwargs):
+        if failure == "concat_raises":
+            raise RuntimeError("concat failed")
+        return real_concat(tensors, *args, **kwargs)[:-1]
+
+    monkeypatch.setattr(hybrid_att_radix_cache.torch, "concat", broken_concat)
+    for _ in range(2):
+        with pytest.raises((RuntimeError, AssertionError)):
+            tree.match_prefix(key, block_hashs=[1, 2], update_refs=True)
+        assert tree.root_node.ref_counter == 1
+        assert big_page.ref_counter == 0
+        assert tree.get_refed_tokens_num() == 0
+
+
+def test_hybrid_deref_to_root_restores_root_ref(hybrid_tree):
+    tree, _ = hybrid_tree
+    tree.insert(
+        torch.arange(4),
+        torch.arange(100, 104),
+        block_hashs=[1],
+        block_state_idxs=[7],
+        len_to_big_page_id=SortedDict(),
+    )
+    small_page = tree.root_node.children[1]
+    node, matched_len, _ = tree.match_prefix(torch.arange(4), block_hashs=[1], update_refs=True)
+    assert node is small_page and matched_len == 4
+    assert tree.root_node.ref_counter == 2 and small_page.ref_counter == 1
+
+    assert tree.deref_to_first_big_page_node(node) is None
+    assert tree.root_node.ref_counter == 1 and small_page.ref_counter == 0
+    assert tree.get_refed_tokens_num() == 0
+
+
+def test_hybrid_root_refcount_tracks_concurrent_holders(hybrid_tree):
+    tree, _ = hybrid_tree
+    tree.insert(
+        torch.arange(4),
+        torch.arange(100, 104),
+        block_hashs=[1],
+        block_state_idxs=[7],
+        len_to_big_page_id=SortedDict(),
+    )
+    small_page = tree.root_node.children[1]
+    empty = torch.empty(0, dtype=torch.int64)
+
+    first, _, _ = tree.match_prefix(torch.arange(4), block_hashs=[1], update_refs=True)
+    second, _, _ = tree.match_prefix(torch.arange(4), block_hashs=[1], update_refs=True)
+    assert first is second is small_page
+    assert tree.root_node.ref_counter == 3 and small_page.ref_counter == 2
+    assert tree.get_refed_tokens_num() == 4
+
+    assert tree.match_prefix(torch.arange(4), block_hashs=[2], update_refs=True) == (None, 0, None)
+    assert tree.match_prefix(empty, block_hashs=[], update_refs=True) == (None, 0, None)
+    assert tree.root_node.ref_counter == 3 and small_page.ref_counter == 2
+
+    assert tree.deref_to_first_big_page_node(first) is None
+    assert tree.root_node.ref_counter == 2 and small_page.ref_counter == 1
+    assert tree.get_refed_tokens_num() == 4
+    tree.dec_node_ref_counter(second)
+    assert tree.root_node.ref_counter == 1 and small_page.ref_counter == 0
+    assert tree.get_refed_tokens_num() == 0
+
+
 def test_hybrid_match_traverses_pages_inside_image(hybrid_tree):
     tree, freed = hybrid_tree
     key = torch.arange(20)

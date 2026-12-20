@@ -367,16 +367,24 @@ class HybridAttPagedRadixCache:
             update_refs=update_refs,
         )
         if len(ans_node_list) == 0:
+            if self.root_node.ref_counter > 1:
+                self.dec_node_ref_counter(self.root_node)
             return None, 0, None
 
         # 判定真正可以用的匹配节点。
         ans_node_list = self._trim_unusable_match_tail(ans_node_list, mm_input_spans=mm_input_spans)
         if len(ans_node_list) == 0:
+            if self.root_node.ref_counter > 1:
+                self.dec_node_ref_counter(self.root_node)
             return None, 0, None
 
         ans_node = ans_node_list[-1]
-        mem_value = torch.concat([e.token_mem_index_value for e in ans_node_list])
-        assert len(mem_value) == ans_node.node_prefix_total_len
+        try:
+            mem_value = torch.concat([e.token_mem_index_value for e in ans_node_list])
+            assert len(mem_value) == ans_node.node_prefix_total_len
+        except BaseException:
+            self.dec_node_ref_counter(ans_node)
+            raise
 
         return ans_node, len(mem_value), mem_value
 
@@ -502,6 +510,8 @@ class HybridAttPagedRadixCache:
             iter_node = iter_node.parent
 
         if iter_node is self.root_node:
+            if self.root_node.ref_counter > 1:
+                self.dec_node_ref_counter(self.root_node)
             return None
         else:
             return iter_node
