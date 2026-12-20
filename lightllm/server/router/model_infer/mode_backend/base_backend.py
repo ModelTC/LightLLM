@@ -633,6 +633,7 @@ class ModeBackend:
                                 assert token_receipt is not None
                                 req.pd_pending_first_token = None
                             if token_receipt.first_gen_token_id is not None:
+                                probe.mark(req.req_id, "d_takeover")
                                 ModeBackend._publish_pd_first_token(self, req, token_receipt)
         return
 

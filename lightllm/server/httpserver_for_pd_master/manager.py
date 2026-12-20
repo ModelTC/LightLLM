@@ -293,7 +293,6 @@ class HttpServerManagerForPDMaster:
         origin_sampling_params = SamplingParams.from_buffer_copy(sampling_params)
         origin_sampling_params.return_output_logprobs = return_output_logprobs
         origin_group_request_id = self.id_gen.generate_id()
-        probe.attach(request, origin_group_request_id)
 
         # Record one user request even when it is expanded into multiple independent
         # n=1 requests below. The externally visible ids remain in the same request
@@ -421,13 +420,13 @@ class HttpServerManagerForPDMaster:
             selector = self.pd_manager.selector
             prepare = getattr(selector, "prefetch_prompt_cache", None)
             match = await prepare(prompt) if prepare is not None else None
-            probe.mark(origin_request_id, "tree")
+            probe.remember(request, "tree")
             args = (prompt, origin_sampling_params, multimodal_params)
             if match is not None:
                 args += (match,)
             async with selector.selection_lock:
                 p_node, d_node, selection_extra_info = await self.select_p_d_node(*args)
-                probe.mark(origin_request_id, "route")
+                probe.remember(request, "route")
                 if not p_node or not d_node:
                     logger.error(f"{origin_request_id}: No p_node or d_node found")
                     raise Exception(f"{origin_request_id}: No p_node or d_node found")
@@ -470,6 +469,8 @@ class HttpServerManagerForPDMaster:
                 sampling_params = SamplingParams.from_buffer_copy(origin_sampling_params)
                 sampling_params.return_output_logprobs = getattr(origin_sampling_params, "return_output_logprobs", True)
                 block_group_request_id = self.id_gen.generate_id()
+                if segment_index == 0:
+                    probe.attach(request, block_group_request_id)
                 sampling_params.group_request_id = block_group_request_id
                 logger.debug(f"pd log gen sub req id {block_group_request_id} for main req id {origin_request_id}")
                 sampling_params.max_new_tokens = remaining_max_new_tokens
