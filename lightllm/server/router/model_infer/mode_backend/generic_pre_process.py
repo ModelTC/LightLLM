@@ -7,6 +7,27 @@ from lightllm.common.basemodel.batch_objs import ModelInput
 INT64_MAX = torch.iinfo(torch.int64).max
 
 
+import threading
+
+_PREFILL_PINNED_TLS = threading.local()
+
+
+def _get_prefill_pinned_token_buf(num_tokens: int) -> torch.Tensor:
+    ring = getattr(_PREFILL_PINNED_TLS, "ring", None)
+    idx = getattr(_PREFILL_PINNED_TLS, "idx", 0)
+    if ring is None:
+        ring = [None, None, None, None]
+        _PREFILL_PINNED_TLS.ring = ring
+    slot = idx & 3
+    _PREFILL_PINNED_TLS.idx = idx + 1
+    buf = ring[slot]
+    cap = max(32768, 1 << (max(1, num_tokens) - 1).bit_length())
+    if buf is None or buf.numel() < num_tokens:
+        buf = torch.empty(cap, dtype=torch.int64, device="cpu", pin_memory=True)
+        ring[slot] = buf
+    return buf[:num_tokens]
+
+
 def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> Tuple[ModelInput, List[InferReq]]:
     token_lookback = []
     run_reqs = []
@@ -98,7 +119,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
                 if has_output
             )
 
-    token_ids = torch.empty(total_input_token_num, dtype=torch.int64, device="cpu", pin_memory=True)
+    token_ids = _get_prefill_pinned_token_buf(total_input_token_num)
     if input_ids:
         np.concatenate(input_ids, out=token_ids.numpy())
     input_ids = token_ids

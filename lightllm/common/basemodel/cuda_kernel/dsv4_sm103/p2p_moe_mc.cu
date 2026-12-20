@@ -21,6 +21,20 @@ __device__ __forceinline__ uint32_t sys_load_acquire_u32(uint32_t* ptr) {
     return val;
 }
 
+__device__ __forceinline__ void gpu_store_release_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ uint32_t gpu_load_acquire_u32(uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void fence_acquire_sys() {
+    asm volatile("fence.acquire.sys;" ::: "memory");
+}
+
 __device__ __forceinline__ void multimem_st_v4_f32(void* mc_ptr, uint4 val) {
     asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};"
                  :: "l"(mc_ptr), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w) : "memory");
@@ -98,20 +112,20 @@ __global__ void p2p_mc_ag_push_kernel(
 
     __threadfence_system();
     __syncthreads();
+    __shared__ int is_last;
     if (threadIdx.x == 0) {
-        if (atomicAdd(local_counter, 1u) + 1u == gridDim.x) {
+        int last = (atomicAdd(local_counter, 1u) + 1u == gridDim.x) ? 1 : 0;
+        is_last = last;
+        if (last) {
             *local_counter = 0u;
             *epoch_ptr = epoch + 1u;
-            #pragma unroll
-            for (int p = 0; p < W; ++p) {
-                sys_store_release_u32(reinterpret_cast<uint32_t*>(sigs.p[p]) + rank, epoch);
-            }
-            uint32_t* my_sig = reinterpret_cast<uint32_t*>(sigs.p[rank]);
-            #pragma unroll
-            for (int p = 0; p < W; ++p) {
-                while (sys_load_acquire_u32(my_sig + p) < epoch) {}
-            }
         }
+    }
+    __syncthreads();
+    if (is_last && threadIdx.x < W) {
+        sys_store_release_u32(reinterpret_cast<uint32_t*>(sigs.p[threadIdx.x]) + rank, epoch);
+        uint32_t* my_sig = reinterpret_cast<uint32_t*>(sigs.p[rank]);
+        while (sys_load_acquire_u32(my_sig + threadIdx.x) < epoch) {}
     }
 }
 
@@ -201,20 +215,20 @@ __global__ void p2p_mc_ag_quant_push_kernel(
 
     __threadfence_system();
     __syncthreads();
+    __shared__ int is_last;
     if (threadIdx.x == 0) {
-        if (atomicAdd(local_counter, 1u) + 1u == gridDim.x) {
+        int last = (atomicAdd(local_counter, 1u) + 1u == gridDim.x) ? 1 : 0;
+        is_last = last;
+        if (last) {
             *local_counter = 0u;
             *epoch_ptr = epoch + 1u;
-            #pragma unroll
-            for (int p = 0; p < W; ++p) {
-                sys_store_release_u32(reinterpret_cast<uint32_t*>(sigs.p[p]) + rank, epoch);
-            }
-            uint32_t* my_sig = reinterpret_cast<uint32_t*>(sigs.p[rank]);
-            #pragma unroll
-            for (int p = 0; p < W; ++p) {
-                while (sys_load_acquire_u32(my_sig + p) < epoch) {}
-            }
         }
+    }
+    __syncthreads();
+    if (is_last && threadIdx.x < W) {
+        sys_store_release_u32(reinterpret_cast<uint32_t*>(sigs.p[threadIdx.x]) + rank, epoch);
+        uint32_t* my_sig = reinterpret_cast<uint32_t*>(sigs.p[rank]);
+        while (sys_load_acquire_u32(my_sig + threadIdx.x) < epoch) {}
     }
 }
 
@@ -228,18 +242,25 @@ __global__ void p2p_mc_rs_bf16_kernel(
     uint32_t* local_counter, uint32_t* epoch_ptr)
 {
     uint32_t epoch = *epoch_ptr;
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        __threadfence_system();
-        #pragma unroll
-        for (int p = 0; p < W; ++p) {
-            sys_store_release_u32(reinterpret_cast<uint32_t*>(sigs.p[p]) + W + rank, epoch);
+    uint32_t* my_sig = reinterpret_cast<uint32_t*>(sigs.p[rank]) + W;
+    uint32_t* local_go = reinterpret_cast<uint32_t*>(sigs.p[rank]) + 32;
+    if (blockIdx.x == 0) {
+        if (threadIdx.x == 0) {
+            __threadfence_system();
         }
-    }
-    if (threadIdx.x == 0) {
-        uint32_t* my_sig = reinterpret_cast<uint32_t*>(sigs.p[rank]) + W;
-        #pragma unroll
-        for (int p = 0; p < W; ++p) {
-            while (sys_load_acquire_u32(my_sig + p) < epoch) {}
+        __syncthreads();
+        if (threadIdx.x < W) {
+            sys_store_release_u32(reinterpret_cast<uint32_t*>(sigs.p[threadIdx.x]) + W + rank, epoch);
+            while (sys_load_acquire_u32(my_sig + threadIdx.x) < epoch) {}
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            gpu_store_release_u32(local_go, epoch);
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            while (gpu_load_acquire_u32(local_go) < epoch) {}
+            fence_acquire_sys();
         }
     }
     __syncthreads();

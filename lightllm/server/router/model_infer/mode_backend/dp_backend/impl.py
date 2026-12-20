@@ -1202,7 +1202,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                 return
 
             if self.support_overlap and torch.cuda.is_available():
-                g_infer_context.get_overlap_stream().synchronize()
+                torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
             dist.barrier(group=self.node_nccl_group)
             kv_trans_t0 = (
                 time.perf_counter()
@@ -1219,6 +1219,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                     dp_mod.kv_trans(trans_tasks=transfer_tasks)
                 kv_trans_committed = True
             finally:
+                if self.support_overlap and torch.cuda.is_available():
+                    g_infer_context.get_overlap_stream().wait_stream(torch.cuda.current_stream())
                 if not kv_trans_committed and staged_allocs:
                     dp_mod.rollback_staged_kv_trans_allocs(staged_allocs)
             if transfer_tasks and getattr(self, "prefill_timelog", None) is not None:
@@ -1310,7 +1312,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             # overlap_stream before any rank starts cross-GPU P2P reads in kv_trans.
             self._copy_req_token_indexes_to_gpu(infer_reqs)
             if self.support_overlap and torch.cuda.is_available():
-                g_infer_context.get_overlap_stream().synchronize()
+                torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
             dist.barrier(group=self.node_nccl_group)
             kv_trans_t0 = (
                 time.perf_counter()
@@ -1318,6 +1320,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                 else 0.0
             )
             self.dp_kv_shared_module.kv_trans(trans_tasks=transfer_tasks)
+            if self.support_overlap and torch.cuda.is_available():
+                g_infer_context.get_overlap_stream().wait_stream(torch.cuda.current_stream())
             if transfer_tasks and getattr(self, "prefill_timelog", None) is not None:
                 self.prefill_timelog.record_kv_trans((time.perf_counter() - kv_trans_t0) * 1000.0)
 

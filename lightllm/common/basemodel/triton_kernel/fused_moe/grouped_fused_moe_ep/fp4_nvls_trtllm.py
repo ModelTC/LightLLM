@@ -321,7 +321,7 @@ def nvls_trtllm_moe_impl(
             tune_max = 2048 if world == 8 else 1024
         else:
             if world == 8:
-                tune_max = 3072 if m_tot <= 3072 else 133120
+                tune_max = 4096 if m_tot <= 4096 else 133120
             else:
                 tune_max = 1536 if m_tot <= 1536 else 66560
     sf_off = buf["sf_off"]

@@ -512,19 +512,40 @@ def select_indexer_topk_slots(
 
 
 @triton.jit
-def _candidate_scores(LOGITS, LENGTHS, OUT, TOPK_LENGTHS, STRIDE, WIDTH, TOPK: tl.constexpr, BLOCK: tl.constexpr):
-    row, tile = tl.program_id(0), tl.program_id(1)
+def _candidate_scores(
+    LOGITS,
+    LENGTHS,
+    OUT,
+    TOPK_LENGTHS,
+    STRIDE,
+    WIDTH,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TILES: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile_grp = tl.program_id(1)
     length = tl.load(LENGTHS + row)
     block_length = tl.cdiv(length, 8)
     needs_topk = block_length > TOPK
-    tl.store(TOPK_LENGTHS + row, tl.where(needs_topk, block_length, 0), tile == 0)
-    if needs_topk & (tile * BLOCK < block_length):
-        block = tile * BLOCK + tl.arange(0, BLOCK)
-        col = block[:, None] * 8 + tl.arange(0, 8)[None, :]
-        value = tl.load(LOGITS + row * STRIDE + col, col < length, -float("inf"))
-        score = tl.max(value, 1)
-        score = tl.where(block == block_length - 1, float("inf"), score)
-        tl.store(OUT + row * WIDTH + block, score, (block < WIDTH) & (block < block_length))
+    if tile_grp == 0:
+        tl.store(TOPK_LENGTHS + row, tl.where(needs_topk, block_length, 0))
+    if not needs_topk:
+        return
+    base_tile = tile_grp * TILES
+    if base_tile * BLOCK >= block_length:
+        return
+    sub = tl.arange(0, 8)[None, :]
+    blk_ar = tl.arange(0, BLOCK)
+    for t in range(TILES):
+        tile = base_tile + t
+        if tile * BLOCK < block_length:
+            block = tile * BLOCK + blk_ar
+            col = block[:, None] * 8 + sub
+            value = tl.load(LOGITS + row * STRIDE + col, col < length, -float("inf"))
+            score = tl.max(value, 1)
+            score = tl.where(block == block_length - 1, float("inf"), score)
+            tl.store(OUT + row * WIDTH + block, score, (block < WIDTH) & (block < block_length))
 
 
 @triton.jit
@@ -632,9 +653,7 @@ def candidate_indexer_logits(query, cache, weights, pages, candidates, lengths, 
     """Score the producer's sorted, -1-padded eight-key blocks in FP8 slabs."""
     assert query.shape[-1] == 128
     num_rows = query.shape[0]
-    if num_rows >= 256:
-        block_n, tiles_per_cta = 128, 32
-    elif num_rows > 32:
+    if num_rows > 32:
         block_n, tiles_per_cta = 128, 8
     else:
         block_n, tiles_per_cta = 64, 8
@@ -872,7 +891,9 @@ def select_indexer_candidates(logits, lengths, indices):
     # Rows that fit are written directly by _sort_candidates. Report zero valid
     # scores to the top-k operator for those rows.
     topk_lengths = torch.empty_like(lengths)
-    _candidate_scores[(logits.shape[0], triton.cdiv(scores.shape[1], 128))](
+    cs_block = 512
+    cs_tiles = 8 if scores.shape[1] >= 4096 else 1
+    _candidate_scores[(logits.shape[0], triton.cdiv(scores.shape[1], cs_block * cs_tiles))](
         logits,
         lengths,
         scores,
@@ -880,7 +901,9 @@ def select_indexer_candidates(logits, lengths, indices):
         logits.stride(0),
         scores.shape[1],
         topk,
-        128,
+        cs_block,
+        cs_tiles,
+        num_warps=8,
     )
     _run_vllm_top_k_per_row(vllm_ops, scores, topk_lengths, indices, topk)
     _sort_candidates[(logits.shape[0],)](
