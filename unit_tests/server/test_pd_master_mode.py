@@ -136,7 +136,8 @@ def test_pd_master_zero_busy_retry_timeout_attempts_generation_once():
     manager.pd_node_busy_retry_timeout_seconds = 0
     attempts = 0
 
-    async def generate(*args):
+    async def generate(*args, prompt_ids_for_p=None):
+        assert prompt_ids_for_p is None
         nonlocal attempts
         attempts += 1
         raise ServerBusyError("decode node is full")

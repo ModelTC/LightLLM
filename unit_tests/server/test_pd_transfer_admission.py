@@ -121,7 +121,8 @@ def test_master_does_not_busy_retry_when_no_safe_candidates_remain():
     manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
     attempts = []
 
-    async def attempt(*args):
+    async def attempt(*args, prompt_ids_for_p=None):
+        assert prompt_ids_for_p is None
         attempts.append(1)
         raise PDTransportUnavailableError()
         yield
