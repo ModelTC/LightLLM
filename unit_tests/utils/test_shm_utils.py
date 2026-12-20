@@ -175,5 +175,26 @@ def test_create_or_link_shm_logs_and_raises_when_init_fn_fails(monkeypatch, capl
         assert f"Failed to initialize shared memory {service_name}_word" in caplog.text
     finally:
         for shm in created:
-            shm.unlink()
-            shm.close()
+            try:
+                shm.close()
+            finally:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+
+
+def test_create_or_link_shm_preserves_init_error_with_exported_memoryview(monkeypatch):
+    service_name = "shm_utils_test_" + uuid4().hex
+    monkeypatch.setattr(shm_utils, "get_unique_server_name", lambda: service_name)
+
+    def fail_init(shm):
+        values = shm.buf.cast("i")
+        values[0] = 7
+        raise RuntimeError("original-init-error")
+
+    with pytest.raises(RuntimeError, match="original-init-error"):
+        shm_utils.create_or_link_shm(name="word", expected_size=4, init_fn=fail_init)
+
+    with pytest.raises(FileNotFoundError):
+        shm_utils.create_or_link_shm(name="word", expected_size=4, force_mode="link")
