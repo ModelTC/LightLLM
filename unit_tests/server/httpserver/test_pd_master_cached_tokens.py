@@ -720,7 +720,8 @@ def test_pd_segment_summary_is_recorded_on_exit(monkeypatch, caplog, exit_mode, 
     import logging
 
     # LightLLM owns its handlers and stops propagation before pytest's root capture.
-    monkeypatch.setattr(logging.getLogger("lightllm"), "propagate", True)
+    logger = logging.getLogger("lightllm.server.httpserver_for_pd_master.manager")
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
     caplog.set_level("INFO", logger="lightllm.server.httpserver_for_pd_master.manager")
 
     async def raw_stream(*_args):
@@ -786,7 +787,8 @@ def test_pd_stopped_choice_records_segment_summary(monkeypatch, caplog, late_sta
     import logging
 
     # LightLLM owns its handlers and stops propagation before pytest's root capture.
-    monkeypatch.setattr(logging.getLogger("lightllm"), "propagate", True)
+    logger = logging.getLogger("lightllm.server.httpserver_for_pd_master.manager")
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
     caplog.set_level("INFO", logger="lightllm.server.httpserver_for_pd_master.manager")
 
     async def raw_stream(_p_node, _d_node, _prompt, sampling_params, *_args):
