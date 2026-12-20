@@ -16,6 +16,8 @@ class PDPrefillQueue(BaseQueue):
     _bypass_limit = 1
     _bypass_age = 0.0
     _bypass_count = 0
+    _backfill_chunks = 1
+    _multi_count = 0
     _stats = None
     stage = None
 
@@ -39,6 +41,10 @@ class PDPrefillQueue(BaseQueue):
             self._ADMISSION_LOOKAHEAD = 32
             self._bypass_limit = 4
             self._bypass_age = 5.0
+        chunks = os.getenv("LIGHTLLM_PD_BACKFILL_CHUNKS", "1")
+        if chunks not in ("1", "2", "4"):
+            raise ValueError("LIGHTLLM_PD_BACKFILL_CHUNKS must be 1, 2 or 4")
+        self._backfill_chunks = int(chunks)
         if os.getenv("LIGHTLLM_PD_ADMISSION_STATS") == "1":
             self._stats = Counter()
             self._waiting = Counter()
@@ -122,10 +128,15 @@ class PDPrefillQueue(BaseQueue):
                 self.stage is not None and self.stage.permits(req, peak + need, self.max_total_tokens)
             ):
                 self._waiting["own_kv_wait_us"] += 1
-            elif req.input_len - req.get_host_cache_match_len() <= self.args.chunked_prefill_size:
+            elif (miss := req.input_len - req.get_host_cache_match_len()) <= self.args.chunked_prefill_size:
                 self._waiting["fits_one_chunk_wait_us"] += 1
             else:
                 self._waiting["fits_long_wait_us"] += 1
+                # Subsets of fits_long. Keep them out of the exclusive wait_us totals.
+                if miss <= 2 * self.args.chunked_prefill_size:
+                    self._waiting["fits_long_2_chunks_us"] += 1
+                elif miss <= 4 * self.args.chunked_prefill_size:
+                    self._waiting["fits_long_3_4_chunks_us"] += 1
 
     def _can_bypass(self, head):
         if head.sample_params.high_priority_request:
@@ -134,6 +145,7 @@ class PDPrefillQueue(BaseQueue):
         if self._bypassed_request_id != head.request_id:
             self._bypassed_request_id = head.request_id
             self._bypass_count = 0
+            self._multi_count = 0
         if self._bypass_count >= self._bypass_limit:
             self._observe("limit_reached")
             return False
@@ -141,6 +153,22 @@ class PDPrefillQueue(BaseQueue):
             self._observe("age_guard")
             return False
         return True
+
+    def _backfill_candidates(self, waiting, start, stop):
+        # Always try the original FIFO one-chunk path first. Limit secondary
+        # bypasses per blocked head, counting them against the same total cap.
+        chunk = self.args.chunked_prefill_size
+        extra = self._backfill_chunks > 1 and self._multi_count < 2
+        candidates = []
+        for index in range(start, stop):
+            req = waiting[index]
+            miss = req.input_len - req.get_host_cache_match_len()
+            if miss <= chunk:
+                yield index, False
+            elif extra and miss <= chunk * self._backfill_chunks and req.sample_params.max_new_tokens == 1:
+                candidates.append((miss, index))
+        for _, index in sorted(candidates):
+            yield index, True
 
     def generate_new_batch(self, current_batch: Batch):
         # 即使调度容量已满，也要先清理 abort 请求，避免继续占用共享请求槽位。
@@ -193,17 +221,17 @@ class PDPrefillQueue(BaseQueue):
             if self._can_bypass(blocked):
                 # At most one backfill per scheduling iteration. Always recheck capacity.
                 search_end = min(first_waiting + 1 + self._ADMISSION_LOOKAHEAD, len(waiting_queue))
-                for index in range(first_waiting + 1, search_end):
+                for index, multi in self._backfill_candidates(waiting_queue, first_waiting + 1, search_end):
                     req = waiting_queue[index]
-                    host_len = req.get_host_cache_match_len()
-                    if req.input_len - host_len > self.args.chunked_prefill_size:
-                        continue
                     ok_insert, next_peak, next_count = self._can_add_new_req(
                         req, estimated_peak_token_num, batch_req_num
                     )
                     if ok_insert:
                         estimated_peak_token_num, batch_req_num = next_peak, next_count
                         self._bypass_count += 1
+                        if multi:
+                            self._multi_count += 1
+                            self._observe("backfill_multi")
                         self._observe("backfill")
                         can_run_list.append(waiting_queue.pop(index))
                         break

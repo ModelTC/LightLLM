@@ -277,6 +277,7 @@ def test_admission_wait_reasons_exclusive_and_no_load_side_effects():
     assert q._stats == {
         "own_kv_wait_us": 100000,
         "fits_long_wait_us": 100000,
+        "fits_long_2_chunks_us": 100000,
         "fits_one_chunk_wait_us": 100000,
         "slot_wait_us": 600000,
     }
@@ -482,6 +483,54 @@ def test_pd_short_backfill_boundaries(monkeypatch, setting, limit, lookahead):
     q.running_max_req_size = 6
     for r in tail[:limit]:
         assert q.generate_new_batch(active).reqs == [r]
+    assert q.generate_new_batch(active) is None
+    assert q.waiting_req_list[0] is head
+    assert q.generate_new_batch(None).reqs[0] is head
+
+
+@pytest.mark.parametrize("chunks", [1, 2, 4])
+def test_multi_chunk_backfill_capacity_order_and_bound(monkeypatch, chunks):
+    import time
+    from lightllm.server.router.req_queue.base_queue import BaseQueue
+
+    monkeypatch.setenv("LIGHTLLM_PD_BOUNDED_BACKFILL", "short8")
+    monkeypatch.setenv("LIGHTLLM_PD_BACKFILL_CHUNKS", str(chunks))
+    for var in ("LIGHTLLM_PD_ADMISSION_STATS", "LIGHTLLM_PD_STAGED_KV_TOKENS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(BaseQueue, "__init__", lambda *a: None)
+    q = PDPrefillQueue(None, None, 0, 1)
+    q.dp_index, q.dp_size_in_node = 0, 1
+    q.max_total_tokens, q.running_max_req_size = 100, 6
+    q.args = SimpleNamespace(
+        prefill_queue_strategy="cache_srpt", enable_cpu_cache=True, chunked_prefill_size=8, diverse_mode=False
+    )
+    q.is_busy = lambda: False
+    q.filter_aborted_reqs = lambda: None
+    q.router = SimpleNamespace(router_statics=SimpleNamespace(ema_req_out_len=10), shared_token_load=MagicMock())
+
+    def req(i, n, hit=0, out=1):
+        return SimpleNamespace(
+            request_id=i,
+            input_len=n,
+            router_arrival_time=time.monotonic(),
+            sample_params=SimpleNamespace(suggested_dp_index=0, high_priority_request=False, max_new_tokens=out),
+            get_tuple_tokens=lambda *args: (n, 0),
+            get_host_cache_match_len=lambda: hit,
+        )
+
+    active = Batch(1, [req(-1, 50)], dp_size_in_node=1)
+    head = req(0, 60)
+    head.sample_params.high_priority_request = True
+    # Reject an exact KV fit and a non-PD output. Prioritize single-chunk requests.
+    q.waiting_req_list = [head, req(1, 50, 41), req(2, 9, out=2), req(3, 17), req(4, 16), req(5, 8), req(6, 32)]
+    assert q.generate_new_batch(active) is None
+    head.sample_params.high_priority_request = False
+    assert q.generate_new_batch(active).reqs[0].request_id == 5
+    if chunks > 1:
+        assert q.generate_new_batch(active).reqs[0].request_id == 4
+    if chunks == 4:
+        assert q.generate_new_batch(active).reqs[0].request_id == 3
+        assert q._bypass_count == 3 and q._multi_count == 2
     assert q.generate_new_batch(active) is None
     assert q.waiting_req_list[0] is head
     assert q.generate_new_batch(None).reqs[0] is head
