@@ -11,11 +11,15 @@ class AtomicShmLock:
     def __init__(self, lock_name: str):
         self.lock_name = lock_name
         self.dest_size = 4
-        # Only initialize when creating a new segment; attaching must preserve the current owner's lock.
+
+        # 仅在新建共享内存时将锁状态初始化为 0
+        def _init_lock(shm):
+            shm.buf.cast("i")[0] = 0
+
         self.shm = create_or_link_shm(
             name=self.lock_name,
             expected_size=self.dest_size,
-            init_fn=lambda shm: shm.buf.cast("i").__setitem__(0, 0),
+            init_fn=_init_lock,
         )
 
     def __enter__(self):
