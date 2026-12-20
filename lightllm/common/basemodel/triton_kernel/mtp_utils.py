@@ -244,6 +244,109 @@ def build_dspark_draft_rows(
 
 
 @triton.jit
+def _pack_dspark_confidence_features_kernel(
+    block_hidden,
+    anchor_token_ids,
+    sampled_tokens,
+    embed_weight,
+    out_features,
+    hidden_req_stride,
+    hidden_step_stride,
+    hidden_col_stride,
+    anchor_req_stride,
+    sampled_req_stride,
+    sampled_step_stride,
+    embed_vocab_stride,
+    embed_dim_stride,
+    NUM_STEPS: tl.constexpr,
+    HIDDEN_SIZE: tl.constexpr,
+    EMBED_DIM: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+):
+    row_idx = tl.program_id(0)
+    req_idx, step_idx = row_idx // NUM_STEPS, row_idx % NUM_STEPS
+    tile_idx = tl.program_id(1)
+    tile_offsets = tl.arange(0, TILE_SIZE)
+    out_row_ptr = out_features + row_idx * (HIDDEN_SIZE + EMBED_DIM)
+    num_hidden_tiles: tl.constexpr = triton.cdiv(HIDDEN_SIZE, TILE_SIZE)
+    if tile_idx < num_hidden_tiles:
+        # 对应原逻辑中 features 的前 HIDDEN_SIZE 列：block_hidden.flatten(0, -2).float()。
+        hidden_col = tile_idx * TILE_SIZE + tile_offsets
+        hidden_ptr = (
+            block_hidden + req_idx * hidden_req_stride + step_idx * hidden_step_stride + hidden_col * hidden_col_stride
+        )
+        hidden_val_fp32 = tl.load(hidden_ptr, mask=hidden_col < HIDDEN_SIZE, other=0).to(tl.float32)
+        tl.store(out_row_ptr + hidden_col, hidden_val_fp32, mask=hidden_col < HIDDEN_SIZE)
+    else:
+        # 对应原逻辑中 prev_token_ids = cat([anchor_token_ids[:, None], sampled_tokens[:, :-1]], dim=1)：
+        # step_idx == 0 取 anchor，其余位置取前一步采样结果 sampled_tokens[:, step_idx - 1]。
+        embed_col = (tile_idx - num_hidden_tiles) * TILE_SIZE + tile_offsets
+        anchor_token_id = tl.load(anchor_token_ids + req_idx * anchor_req_stride, mask=step_idx == 0, other=0)
+        prev_sampled_token_id = tl.load(
+            sampled_tokens + req_idx * sampled_req_stride + (step_idx - 1) * sampled_step_stride,
+            mask=step_idx != 0,
+            other=0,
+        )
+        prev_token_id = tl.where(step_idx == 0, anchor_token_id, prev_sampled_token_id)
+        # 对应原逻辑 F.embedding(prev_token_ids, embed_weight).to(block_hidden.dtype).float()：
+        # 先按 block_hidden dtype 舍入再转 FP32，与原有拼接后再 .float() 的数值语义保持一致。
+        embed_ptr = embed_weight + prev_token_id * embed_vocab_stride + embed_col * embed_dim_stride
+        prev_embed_fp32 = (
+            tl.load(embed_ptr, mask=embed_col < EMBED_DIM, other=0).to(block_hidden.dtype.element_ty).to(tl.float32)
+        )
+        tl.store(out_row_ptr + HIDDEN_SIZE + embed_col, prev_embed_fp32, mask=embed_col < EMBED_DIM)
+
+
+def pack_dspark_confidence_features(
+    block_hidden: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+    sampled_tokens: torch.Tensor,
+    embed_weight: torch.Tensor,
+) -> torch.Tensor:
+    """将 DSpark confidence head 的输入特征打包为二维 FP32 张量。
+
+    等价于原有 PyTorch 实现（融合为单次 kernel，减少启动与中间张量读写）：
+        prev_token_ids = torch.cat(
+            [anchor_token_ids.view(-1, 1), sampled_tokens[:, :-1]],
+            dim=1,
+        )
+        prev_embeddings = torch.nn.functional.embedding(prev_token_ids, embed_weight)
+        features = torch.cat([block_hidden, prev_embeddings.to(dtype=block_hidden.dtype)], dim=-1)
+        return features.flatten(0, -2).float()
+    """
+    num_reqs, num_steps, hidden_size = block_hidden.shape
+    embed_dim = embed_weight.shape[1]
+    out_features = torch.empty(
+        (num_reqs * num_steps, hidden_size + embed_dim), dtype=torch.float32, device=block_hidden.device
+    )
+    if not num_reqs or not num_steps or not (hidden_size + embed_dim):
+        return out_features
+    tile_size = 512
+    grid = (num_reqs * num_steps, triton.cdiv(hidden_size, tile_size) + triton.cdiv(embed_dim, tile_size))
+    _pack_dspark_confidence_features_kernel[grid](
+        block_hidden=block_hidden,
+        anchor_token_ids=anchor_token_ids,
+        sampled_tokens=sampled_tokens,
+        embed_weight=embed_weight,
+        out_features=out_features,
+        hidden_req_stride=block_hidden.stride(0),
+        hidden_step_stride=block_hidden.stride(1),
+        hidden_col_stride=block_hidden.stride(2),
+        anchor_req_stride=anchor_token_ids.stride(0),
+        sampled_req_stride=sampled_tokens.stride(0),
+        sampled_step_stride=sampled_tokens.stride(1),
+        embed_vocab_stride=embed_weight.stride(0),
+        embed_dim_stride=embed_weight.stride(1),
+        NUM_STEPS=num_steps,
+        HIDDEN_SIZE=hidden_size,
+        EMBED_DIM=embed_dim,
+        TILE_SIZE=tile_size,
+        num_warps=4,
+    )
+    return out_features
+
+
+@triton.jit
 def _fwd_kernel_mtp_scatter_next_token_ids(
     req_to_next_token_ids,
     req_to_next_token_ids_stride,
