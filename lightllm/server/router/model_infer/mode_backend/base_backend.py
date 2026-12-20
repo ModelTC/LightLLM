@@ -525,10 +525,9 @@ class ModeBackend:
 
     def _try_read_new_reqs_normal(self):
         if self.is_master_in_node:
-            if self.shm_reqs_io_buffer.is_ready():
-                self.node_broadcast_tensor.fill_(1)
-            else:
-                self.node_broadcast_tensor.fill_(0)
+            # Freeze the full frame list before broadcasting. Also handles
+            # single legacy batches published via write_obj + set_ready.
+            self.node_broadcast_tensor.fill_(int(self.shm_reqs_io_buffer.claim_ready()))
 
         src_rank_id = self.args.node_rank * self.node_world_size
         broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_gloo_group, async_op=False)

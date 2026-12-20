@@ -114,6 +114,7 @@ def test_backend_claims_coalesced_pd_trans_receipts(monkeypatch):
             return self.v
 
     import torch
+
     backend.node_broadcast_tensor = _DummyTensor()
     backend.pd_control_tensor = torch.zeros(1, dtype=torch.uint8)
     backend.pd_bind_snapshot = None
@@ -137,3 +138,43 @@ def test_backend_claims_coalesced_pd_trans_receipts(monkeypatch):
 
     assert [r.request_id for r in received] == [101, 102, 103]
     assert trans_buf.is_empty()
+
+
+def test_router_prefill_publish_retry_and_rank_fence():
+    from lightllm.server.router.manager import RouterManager
+    from collections import Counter
+    import time
+
+    router = RouterManager.__new__(RouterManager)
+    buf = router.shm_reqs_io_buffer = _make_in_memory_buffer(node_world_size=2)
+    router._add_new_batch_to_running_batch = MagicMock()
+    counts = Counter()
+
+    def pending(i):
+        req = SimpleNamespace(
+            infer_start_time=0, to_router_rpc_obj=lambda: (i, i, {}, 0), _pd_admission=(time.monotonic(), counts)
+        )
+        router.schedule_new_batch = SimpleNamespace(reqs=[req])
+        return req
+
+    first = pending(1)
+    assert router._try_append_prefill()
+    second = pending(2)
+    assert router._try_append_prefill()
+    assert first.infer_start_time and second.infer_start_time
+    assert buf.claim_ready()
+    third = pending(3)
+    for _ in range(2):
+        assert not router._try_append_prefill()
+        assert not third.infer_start_time and router.schedule_new_batch.reqs == [third]
+        assert counts["dispatched"] == 2
+        assert [r[0] for r in buf.read_obj()] == [1, 2]
+        buf.sub_state()
+    assert router._try_append_prefill()
+    assert counts["dispatched"] == 3 and router.schedule_new_batch is None
+    assert router._add_new_batch_to_running_batch.call_count == 3
+    assert buf.claim_ready()
+    for _ in range(2):
+        assert [r[0] for r in buf.read_obj()] == [3]
+        buf.sub_state()
+    assert buf.is_empty()

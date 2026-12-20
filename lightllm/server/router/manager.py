@@ -1,3 +1,4 @@
+import os
 import time
 import uvloop
 import asyncio
@@ -100,6 +101,12 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
         self.is_pd_run_mode = self.args.run_mode in ["prefill", "decode"]
         self.is_pd_decode_mode = self.args.run_mode == "decode"
         self.shm_reqs_io_buffer = ShmObjsIOBuffer()
+        self.coalesce_prefill = (
+            args.run_mode == "prefill"
+            and not self.is_multinode_tp
+            and args.dp == args.tp
+            and os.getenv("LIGHTLLM_PD_COALESCE_PREFILL") == "1"
+        )
 
         self.cpu_cache_client = (
             None
@@ -295,7 +302,9 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
         # 判断是否有新请求加入推理
         # 激进调度满足，有新的推理batch就需要进行加入。
         # 或者延迟step的步数满足了当前条件，也需要进行新的推理batch的加入。
-        if (self.schedule_new_batch is not None) and self.shm_reqs_io_buffer.is_empty():
+        if self.schedule_new_batch is not None and self.coalesce_prefill:
+            self._try_append_prefill()
+        elif self.schedule_new_batch is not None and self.shm_reqs_io_buffer.is_empty():
             new_batch = self.schedule_new_batch
             self.schedule_new_batch = None
             self._add_new_batch_to_running_batch(new_batch=new_batch)
@@ -315,6 +324,29 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
         # 添加新请求
         # 请求被 Router 调度为新 batch 并准备下发到推理系统时记录时间，HTTP server
         # 以此判断请求是否在 Router 队列中等待过久；不需要推理进程额外写共享字段。
+        self._mark_dispatched(batch)
+        reqs = [r.to_router_rpc_obj() for r in batch.reqs]
+        while not self.shm_reqs_io_buffer.is_empty():
+            await asyncio.sleep(0.001)
+        self.shm_reqs_io_buffer.write_obj(reqs)
+        self.shm_reqs_io_buffer.set_ready()
+        logger.debug(f"Prefill Batch: {batch.simple_log()} \n")
+        return
+
+    def _try_append_prefill(self):
+        # A single writer publishes new work up to the node leader's claim.
+        # Never append aborts/profiler commands: they must follow init on all ranks.
+        batch = self.schedule_new_batch
+        reqs = [r.to_router_rpc_obj() for r in batch.reqs]
+        if not self.shm_reqs_io_buffer.try_append_list(reqs):
+            # Still counted by _generate_new_batch. Retry after all readers drain.
+            return False
+        self._mark_dispatched(batch)
+        self.schedule_new_batch = None
+        self._add_new_batch_to_running_batch(batch)
+        return True
+
+    def _mark_dispatched(self, batch):
         infer_start_time = time.monotonic()
         for req in batch.reqs:
             req.infer_start_time = infer_start_time
@@ -324,13 +356,6 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
                 counters["dispatch_wait_us"] += round((infer_start_time - selected_at) * 1e6)
                 counters["dispatched"] += 1
                 del req._pd_admission
-        reqs = [r.to_router_rpc_obj() for r in batch.reqs]
-        while not self.shm_reqs_io_buffer.is_empty():
-            await asyncio.sleep(0.001)
-        self.shm_reqs_io_buffer.write_obj(reqs)
-        self.shm_reqs_io_buffer.set_ready()
-        logger.debug(f"Prefill Batch: {batch.simple_log()} \n")
-        return
 
     async def _write_profiler_cmds(self):
         cmd = self.profiler_cmd_queue.pop()
