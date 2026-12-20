@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import os
 import time
 import uvloop
@@ -350,6 +351,8 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
         infer_start_time = time.monotonic()
         for req in batch.reqs:
             req.infer_start_time = infer_start_time
+            if probe.ROOT:
+                probe.mark(req.request_id, self.args.run_mode + "_publish")
             admission = getattr(req, "_pd_admission", None)
             if admission is not None:
                 selected_at, counters = admission

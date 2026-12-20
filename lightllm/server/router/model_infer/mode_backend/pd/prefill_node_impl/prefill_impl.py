@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import torch.multiprocessing as mp
 import time
 import pickle
@@ -87,6 +88,7 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
     def _notify_pd_allocation_ready(self, req_obj: InferReq):
         if self.is_master_in_dp and not req_obj.pd_allocation_ready_sent:
             shm = req_obj.shm_req
+            probe.mark(req_obj.req_id, "allocation_ready")
             usage = None
             if shm.sample_params.pd_decode_allocation_policy == PDDecodeAllocationPolicy.LAST_CHUNK:
                 # Cache hits are fixed before the last chunk. Match the HTTP usage
@@ -125,6 +127,7 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
         info = pickle.loads(payload)
         if info.request_id == req.req_id and info.pd_master_node_id == req.sampling_param.pd_master_node_id:
             self._bind_pd_decode_node(req, info)
+            probe.mark(req.req_id, "bind_used")
 
     def _bind_pd_decode_node(self, req_obj: InferReq, info: PDDecodeNodeInfo):
         if req_obj.sampling_param.pd_decode_node is not None or req_obj.infer_aborted:
@@ -147,6 +150,7 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
         """
 
         assert req_obj.cur_kv_len <= req_obj.shm_req.input_len
+        probe.mark(req_obj.req_id, "chunk_end", req_obj.cur_kv_len)
         input_len = req_obj.shm_req.input_len
         page_size = self.args.pd_kv_page_size
         assert page_size % self.args.page_size == 0, "pd_kv_page_size must be divisible by page_size"

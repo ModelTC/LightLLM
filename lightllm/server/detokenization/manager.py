@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import uvloop
 import asyncio
 import setproctitle
@@ -105,6 +106,8 @@ class DeTokenizationManager:
                     )
 
                     decode_req.req.out_tokens_queue.push(new_text, src_index, special, count_output_tokens)
+                    if probe.ROOT and count_output_tokens == 1:
+                        probe.mark(decode_req.req.request_id, "detok")
                 if decode_req.need_detoken():
                     exist_need_detoken = True
                     continue

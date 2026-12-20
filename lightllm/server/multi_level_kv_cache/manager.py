@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import uvloop
 import asyncio
 
@@ -181,6 +182,7 @@ class MultiLevelKVCacheManager:
             if req.sample_params.prompt_logprobs >= 0:
                 continue
 
+            probe.mark(req.request_id, "cpu_start")
             token_hash_list = req.token_hash_list.get_all()
             if len(token_hash_list) == 0:
                 continue
@@ -218,6 +220,7 @@ class MultiLevelKVCacheManager:
                     raise e
 
             cluster = getattr(self, "cluster_l2", None)
+            probe.mark(req.request_id, "local_end")
             if (
                 cluster
                 and not req.is_aborted
@@ -227,6 +230,7 @@ class MultiLevelKVCacheManager:
                 and len(finded_page_indexes) < len(token_hash_list)
             ):
                 remaining = self.cpu_cache_time_out - (time.time() - start_time)
+                probe.mark(req.request_id, "cluster_start")
                 cluster.extend(
                     token_hash_list,
                     req.token_hash_page_len_list.get_all(),
@@ -235,6 +239,7 @@ class MultiLevelKVCacheManager:
                     hint=getattr(group_req_indexes.multimodal_params, "cluster_l2_hint", None),
                 )
             req.cpu_cache_match_page_indexes.fill(finded_page_indexes)
+            probe.mark(req.request_id, "cpu_end", len(finded_page_indexes))
 
         for req in reqs:
             self.shm_req_manager.put_back_req_obj(req)

@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import copy
 import os
 import torch
@@ -261,6 +262,9 @@ class DPChunkedPrefillBackend(ModeBackend):
                         self._plan_next_dspark_kv(decode_reqs) if self.queue_dspark_target else (None, None)
                     )
                 fill_peer = next_spec_plan is not None and getattr(self, "dspark_peer_extra_rows", 0)
+                if probe.ROOT and self.classed_req_no_decode:
+                    for entry in prefill_reqs:
+                        probe.mark(entry.req_id, "dp_start", prefill_tokens)
                 has_prefill, has_decode, allow_early_target = self._dp_all_reduce_req_presence(
                     prefill_reqs=prefill_reqs,
                     decode_reqs=decode_reqs,
@@ -317,6 +321,9 @@ class DPChunkedPrefillBackend(ModeBackend):
                     # 防止后续的推理流程读取到显存中可能存在错误的数据。
                     g_infer_context.get_overlap_stream().wait_stream(torch.cuda.current_stream())
                     if self.classed_req_no_decode and self.is_master_in_dp:
+                        if probe.ROOT:
+                            for entry in prefill_reqs:
+                                probe.mark(entry.req_id, "chunk", prefill_tokens)
                         self._before_pd_prefill(prefill_reqs)
                     self.processed_prefill_tokens += prefill_tokens
                     self.prefill(

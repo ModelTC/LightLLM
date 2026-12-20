@@ -16,6 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from lightllm.server import ttft_probe as probe
 import asyncio
 import collections
 import time
@@ -139,11 +140,24 @@ class _AccessLogMiddleware:
             return
 
         status_holder = {"status": 0}
+        if probe.ROOT and scope.get("path") == "/v1/chat/completions":
+            original_receive = receive
+            scope["_ttft"] = {"http": probe.time.time_ns()}
+
+            async def receive():
+                part = await original_receive()
+                if part["type"] == "http.request" and not part.get("more_body"):
+                    scope["_ttft"]["body"] = probe.time.time_ns()
+                return part
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 status_holder["status"] = message["status"]
             await send(message)
+            if probe.ROOT and message["type"] == "http.response.body" and message.get("body"):
+                rid = scope.pop("_ttft_id", None)
+                if rid is not None:
+                    probe.mark(rid, "http_first_body")
 
         try:
             await self.app(scope, receive, send_wrapper)
@@ -397,6 +411,7 @@ async def compat_generate(request: Request) -> Response:
 
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(request: ChatCompletionRequest, raw_request: Request) -> Response:
+    probe.remember(raw_request, "parsed")
     if get_env_start_args().run_mode in ["prefill", "decode"]:
         return create_error_response(
             HTTPStatus.EXPECTATION_FAILED, "service in pd mode dont recv reqs from http interface"

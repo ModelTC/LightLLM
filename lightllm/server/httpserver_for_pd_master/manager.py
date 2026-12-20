@@ -1,3 +1,5 @@
+from lightllm.server import pd_text_ack
+from lightllm.server import ttft_probe as probe
 import sys
 import os
 import asyncio
@@ -264,6 +266,7 @@ class HttpServerManagerForPDMaster:
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
         # sampling_params 的参数进行修正。
         prompt_ids_for_p = None
+        probe.remember(request, "token_submit")
         if (
             isinstance(prompt, str)
             and getattr(getattr(self, "tokenizer", None), "supports_pure_text_pretokenized_forward", False)
@@ -272,9 +275,14 @@ class HttpServerManagerForPDMaster:
             and len(prompt) <= self.args.max_req_total_len * 8
         ):
             prompt_ids_for_p = await asyncio.to_thread(
-                self._encode_pure_text_for_prefill, prompt, sampling_params.add_special_tokens
+                probe.timed_encode,
+                request,
+                self._encode_pure_text_for_prefill,
+                prompt,
+                sampling_params.add_special_tokens,
             )
             input_token_num = len(prompt_ids_for_p)
+            probe.remember(request, "token_resume")
         else:
             input_token_num = await asyncio.to_thread(self.tokens, prompt, multimodal_params, sampling_params)
         from lightllm.server.httpserver.manager import HttpServerManager
@@ -285,6 +293,7 @@ class HttpServerManagerForPDMaster:
         origin_sampling_params = SamplingParams.from_buffer_copy(sampling_params)
         origin_sampling_params.return_output_logprobs = return_output_logprobs
         origin_group_request_id = self.id_gen.generate_id()
+        probe.attach(request, origin_group_request_id)
 
         # Record one user request even when it is expanded into multiple independent
         # n=1 requests below. The externally visible ids remain in the same request
@@ -412,11 +421,13 @@ class HttpServerManagerForPDMaster:
             selector = self.pd_manager.selector
             prepare = getattr(selector, "prefetch_prompt_cache", None)
             match = await prepare(prompt) if prepare is not None else None
+            probe.mark(origin_request_id, "tree")
             args = (prompt, origin_sampling_params, multimodal_params)
             if match is not None:
                 args += (match,)
             async with selector.selection_lock:
                 p_node, d_node, selection_extra_info = await self.select_p_d_node(*args)
+                probe.mark(origin_request_id, "route")
                 if not p_node or not d_node:
                     logger.error(f"{origin_request_id}: No p_node or d_node found")
                     raise Exception(f"{origin_request_id}: No p_node or d_node found")
@@ -743,23 +754,28 @@ class HttpServerManagerForPDMaster:
 
         old_max_new_tokens = sampling_params.max_new_tokens
         sampling_params.max_new_tokens = 1
-        await self._send_prefill(p_node, prompt, sampling_params, multimodal_params, request)
+        with pd_text_ack.negotiate(p_node, prompt, multimodal_params) as (wire_media, stamp):
+            await self._send_prefill(p_node, prompt, sampling_params, wire_media, request)
+            probe.mark(group_request_id, "p_sent")
 
-        try:
-            await self._wait_for_event_or_disconnect(
-                prefill_prompt_ids_event,
-                request,
-                timeout=60,
-                group_request_id=group_request_id,
-                stage="prefill",
-            )
-        except ServerBusyError:
-            logger.warning(f"group_request_id: {group_request_id} wait prefill prompt ids time out")
-            raise
-        req_status.raise_if_error()
+            try:
+                await self._wait_for_event_or_disconnect(
+                    prefill_prompt_ids_event,
+                    request,
+                    timeout=60,
+                    group_request_id=group_request_id,
+                    stage="prefill",
+                )
+            except ServerBusyError:
+                logger.warning(f"group_request_id: {group_request_id} wait prefill prompt ids time out")
+                raise
+            req_status.raise_if_error()
 
-        prompt_ids = prefill_prompt_ids_event.prompt_ids
-        prefill_prompt_ids_event.prompt_ids = None
+            prompt_ids = pd_text_ack.resolve(prefill_prompt_ids_event.prompt_ids, prompt, stamp)
+            if stamp is not None and prompt_ids is prompt:
+                probe.mark(group_request_id, "ack", len(prompt))
+            probe.mark(group_request_id, "ids_return")
+            prefill_prompt_ids_event.prompt_ids = None
         prompt_ids_len = len(prompt_ids)
         logger.debug(f"group_request_id: {group_request_id} get prefill prompt ids len {prompt_ids_len}")
 
@@ -774,6 +790,7 @@ class HttpServerManagerForPDMaster:
             req_status.raise_if_error()
 
         dispatch_time = time.monotonic()
+        probe.mark(group_request_id, "d_dispatch")
         sample_handshake = dispatch_time >= self.next_pd_handshake_metric_time
         if sample_handshake:
             self.next_pd_handshake_metric_time = dispatch_time + 1.0
@@ -804,11 +821,13 @@ class HttpServerManagerForPDMaster:
         pd_kv_trans_params: bytes = upkv_status.pd_kv_trans_params
         decode_node_info: PDDecodeNodeInfo = pickle.loads(pd_kv_trans_params)
         bind_time = time.monotonic()
+        probe.mark(group_request_id, "bound")
         if sample_handshake:
             self.metric_client.histogram_observe("lightllm_pd_master_d_admission_duration", bind_time - dispatch_time)
         bind_type = ObjType.PD_BIND_DECODE_NODE_INFO if deferred else ObjType.PD_REQ_DECODE_NODE_INFO
         await p_node.send_control_message(pickle.dumps((bind_type, group_request_id, decode_node_info)))
         req_status.awaiting_deferred_bind = False
+        probe.mark(group_request_id, "bind_sent")
         req_status.raise_if_error()
 
         if policy == PDDecodeAllocationPolicy.LAST_CHUNK:
@@ -1029,6 +1048,7 @@ class HttpServerManagerForPDMaster:
                 sub_req_id_to_mtp_verify_step_num[sub_req_id] = metadata.get("mtp_verify_step_num", 0)
                 if is_first_token:
                     first_token_cost_ms = (time.time() - start_time) * 1000
+                    probe.mark(group_request_id, "master_first")
                     is_first_token = False
                     self.first_time_costs.add(first_token_cost_ms)
 

@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import asyncio
 import collections
 import time
@@ -454,6 +455,7 @@ async def chat_completions_impl(
     multimodal_params = _build_multimodal_params(request)
     tools = _select_chat_template_tools(request)
     prompt = await build_prompt(request, tools)
+    probe.remember(raw_request, "template")
     sampling_params_dict = {
         "do_sample": request.do_sample,
         "presence_penalty": request.presence_penalty,

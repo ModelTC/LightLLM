@@ -1,3 +1,5 @@
+from lightllm.server import pd_text_ack
+from lightllm.server import ttft_probe as probe
 import sys
 import zmq
 import zmq.asyncio
@@ -154,6 +156,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
         return
 
     def _log_stage_timing(self, group_request_id: int, start_time: float, stage: str, **kwargs):
+        if probe.ROOT:
+            probe.mark(group_request_id, self.args.run_mode + "_" + stage)
         if self.args.detail_log:
             cost_ms = (time.time() - start_time) * 1000.0
             extras = " ".join(f"{k}:{v}" for k, v in kwargs.items())
@@ -443,8 +447,15 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     f"pd prefill node upload group_req_id {group_request_id} prompt ids len : {len(prompt_ids)}"
                 )
                 await pd_upload_websocket.send(
-                    pickle.dumps((ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_request_id, array("q", prompt_ids)))
+                    pickle.dumps(
+                        (
+                            ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS,
+                            group_request_id,
+                            pd_text_ack.reply(prompt, prompt_ids, multimodal_params),
+                        )
+                    )
                 )
+                probe.mark(group_request_id, "ids_sent")
                 if sampling_params.pd_decode_allocation_policy == PDDecodeAllocationPolicy.EARLY:
                     await pd_event.wait()
 

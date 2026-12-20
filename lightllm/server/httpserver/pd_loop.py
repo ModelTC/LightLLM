@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import asyncio
 import pickle
 import websockets
@@ -109,6 +110,7 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
 
                 args_dict = vars(manager.args).copy()
                 args_dict["host"] = manager.host_ip
+                args_dict["text_ids_ack_v1"] = True
                 args_dict["supports_pure_text_pretokenized_forward"] = bool(
                     getattr(getattr(manager, "tokenizer", None), "supports_pure_text_pretokenized_forward", False)
                 )
@@ -139,6 +141,10 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                     obj = pickle.loads(recv_bytes)
                     if obj[0] == ObjType.REQ:
                         prompt, sampling_params, multimodal_params = obj[1]
+                        if probe.ROOT:
+                            probe.mark(
+                                sampling_params.group_request_id, manager.args.run_mode + "_recv", len(recv_bytes)
+                            )
                         if dp_index is not None:
                             if sampling_params.suggested_dp_index != -1:
                                 logger.warning(
@@ -191,6 +197,7 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
                     elif obj[0] == ObjType.PD_BIND_DECODE_NODE_INFO:
                         _, group_req_id, decode_node_info = obj
                         # The connection owns the generation task until transfer completion.
+                        probe.mark(group_req_id, "bind_recv")
                         # Drop a duplicate or late binding after cancellation / disconnect.
                         if group_req_id_to_event.pop(group_req_id, None) is None:
                             continue

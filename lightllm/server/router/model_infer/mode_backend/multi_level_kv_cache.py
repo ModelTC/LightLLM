@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import threading
 import torch.distributed as dist
 import torch
@@ -195,6 +196,7 @@ class MultiLevelKvCacheModule(object):
                     idle_token_num -= need_token_num
                     req.cur_kv_len = req.cur_kv_len + need_token_num
 
+                    probe.mark(req.req_id, "h2d_start")
                     checkpoint_leases = mem_manager.operator.load_cpu_cache_to_gpu(
                         mem_indexes=mem_indexes_cuda,
                         page_indexes=page_indexes_cuda,
@@ -208,6 +210,7 @@ class MultiLevelKvCacheModule(object):
                             pool.retain_state_cache_until_event(page_ids, load_event)
                         if is_master_in_dp:
                             self.dsv4_sessions[req.req_id].load_event = load_event
+                            probe.mark(req.req_id, "h2d_submit", need_token_num)
 
                 if not self.backend.is_deepseek_v4:
                     torch.cuda.current_stream().synchronize()

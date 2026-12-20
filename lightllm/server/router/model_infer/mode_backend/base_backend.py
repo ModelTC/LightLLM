@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import os
 
 import numpy as np
@@ -588,6 +589,10 @@ class ModeBackend:
                 else:
                     assert False, f"error type {type(obj)}"
             if init_reqs:
+                if probe.ROOT:
+                    for row in init_reqs:
+                        if row[3] == self.dp_rank_in_node:
+                            probe.mark(row[0], self.args.run_mode + "_read", len(init_reqs))
                 self._init_reqs(reqs=init_reqs)
         return
 
@@ -669,7 +674,13 @@ class ModeBackend:
 
     def _load_cpu_cache_to_reqs(self, req_ids):
         req_objs: List[InferReq] = [g_infer_context.requests_mapping[req_id] for req_id in req_ids]
+        if probe.ROOT:
+            for rid in req_ids:
+                probe.mark(rid, "gpu_end")
         self.multi_level_cache_module.load_cpu_cache_to_reqs(reqs=req_objs)
+        if probe.ROOT:
+            for rid in req_ids:
+                probe.mark(rid, "load_return")
         return
 
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:

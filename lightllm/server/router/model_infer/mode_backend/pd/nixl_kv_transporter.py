@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import pickle
 import copy
 import os
@@ -318,6 +319,10 @@ class NixlKVTransporter:
         trans_task.write_submitted = True
         self._write_contexts[handle] = (threading.get_ident(), src_handle, dst_handle)
         status = self.nixl_agent.transfer(handle)
+        if probe.ROOT:
+            probe.mark(trans_task.request_id, "nixl_submit")
+            if status == "DONE":
+                probe.mark(trans_task.request_id, "nixl_done")
         if status not in ("PROC", "DONE"):
             raise RuntimeError(f"NIXL WRITE submission returned {status}")
 
@@ -366,6 +371,8 @@ class NixlKVTransporter:
             return "UNKNOWN"
         if xfer_state == "ERR":
             logger.warning(f"Transfer failed with trans task {trans_task.to_str()} for handle {handle}")
+        if probe.ROOT and xfer_state == "DONE":
+            probe.mark(trans_task.request_id, "nixl_done")
         return xfer_state
 
     def release_xfer_handle(self, handle):

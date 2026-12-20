@@ -1,3 +1,4 @@
+from lightllm.server import ttft_probe as probe
 import random
 import torch.multiprocessing as mp
 from lightllm.server.pd_io_struct import (
@@ -104,6 +105,7 @@ class PDDecodeNode(ChunkedPrefillBackend):
                     assert receipt is not None
                     req_obj.pd_pending_first_token = None
                     self._publish_pd_first_token(req_obj, receipt)
+                    probe.mark(req_obj.req_id, "d_takeover")
                 req_obj.pd_grammar_future = None
 
             if self.is_master_in_dp and req_obj.shm_req.pd_delivery_kv_bytes >= 0:
