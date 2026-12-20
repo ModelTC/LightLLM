@@ -32,6 +32,48 @@ unset shared_triton_dir
 
 PREFILL_HOSTS=(10.119.26.73 10.119.26.50)
 DECODE_HOST=10.119.26.58
+
+# Keep the legacy launch unchanged unless every role opts into the replay profile.
+http_workers=8
+master_max_reqs=256
+prefill_tokens=8192
+case ${V41_4P2D_PROFILE:-default} in
+    default) ;;
+    cykjs-4k|cykjs-8k)
+        http_workers=16
+        master_max_reqs=128
+        case "$LIGHTLLM_EXPERIMENT_ROLE" in
+            M0) export LIGHTLLM_CLUSTER_L2_HINT=1 ;;
+            P[0-3])
+                # Local DP placement and KV admission use distinct compute and capacity budgets.
+                export LIGHTLLM_PD_PREFER_FIT=1 LIGHTLLM_PD_CHUNK_COST=1
+                export LIGHTLLM_PD_STAGED_KV_TOKENS=524288 LIGHTLLM_PD_BOUNDED_BACKFILL=short8
+                export LIGHTLLM_PD_ADAPTIVE_STAGE=0 LIGHTLLM_PD_DEFER_BINDING=0
+                export LIGHTLLM_PD_ADMISSION_STATS=1
+                if [[ $V41_4P2D_PROFILE == cykjs-4k ]]; then
+                    prefill_tokens=4096
+                    export LIGHTLLM_PD_COALESCE_PREFILL=1
+                else
+                    export LIGHTLLM_PD_COALESCE_PREFILL=0
+                fi
+                # P0/P1 and P2/P3 share their respective NCCL group leader.
+                peers=("${PREFILL_HOSTS[0]}" 10.119.26.69 "${PREFILL_HOSTS[1]}" 10.119.26.66)
+                export LIGHTLLM_CLUSTER_L2_NODE="${peers[${LIGHTLLM_EXPERIMENT_ROLE#P}]}"
+                export LIGHTLLM_CLUSTER_L2_NODES="$(IFS=,; echo "${peers[*]}")"
+                export LIGHTLLM_CLUSTER_L2_PORT=18579 LIGHTLLM_CLUSTER_L2_WINDOWS=4
+                export LIGHTLLM_CLUSTER_L2_HINT=1 LIGHTLLM_CLUSTER_L2_CONTINUOUS=1
+                export LIGHTLLM_CLUSTER_L2_MAX_PAGES=16
+                : "${LIGHTLLM_RUN_ID:?set a fresh run ID shared by all four P nodes}"
+                export LIGHTLLM_CLUSTER_L2_NAMESPACE="${LIGHTLLM_RUN_ID}-v41flash-512x16-1m"
+                if [[ ${LIGHTLLM_PRINT_ARGV:-0} != 1 && ! -r ${LIGHTLLM_CLUSTER_L2_KEY_FILE:-} ]]; then
+                    echo "Set LIGHTLLM_CLUSTER_L2_KEY_FILE to a readable shared key file" >&2
+                    exit 2
+                fi
+                ;;
+        esac
+        ;;
+    *) echo "Unknown V41_4P2D_PROFILE: $V41_4P2D_PROFILE" >&2; exit 2 ;;
+esac
 SOURCE_DIR="${SOURCE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 export SOURCE_DIR
 export DEPS_DIR="${DEPS_DIR:-/root/wz-4p2d-1m-ded6f288-1208/deps}"

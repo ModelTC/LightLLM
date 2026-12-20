@@ -19,9 +19,9 @@ run_lightllm lightllm.server.api_server \
     --port 8019 \
     --pd_master_ip "$PD_MASTER_IP" \
     --pd_master_port "$PD_MASTER_PORT" \
-    --httpserver_workers 8 \
-    --batch_max_tokens 8192 \
-    --chunked_prefill_size 8192 \
+    --httpserver_workers "$http_workers" \
+    --batch_max_tokens "$prefill_tokens" \
+    --chunked_prefill_size "$prefill_tokens" \
     --mem_fraction 0.75 \
     --max_req_total_len "$MAX_REQ_TOTAL_LEN" \
     --disable_cudagraph \

@@ -29,7 +29,7 @@ run_lightllm lightllm.server.api_server \
     --port 8121 \
     --pd_master_ip "$PD_MASTER_IP" \
     --pd_master_port "$PD_MASTER_PORT" \
-    --httpserver_workers 8 \
+    --httpserver_workers "$http_workers" \
     --batch_max_tokens 768 \
     --running_max_req_size 1024 \
     --mem_fraction 0.77 \
