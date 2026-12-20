@@ -17,43 +17,60 @@ def _fwd_kernel_cumprod_scores(
     req_to_next_token_scores_stride,
     b_req_idx,
     max_draft_step,
+    packed_scores,
     BLOCK_SIZE: tl.constexpr,
-    packed_scores=None,
-    PACKED_WIDTH: tl.constexpr = 0,
+    PACKED_ROWS_PER_REQ: tl.constexpr,
 ):
+    # 阶段 1：定位当前请求在 scores 表中的行基址，仅读取参与本次选行的前 PACKED_ROWS_PER_REQ 列。
+    # max_draft_step 仅用于计算 b_req_idx 中每个请求占据的物理行步长 (max_draft_step + 1)。
     cur_index = tl.program_id(0)
     cur_req_idx = tl.load(b_req_idx + cur_index * (max_draft_step + 1))
     base_ptr = req_to_next_token_scores + cur_req_idx * req_to_next_token_scores_stride
 
     offset = tl.arange(0, BLOCK_SIZE)
-    store_mask = offset < (max_draft_step + 1)
+    load_mask = offset < PACKED_ROWS_PER_REQ
 
-    scores = tl.load(base_ptr + offset, mask=store_mask, other=0.0)
-    # offset 0 是 target sample，本轮恒接受；只有 draft 条件接受概率需要 clamp。
+    scores = tl.load(pointer=base_ptr + offset, mask=load_mask, other=0.0)
+    # 阶段 2：固定 target 行（offset 0）分数为 1.0，仅对 draft 条件接受概率 clamp 到 [0.01, 0.99]，
+    # 保证前缀生存概率单调非增，避免全局 top-k 选中后续 draft 行却漏选其前缀。
     scores = tl.where(offset == 0, 1.0, scores)
-    # Clamp draft scheduling scores before converting them to prefix-survival scores.
-    # This makes each request's cumulative acceptance probabilities monotonic,
-    # so global top-k selection cannot pick a later draft row without its prefix.
     scores = tl.where((offset != 0) & (scores >= 0.99), 0.99, scores)
     scores = tl.where((offset != 0) & (scores <= 0.01), 0.01, scores)
 
+    # 阶段 3：计算前缀累乘得到生存概率，直接紧凑写入 packed_scores，不回写原表（保持输入只读）。
     cumulative_scores = tl.cumprod(scores, axis=0)
 
-    tl.store(base_ptr + offset, cumulative_scores, mask=store_mask)
-    if packed_scores is not None:
-        tl.store(packed_scores + cur_index * PACKED_WIDTH + offset, cumulative_scores, offset < PACKED_WIDTH)
+    tl.store(
+        pointer=packed_scores + cur_index * PACKED_ROWS_PER_REQ + offset,
+        value=cumulative_scores,
+        mask=load_mask,
+    )
     return
 
 
 @triton.jit
-def _mark_selected_rows(
-    COMPACT_IDS, SELECTED, size, PACKED_WIDTH: tl.constexpr, ROW_WIDTH: tl.constexpr, BLOCK: tl.constexpr
+def _fwd_kernel_mark_selected_row_mask(
+    packed_topk_indices,
+    selected_row_mask,
+    num_selected,
+    PACKED_ROWS_PER_REQ: tl.constexpr,
+    FULL_ROWS_PER_REQ: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
 ):
-    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = lane < size
-    index = tl.load(COMPACT_IDS + lane, valid, 0).to(tl.int32)
-    dst = index // PACKED_WIDTH * ROW_WIDTH + index % PACKED_WIDTH
-    tl.store(SELECTED + dst, 1, valid)
+    # 阶段 1：计算当前线程负责的 packed_topk_indices 下标与有效掩码。
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    valid_mask = offsets < num_selected
+    # 阶段 2：读取全局 top-k 选出的扁平 packed 下标，转为 int32 便于后续整除/取模。
+    packed_index = tl.load(pointer=packed_topk_indices + offsets, mask=valid_mask, other=0).to(tl.int32)
+    # 阶段 3：将 packed 下标映射回完整验证批的物理行下标；等宽时编译期直接复用下标。
+    if PACKED_ROWS_PER_REQ == FULL_ROWS_PER_REQ:
+        row_index = packed_index
+    else:
+        req_offset = packed_index // PACKED_ROWS_PER_REQ
+        step_offset = packed_index % PACKED_ROWS_PER_REQ
+        row_index = req_offset * FULL_ROWS_PER_REQ + step_offset
+    # 阶段 4：在完整行掩码的对应位置置 1。
+    tl.store(pointer=selected_row_mask + row_index, value=1, mask=valid_mask)
 
 
 def sample_dynamic_mtp_row_mask(
@@ -63,6 +80,67 @@ def sample_dynamic_mtp_row_mask(
     max_draft_step: int,
     pre_draft_step: int = None,
 ) -> torch.Tensor:
+    """根据各请求的 draft 条件接受概率，选出动态 MTP verify 需要保留的行掩码。
+
+    该函数只读访问 `req_to_next_token_scores`，不会原地修改其中的分数，因此多次调用幂等。
+
+    操作流程：
+        1. 归一化并校验参数，计算请求数 `req_num` 与参与选行的候选总数 `valid_row_num`。
+        2. 调用 `_fwd_kernel_cumprod_scores`：按请求读取前 `pre_draft_step + 1` 列条件分数，
+           将第 0 列固定为 `1.0`、draft 列 clamp 到 `[0.01, 0.99]` 后做前缀累乘，直接紧凑写入
+           一维缓冲 `packed_scores`（形状 `[req_num * (pre_draft_step + 1)]`）。
+        3. 在 `packed_scores` 上执行 `torch.topk(..., k=dynamic_batch_size, sorted=False)`，
+           得到选中项在紧凑空间中的扁平下标 `packed_topk_indices`。
+        4. 分配全零的 `selected_row_mask`（形状 `[req_num * (max_draft_step + 1)]`），
+           当 `dynamic_batch_size > 0` 时调用 `_fwd_kernel_mark_selected_row_mask` 将紧凑下标
+           映射回完整物理行位置并置 `1`。
+
+    参数：
+        dynamic_batch_size: 本轮 verify 需要保留的总行数，需满足 `0 <= dynamic_batch_size <= valid_row_num`。
+        b_req_idx: 一维连续 CUDA 张量，形状 `[req_num * (max_draft_step + 1)]`，
+            每个请求连续占据 `max_draft_step + 1` 个元素，存放该请求在分数表中的槽位下标。
+        req_to_next_token_scores: 二维 CUDA 浮点张量，形状 `[max_req_num, verify_width]`
+            （要求列方向连续，即 `stride(1) == 1`），存放各请求的条件接受概率；函数内只读不写。
+        max_draft_step: 每个请求在 `b_req_idx` 中预留的最大 draft 步数，单个请求物理行数为 `max_draft_step + 1`。
+        pre_draft_step: 本轮实际参与选行的最大 draft 步数；为 `None` 时默认等于 `max_draft_step`，
+            需满足 `0 <= pre_draft_step <= max_draft_step`。
+
+    返回：
+        torch.Tensor: 一维 CUDA 张量，形状与 `b_req_idx` 相同，dtype 为 `torch.int32`。
+        选中行为 `1`，未选中行为 `0`，且选中总数等于 `dynamic_batch_size`。
+
+    Demo：
+        >>> import torch
+        >>> # 3 个请求槽位，每个请求最大 verify 宽度为 4（max_draft_step=3）
+        >>> req_to_next_token_scores = torch.tensor(
+        ...     [
+        ...         [1.0, 0.5, 0.4, 0.9],    # 槽位 0；pre_draft_step=2 时第 3 列 0.9 不参与选行
+        ...         [1.0, 0.8, 0.8, 0.8],    # 槽位 1；本批未使用
+        ...         [1.0, 0.995, 0.8, 0.7],  # 槽位 2；0.995 会被 clamp 为 0.99，第 3 列 0.7 不参与选行
+        ...     ],
+        ...     dtype=torch.float32,
+        ...     device="cuda",
+        ... )
+        >>> # 本批按 [槽位 2, 槽位 0] 顺序排列，req_num = 2，共 8 个物理行
+        >>> b_req_idx = torch.tensor([2, 2, 2, 2, 0, 0, 0, 0], dtype=torch.int32, device="cuda")
+        >>> mask = sample_dynamic_mtp_row_mask(
+        ...     dynamic_batch_size=4,
+        ...     b_req_idx=b_req_idx,
+        ...     req_to_next_token_scores=req_to_next_token_scores,
+        ...     max_draft_step=3,
+        ...     pre_draft_step=2,
+        ... )
+        >>> # 中间过程：
+        >>> #   槽位 2 前 3 列 clamp 后 [1.0, 0.99, 0.8] -> cumprod: [1.0, 0.99, 0.792]
+        >>> #   槽位 0 前 3 列 clamp 后 [1.0, 0.5, 0.4]  -> cumprod: [1.0, 0.5, 0.2]
+        >>> #   packed_scores = [1.0, 0.99, 0.792, 1.0, 0.5, 0.2]（长度 2 * 3 = 6）
+        >>> #   topk(k=4) 选中下标集合 {0, 1, 2, 3}
+        >>> #   映射回物理行（req_offset * 4 + step_offset）：{0, 1, 2, 4}
+        >>> mask.tolist()
+        [1, 1, 1, 0, 1, 0, 0, 0]
+        >>> # req_to_next_token_scores 保持原值未被修改
+    """
+    # 阶段 1：参数归一化与形状/边界校验。
     dynamic_batch_size = int(dynamic_batch_size)
     max_draft_step = int(max_draft_step)
     pre_draft_step = max_draft_step if pre_draft_step is None else int(pre_draft_step)
@@ -72,30 +150,40 @@ def sample_dynamic_mtp_row_mask(
     assert dynamic_batch_size <= b_req_idx.shape[0]
     req_num = len(b_req_idx) // (max_draft_step + 1)
     valid_row_num = req_num * (pre_draft_step + 1)
-    assert dynamic_batch_size <= valid_row_num
+    assert 0 <= dynamic_batch_size <= valid_row_num
 
-    # Convert each request's conditional scheduling scores to prefix survival scores.
-    scores = torch.empty((valid_row_num,), dtype=req_to_next_token_scores.dtype, device=b_req_idx.device)
+    packed_rows_per_req = pre_draft_step + 1
+    full_rows_per_req = max_draft_step + 1
+
+    # 阶段 2：按请求计算前 packed_rows_per_req 列的前缀生存概率并紧凑打包到 packed_scores。
+    packed_scores = torch.empty(size=(valid_row_num,), dtype=req_to_next_token_scores.dtype, device=b_req_idx.device)
     _fwd_kernel_cumprod_scores[(req_num,)](
         req_to_next_token_scores=req_to_next_token_scores,
         req_to_next_token_scores_stride=req_to_next_token_scores.stride(0),
         b_req_idx=b_req_idx,
         max_draft_step=max_draft_step,
-        BLOCK_SIZE=triton.next_power_of_2(max_draft_step + 1),
-        packed_scores=scores,
-        PACKED_WIDTH=pre_draft_step + 1,
+        packed_scores=packed_scores,
+        BLOCK_SIZE=triton.next_power_of_2(packed_rows_per_req),
+        PACKED_ROWS_PER_REQ=packed_rows_per_req,
         num_warps=1,
         num_stages=1,
     )
 
-    compact_ids = torch.topk(scores, k=dynamic_batch_size, sorted=False).indices
+    # 阶段 3：在紧凑生存概率缓冲上做全局 top-k，选出 dynamic_batch_size 个候选行下标。
+    packed_topk_indices = torch.topk(packed_scores, k=dynamic_batch_size, sorted=False).indices
 
+    # 阶段 4：分配完整批行掩码，并将 packed 下标映射回物理行位置置 1。
     selected_row_mask = torch.zeros((len(b_req_idx),), dtype=torch.int32, device=b_req_idx.device)
-    if pre_draft_step == max_draft_step:
-        selected_row_mask.scatter_(0, compact_ids, 1)
-    elif dynamic_batch_size:
-        _mark_selected_rows[(triton.cdiv(dynamic_batch_size, 128),)](
-            compact_ids, selected_row_mask, dynamic_batch_size, pre_draft_step + 1, max_draft_step + 1, 128
+    if dynamic_batch_size > 0:
+        block_size = 128
+        _fwd_kernel_mark_selected_row_mask[(triton.cdiv(x=dynamic_batch_size, y=block_size),)](
+            packed_topk_indices=packed_topk_indices,
+            selected_row_mask=selected_row_mask,
+            num_selected=dynamic_batch_size,
+            PACKED_ROWS_PER_REQ=packed_rows_per_req,
+            FULL_ROWS_PER_REQ=full_rows_per_req,
+            BLOCK_SIZE=block_size,
+            num_warps=4,
         )
     return selected_row_mask
 
