@@ -365,15 +365,16 @@ class DeepGEMMFP8FP4B32QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             prepare_nvls_trtllm_weights,
         )
 
+        _tp = int(getattr(args, "tp", 0) or 0)
         if (
             getattr(args, "run_mode", None) in ("decode", "prefill")
             and is_nvls_trtllm_moe_enabled()
-            and getattr(args, "tp", 0) == 4
+            and _tp in (4, 8)
             and (
-                (int(moe_weight.w13.weight.shape[0]) == 96 and int(moe_weight.w13.weight.shape[1]) == 4608)
+                (int(moe_weight.w13.weight.shape[0]) == (384 // _tp) and int(moe_weight.w13.weight.shape[1]) == 4608)
                 or (
                     getattr(args, "run_mode", None) == "decode"
-                    and int(moe_weight.w13.weight.shape[0]) == 32
+                    and int(moe_weight.w13.weight.shape[0]) == (128 // _tp)
                     and int(moe_weight.w13.weight.shape[1]) in (4608, 5120)
                 )
             )

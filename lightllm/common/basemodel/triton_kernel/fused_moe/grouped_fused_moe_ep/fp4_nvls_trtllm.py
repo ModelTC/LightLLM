@@ -74,7 +74,7 @@ def use_sm103_nvls_trtllm_moe(
     elif topk is not None and int(topk) not in (3, 6):
         return False
     group = getattr(dist_group_manager, "deepep_group", None)
-    if group is None or dist.get_world_size(group) != 4:
+    if group is None or dist.get_world_size(group) not in (4, 8):
         return False
     return _load_nvls_ext() is not None
 
@@ -106,7 +106,7 @@ def get_or_create_nvls_trtllm_buffer(
         raise RuntimeError("NVLS TRTLLM-Gen MoE requires dist_group_manager.deepep_group")
     world = dist.get_world_size(group)
     rank = dist.get_rank(group)
-    assert world == 4, f"NVLS TRTLLM-Gen MoE currently requires EP world_size=4, got {world}"
+    assert world in (4, 8), f"NVLS TRTLLM-Gen MoE requires EP world_size in (4, 8), got {world}"
 
     topk = max(int(topk), 6)
     key = (id(group), int(max_tokens_per_rank), int(hidden), topk)
@@ -313,17 +313,23 @@ def nvls_trtllm_moe_impl(
         if m_tot == 0:
             return shared_out if shared_out is not None else torch.empty_like(hidden_states)
         row_offset = sum(counts[:rank])
-        tune_max = 66560
+        tune_max = 133120 if world == 8 else 66560
     else:
         m_tot = num_tokens * world
         row_offset = rank * num_tokens
         if int(num_experts) == 128:
-            tune_max = 1024
+            tune_max = 2048 if world == 8 else 1024
         else:
-            tune_max = 1536 if m_tot <= 1536 else 66560
+            if world == 8:
+                tune_max = 3072 if m_tot <= 3072 else 133120
+            else:
+                tune_max = 1536 if m_tot <= 1536 else 66560
     sf_off = buf["sf_off"]
     topk_off = buf["topk_off"]
-    s0, s1, s2, s3 = buf["sig_ptrs"]
+    sig_ptrs = buf["sig_ptrs"]
+    ag_push_fn = mod.p2p_mc_ag_push_off_w8 if world == 8 else mod.p2p_mc_ag_push_off
+    ag_quant_push_fn = mod.p2p_mc_ag_quant_push_off_w8 if world == 8 else mod.p2p_mc_ag_quant_push_off
+    rs_bf16_fn = mod.p2p_mc_rs_bf16_off_w8 if world == 8 else mod.p2p_mc_rs_bf16_off
 
     clamp_t = None
     if activation_clamp is not None:
@@ -346,7 +352,7 @@ def nvls_trtllm_moe_impl(
         and q_fp8.is_contiguous()
         and moe_sf.is_contiguous()
     ):
-        mod.p2p_mc_ag_push_off(
+        ag_push_fn(
             q_fp8,
             moe_sf,
             topk_ids_c,
@@ -357,10 +363,7 @@ def nvls_trtllm_moe_impl(
             buf["ag_mc_ptrs"][slot],
             sf_off,
             topk_off,
-            s0,
-            s1,
-            s2,
-            s3,
+            *sig_ptrs,
             buf["ag_counter"],
             buf["ag_epoch"],
         )
@@ -368,7 +371,7 @@ def nvls_trtllm_moe_impl(
         import flashinfer
         x_c = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
         q_fi, sf_fi = flashinfer.mxfp8_quantize(x_c, is_sf_swizzled_layout=False)
-        mod.p2p_mc_ag_push_off(
+        ag_push_fn(
             q_fi,
             sf_fi,
             topk_ids_c,
@@ -379,16 +382,13 @@ def nvls_trtllm_moe_impl(
             buf["ag_mc_ptrs"][slot],
             sf_off,
             topk_off,
-            s0,
-            s1,
-            s2,
-            s3,
+            *sig_ptrs,
             buf["ag_counter"],
             buf["ag_epoch"],
         )
     else:
         x_c = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
-        mod.p2p_mc_ag_quant_push_off(
+        ag_quant_push_fn(
             x_c,
             topk_ids_c,
             topk_w_c,
@@ -398,10 +398,7 @@ def nvls_trtllm_moe_impl(
             buf["ag_mc_ptrs"][slot],
             sf_off,
             topk_off,
-            s0,
-            s1,
-            s2,
-            s3,
+            *sig_ptrs,
             buf["ag_counter"],
             buf["ag_epoch"],
         )
@@ -452,17 +449,14 @@ def nvls_trtllm_moe_impl(
     sh_c = None
     if shared_out is not None:
         sh_c = shared_out if shared_out.is_contiguous() else shared_out.contiguous()
-    mod.p2p_mc_rs_bf16_off(
+    rs_bf16_fn(
         output,
         sh_c,
         num_tokens,
         rank,
         row_offset,
         buf["rs_mc_ptrs"][slot],
-        s0,
-        s1,
-        s2,
-        s3,
+        *sig_ptrs,
         buf["rs_counter"],
         buf["rs_epoch"],
     )

@@ -493,7 +493,7 @@ class DistributeGroupManager:
             if (
                 getattr(args, "run_mode", None) == "decode"
                 and is_nvls_trtllm_moe_enabled()
-                and global_world_size == 4
+                and global_world_size in (4, 8)
                 and (
                     (int(self.ll_num_experts) == 384 and int(num_experts_per_tok) == 6)
                     or (int(self.ll_num_experts) == 128 and int(num_experts_per_tok) == 3)
@@ -522,7 +522,7 @@ class DistributeGroupManager:
             if (
                 getattr(args, "run_mode", None) == "prefill"
                 and is_nvls_trtllm_moe_enabled()
-                and global_world_size == 4
+                and global_world_size in (4, 8)
                 and int(self.ll_num_experts) == 384
                 and int(num_experts_per_tok) == 6
             ):
