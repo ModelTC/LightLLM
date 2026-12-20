@@ -7,7 +7,7 @@ from fastapi.encoders import jsonable_encoder
 from lightllm.server.core.objs.sampling_params import SamplingParams
 from .multimodal_params import MultimodalParams
 from .httpserver.manager import HttpServerManager
-from .api_stream_obj import CustomStreamingResponse
+from .api_stream_obj import CustomStreamingResponse, close_on_exit
 import json
 
 RETURN_LIST = os.getenv("RETURN_LIST", "FALSE").upper() in ["ON", "TRUE", "1"]
@@ -191,5 +191,7 @@ async def tgi_generate_stream_impl(request: Request, httpserver_manager: HttpSer
 
     background_tasks = BackgroundTasks()
     return CustomStreamingResponse(
-        _safe_stream_wrapper(stream_results()), media_type="text/event-stream", background=background_tasks
+        _safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
+        media_type="text/event-stream",
+        background=background_tasks,
     )

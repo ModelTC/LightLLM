@@ -5,7 +5,7 @@ from fastapi.responses import Response
 from lightllm.server.core.objs.sampling_params import SamplingParams
 from .multimodal_params import MultimodalParams
 from .httpserver.manager import HttpServerManager
-from .api_stream_obj import CustomStreamingResponse
+from .api_stream_obj import CustomStreamingResponse, close_on_exit
 import ujson as json
 
 
@@ -165,5 +165,7 @@ async def lightllm_generate_stream(request: Request, httpserver_manager: HttpSer
 
     background_tasks = BackgroundTasks()
     return CustomStreamingResponse(
-        _safe_stream_wrapper(stream_results()), media_type="text/event-stream", background=background_tasks
+        _safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
+        media_type="text/event-stream",
+        background=background_tasks,
     )

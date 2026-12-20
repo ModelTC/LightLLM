@@ -1291,7 +1291,7 @@ async def anthropic_messages_impl(raw_request: Request) -> Response:
     downstream = await chat_completions_impl(chat_request, raw_request)
 
     if is_stream:
-        from .api_stream_obj import CustomStreamingResponse
+        from .api_stream_obj import CustomStreamingResponse, close_on_exit
 
         if not isinstance(downstream, CustomStreamingResponse):
             # chat_completions_impl returned an OpenAI-format error — rewrap it.
@@ -1300,10 +1300,11 @@ async def anthropic_messages_impl(raw_request: Request) -> Response:
             return downstream
 
         message_id = f"msg_{uuid.uuid4().hex[:24]}"
+        source_iterator = downstream.body_iterator
         anthropic_stream = _openai_sse_to_anthropic_events(
-            downstream.body_iterator, requested_model=requested_model, message_id=message_id
+            source_iterator, requested_model=requested_model, message_id=message_id
         )
-        return CustomStreamingResponse(anthropic_stream, media_type="text/event-stream")
+        return CustomStreamingResponse(close_on_exit(anthropic_stream, source_iterator), media_type="text/event-stream")
 
     if not isinstance(downstream, ChatCompletionResponse):
         if isinstance(downstream, JSONResponse):
