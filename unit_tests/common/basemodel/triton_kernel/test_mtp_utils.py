@@ -31,22 +31,27 @@ def test_pack_dspark_confidence_features_preserves_rounding_and_graph_inputs():
     sampled = torch.randint(17, (5, 3), device="cuda")
     embeddings = torch.randn(17, 31, device="cuda")
 
-    def run():
-        return mtp_utils.pack_dspark_confidence_features(hidden, anchors, sampled, embeddings)
+    def run() -> torch.Tensor:
+        return mtp_utils.pack_dspark_confidence_features(
+            block_hidden=hidden,
+            anchor_token_ids=anchors,
+            sampled_tokens=sampled,
+            embed_weight=embeddings,
+        )
 
-    def check(features):
+    def check(features: torch.Tensor) -> None:
         prev = torch.cat((anchors[:, None], sampled[:, :-1]), dim=1)
         expected = torch.cat((hidden, embeddings[prev].to(hidden.dtype)), dim=-1).flatten(0, 1).float()
-        torch.testing.assert_close(features, expected, atol=0, rtol=0)
+        torch.testing.assert_close(actual=features, expected=expected, atol=0, rtol=0)
 
-    check(run())
+    check(features=run())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = run()
     anchors.random_(17)
     sampled.random_(17)
     graph.replay()
-    check(captured)
+    check(features=captured)
 
 
 @pytest.mark.parametrize("pinned", [False, True])

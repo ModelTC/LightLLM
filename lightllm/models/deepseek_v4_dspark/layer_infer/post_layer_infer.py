@@ -22,8 +22,20 @@ class DeepseekV4DSparkPostLayerInfer(Qwen3DSparkPostLayerInfer):
         sampled_tokens: torch.Tensor,
         layer_weight: DeepseekV4DSparkPreAndPostLayerWeight,
     ):
+        # 等价于原有实现：
+        #   prev_token_ids = torch.cat(
+        #       [anchor_token_ids.view(-1, 1), sampled_tokens[:, :-1]],
+        #       dim=1,
+        #   )
+        #   prev_embeddings = self._markov_prev_embeddings(prev_token_ids, layer_weight)
+        #   features = torch.cat([block_hidden, prev_embeddings.to(dtype=block_hidden.dtype)], dim=-1)
+        #   logits = layer_weight.confidence_head_weight_.mm(features.flatten(0, -2).float())
+        #   return logits.view(features.shape[:-1])
         features = pack_dspark_confidence_features(
-            block_hidden, anchor_token_ids, sampled_tokens, layer_weight.markov_w1_weight_.weight
+            block_hidden=block_hidden,
+            anchor_token_ids=anchor_token_ids,
+            sampled_tokens=sampled_tokens,
+            embed_weight=layer_weight.markov_w1_weight_.weight,
         )
         logits = layer_weight.confidence_head_weight_.mm(features)
         return logits.view(block_hidden.shape[:-1])
