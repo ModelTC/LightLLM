@@ -236,19 +236,20 @@ def auto_set_fused_shared_experts(args) -> None:
 def _get_config_llm_keyvalue(model_path: str, key_name: list[str]):
     config_json = get_config_json(model_path)
     for key in key_name:
-        try:
-            value = config_json[key]
-        except:
-            # for some multimodal model
-            try:
-                value = config_json["llm_config"][key]
-            except:
-                value = config_json.get("text_config", {}).get(key)
+        value = config_json.get(key)
+        if value is None:
+            llm_config = config_json.get("llm_config")
+            if isinstance(llm_config, dict):
+                value = llm_config.get(key)
+        if value is None:
+            text_config = config_json.get("text_config")
+            if isinstance(text_config, dict):
+                value = text_config.get(key)
         thinker_config = config_json.get("thinker_config")
         if isinstance(thinker_config, dict):
             thinker_text_config = thinker_config.get("text_config")
-            if isinstance(thinker_text_config, dict):
-                value = thinker_text_config.get(key, value)
+            if isinstance(thinker_text_config, dict) and thinker_text_config.get(key) is not None:
+                value = thinker_text_config.get(key)
         if value is not None:
             return value
 
@@ -351,14 +352,18 @@ def get_vocab_size(model_path: str):
     try:
         config_json = get_config_json(model_path)
         # qwen3-omini special
-        if "thinker_config" in config_json:
-            config_json = config_json["thinker_config"]
-        if "llm_config" in config_json:
-            vocab_size = int(config_json["llm_config"]["vocab_size"])
-            return vocab_size
-        elif "text_config" in config_json:
-            vocab_size = int(config_json["text_config"]["vocab_size"])
-            return vocab_size
+        thinker_config = config_json.get("thinker_config")
+        if isinstance(thinker_config, dict):
+            for sub_key in ("llm_config", "text_config"):
+                sub_cfg = thinker_config.get(sub_key)
+                if isinstance(sub_cfg, dict) and sub_cfg.get("vocab_size") is not None:
+                    return int(sub_cfg["vocab_size"])
+            if thinker_config.get("vocab_size") is not None:
+                return int(thinker_config["vocab_size"])
+        for sub_key in ("llm_config", "text_config"):
+            sub_cfg = config_json.get(sub_key)
+            if isinstance(sub_cfg, dict) and sub_cfg.get("vocab_size") is not None:
+                return int(sub_cfg["vocab_size"])
         vocab_size = config_json["vocab_size"]
         if not isinstance(vocab_size, int):
             vocab_size = int(vocab_size)
@@ -489,7 +494,11 @@ def get_model_type(model_path: str) -> Optional[str]:
     """Get model type from config.json"""
     try:
         config_json = get_config_json(model_path)
-        model_type = config_json.get("model_type") or config_json.get("text_config", {}).get("model_type")
+        model_type = config_json.get("model_type")
+        if not model_type:
+            text_config = config_json.get("text_config")
+            if isinstance(text_config, dict):
+                model_type = text_config.get("model_type")
         return model_type
     except Exception as e:
         logger.error(f"Failed to get model_type from {model_path}: {e}")
