@@ -95,7 +95,11 @@ class MultiLevelKVCacheManager:
             (finded_page_indexes, disk_page_num): 最终匹配到的页面索引列表(最长前缀)和从disk加载的页面数量
         """
         cpu_hit_len = len(all_pages)
-        loadable_len = self.disk_cache_worker.query_loadable_pages(hashs=token_hash_list, start_pos=cpu_hit_len)
+        try:
+            loadable_len = self.disk_cache_worker.query_loadable_pages(hashs=token_hash_list, start_pos=cpu_hit_len)
+        except Exception:
+            logger.exception("Disk cache query failed, keeping CPU cache hits")
+            return all_pages, 0
         if loadable_len == 0:
             return all_pages, 0
 
@@ -123,10 +127,21 @@ class MultiLevelKVCacheManager:
         load_start_pos = start_block * block_size
 
         hashs = token_hash_list[: cpu_hit_len + len(new_page_indexes)]
-        if not self.disk_cache_worker.load_pages(hashs=hashs, page_indexes=all_pages, start_pos=load_start_pos):
+        try:
+            loaded = self.disk_cache_worker.load_pages(hashs=hashs, page_indexes=all_pages, start_pos=load_start_pos)
+        except Exception:
+            logger.exception("Disk cache load failed, keeping CPU cache hits")
+            loaded = False
+
+        if loaded is None:
+            # The worker still owns the block-aligned read, including any overlapping CPU hits.
+            return all_pages[:load_start_pos], 0
+        if not loaded:
             self.cpu_cache_client.lock.acquire_sleep1ms()
-            self.cpu_cache_client.recycle_pages(new_page_indexes)
-            self.cpu_cache_client.lock.release()
+            try:
+                self.cpu_cache_client.recycle_pages(new_page_indexes)
+            finally:
+                self.cpu_cache_client.lock.release()
             return all_pages[:cpu_hit_len], 0
 
         self.cpu_cache_client.lock.acquire_sleep1ms()
@@ -245,6 +260,8 @@ class MultiLevelKVCacheManager:
         while True:
             try:
                 self._send_finished_groups()
+                if self.disk_cache_worker is not None:
+                    self.disk_cache_worker.reap_pending_reads()
                 recv_objs = self._recv_groups()
                 for recv_obj in recv_objs:
                     self.recv_queue.put(recv_obj)
