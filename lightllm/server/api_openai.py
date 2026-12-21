@@ -75,30 +75,30 @@ from .api_models import (
 logger = init_logger(__name__)
 
 
-def _has_stream_response_started(first_chunk_sent: bool) -> bool:
-    if first_chunk_sent:
-        return True
-    try:
-        return bool(getattr(get_env_start_args(), "disable_delay_response_start", False))
-    except KeyError:
-        return False
-
-
 async def _safe_stream_wrapper(stream_generator):
     """Convert generation errors to SSE events after the response has started."""
     first_chunk_sent = False
+
+    def response_started() -> bool:
+        if first_chunk_sent:
+            return True
+        try:
+            return get_env_start_args().disable_delay_response_start
+        except KeyError:
+            return False
+
     try:
         async for item in stream_generator:
             first_chunk_sent = True
             yield item
     except InvalidRequestError as e:
-        if not _has_stream_response_started(first_chunk_sent):
+        if not response_started():
             raise
         error_data = json.dumps({"error": {"message": str(e), "type": "invalid_request_error"}}, ensure_ascii=False)
         yield f"data: {error_data}\n\n"
         yield "data: [DONE]\n\n"
     except ValueError as e:
-        if not _has_stream_response_started(first_chunk_sent):
+        if not response_started():
             # Request setup is lazy for streaming responses, so validation
             # errors raised here bypass the endpoint's normal ValueError
             # handler. Convert them to the dedicated request-error type so
@@ -109,7 +109,7 @@ async def _safe_stream_wrapper(stream_generator):
         yield "data: [DONE]\n\n"
     except GenerationError as e:
         # Early-header mode starts the response before the first body chunk.
-        if not _has_stream_response_started(first_chunk_sent):
+        if not response_started():
             raise
         error_data = json.dumps(
             {"error": {"message": str(e), "type": "server_error", "code": "stream_error"}}, ensure_ascii=False
@@ -118,7 +118,7 @@ async def _safe_stream_wrapper(stream_generator):
         yield "data: [DONE]\n\n"
     except ServerBusyError as e:
         logger.debug("Server busy detail: %s", e.message)
-        if not _has_stream_response_started(first_chunk_sent):
+        if not response_started():
             raise
         error_data = json.dumps(
             {"error": {"message": SERVER_BUSY_MESSAGE, "type": "server_error", "code": "stream_error"}},
