@@ -23,7 +23,7 @@ class ConstraintState:
     matcher: Optional["GrammarMatcher"]
     thinking_token_budget: int = -1
     reasoning_end_token_ids: Tuple[int, ...] = ()
-    # DeepSeek V4 starts a tool call with this DSML opener without an explicit reasoning end.
+    # 仅预算模式下可提前退出思考的单 token（例如 DeepSeek V4 的 DSML 起始标记）。
     implicit_reasoning_exit_token_ids: Tuple[int, ...] = ()
 
     # 运行时的阶段、错误、匹配后缀和计数。
@@ -128,9 +128,30 @@ class ConstraintState:
                     return False
                 self.reasoning_tokens += 1
                 self.reasoning_tail = (self.reasoning_tail + (token_id,))[-len(self.reasoning_end_token_ids) :]
-                if self.reasoning_tail == self.reasoning_end_token_ids or (
+                explicit_exit = self.reasoning_tail == self.reasoning_end_token_ids
+                # 隐式退出思考（仅当前请求无 grammar 且预算未耗尽时生效；
+                # 服务开启 --output_constraint_mode xgrammar 但请求未传 grammar 时同样生效）。
+                #
+                # 最小 demo（thinking_token_budget=5，假设 prompt 已含 <think>，
+                # 模型跳过 </think> 直接输出 [a, b, c, <, ｜DSML｜, t, o, o, l, s, >]）：
+                # - 修改前：
+                #     step=4 收到 ｜DSML｜ -> in_reasoning=True, reasoning_tokens=5
+                #     step=5 预算耗尽，采样强制只能选 </think>（破坏为 <｜DSML｜</think>tools>）；
+                #            若在 PD 续跑重放/校验到 t，则报 Grammar rejected sampled token。
+                # - 修改后（matcher=None）：
+                #     step=4 收到 ｜DSML｜ 时 reasoning_tokens=4 < 5、forced_token=None，
+                #            直接置 in_reasoning=False（reasoning_tokens=5）；
+                #     step=5..10 的 tools> 均全部允许，不再计数也不再强插 </think>。
+                #
+                # 其他边界：
+                # - 预算先耗尽：若 [a, b, c, d, e] 后才出现 ｜DSML｜，forced_token=</think>，
+                #   仍优先强制 </think>，不走隐式退出。
+                # - 请求带 grammar（matcher 非空，如 json_schema 要求正文以 "{" 开头）：
+                #   保持 in_reasoning=True，避免 ｜DSML｜ 后立刻套用正文掩码把工具调用破坏成 <｜DSML｜{...。
+                implicit_exit = (
                     self.matcher is None and forced_token is None and token_id in self.implicit_reasoning_exit_token_ids
-                ):
+                )
+                if explicit_exit or implicit_exit:
                     self.in_reasoning = False
                 # 思考内容和结束标记只推进 reasoning 状态，不进入 grammar matcher。
                 return True

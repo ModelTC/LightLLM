@@ -9,8 +9,6 @@ from lightllm.server.core.objs.py_sampling_params import SamplingParams as PySam
 from lightllm.server.router.model_infer.structured_output.state import ConstraintState
 from lightllm.server.router.model_infer.structured_output.state_factory import OutputConstraintStateFactory
 
-DSML_OPENER = "\uff5cDSML\uff5c"
-
 
 def make_state(compiler, budget, marker=b"]>", grammar=None):
     params = ConstraintOutParams()
@@ -370,10 +368,7 @@ def test_implicit_dsml_reasoning_exit_for_budget_only(compiler):
     assert state_grammar.in_reasoning is True
 
 
-def test_pd_replay_and_infer_batch_resolve_dsml_implicit_exit(monkeypatch):
-    from unittest.mock import patch
-    from lightllm.server.router.model_infer import infer_batch as ib_mod
-
+def test_pd_replay_dsml_implicit_exit():
     dsml_token = 42
     factory = OutputConstraintStateFactory(
         tokenizer=None,
@@ -395,10 +390,15 @@ def test_pd_replay_and_infer_batch_resolve_dsml_implicit_exit(monkeypatch):
     assert state.error is None
     assert state.in_reasoning is False
 
-    # Resolve the opener only for deepseek-v4, not for other reasoning parsers.
+
+def test_infer_batch_resolves_dsml_implicit_exit():
+    from unittest.mock import patch
+    from lightllm.server.router.model_infer import infer_batch as ib_mod
+
+    dsml_opener = "\uff5cDSML\uff5c"
     fake_tok = SimpleNamespace(
         unk_token_id=0,
-        convert_tokens_to_ids=lambda tok: 128825 if tok == DSML_OPENER else 0,
+        convert_tokens_to_ids=lambda tok: 128825 if tok == dsml_opener else 0,
     )
     ctx = ib_mod.InferenceContext.__new__(ib_mod.InferenceContext)
     ctx.vocab_size = 129280
@@ -416,10 +416,41 @@ def test_pd_replay_and_infer_batch_resolve_dsml_implicit_exit(monkeypatch):
     ):
         fac_v4 = ctx._init_output_constraint_state_factory()
     assert fac_v4 is not None
+    assert fac_v4.tokenizer_info is None
     assert fac_v4.implicit_reasoning_exit_token_ids == (128825,)
 
+    # Disabled thinking budget skips DSML resolution even when xgrammar is enabled.
+    ctx.args.output_constraint_mode = "xgrammar"
+    with (
+        patch.object(ib_mod, "enable_thinking_budget", return_value=False),
+        patch("lightllm.server.tokenizer.get_tokenizer", return_value=fake_tok),
+        patch("lightllm.server.router.model_infer.structured_output.state_factory.create_tokenizer_info"),
+    ):
+        fac_disabled = ctx._init_output_constraint_state_factory()
+    assert fac_disabled is not None
+    assert fac_disabled.implicit_reasoning_exit_token_ids == ()
+
+    # Other reasoning parsers do not load the tokenizer in budget-only mode.
+    ctx.args.output_constraint_mode = None
     ctx.args.reasoning_parser = "deepseek-r1"
-    with patch.object(ib_mod, "enable_thinking_budget", return_value=True):
+    with (
+        patch.object(ib_mod, "enable_thinking_budget", return_value=True),
+        patch("lightllm.server.tokenizer.get_tokenizer", side_effect=AssertionError("unexpected tokenizer load")),
+    ):
         fac_r1 = ctx._init_output_constraint_state_factory()
     assert fac_r1 is not None
     assert fac_r1.implicit_reasoning_exit_token_ids == ()
+
+    # Invalid resolved token IDs fall back to no implicit exit with a warning.
+    ctx.args.reasoning_parser = "deepseek-v4"
+    for bad_id in (0, None, -1, 129280, True):
+        bad_tok = SimpleNamespace(unk_token_id=0, convert_tokens_to_ids=lambda _tok, value=bad_id: value)
+        with (
+            patch.object(ib_mod, "enable_thinking_budget", return_value=True),
+            patch("lightllm.server.tokenizer.get_tokenizer", return_value=bad_tok),
+            patch.object(ib_mod.logger, "warning") as warn,
+        ):
+            fac_bad = ctx._init_output_constraint_state_factory()
+        assert fac_bad is not None
+        assert fac_bad.implicit_reasoning_exit_token_ids == ()
+        warn.assert_called_once()

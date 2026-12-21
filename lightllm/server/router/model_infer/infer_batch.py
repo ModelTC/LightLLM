@@ -32,8 +32,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_DEEPSEEK_V4_DSML_OPENER = "\uff5cDSML\uff5c"
-
 
 @dataclass
 class InferenceContext:
@@ -85,15 +83,20 @@ class InferenceContext:
 
     def _init_output_constraint_state_factory(self) -> Optional["OutputConstraintStateFactory"]:
         use_xgrammar = self.args.output_constraint_mode == "xgrammar"
-        if not use_xgrammar and not enable_thinking_budget():
+        use_thinking_budget = enable_thinking_budget()
+        if not use_xgrammar and not use_thinking_budget:
             return None
 
         from lightllm.server.router.model_infer.structured_output.state_factory import OutputConstraintStateFactory
 
+        # DeepSeek V4 在仅启用 thinking_token_budget 时可能跳过 </think> 直接输出 DSML 工具调用。
+        # 例（budget=3）：若生成 [a, b, <｜DSML｜tool_calls>...] 却不提前退出思考，工具调用体会在
+        # 预算耗尽后被强插 </think> 截断。此处仅在 worker 启动时解析一次 ｜DSML｜ token ID，
+        # 具体退出条件与带 grammar 时的保护逻辑见 ConstraintState._accept_token。
+        need_dsml_exit = use_thinking_budget and self.args.reasoning_parser == "deepseek-v4"
         tokenizer = None
-        reasoning_parser = getattr(self.args, "reasoning_parser", None)
-        need_dsml_exit_token = reasoning_parser == "deepseek-v4"
-        if use_xgrammar or need_dsml_exit_token:
+        implicit_exit_ids = ()
+        if use_xgrammar or need_dsml_exit:
             from lightllm.server.tokenizer import get_tokenizer
 
             # HTTP workers already compiled the grammar. Inference needs only the
@@ -102,17 +105,27 @@ class InferenceContext:
             tokenizer = get_tokenizer(
                 self.args.model_dir, self.args.tokenizer_mode, trust_remote_code=self.args.trust_remote_code
             )
-        implicit_reasoning_exit_token_ids = ()
-        if need_dsml_exit_token and tokenizer is not None:
-            dsml_id = tokenizer.convert_tokens_to_ids(_DEEPSEEK_V4_DSML_OPENER)
-            unk_id = getattr(tokenizer, "unk_token_id", None)
-            if isinstance(dsml_id, int) and 0 <= dsml_id < self.vocab_size and dsml_id != unk_id:
-                implicit_reasoning_exit_token_ids = (dsml_id,)
+            if need_dsml_exit:
+                dsml_opener = "\uff5cDSML\uff5c"
+                dsml_id = tokenizer.convert_tokens_to_ids(dsml_opener)
+                if (
+                    type(dsml_id) is int
+                    and 0 <= dsml_id < self.vocab_size
+                    and dsml_id != getattr(tokenizer, "unk_token_id", None)
+                ):
+                    implicit_exit_ids = (dsml_id,)
+                else:
+                    logger.warning(
+                        "Failed to resolve DeepSeek V4 DSML opener %r to a valid token ID: %r",
+                        dsml_opener,
+                        dsml_id,
+                    )
+
         return OutputConstraintStateFactory(
             tokenizer=tokenizer if use_xgrammar else None,
             vocab_size=self.vocab_size,
             eos_ids=self.args.eos_id,
-            implicit_reasoning_exit_token_ids=implicit_reasoning_exit_token_ids,
+            implicit_reasoning_exit_token_ids=implicit_exit_ids,
         )
 
     def init_cpu_embed_cache_client(self):
