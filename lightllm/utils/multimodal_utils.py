@@ -86,7 +86,7 @@ async def fetch_resource(url, request: Request, timeout, proxy=None):
     if cached is not None:
         return cached
 
-    max_retries = max(0, int(os.getenv("REQUEST_RETRIES", "2")))
+    max_retries = max(0, int(os.getenv("LIGHTLLM_REQUEST_RETRIES", "1")))
     start_time = time.time()
     client = _get_xhttp_client(proxy)
 

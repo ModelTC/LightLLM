@@ -18,7 +18,7 @@ URL = "https://example.com/resource?signature=fake-secret"
 
 @pytest.fixture
 def transport(monkeypatch):
-    for name in ("REQUEST_TIMEOUT", "REQUEST_PROXY", "REQUEST_RETRIES"):
+    for name in ("REQUEST_TIMEOUT", "REQUEST_PROXY", "LIGHTLLM_REQUEST_RETRIES"):
         monkeypatch.delenv(name, raising=False)
     args = SimpleNamespace(enable_multimodal_url_cache=True, max_image_pixels=3686400, disable_image_resize=False)
     monkeypatch.setattr(multimodal_utils, "get_env_start_args", lambda: args)
@@ -42,7 +42,7 @@ def test_retry_logs_and_caches_success(transport, caplog, monkeypatch):
     assert any(r.levelno == logging.INFO for r in records)
     warnings = [r.message for r in records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert all(field in warnings[0] for field in ("HTTPStatusError", "503", "1/2"))
+    assert all(field in warnings[0] for field in ("HTTPStatusError", "503", "1/1"))
 
 
 def test_timeout_retries_immediately(transport):
@@ -51,7 +51,9 @@ def test_timeout_retries_immediately(transport):
     assert transport.call_count == 2
 
 
-def test_partial_read_and_429_retry(transport):
+def test_partial_read_and_429_retry(transport, monkeypatch):
+    monkeypatch.setenv("LIGHTLLM_REQUEST_RETRIES", "2")
+
     class BrokenStream(httpx.AsyncByteStream):
         async def __aiter__(self):
             yield b"x" * (1024 * 1024)
@@ -95,9 +97,9 @@ def test_disconnect_during_download_closes_response(transport):
     assert multimodal_utils.URL_RESOURCE_POOL.get(URL, None) is None
 
 
-@pytest.mark.parametrize("retries, attempts", [("-1", 1), ("0", 1), ("2", 3)])
+@pytest.mark.parametrize("retries, attempts", [("-1", 1), ("0", 1), ("1", 2), ("2", 3)])
 def test_retry_limit_propagates_last_error_without_caching(transport, monkeypatch, retries, attempts):
-    monkeypatch.setenv("REQUEST_RETRIES", retries)
+    monkeypatch.setenv("LIGHTLLM_REQUEST_RETRIES", retries)
     errors = [httpx.ReadTimeout("") for _ in range(attempts)]
     transport.side_effect = errors
     with pytest.raises(httpx.ReadTimeout) as exc:
