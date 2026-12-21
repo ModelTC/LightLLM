@@ -36,15 +36,13 @@ class DecodeReq:
         return prefix_tokens, read_tokens
 
     def can_set_release_mark(self):
-        return self.is_final_token() and self.req.candetoken_out_len == len(self.output_ids)
-
-    def is_final_token(self) -> bool:
         return (
             self.req.finish_status.is_finished()
+            and self.req.candetoken_out_len == len(self.output_ids)
             and self.req.finish_token_index == self.input_len + len(self.output_ids) - 1
         )
 
     def should_flush(self) -> bool:
-        return self.is_final_token() and (
+        return (
             self.req.finish_status.is_stopped() or self.req.finish_status.is_finished_length()
-        )
+        ) and self.req.finish_token_index == self.input_len + len(self.output_ids) - 1
