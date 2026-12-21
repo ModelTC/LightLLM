@@ -11,7 +11,7 @@ from PIL import Image, ImageFile
 from fastapi import Request
 from lightllm.server.embed_cache.utils import read_shm, get_shm_name_data
 from lightllm.utils.error_utils import ClientDisconnected
-from lightllm.utils.multimodal_utils import fetch_resource, format_fetch_error
+from lightllm.utils.multimodal_utils import fetch_resource
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_env_start_args
 
@@ -47,9 +47,7 @@ class AudioItem:
 
         try:
             if self._type == "url":
-                timeout = float(os.getenv("REQUEST_TIMEOUT", "15"))
-                proxy = os.getenv("REQUEST_PROXY", None)
-                audio_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
+                audio_data = await _fetch_url_bytes(self._data, request)
             elif self._type == "base64":
                 audio_data = base64.b64decode(self._data)
             else:
@@ -76,8 +74,6 @@ class AudioItem:
             # without the noisy 'Failed to read audio' error logs.
             raise e
         except Exception as e:
-            if self._type == "url":
-                raise ValueError(f"Failed to read audio type=url: {format_fetch_error(e)}!") from None
             raise ValueError(f"Failed to read audio type={self._type}, data[:100]={self._data[:100]}: {e}!")
 
     def read(self):
@@ -149,9 +145,7 @@ class ImageItem:
 
         try:
             if self._type == "url":
-                timeout = float(os.getenv("REQUEST_TIMEOUT", "15"))
-                proxy = os.getenv("REQUEST_PROXY", None)
-                img_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
+                img_data = await _fetch_url_bytes(self._data, request)
             elif self._type == "base64":
                 img_data = base64.b64decode(self._data)
             elif self._type == "image_size":
@@ -205,8 +199,6 @@ class ImageItem:
             # without the noisy 'Failed to read image' error logs.
             raise e
         except Exception as e:
-            if self._type == "url":
-                raise ValueError(f"Failed to read image type=url: {format_fetch_error(e)}!") from None
             raise ValueError(f"Failed to read image type={self._type}, data[:100]={self._data[:100]}: {e}!")
 
     def read(self):
@@ -352,3 +344,9 @@ def _resize_image_dimensions_if_needed(src_w: int, src_h: int, max_image_pixels:
 
     assert new_w > 0 and new_h > 0, "resized image dimensions must be positive"
     return new_w, new_h
+
+
+async def _fetch_url_bytes(url: str, request: Request) -> bytes:
+    timeout = float(os.getenv("REQUEST_TIMEOUT", "15"))
+    proxy = os.getenv("REQUEST_PROXY", None)
+    return await fetch_resource(url, request, timeout=timeout, proxy=proxy)
