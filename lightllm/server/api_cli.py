@@ -433,6 +433,8 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default: preserve FCFS order for prefill requests with the same infer_high_priority value.
         promote_shortest: keep negative-priority requests first in arrival order, then move one
         shortest non-negative-priority prefill request to the front of the normal requests.
+        On Prefill nodes, while the normal queue head makes no KV progress, the promoted request
+        may continue. A different request may pass only when the ready normal queue shrinks further.
         hrrn: order normal prefill requests by token-based highest response ratio next to favor
         short requests while aging long-waiting requests; negative-priority requests remain first.""",
     )
