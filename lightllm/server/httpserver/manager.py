@@ -18,7 +18,7 @@ from typing import Literal, Union, List, Tuple, Dict, Optional, AsyncGenerator, 
 from websockets import ClientConnection
 from fastapi import Request
 from ..tokenizer import encode_to_numpy, get_tokenizer
-from ..pd_io_struct import NodeRole, ObjType, PDDecodeNodeInfo
+from ..pd_io_struct import NodeRole, ObjType, PDDecodeNodeInfo, PDTextPrompt
 from ..embed_cache.utils import get_shm_name_data, create_shm
 from ..multimodal_params import AudioItem, MultimodalParams, ImageItem
 from .req_id_generator_client import ReqIDGenerator
@@ -125,6 +125,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         self.pd_mode: NodeRole = NodeRole(self.args.run_mode)
         assert self.pd_mode in [NodeRole.NORMAL, NodeRole.P, NodeRole.D]
+        if self.pd_mode.is_P():
+            self.pd_text_tokenizer_signature = PDTextPrompt.signature_for(self.tokenizer)
         self.id_gen = ReqIDGenerator()
         self.first_time_costs = MovingAverage()
         self.per_token_costs = MovingAverage()
@@ -652,6 +654,15 @@ class HttpServerManager(HttpRlManagerHelper, object):
         )
         return
 
+    @staticmethod
+    def validate_prompt_char_limit(prompt: str, max_req_total_len: int) -> None:
+        max_prompt_chars = max_req_total_len * 8
+        if len(prompt) > max_prompt_chars:
+            raise InvalidRequestError(
+                f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
+                "the request is rejected before tokenization."
+            )
+
     async def _encode(
         self,
         prompt: Union[str, np.ndarray],
@@ -669,14 +680,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         # 阶段 1：统一获取一维 int64 文本 token 数组
         if isinstance(prompt, str):
-            # 预先校验字符长度，单 token 平均字符数通常小于 8
-            # TODO: 根据词表自动估算平均每 token 字符数
-            max_prompt_chars = self.max_req_total_len * 8
-            if len(prompt) > max_prompt_chars:
-                raise InvalidRequestError(
-                    f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
-                    f"the request is rejected before tokenization."
-                )
+            HttpServerManager.validate_prompt_char_limit(prompt, self.max_req_total_len)
             prompt_ids = await asyncio.to_thread(
                 encode_to_numpy,
                 tokenizer=self.tokenizer,

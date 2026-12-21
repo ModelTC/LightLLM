@@ -12,7 +12,8 @@ from fastapi import Request
 
 from lightllm.server.core.objs import FinishStatus, SamplingParams
 from lightllm.server.multimodal_params import MultimodalParams
-from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus, PD_Client_Obj
+from lightllm.server.pd_io_struct import ObjType, PDTextPrompt, PDDecodeNodeInfo, PDUpKVStatus, PD_Client_Obj
+from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
 from lightllm.utils.error_utils import ClientDisconnected, RequestStopped, ServerBusyError
 
 if TYPE_CHECKING:
@@ -26,7 +27,7 @@ class HttpPdNormalManagerHelper:
         self: HttpServerManagerForPDMaster,
         p_node: PD_Client_Obj,
         d_node: PD_Client_Obj,
-        prompt: Union[str, List[int]],
+        prompt: Union[str, List[int], PDTextPrompt],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -48,9 +49,19 @@ class HttpPdNormalManagerHelper:
 
         old_max_new_tokens = sampling_params.max_new_tokens
         sampling_params.max_new_tokens = 1
-        prefill_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
+        if isinstance(prompt, PDTextPrompt):
+            prefill_payload = prompt.serialize_prefill_request(
+                capability=p_node.get_text_prompt_capability(p_websocket),
+                max_message_size=get_lightllm_websocket_max_message_size(),
+                sampling_params=sampling_params,
+                multimodal_params=multimodal_params,
+            )
+        else:
+            prefill_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
+        del prompt  # Only the outer retry loop needs the prepared IDs after serialization.
         self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
         await p_websocket.send_bytes(prefill_payload)
+        del prefill_payload
 
         try:
             try:

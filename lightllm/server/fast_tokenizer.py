@@ -92,7 +92,7 @@ class FastTokenizerAccelerator:
         """
         if _DISABLE_ACCEL:
             return None
-        if not cls._is_plain_fast_tokenizer(tokenizer=tokenizer) or getattr(tokenizer, "split_special_tokens", False):
+        if not cls.is_plain_fast_tokenizer(tokenizer=tokenizer) or getattr(tokenizer, "split_special_tokens", False):
             return None
 
         with cls._instances_lock:
@@ -113,6 +113,16 @@ class FastTokenizerAccelerator:
             backend=self.backend,
             sample_added_tok=self.segmenter.sample_token,
         )
+
+    def encode_ids_only(self, prompt: str, add_special_tokens: bool) -> Optional[np.ndarray]:
+        """Use the existing cache for long prompts. Short prompts need no offsets or cache entry."""
+        if len(prompt) >= _MIN_SEGMENT_CHARS:
+            return self.encode_to_numpy(prompt, add_special_tokens)
+        if not self._can_accelerate(add_special_tokens):
+            return None
+        encoding = self.backend.encode_batch_fast([prompt], add_special_tokens=add_special_tokens)[0]
+        ids = encoding.ids
+        return np.fromiter(ids, dtype=np.int64, count=len(ids))
 
     def encode_to_numpy(self, prompt: str, add_special_tokens: bool = True) -> Optional[np.ndarray]:
         """执行加速编码并返回连续一维 ``np.int64`` 数组；不适用时返回 ``None`` 回退原路径。"""
@@ -186,7 +196,7 @@ class FastTokenizerAccelerator:
         self.cache.put_many(items=to_cache)
 
     @staticmethod
-    def _is_plain_fast_tokenizer(tokenizer: Any) -> bool:
+    def is_plain_fast_tokenizer(tokenizer: Any) -> bool:
         """判断是否为未覆写 ``encode`` / ``_encode_plus`` 的原生 HuggingFace 快速分词器。
 
         除 ``PreTrainedTokenizerFast`` 外，还兼容 ``Qwen2TokenizerFast`` 等基于

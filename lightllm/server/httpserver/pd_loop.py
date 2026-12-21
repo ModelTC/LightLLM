@@ -1,5 +1,6 @@
 import asyncio
 import pickle
+import numpy as np
 import websockets
 import ujson as json
 import socket
@@ -12,7 +13,7 @@ import sys
 import uuid
 from typing import Dict, Optional, Union, List
 from websockets import ClientConnection
-from lightllm.server.pd_io_struct import NodeRole, ObjType
+from lightllm.server.pd_io_struct import NodeRole, ObjType, PDTextPrompt
 from lightllm.server.httpserver.async_queue import AsyncQueue
 from lightllm.utils.net_utils import get_hostname_ip, format_host_port
 from lightllm.utils.log_utils import init_logger
@@ -97,11 +98,12 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
         generation_tasks: Dict[int, asyncio.Task] = {}
         try:
             uri = f"ws://{pd_master_obj.host_ip_port}/pd_register"
+            max_message_size = get_lightllm_websocket_max_message_size()
             async with websockets.connect(
                 uri,
                 # Compression runs on the event loop and stalls heartbeats for large prompts.
                 compression=None,
-                max_size=get_lightllm_websocket_max_message_size(),
+                max_size=max_message_size,
                 write_limit=PD_WEBSOCKET_WRITE_LIMIT,
                 max_queue=(2048 * 1024, 2048 * 1023),  # 关键修改
                 # 下方应用层心跳已负责存活检测，禁用协议层 keepalive，避免繁忙连接被误断。
@@ -113,6 +115,12 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
 
                 args_dict = vars(manager.args).copy()
                 args_dict["host"] = manager.host_ip
+                tokenizer_signature = getattr(manager, "pd_text_tokenizer_signature", None)
+                if tokenizer_signature is not None:
+                    args_dict["pd_text_prompt"] = {
+                        "tokenizer_signature": tokenizer_signature,
+                        "max_message_size": max_message_size,
+                    }
                 # 发送注册信息
                 regist_json = {
                     "node_id": manager.args.pd_node_id,
@@ -324,7 +332,7 @@ async def _get_pd_master_objs(args: StartArgs) -> Optional[Dict[int, PD_Master_O
 # 触发推理的task
 async def _pd_process_generate(
     manager: HttpServerManager,
-    prompt: Union[str, List[int]],
+    prompt: Union[str, List[int], np.ndarray, bytes],
     sampling_params: SamplingParams,
     multimodal_params: Dict,
     forwarding_queue: AsyncQueue,
@@ -332,6 +340,10 @@ async def _pd_process_generate(
     pd_event: asyncio.Event,
 ):
     try:
+        if isinstance(prompt, bytes):
+            if not manager.pd_mode.is_P() or not manager.pd_text_tokenizer_signature:
+                raise ValueError("Packed text requires a compatible PD Prefill worker")
+            prompt = PDTextPrompt.unpack(prompt)
         async for sub_req_id, request_output, metadata, finish_status in manager.generate(
             prompt=prompt,
             sampling_params=sampling_params,
