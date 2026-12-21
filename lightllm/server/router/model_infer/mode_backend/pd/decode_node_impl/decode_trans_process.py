@@ -6,7 +6,7 @@ import setproctitle
 import torch.multiprocessing as mp
 import queue
 import pickle
-from typing import List, Dict, Union, Optional
+from typing import List, Dict, Union, Optional, Tuple
 from lightllm.utils.log_utils import init_logger
 from lightllm.common.attention.state import AttentionStateManager
 from lightllm.server.router.model_infer.shared_att_resources_utils import load_att_resources
@@ -14,6 +14,7 @@ from lightllm.server.router.model_infer.mode_backend.pd.resource_io import alloc
 from lightllm.server.pd_io_struct import (
     PDChunckedTransTask,
     PDChunckedTransTaskGroup,
+    PDChunckedTransTaskRet,
     PDAbortReq,
     PDDecodeNodeInfo,
     PDUpKVStatus,
@@ -227,8 +228,10 @@ class _DecodeTransModule:
 
             with self.waiting_dict_lock:
                 shared_time_out_mark = _SharedTimeOutMark()
+                first_token_state = _ReqFirstTokenState(total=len(trans_task_group.task_list))
                 for task in trans_task_group.task_list:
                     task.shared_time_out_mark = shared_time_out_mark
+                    task.first_token_state = first_token_state
                     if task.need_transfer_page():
                         self.waiting_dict[task.get_key()] = task
                     else:
@@ -486,6 +489,7 @@ class _DecodeTransModule:
                 self.transporter.release_xfer_handle(trans_task.xfer_handle)
 
             ret = trans_task.createRetObj()
+            trans_task.first_token_state.on_success(ret)
             self.task_out_queue.put(ret)
 
             if self.args.pd_detail_log:
@@ -558,3 +562,22 @@ class _SharedTimeOutMark:
         if task.start_trans_time is not None:
             return task.time_out()
         return time.time() - self.time_mark > task.time_out_secs
+
+
+class _ReqFirstTokenState:
+    """Buffer first_gen_token until every task in a request group succeeds."""
+
+    def __init__(self, total: int):
+        self.total = total
+        self.success_count = 0
+        self.pending_first_token: Optional[Tuple[int, Optional[float]]] = None
+
+    def on_success(self, ret: PDChunckedTransTaskRet) -> None:
+        if ret.first_gen_token_id is not None and self.pending_first_token is None:
+            self.pending_first_token = (ret.first_gen_token_id, ret.first_gen_token_logprob)
+        ret.first_gen_token_id = None
+        ret.first_gen_token_logprob = None
+        self.success_count += 1
+        if self.success_count == self.total and self.pending_first_token is not None:
+            ret.first_gen_token_id, ret.first_gen_token_logprob = self.pending_first_token
+            self.pending_first_token = None

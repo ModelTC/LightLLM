@@ -625,9 +625,15 @@ class ModeBackend:
                     else:
                         req.pd_task_success_num += 1
                         # pd decode 节点需要预填充 prefill 节点发送过来的产生的首token信息，以使
-                        # 推理过程可以继续。
+                        # 推理过程可以继续。decode_trans 已等全部任务完成后才将首 token 挂在
+                        # 最后一个成功包上；这里再拦截已失败/已取消/已结束的请求。
                         if self.is_pd_decode_mode:
-                            if obj.first_gen_token_id is not None:
+                            if obj.first_gen_token_id is not None and (
+                                getattr(req, "pd_task_failed_num", 0) == 0
+                                and not getattr(req, "infer_aborted", False)
+                                and not getattr(req, "filter_mark", False)
+                                and not (hasattr(req, "finish_status") and req.finish_status.is_finished())
+                            ):
                                 assert req.cur_output_len == 0
                                 req.cur_output_len += 1
                                 req_to_next_token_ids = (

@@ -284,6 +284,7 @@ class PDChunckedTransTask:
     def copy_for_notify(self) -> "PDChunckedTransTask":
         task = copy.copy(self)
         task.__dict__.pop("shared_time_out_mark", None)
+        task.__dict__.pop("first_token_state", None)
         task.mem_indexes = None
         task.xfer_handle = None
         return task
