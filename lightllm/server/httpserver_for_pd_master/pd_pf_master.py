@@ -297,7 +297,10 @@ class HttpPdPrefillFirstManagerHelper:
             # Prefill 为了只采样首 token，把 max_new_tokens 临时改成了 1。真实长度不是 1 时，这次长度结束改回未结束。
             if saved_max_new_tokens != 1 and finish_status.is_finished_length():
                 finish_status = FinishStatus(FinishStatus.NO_FINISH)
-                # 与 decode.py 的 endswith("\ufffd") 暂缓条件对齐：清空 Prefill 临时按 1 截断刷出的末尾 \ufffd。
+                # Prefill 临时按 max_new_tokens=1 结束，若首 token 是多字节 UTF-8 的残缺字节（如中文/emoji 首字节），
+                # 会因 FINISHED_LENGTH 提前刷出末尾 \ufffd。真实长度 > 1 时由 Decode 以 flush=False 重放首 token
+                # 并暂缓输出，等后续字节凑齐后再完整吐出，因此这里必须整串清空（不能只去尾字符，避免合并 token 如
+                # "a\ufffd" 的前缀被重复输出）。该判断与 decode.py 的 endswith("\ufffd") 暂缓条件保持一致。
                 if request_output.endswith("\ufffd"):
                     request_output = ""
             return sub_req_id, request_output, metadata, finish_status

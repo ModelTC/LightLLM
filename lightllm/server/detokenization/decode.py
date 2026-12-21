@@ -14,11 +14,8 @@ def decode_token(
 
     flush = decode_req.should_flush()
     hidden_eos = () if decode_req.req.sample_params.print_eos_token else eos_id
-    next_read_offset = decode_req.input_len + len(decode_req.output_ids)
-    if new_token_id in hidden_eos:
-        next_read_offset -= 1
-        if not flush or decode_req.read_offset >= next_read_offset:
-            return ""
+    if new_token_id in hidden_eos and not flush:
+        return ""
 
     prefix_tokens, read_tokens = decode_req.get_decode_tokens()
 
@@ -54,7 +51,7 @@ def decode_token(
     if len(new_text) > len(prefix_text) and (flush or not new_text.endswith("\ufffd")):
         new_text = new_text[len(prefix_text) :]
         decode_req.prefix_offset = decode_req.read_offset
-        decode_req.read_offset = next_read_offset
+        decode_req.read_offset = len(decode_req.output_ids) + decode_req.input_len
         return new_text
     else:
         return ""

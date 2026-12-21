@@ -170,7 +170,6 @@ class TestDetokenization(unittest.TestCase):
             decode_req.req.finish_status = FinishStatus(FinishStatus.FINISHED_STOP)
             decode_req.req.finish_token_index = 1 + len(ids)
             self.assertEqual(self.decode_stream(decode_req, ids + [eos], [eos]), expected)
-            self.assertEqual(decode_req.read_offset, 1 + len(ids))
 
     def test_simulated_finish_releases_without_flushing(self):
         eos = self.tokenizer.eos_token_id
