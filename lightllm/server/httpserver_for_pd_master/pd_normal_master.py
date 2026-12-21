@@ -47,11 +47,8 @@ class HttpPdNormalManagerHelper:
         prefill_prompt_ids_event = req_status.prefill_prompt_ids_event
 
         old_max_new_tokens = sampling_params.max_new_tokens
-        sampling_params.pd_decode_continues = old_max_new_tokens > 1
         sampling_params.max_new_tokens = 1
         prefill_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
-        sampling_params.max_new_tokens = old_max_new_tokens
-        sampling_params.pd_decode_continues = False
         self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
         await p_websocket.send_bytes(prefill_payload)
 
@@ -73,6 +70,7 @@ class HttpPdNormalManagerHelper:
             prompt_ids = prefill_prompt_ids_event.prompt_ids
             logger.debug(f"group_request_id: {group_request_id} get prefill prompt ids len {len(prompt_ids)}")
 
+            sampling_params.max_new_tokens = old_max_new_tokens
             decode_payload = pickle.dumps((ObjType.REQ, (prompt_ids, sampling_params, MultimodalParams())))
             self._reject_oversized_control_message(payload=decode_payload, group_request_id=group_request_id)
             await d_websocket.send_bytes(decode_payload)
@@ -154,6 +152,9 @@ class HttpPdNormalManagerHelper:
                                 if node_run_mode == "prefill":
                                     if old_max_new_tokens != 1 and finish_status.is_finished_length():
                                         finish_status = FinishStatus(FinishStatus.NO_FINISH)
+                                        # 与 decode.py 的 endswith("\ufffd") 暂缓条件对齐：清空 Prefill 临时按 1 截断刷出的末尾 \ufffd。
+                                        if request_output.endswith("\ufffd"):
+                                            request_output = ""
                                 metadata["prompt_cache_len"] = prompt_cache_len_from_prefill
                                 metadata["needs_prefill_first_token"] = needs_prefill_first_token
                                 yield sub_req_id, request_output, metadata, finish_status

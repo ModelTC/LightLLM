@@ -42,10 +42,9 @@ class DecodeReq:
         )
 
     def should_flush(self) -> bool:
-        if not self.is_final_token():
-            return False
-        status = self.req.finish_status
-        return status.is_stopped() or (status.is_finished_length() and not self.req.sample_params.pd_decode_continues)
+        return self.is_final_token() and (
+            self.req.finish_status.is_stopped() or self.req.finish_status.is_finished_length()
+        )
 
     def can_set_release_mark(self):
         return self.is_final_token() and self.req.candetoken_out_len == len(self.output_ids)
