@@ -105,12 +105,17 @@ class DiskCacheWorker:
             for payloads in payload_groups:
                 if not payloads:
                     continue
-                self._persist_pages_to_disk(payloads)
+                try:
+                    self._persist_pages_to_disk(payloads)
+                except Exception:
+                    logger.exception("disk cache failed to persist a page group, continuing")
 
     def _gather_offload_payloads(self) -> List[List[_PagePayload]]:
         self.cpu_cache_client.lock.acquire_sleep1ms()
-        grouped_indexes = self.cpu_cache_client.get_pages_to_offloading()
-        self.cpu_cache_client.lock.release()
+        try:
+            grouped_indexes = self.cpu_cache_client.get_pages_to_offloading()
+        finally:
+            self.cpu_cache_client.lock.release()
 
         payload_groups: List[List[_PagePayload]] = []
         if not grouped_indexes:
@@ -126,6 +131,13 @@ class DiskCacheWorker:
 
         return payload_groups
 
+    def _deref_pages(self, page_list: List[int]) -> None:
+        self.cpu_cache_client.lock.acquire_sleep1ms()
+        try:
+            self.cpu_cache_client.deref_pages(page_list=page_list)
+        finally:
+            self.cpu_cache_client.lock.release()
+
     # 数据写入磁盘
     def _persist_pages_to_disk(self, payloads: List[_PagePayload]) -> None:
         if not payloads:
@@ -135,41 +147,43 @@ class DiskCacheWorker:
         if not page_indexes:
             return
 
+        remaining_indexes = list(page_indexes)
         kv_indexer = torch.tensor(page_indexes, dtype=torch.int32, device="cpu")
-        query_result = self.service.query(hashs)
-        if not all(query_result):
-            # 限制写入并发量，给读取操作留资源
-            throttle_deadline = time.monotonic() + TASK_WAIT_TIMEOUT_S
-            while (
-                self.service.active_threads("r") and self.service.active_threads("w") >= self.max_concurrent_write_tasks
-            ):
-                if time.monotonic() >= throttle_deadline:
-                    logger.error(
-                        f"disk cache write throttle wait timeout after {TASK_WAIT_TIMEOUT_S:.1f}s, "
-                        "proceeding to submit"
-                    )
-                    break
-                time.sleep(0.001)
+        try:
+            query_result = self.service.query(hashs)
+            if not all(query_result):
+                # 限制写入并发量，给读取操作留资源
+                throttle_deadline = time.monotonic() + TASK_WAIT_TIMEOUT_S
+                while (
+                    self.service.active_threads("r") and self.service.active_threads("w") >= self.max_concurrent_write_tasks
+                ):
+                    if time.monotonic() >= throttle_deadline:
+                        logger.error(
+                            f"disk cache write throttle wait timeout after {TASK_WAIT_TIMEOUT_S:.1f}s, "
+                            "proceeding to submit"
+                        )
+                        break
+                    time.sleep(0.001)
 
-            task = self.service.create(hash_128s=hashs, kv_page_indexer=kv_indexer, mode="w")
-            # 立即释放已经在disk cache中的页面
-            if task.page_already_list:
-                self.cpu_cache_client.lock.acquire_sleep1ms()
-                self.cpu_cache_client.deref_pages(page_list=task.page_already_list)
-                self.cpu_cache_client.lock.release()
+                task = self.service.create(hash_128s=hashs, kv_page_indexer=kv_indexer, mode="w")
+                # 立即释放已经在disk cache中的页面
+                if task.page_already_list:
+                    self._deref_pages(task.page_already_list)
+                    already_indexes = set(task.page_already_list)
+                    remaining_indexes = [idx for idx in remaining_indexes if idx not in already_indexes]
 
-            self._wait_task(task, "data_safe")
+                self._wait_task(task, "data_safe")
 
-            # 释放剩余需要写入的页面
-            remining_indexes = list(set(page_indexes) - set(task.page_already_list))
-            if remining_indexes:
-                self.cpu_cache_client.lock.acquire_sleep1ms()
-                self.cpu_cache_client.deref_pages(page_list=remining_indexes)
-                self.cpu_cache_client.lock.release()
-        else:
-            self.cpu_cache_client.lock.acquire_sleep1ms()
-            self.cpu_cache_client.deref_pages(page_list=page_indexes)
-            self.cpu_cache_client.lock.release()
+                # 释放剩余需要写入的页面
+                if remaining_indexes:
+                    self._deref_pages(remaining_indexes)
+                    remaining_indexes = []
+            else:
+                self._deref_pages(page_indexes)
+                remaining_indexes = []
+        finally:
+            if remaining_indexes:
+                self._deref_pages(remaining_indexes)
 
     def query_loadable_pages(self, hashs: List[int], start_pos: int) -> int:
         """
