@@ -64,6 +64,7 @@ class StreamOptions(BaseModel):
 
 class ThinkingConfig(BaseModel):
     type: Literal["enabled", "disabled"]
+    budget_tokens: Optional[int] = Field(default=None, ge=0, le=2 ** 31 - 1, strict=True)
 
 
 class JsonSchemaResponseFormat(BaseModel):
@@ -320,6 +321,14 @@ class ChatCompletionRequest(BaseModel):
             enabled = self.reasoning_effort != "none"
         if enabled is not None:
             self.chat_template_kwargs = {**kwargs, "thinking": enabled, "enable_thinking": enabled}
+        if (
+            enabled
+            and self.thinking is not None
+            and self.thinking.budget_tokens is not None
+            and self.thinking_token_budget is None
+        ):
+            # Explicit thinking_token_budget takes precedence over thinking.budget_tokens.
+            self.thinking_token_budget = self.thinking.budget_tokens
         return self
 
     @model_validator(mode="after")
