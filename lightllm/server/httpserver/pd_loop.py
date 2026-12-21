@@ -496,15 +496,27 @@ async def _pd_process_generate(
 
 
 # 转发token的task
+PD_TOKEN_PACK_MAX_ITEMS = 256
+
+
 async def _up_tokens_to_pd_master(
     forwarding_queue: AsyncQueue, websocket: ClientConnection, dp_index: Optional[int] = None
 ):
+    from lightllm.utils.envs_utils import get_env_start_args
+    is_decode = get_env_start_args().run_mode == "decode"
     while True:
         handle_list = await forwarding_queue.wait_to_get_all_data()
 
         if handle_list:
             load_info: dict = _get_load_info(dp_index)
-            await _send_token_packs(websocket=websocket, handle_list=handle_list, load_info=load_info)
+            if not is_decode or len(handle_list) <= PD_TOKEN_PACK_MAX_ITEMS:
+                await _send_token_packs(websocket=websocket, handle_list=handle_list, load_info=load_info)
+                continue
+            for begin in range(0, len(handle_list), PD_TOKEN_PACK_MAX_ITEMS):
+                token_pack = handle_list[begin : begin + PD_TOKEN_PACK_MAX_ITEMS]
+                await _send_token_packs(websocket=websocket, handle_list=token_pack, load_info=load_info)
+                if begin + PD_TOKEN_PACK_MAX_ITEMS < len(handle_list):
+                    await asyncio.sleep(0)
 
 
 async def _send_token_packs(websocket: ClientConnection, handle_list: list, load_info: dict) -> None:
