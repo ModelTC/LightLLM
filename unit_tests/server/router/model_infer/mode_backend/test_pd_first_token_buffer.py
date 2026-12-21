@@ -187,21 +187,17 @@ def test_copy_for_notify_drops_first_token_state_and_group_pickles(monkeypatch):
     assert restored[0].first_token_state is restored[1].first_token_state
 
 
-@pytest.mark.parametrize("case", ["aborted", "filter_mark", "finished", "failed_task"])
-def test_backend_drops_first_token_for_terminal_or_failed_request(monkeypatch, case):
+def test_backend_drops_first_token_for_aborted_request(monkeypatch):
     req = SimpleNamespace(
         req_id=7,
         req_idx=0,
         cur_output_len=0,
         pd_task_num=1,
         pd_task_success_num=0,
-        pd_task_failed_num=1 if case == "failed_task" else 0,
-        infer_aborted=(case == "aborted"),
-        filter_mark=(case == "filter_mark"),
+        pd_task_failed_num=0,
+        infer_aborted=True,
         finish_status=FinishStatus(),
     )
-    if case == "finished":
-        req.finish_status.set_status(FinishStatus.FINISHED_STOP)
     ret = PDChunckedTransTaskRet(
         request_id=7,
         start_kv_index=0,

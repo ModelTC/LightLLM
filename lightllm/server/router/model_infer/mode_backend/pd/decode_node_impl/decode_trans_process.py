@@ -228,6 +228,11 @@ class _DecodeTransModule:
 
             with self.waiting_dict_lock:
                 shared_time_out_mark = _SharedTimeOutMark()
+                # 一个请求的全部传输任务都在同一个 group 里下发给当前这个 decode_trans 进程，
+                # 所以这里就能知道总任务数 total = len(task_list)。
+                # 必须在任务放进 waiting_dict 或 success_queue 之前，把同一个 first_token_state
+                # 挂到所有任务上（包括不搬页、直接进 success_queue 的 0 长度任务）：
+                # 这样既不会漏计数，也不会出现某个线程先拿到任务却还没有 first_token_state 的情况。
                 first_token_state = _ReqFirstTokenState(total=len(trans_task_group.task_list))
                 for task in trans_task_group.task_list:
                     task.shared_time_out_mark = shared_time_out_mark
@@ -489,6 +494,10 @@ class _DecodeTransModule:
                 self.transporter.release_xfer_handle(trans_task.xfer_handle)
 
             ret = trans_task.createRetObj()
+            # 走到这里时，copy_end_event 已经同步完成，说明这个分块的 KV 数据已经拷贝进 Decode 显存。
+            # 如果还有别的分块没完成，on_success 会先把首 token 存起来并清空当前 ret 上的首 token 字段；
+            # 等这个请求的最后一个分块也成功后，再把首 token 挂到最后一个成功包的 ret 上一起发给推理进程。
+            # success_loop 只有一个线程，这里读写 first_token_state 不需要加锁。
             trans_task.first_token_state.on_success(ret)
             self.task_out_queue.put(ret)
 
@@ -565,7 +574,64 @@ class _SharedTimeOutMark:
 
 
 class _ReqFirstTokenState:
-    """Buffer first_gen_token until every task in a request group succeeds."""
+    """暂存 Prefill 传来的首 token，等同一请求的所有传输任务都成功后，再挂到最后一个成功包上上报。
+
+    【要解决的场景】
+    1. 为什么同一个请求固定走同一张卡，分块仍可能乱序完成？
+       - 虽然一个请求的所有任务在 P/D 两侧都分配了同一个 pd_trans_device_id，但在 NIXL 模式下，
+         Prefill 会为每个分块单独创建一个 xfer_handle，分别调用 transfer(handle) 异步写入，
+         然后轮询每个 handle 的完成状态，哪个先 DONE 就先调用 send_notif() 发送 done 通知。
+       - NIXL 协议本身不保证多个独立 transfer 请求的完成顺序，也不保证独立 send_notif() 的到达顺序。
+       - Prefill 总是把首 token（first_gen_token_id / first_gen_token_logprob）放在最后一个任务上
+         （例如很小的 KV 尾块，或混合注意力模型的 att_state）。它的数据量往往远小于前面的完整 KV 页，
+         因此可能比前面的 KV 页更早完成（同机 H200 cuda_ipc 下也已复现）。
+
+    2. 如果不暂存、哪个任务带着首 token 完成就立刻上报，会出什么问题？
+       假设请求有 2 个任务：任务 0 是前面的完整 KV 页，任务 1 是带首 token 的尾块（或 att_state）。
+       如果任务 1 先完成并带着首 token 上报给推理进程，base_backend.py 会立刻执行：
+       - cur_output_len 从 0 变成 1，写入 req_to_next_token_ids；
+       - 调用 InferReqUpdatePack.handle()：提交 output_constraint、更新 finish_status，
+         并在 is_master_in_dp 上写入 shm_cur_output_len=1 / candetoken_out_len=1，
+         detokenizer 和 router 这时就会立刻看到这个首 token。
+       此时会出现两类问题：
+       - 随后任务 0 失败或超时：请求其实没收齐 KV，但首 token 已经发给了下游；更糟的是，如果这个
+         首 token 恰好是 EOS/stop，或者触发了输出约束错误，req_obj.finish_status 会已经被标为结束，
+         后续 PDDecodeNode._filter_not_ready_reqs 看到 `if not req_obj.finish_status.is_finished():`
+         为假，就会直接跳过错误处理，把一次 KV 传输失败当成正常结束/约束错误吞掉。
+       - 在任务 0 还没传完时请求被 abort：虽然整组任务还没收齐，但首 token 已经被提前吐出，
+         output_constraint 状态也被提前修改了。
+
+    【这里怎么解决（举例说明）】
+    - 场景 A（乱序都成功，total=2）：
+      任务 1 先进入 success_loop -> 把首 token 存进 pending_first_token，把任务 1 的 ret 首 token
+      清空为 None，success_count=1（还不等于 2），上报任务 1。
+      任务 0 后进入 success_loop -> success_count=2（等于 total），把暂存的首 token 挂到任务 0 的
+      ret 上并清空 pending_first_token，上报任务 0。
+    - 场景 B（按序都成功，或 total=1）：
+      最后一个任务进入 success_loop 时，先存入 pending_first_token 并清空 ret，紧接着
+      success_count == total，立刻又放回当前 ret 上报，不会增加额外等待。
+    - 场景 C（部分任务失败，total=2）：
+      比如任务 1 先成功（首 token 被暂存并剥离，success_count=1），随后任务 0 失败走 fail_loop
+      （不会进入 success_loop）。或者任务 0 先失败，随后任务 1 成功（success_count=1）。
+      这两种情况下 success_count 最多只能到 1，永远不会等于 total=2，所以首 token 不会被发出。
+      等任务 0 和任务 1 都处理完、不再被引用后，本对象会随 Python GC 自动回收。
+
+    【为什么不需要 failed 标记、也不需要加锁】
+    - 不需要 failed 标记：waiting_dict_lock 和 request_page_loop 的在表检查已经保证每个任务只会
+      进入 success_loop 或 fail_loop 其中之一，最多进一次 success_loop。只要有任意一个任务失败，
+      success_count 就永远达不到 total，不需要再单独记一个 failed 位。
+    - 不需要加锁：dispatch_task_loop 在任务入队前创建本对象并挂到所有任务上；之后只有单线程的
+      success_loop 会读写它（fail_loop 完全不碰它），不存在多线程竞争。
+    - 因为对象里没有 threading.Lock，PDChunckedTransTaskGroup 仍然可以直接 pickle（和
+      _SharedTimeOutMark 一致）；跨节点通知时会由 copy_for_notify() 把它移除，不会发给 Prefill。
+
+    【为什么 base_backend.py 仍保留了 not req.infer_aborted 判断】
+    - 这里只处理“同一请求内多个分块乱序完成 / 部分分块失败”，看不到推理进程刚刚收到的 AbortedReqCmd。
+    - 而且如果请求的任务已经分配了暂存页（dst_page_index is not None），PDAbortReq 不会中途取消它们，
+      这些在途任务仍会全部传输成功并由这里把首 token 挂到最后一个成功包上上报给推理进程。
+    - 因此 base_backend.py 在真正写入首 token 前仍需检查 not infer_aborted，丢弃已取消请求的首 token，
+      避免对外多发一个 token 或修改约束状态机。
+    """
 
     def __init__(self, total: int):
         self.total = total
@@ -573,10 +639,16 @@ class _ReqFirstTokenState:
         self.pending_first_token: Optional[Tuple[int, Optional[float]]] = None
 
     def on_success(self, ret: PDChunckedTransTaskRet) -> None:
+        # 1. 先把当前包带的首 token 暂存下来，并从当前 ret 上清掉。
+        #    这样只要当前包还不是最后一个完成的任务，上报给推理进程的 ret 就不会携带首 token。
         if ret.first_gen_token_id is not None and self.pending_first_token is None:
             self.pending_first_token = (ret.first_gen_token_id, ret.first_gen_token_logprob)
         ret.first_gen_token_id = None
         ret.first_gen_token_logprob = None
+
+        # 2. 记录又有一个任务成功完成；只有本请求的全部任务都成功了（success_count == total），
+        #    才把暂存的首 token 挂到当前这个（最后一个成功的）ret 上一起上报。
+        #    如果有任意一个任务失败，它只会走 fail_loop 不会走到这里，success_count 永远小于 total。
         self.success_count += 1
         if self.success_count == self.total and self.pending_first_token is not None:
             ret.first_gen_token_id, ret.first_gen_token_logprob = self.pending_first_token
