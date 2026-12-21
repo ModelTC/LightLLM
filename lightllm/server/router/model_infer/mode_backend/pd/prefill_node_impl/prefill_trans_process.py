@@ -254,10 +254,14 @@ class _PrefillTransModule:
                 if self.args.pd_detail_log:
                     logger.debug(f"send WRITE request to decode: {key}")
             except BaseException as e:
-                with self.waiting_dict_lock:
-                    self.waiting_dict.pop(key, None)
                 logger.error(f"send WRITE request to decode failed: {trans_task.to_str()}")
                 logger.exception(str(e))
+                with self.waiting_dict_lock:
+                    # 超时、取消或 READY 可能已取走任务。开始写入后，同一任务还会带着传输句柄重新入表。
+                    # 只有仍在等 READY 的任务才能在这里失败，否则可能重复归还源页或中断正在进行的写入。
+                    if self.waiting_dict.get(key) is not trans_task or trans_task.xfer_handle is not None:
+                        continue
+                    self.waiting_dict.pop(key)
                 trans_task.error_info = f"send WRITE request to decode failed: {str(e)}"
                 self.transporter.remove_remote_agent(peer_name=trans_task.decode_agent_name)
                 self.failed_queue.put(trans_task)
