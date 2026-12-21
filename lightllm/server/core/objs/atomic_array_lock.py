@@ -38,12 +38,7 @@ class AtomicLockItem:
 
     def release(self):
         with atomics.atomicview(self._buf, atype=atomics.INT) as a:
-            prev = a.exchange(0)
-        if prev != 1:
-            logger.error(
-                f"AtomicLockItem {self.context.lock_name}[{self.index}] "
-                f"released in unexpected state {prev} (expected 1)"
-            )
+            a.store(0)
 
     def __enter__(self):
         with atomics.atomicview(buffer=self._buf, atype=atomics.INT) as a:
@@ -51,7 +46,9 @@ class AtomicLockItem:
                 pass
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.release()
+        with atomics.atomicview(buffer=self._buf, atype=atomics.INT) as a:
+            while not a.cmpxchg_weak(1, 0):
+                pass
         return False
 
 

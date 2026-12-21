@@ -21,21 +21,16 @@ class AtomicShmLock:
             expected_size=self.dest_size,
             init_fn=_init_lock,
         )
-        return
 
     def __enter__(self):
         with atomics.atomicview(buffer=self.shm.buf, atype=atomics.INT) as a:
             while not a.cmpxchg_weak(0, 1):
                 pass
 
-    def _release_lock(self):
-        with atomics.atomicview(buffer=self.shm.buf, atype=atomics.INT) as a:
-            prev = a.exchange(0)
-        if prev != 1:
-            logger.error(f"AtomicShmLock {self.lock_name} released in unexpected state {prev} (expected 1)")
-
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self._release_lock()
+        with atomics.atomicview(buffer=self.shm.buf, atype=atomics.INT) as a:
+            while not a.cmpxchg_weak(1, 0):
+                pass
         return False
 
     # acquire_sleep1ms 和 release 是某些特定场景下主动使用进行锁获取的操作函数
@@ -54,5 +49,7 @@ class AtomicShmLock:
                 pass
 
     def release(self):
-        self._release_lock()
+        with atomics.atomicview(buffer=self.shm.buf, atype=atomics.INT) as a:
+            while not a.cmpxchg_weak(1, 0):
+                pass
         return
