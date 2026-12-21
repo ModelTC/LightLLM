@@ -491,33 +491,38 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 pd_node_resource_wait_timeout_seconds=sampling_params.pd_node_resource_wait_timeout_seconds,
             )
             req_objs: List[Req] = []
-            for i, req_index in enumerate(alloced_req_indexes):
-                req_obj = await self.shm_req_manager.async_get_req_obj_by_index(req_index)
-                req_obj.init(
-                    group_request_id + i,
-                    prompt_ids,
-                    sampling_params,
-                    self.tokenizer,
-                    chunked_prefill_size=self.args.chunked_prefill_size,
+            try:
+                for i, req_index in enumerate(alloced_req_indexes):
+                    req_obj = await self.shm_req_manager.async_get_req_obj_by_index(req_index)
+                    # 必须先收集对象：后续 init 或写入编译语法都可能抛异常，异常分支需据此归还引用。
+                    req_objs.append(req_obj)
+                    req_obj.init(
+                        group_request_id + i,
+                        prompt_ids,
+                        sampling_params,
+                        self.tokenizer,
+                        chunked_prefill_size=self.args.chunked_prefill_size,
+                    )
+                    # None 表示没有输出约束；有约束时需在转发 Router 前发布编译结果，供推理进程加载。
+                    if compiled_grammar is not None:
+                        req_obj.set_compiled_grammar(compiled_grammar)
+                self._log_stage_timing(
+                    group_request_id,
+                    start_time,
+                    "shm_req_init_done",
                 )
-                # None 表示没有输出约束；有约束时需在转发 Router 前发布编译结果，供推理进程加载。
-                if compiled_grammar is not None:
-                    req_obj.set_compiled_grammar(compiled_grammar)
-                req_objs.append(req_obj)
-            self._log_stage_timing(
-                group_request_id,
-                start_time,
-                "shm_req_init_done",
-            )
 
-            logger.debug(
-                f"alloc shm_req for req_id {group_request_id}, "
-                f"shm_req num: {sampling_params.n} details (req_id, index_in_shm_mem):  "
-                f"{[(req_obj.request_id, req_obj.index_in_shm_mem) for req_obj in req_objs]}"
-            )
+                logger.debug(
+                    f"alloc shm_req for req_id {group_request_id}, "
+                    f"shm_req num: {sampling_params.n} details (req_id, index_in_shm_mem):  "
+                    f"{[(req_obj.request_id, req_obj.index_in_shm_mem) for req_obj in req_objs]}"
+                )
 
-            req_status = ReqStatus(group_request_id, multimodal_params, req_objs, start_time)
-            self.req_id_to_out_inf[group_request_id] = req_status
+                req_status = ReqStatus(group_request_id, multimodal_params, req_objs, start_time)
+                self.req_id_to_out_inf[group_request_id] = req_status
+            except BaseException:
+                await self._release_unregistered_shm_reqs(alloced_req_indexes, req_objs)
+                raise
             # RL：请求已登记到 req_id_to_out_inf 并即将转发下游，从 admission gate
             # 注销，避免 pause 统计里仍把它算作“等待准入”的 pending 请求。
             if self.rl_controller is not None:
@@ -639,6 +644,16 @@ class HttpServerManager(HttpRlManagerHelper, object):
             sleep_time = min(1, sleep_time * 1.1)
             alloced_req_indexes = await self.shm_req_manager.async_alloc_req_indexes(req_num)
         return alloced_req_indexes
+
+    async def _release_unregistered_shm_reqs(
+        self,
+        alloced_req_indexes: List[int],
+        req_objs: List[Req],
+    ) -> None:
+        for obj in req_objs:
+            await self.shm_req_manager.async_put_back_req_obj(obj)
+        for req_index in alloced_req_indexes:
+            await self.shm_req_manager.async_release_req_index(req_index)
 
     async def _log_req_header(self, request_headers, group_request_id: int):
         x_request_id = request_headers.get("X-Request-Id", "")
