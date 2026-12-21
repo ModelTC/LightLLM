@@ -489,6 +489,7 @@ def is_decision_model(model_path: str) -> bool:
         return False
 
 
+@lru_cache(maxsize=None)
 def is_hybrid_att_model(model_path: str) -> bool:
     """Models whose non-full attention state follows hybrid checkpoint pages."""
     if is_decision_model(model_path):

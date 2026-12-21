@@ -42,6 +42,8 @@ def _make_manager(monkeypatch):
     mgr.pd_cache_high_priority_min_prompt_tokens = 8192
     mgr.disable_pd_cache_high_priority = False
     mgr.running_request_count = 0
+    mgr._worker_index = 0
+    mgr._worker_success_times = SimpleNamespace(arr=np.zeros((1,), dtype=np.float64))
     counter = [0]
 
     def gen_id():
@@ -282,7 +284,7 @@ def test_continuation_uses_reencoded_length_difference(
     ]
     expected_encoded_prompts = (prompt, prompt + "x", prompt + "xx") if needs_replay else (prompt,)
     assert manager.tokenizer.encode.call_args_list == [
-        call(text, None, add_special_tokens=add_special_tokens) for text in expected_encoded_prompts
+        call(text, add_special_tokens=add_special_tokens) for text in expected_encoded_prompts
     ]
 
 
@@ -324,7 +326,7 @@ def test_budget_counts_initial_prompt_once_across_choices_and_busy_retries(monke
     assert len(asyncio.run(run())) == choice_count
     assert len(attempts) == choice_count
     assert all(count == 2 for count in attempts.values())
-    manager.tokenizer.encode.assert_called_once_with("prompt", None, add_special_tokens=params.add_special_tokens)
+    manager.tokenizer.encode.assert_called_once_with("prompt", add_special_tokens=params.add_special_tokens)
 
 
 @pytest.mark.parametrize("prefill_first", [False, True])
@@ -359,8 +361,10 @@ def test_multimodal_budget_continuation_replays_partial_end_and_answer(monkeypat
         assert isinstance(prompt, str)
         assert multimodal_params is multimodal
         assert sampling_params.constraint_out_params.thinking_token_budget == 2
-        prompt_ids = manager.tokenizer.encode(prompt, multimodal_params)
-        assert prompt_ids[2:5] == [1000, 1001, 1002]
+        prompt_ids = manager.tokenizer.expand_multimodal_token_ids(
+            prompt_ids=manager.tokenizer.encode(prompt), multimodal_params=multimodal_params
+        )
+        assert prompt_ids[2:5].tolist() == [1000, 1001, 1002]
         req = SimpleNamespace(
             input_len=len(prompt_ids),
             shm_prompt_ids=SimpleNamespace(arr=prompt_ids),

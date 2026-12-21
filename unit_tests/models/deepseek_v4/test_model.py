@@ -36,28 +36,54 @@ def test_pre_layer_decode_uses_current_graph_mode(monkeypatch: pytest.MonkeyPatc
 def test_rotary_cache_keeps_unscaled_swa_and_yarn_compression():
     model = DeepseekV4TpPartModel.__new__(DeepseekV4TpPartModel)
     model.config = dict(
+        num_attention_heads=4,
+        hidden_size=2048,
+        n_layer=3,
+        o_groups=1,
+        hc_mult=4,
+        hc_sinkhorn_iters=20,
+        hc_eps=1e-6,
+        num_hash_layers=0,
+        vocab_size=128,
+        num_experts_per_tok=1,
+        routed_scaling_factor=1.0,
+        swiglu_limit=7.0,
         qk_rope_head_dim=64,
+        head_dim=512,
+        index_head_dim=128,
+        index_n_heads=32,
+        index_topk=512,
+        rms_norm_eps=1e-6,
+        compress_ratios=[0, 4, 128],
         rope_theta=10000,
         compress_rope_theta=160000,
         max_position_embeddings=8193,
         rope_scaling=dict(type="yarn", factor=16, original_max_position_embeddings=65536, beta_fast=32, beta_slow=1),
     )
-    model.max_seq_length = 8193
-    model.layers_infer = [SimpleNamespace(compress_ratio=ratio, index_infer=SimpleNamespace()) for ratio in (0, 4, 128)]
-    model._init_to_get_rotary()
+    model.layers_infer = [DeepseekV4TransformerLayerInfer(i, model.config) for i in range(3)]
 
-    positions = torch.tensor([0, 1, 127, 1023, 8192], device="cuda")
-    exponents = torch.arange(0, 64, 2, device="cuda", dtype=torch.float32) / 64
+    sliding_rope = model.layers_infer[0].rope
+    compress_rope = model.layers_infer[1].rope
+    positions = torch.tensor([0, 1, 127, 1023, 8192])
+    exponents = torch.arange(0, 64, 2, dtype=torch.float32) / 64
     angles = torch.outer(positions.float(), 1.0 / (10000 ** exponents))
-    expected = torch.complex(angles.cos(), angles.sin())
-    torch.testing.assert_close(model._freqs_cis_sliding[positions], expected, rtol=1e-6, atol=1e-6)
+    indices = positions.cuda()
+    torch.testing.assert_close(sliding_rope.cos_cached[indices], angles.cos().cuda(), rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(sliding_rope.sin_cached[indices], angles.sin().cuda(), rtol=1e-6, atol=1e-6)
     unscaled_compress = torch.outer(positions.float(), 1.0 / (160000 ** exponents))
-    assert not torch.allclose(
-        model._freqs_cis_compress[positions], torch.complex(unscaled_compress.cos(), unscaled_compress.sin())
-    )
-    assert model.layers_infer[0].freqs_cis is model._freqs_cis_sliding
-    for layer in model.layers_infer[1:]:
-        assert layer.freqs_cis is model._freqs_cis_compress
+    assert not torch.allclose(compress_rope.cos_cached[indices], unscaled_compress.cos().cuda())
+    assert not torch.allclose(compress_rope.sin_cached[indices], unscaled_compress.sin().cuda())
+    layer = model.layers_infer[1]
+    for rope in (
+        model.layers_infer[2].rope,
+        layer.compressor.rope,
+        layer.index_infer.rope,
+        layer.index_infer.indexer_compressor.rope,
+    ):
+        assert rope.cos_cached is compress_rope.cos_cached
+        assert rope.sin_cached is compress_rope.sin_cached
+    assert model.layers_infer[0].compressor.rope is None
+    assert model.layers_infer[0].index_infer.rope is None
 
 
 @pytest.mark.parametrize(
@@ -288,16 +314,19 @@ def test_output_projection_matches_bf16_reference(monkeypatch, tp_size, rank):
     padded = torch.full((5, 64, 64), 9, device="cuda", dtype=torch.bfloat16)
     attention = padded[:, :heads]
     attention.normal_(std=0.1)
-    angles = torch.randn(5, 32, device="cuda")
+    positions = torch.tensor([23, 1, 23, 0, 7], device="cuda", dtype=torch.int32)
+    angles = torch.randn(32, 32, device="cuda")
     cos, sin = angles.cos(), angles.sin()
     pairs = torch.view_as_complex(attention.float().reshape(5, heads, 32, 2).contiguous())
-    rotated = torch.view_as_real(pairs * torch.complex(cos, sin).conj()[:, None]).flatten(-2).bfloat16()
+    rotation = torch.complex(cos, sin)[positions].conj()
+    rotated = torch.view_as_real(pairs * rotation[:, None]).flatten(-2).bfloat16()
     expected = torch.einsum("tgd,grd->tgr", rotated.reshape(5, local_groups, 256), grouped_weight).flatten(1)
     expected = expected @ weight_b[:, rank * local_groups * 128 : (rank + 1) * local_groups * 128].T
 
     infer_layer = DeepseekV4TransformerLayerInfer.__new__(DeepseekV4TransformerLayerInfer)
-    infer_layer.qk_rope_head_dim, infer_layer.tp_groups, infer_layer.compress_ratio = 64, local_groups, 0
+    infer_layer.qk_rope_head_dim, infer_layer.tp_groups = 64, local_groups
+    infer_layer.rope = SimpleNamespace(cos_cached=cos, sin_cached=sin)
     infer_layer._tpsp_reduce = lambda input, infer_state: input
-    state = SimpleNamespace(position_cos_sliding=cos, position_sin_sliding=sin)
+    state = SimpleNamespace(position_ids=positions)
     torch.testing.assert_close(infer_layer._get_o(attention, state, layer), expected, rtol=0.01, atol=0.01)
     assert padded[:, heads:].eq(9).all()

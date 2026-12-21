@@ -1,5 +1,9 @@
 import copy
 
+import numpy as np
+
+from lightllm.server.tokenizer import encode_to_numpy
+
 
 class DeepSeekV32Tokenizer:
     """Tokenizer wrapper for DeepSeek-V3.2 that uses the Python-based
@@ -21,6 +25,9 @@ class DeepSeekV32Tokenizer:
     # ------------------------------------------------------------------
     def __getattr__(self, name):
         return getattr(self.tokenizer, name)
+
+    def encode(self, prompt: str, **kwargs) -> np.ndarray:
+        return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
 
     def get_added_vocab(self):
         if self._added_vocab is None:

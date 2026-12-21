@@ -159,6 +159,7 @@ class Glm5NextTpPartModel(TpPartBaseModel):
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json")) as f:
             self.config = self.normalize_model_config(json.load(f))
+        self.config["max_seq_length"] = self.get_req_manager_max_seq_len()
 
     def _verify_params(self):
         super()._verify_params()

@@ -104,10 +104,13 @@ def test_vision_config_registry_and_tokenizer_preserve_row_major_positions(confi
     tokenizer = DeepSeekV41Tokenizer(SimpleNamespace(convert_tokens_to_ids=lambda _: 63), str(tmp_path), config)
     image = SimpleNamespace(image_h=4, image_w=6, token_id=1000, token_num=10)
     assert tokenizer.get_image_token_length(image) == 10
-    ids = tokenizer.encode([7] * prefix_len + [63, 8], SimpleNamespace(images=[image]))
-    assert ids == [7] * prefix_len + list(range(1000, 1010)) + [8]
+    ids = tokenizer.expand_multimodal_token_ids(
+        np.array([7] * prefix_len + [63, 8], dtype=np.int64), SimpleNamespace(images=[image])
+    )
+    assert isinstance(ids, np.ndarray) and ids.dtype == np.int64
+    assert ids.tolist() == [7] * prefix_len + list(range(1000, 1010)) + [8]
     assert image.start_idx == prefix_len
-    assert ids[image.start_idx : image.start_idx + image.token_num] == list(range(1000, 1010))
+    assert ids[image.start_idx : image.start_idx + image.token_num].tolist() == list(range(1000, 1010))
 
 
 @pytest.mark.parametrize(
@@ -228,7 +231,9 @@ def test_checkpoint_image_prompt_expansion_matches_reference(reference):
     vocab_size = config["text_config"]["vocab_size"]
     image = SimpleNamespace(image_h=480, image_w=640, token_id=vocab_size + 1000)
     image.token_num = tokenizer.get_image_token_length(image)
-    actual = tokenizer.encode(prompt, SimpleNamespace(images=[image]))
+    actual = tokenizer.expand_multimodal_token_ids(
+        prompt_ids=tokenizer.encode(prompt), multimodal_params=SimpleNamespace(images=[image])
+    )
     assert image.start_idx == images[0].start
     assert image.token_num == images[0].types.numel()
     assert [config["image_token_id"] if token >= vocab_size else token for token in actual] == expected_ids

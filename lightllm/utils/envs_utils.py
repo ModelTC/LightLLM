@@ -386,6 +386,32 @@ def _get_mtp_draft_backbone_layer_num(draft_model_dir: str) -> int:
 
 
 @lru_cache(maxsize=None)
+def get_pd_decode_token_batch_wait_ms() -> int:
+    """返回 Decode 向 PD Master 转发每批 token 前的等待时间，单位为毫秒。
+
+    LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS 取非负整数，默认 2。短暂等待可以合并
+    高并发下相近时间到达的 token，减少 WebSocket 消息数。
+
+    低并发、短输出时，可合并的 token 较少，额外等待可能降低 QPS。
+    LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING=1 优先于等待时间配置，直接返回 0，
+    使转发协程立即发送队列中已有的全部 token。
+
+    等待时间配置无效时记录警告并回退到 2 毫秒，避免转发协程退出。
+    首次读取后会缓存结果，修改环境变量后需重启 Decode 进程才能生效。
+    """
+    if enable_env_vars("LIGHTLLM_DISABLE_PD_DECODE_TOKEN_BATCHING"):
+        return 0
+    value = os.getenv("LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS", "2").strip()
+    if not value.isdecimal():
+        logger.warning(
+            f"Invalid LIGHTLLM_PD_DECODE_TOKEN_BATCH_WAIT_MS={value!r}, "
+            "expected a non-negative integer, falling back to 2 ms"
+        )
+        return 2
+    return int(value)
+
+
+@lru_cache(maxsize=None)
 def get_pd_node_resource_wait_timeout_seconds() -> int:
     """P/D 节点的资源等待超时，单位为秒；负数表示永久等待。"""
     return int(os.getenv("LIGHTLLM_PD_NODE_RESOURCE_WAIT_TIMEOUT_SECONDS", 20))
@@ -419,6 +445,23 @@ def get_pd_cache_high_priority_min_prompt_tokens() -> int:
 def get_pd_long_prefix_affinity_max_age_seconds() -> int:
     """长前缀可以越过空闲节点时，前缀记录允许的最大年龄，单位为秒。"""
     return max(0, int(os.getenv("LIGHTLLM_PD_LONG_PREFIX_AFFINITY_MAX_AGE_SECONDS", 180)))
+
+
+@lru_cache(maxsize=None)
+def get_pd_master_tokenizer_threads() -> int:
+    """每个 PD Master worker 用于分词的专用线程池线程数，默认 6。"""
+    # 单 worker 1M tokens 压测（PreTrainedTokenizerFast, TOKENIZERS_PARALLELISM=false）显示
+    # 6 线程是吞吐与事件循环抖动的最佳分割点：
+    #   1 线程: 1.22M tok/s (1.00x), loop 抖动 p99=6.8ms / max=24ms
+    #   4 线程: 4.44M tok/s (3.64x), loop 抖动 p99=23.3ms / max=69ms
+    #   6 线程: 6.39M tok/s (5.24x), loop 抖动 p99=25.2ms / max=89ms（接近线性加速且抖动可控）
+    #   8 线程: 7.33M tok/s (6.01x), loop 抖动 p99=31.9ms / max=192ms（边际收益减半，最大卡顿翻倍）
+    #  20 线程: 10.25M tok/s (8.40x), loop 抖动 p99=210.6ms / max=954ms（单进程 GIL 吞吐上限）
+    # 因此默认取 6；若多 worker 进程横向叠加较多或处于低核容器，可通过环境变量调低至 2~4。
+    threads = int(os.getenv("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS", "6"))
+    if threads <= 0:
+        raise ValueError("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS must be a positive integer")
+    return threads
 
 
 @lru_cache(maxsize=None)

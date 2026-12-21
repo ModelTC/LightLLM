@@ -216,6 +216,7 @@ class TpPartBaseModel:
     def _init_config(self):
         with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:
             self.config = self.normalize_model_config(json.load(json_file))
+        self.config["max_seq_length"] = self.get_req_manager_max_seq_len()
         if self.finetune_config:
             self.config["vocab_size"] = self.finetune_config.vocab_size
         return
@@ -327,7 +328,6 @@ class TpPartBaseModel:
             self.transformer_layer_infer_class(i, network_config=self.config)
             for i in range(start_layer_index, start_layer_index + self.config["n_layer"])
         ]
-        return
 
     def _init_some_value(self):
         # Dealing with head_dim_!=n_embed // num_attention_heads scenarios, such as mistral 13B

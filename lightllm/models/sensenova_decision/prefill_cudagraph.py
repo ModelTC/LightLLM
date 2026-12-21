@@ -118,8 +118,7 @@ class _GraphBucket:
     nt_fixed: int
     graph: torch.cuda.CUDAGraph
     g_hidden: torch.Tensor
-    g_pos_cos: torch.Tensor
-    g_pos_sin: torch.Tensor
+    g_position_ids: torch.Tensor
     g_cu: torch.Tensor
     g_chunk_idx: torch.Tensor
     g_chunk_off: torch.Tensor
@@ -152,8 +151,6 @@ class DecisionPrefillCudaGraphRunner:
             return
 
         hidden_size = int(self.model.config["hidden_size"])
-        rotary_half_dim = int(self.model._cos_cached.shape[-1])
-        pos_dtype = self.model._cos_cached.dtype
         dtype = self.model.data_type
         device = torch.device("cuda", torch.cuda.current_device())
         dist_group = dist_group_manager.get_group(0)
@@ -171,8 +168,6 @@ class DecisionPrefillCudaGraphRunner:
                 max_batch=max_batch,
                 nt_fixed=nt_fixed,
                 hidden_size=hidden_size,
-                rotary_half_dim=rotary_half_dim,
-                pos_dtype=pos_dtype,
                 dtype=dtype,
                 device=device,
                 dist_group=dist_group,
@@ -194,15 +189,14 @@ class DecisionPrefillCudaGraphRunner:
         max_batch: int,
         nt_fixed: int,
         hidden_size: int,
-        rotary_half_dim: int,
-        pos_dtype: torch.dtype,
         dtype: torch.dtype,
         device: torch.device,
         dist_group,
     ) -> _GraphBucket:
         g_hidden = torch.zeros((bucket_tokens, hidden_size), dtype=dtype, device=device)
-        g_pos_cos = torch.zeros((3, bucket_tokens, rotary_half_dim), dtype=pos_dtype, device=device)
-        g_pos_sin = torch.zeros((3, bucket_tokens, rotary_half_dim), dtype=pos_dtype, device=device)
+        g_position_ids = (
+            torch.arange(bucket_tokens, dtype=torch.int32, device=device).unsqueeze(0).expand(3, -1).contiguous()
+        )
         g_cu = torch.zeros((max_batch + 1,), dtype=torch.int32, device=device)
         g_chunk_idx = torch.zeros((nt_fixed, 2), dtype=torch.int32, device=device)
         g_chunk_off = torch.zeros((max_batch + 1,), dtype=torch.int32, device=device)
@@ -233,8 +227,6 @@ class DecisionPrefillCudaGraphRunner:
         g_cu.copy_(host_cu[0])
         g_chunk_idx.copy_(host_chunk_idx[0])
         g_chunk_off.copy_(host_chunk_off[0])
-        g_pos_cos.copy_(self.model._cos_cached[:bucket_tokens].unsqueeze(0).expand(3, -1, -1))
-        g_pos_sin.copy_(self.model._sin_cached[:bucket_tokens].unsqueeze(0).expand(3, -1, -1))
 
         capture_state = SenseNovaDecisionInferStateInfo()
         capture_state.is_prefill = True
@@ -243,8 +235,7 @@ class DecisionPrefillCudaGraphRunner:
         capture_state.max_q_seq_len = bucket_tokens
         capture_state.max_kv_seq_len = bucket_tokens
         capture_state.cu_seqlens_int32 = g_cu
-        capture_state.position_cos = g_pos_cos
-        capture_state.position_sin = g_pos_sin
+        capture_state.position_ids = g_position_ids
         capture_state.dist_group = dist_group
 
         def _run_layers() -> None:
@@ -283,8 +274,7 @@ class DecisionPrefillCudaGraphRunner:
             nt_fixed=nt_fixed,
             graph=graph,
             g_hidden=g_hidden,
-            g_pos_cos=g_pos_cos,
-            g_pos_sin=g_pos_sin,
+            g_position_ids=g_position_ids,
             g_cu=g_cu,
             g_chunk_idx=g_chunk_idx,
             g_chunk_off=g_chunk_off,
@@ -355,8 +345,10 @@ class DecisionPrefillCudaGraphRunner:
         bucket.slot_events[slot] = dma_ev
 
         bucket.g_hidden[:total_tokens].copy_(hidden)
-        bucket.g_pos_cos[:, :total_tokens, :].copy_(infer_state.position_cos)
-        bucket.g_pos_sin[:, :total_tokens, :].copy_(infer_state.position_sin)
+        pos = infer_state.position_ids
+        if pos.ndim == 1:
+            pos = pos.unsqueeze(0).expand(3, -1)
+        bucket.g_position_ids[:, :total_tokens].copy_(pos)
 
         bucket.graph.replay()
         return bucket.g_out[:total_tokens]

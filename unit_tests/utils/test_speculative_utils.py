@@ -11,6 +11,8 @@ from unit_tests.common.attention.backends.step_fixture import make_infer_state
 from lightllm.common.attention.backend.backends.gqa.utils import dynamic_fa3_decode_rows
 from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
 from lightllm.common.attention.backend.backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
+from lightllm.common.basemodel.layer_weights.meta_weights import MMWeightTpl, QKRMSNORMWeight, RMSNormWeight
+from lightllm.common.quantization import Quantcfg
 from lightllm.models import get_draft_model_class
 from lightllm.models.qwen3_eagle.layer_weights.transformer_layer_weight import (
     Qwen3EagleTransformerLayerWeight,
@@ -41,14 +43,15 @@ def test_spec_draft_model_class_is_marked(module_name, class_name):
     assert model_class.is_mtp_draft_model is True
 
 
-def test_qwen3_eagle_uses_layers_checkpoint_prefix():
-    layer_weight = Qwen3EagleTransformerLayerWeight.__new__(Qwen3EagleTransformerLayerWeight)
-    layer_weight.layer_num_ = 2
+def test_qwen3_eagle_uses_layers_checkpoint_prefix(monkeypatch):
+    # Check the checkpoint keys without allocating GPU tensors.
+    for weight_cls in (MMWeightTpl, RMSNormWeight, QKRMSNORMWeight):
+        monkeypatch.setattr(weight_cls, "_create_weight", lambda self: None)
+    cfg = dict(n_layer=3, hidden_size=16, intermediate_size=32, num_attention_heads=4, num_key_value_heads=2)
+    layer_weight = Qwen3EagleTransformerLayerWeight(2, torch.float32, cfg, Quantcfg(cfg))
 
-    layer_weight._init_weight_names()
-
-    assert layer_weight._q_weight_name == "layers.2.self_attn.q_proj.weight"
-    assert layer_weight._hidden_norm_weight_name == "layers.2.hidden_norm.weight"
+    assert layer_weight.q_proj.weight_names == ["layers.2.self_attn.q_proj.weight"]
+    assert layer_weight.hidden_norm_weight_.weight_name == "layers.2.hidden_norm.weight"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

@@ -16,7 +16,11 @@ from lightllm.server.pd_io_struct import NodeRole, ObjType
 from lightllm.server.httpserver.async_queue import AsyncQueue
 from lightllm.utils.net_utils import get_hostname_ip, format_host_port
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
+from lightllm.utils.envs_utils import (
+    get_env_start_args,
+    get_lightllm_websocket_max_message_size,
+    get_pd_decode_token_batch_wait_ms,
+)
 from lightllm.utils.websocket_utils import (
     PD_HEARTBEAT_INTERVAL_SECONDS,
     PD_WEBSOCKET_WRITE_LIMIT,
@@ -363,12 +367,19 @@ async def _pd_process_generate(
             logger.exception(f"report pd node generate error failed, group_request_id: {group_request_id}")
 
 
-# 转发token的task
 async def _up_tokens_to_pd_master(
     forwarding_queue: AsyncQueue, websocket: ClientConnection, dp_index: Optional[int] = None
 ):
+    """按入队顺序将当前连接上各请求的输出批量转发给 PD Master。
+
+    多个 Detoken 进程独立处理不同请求，同一轮 Decode 的结果可能分几次入队。
+    每次唤醒都立即发送会产生大量 WebSocket 小包，增加两端的序列化和消息处理开销。
+    因此只在 Decode 端短暂等待，让相近时间到达的结果一起发送。Prefill 端直接转发，
+    避免给首 token 增加额外的等待时间。
+    """
+    batch_wait_window_ms = get_pd_decode_token_batch_wait_ms() if get_env_start_args().run_mode == "decode" else 0
     while True:
-        handle_list = await forwarding_queue.wait_to_get_all_data()
+        handle_list = await forwarding_queue.wait_to_get_all_data(batch_wait_window_ms=batch_wait_window_ms)
 
         if handle_list:
             load_info: dict = _get_load_info(dp_index)

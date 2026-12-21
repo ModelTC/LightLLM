@@ -21,6 +21,7 @@ from lightllm.common.attention.state.types import (
 )
 
 if TYPE_CHECKING:
+    from easydict import EasyDict
     from lightllm.common.attention.state.types import PageKind
 
 
@@ -189,6 +190,39 @@ def test_prefill_state_is_saved_and_restored(
     assert state.mtp_state_index[1].item() == 0
     assert torch.equal(state.conv_state[:, 1, :, :2].cpu(), pool.conv_state[1])
     assert torch.equal(state.ssm_state[:, 3].cpu(), pool.ssm_state[1])
+
+
+@pytest.mark.parametrize("cls", [GDNState, KDAState])
+@pytest.mark.parametrize("page_kind", ["big", "small"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_pinned_page_save_and_restore(
+    cls: type[GDNState] | type[KDAState],
+    page_kind: PageKind,
+    shared: bool,
+    cpu_args: EasyDict,
+):
+    cpu_args.enable_dp_prompt_cache_fetch = shared
+    state = make_state(cls, device="cuda", heads=96, mtp_step=0)
+    pool = state.big_pages_pool if page_kind == "big" else state.small_pages_pool
+    for tensor in (pool.conv_state, pool.ssm_state):
+        assert tensor.is_shared() == shared
+        assert tensor.is_pinned()
+
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    state.conv_state[:, 0].normal_(generator=generator)
+    state.ssm_state[:, 0].normal_(generator=generator)
+    state.save_bounded_att_runtime_to_pages(
+        req_indices=[0], state_token_lens=[8], page_kind=page_kind, page_slot_ids=[1]
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(pool.conv_state[1], state.conv_state[:, 0].cpu())
+    assert torch.equal(pool.ssm_state[1], state.ssm_state[:, 0].cpu())
+
+    state.restore_bounded_att_runtime_from_pages(
+        req_indices=[1], state_token_lens=[8], page_kind=page_kind, page_slot_ids=[1]
+    )
+    assert torch.equal(state.conv_state[:, 1], state.conv_state[:, 0])
+    assert torch.equal(state.ssm_state[:, 1], state.ssm_state[:, 0])
 
 
 def test_gdn_dimensions_and_page_restore():

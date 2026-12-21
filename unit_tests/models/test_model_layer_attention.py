@@ -1,5 +1,6 @@
 """Model layers create their Attention with their own layer properties when the model loads."""
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,8 @@ import torch
 from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
 from lightllm.common.attention.backend import manager as attention_backend_manager
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
+
+pytestmark = pytest.mark.usefixtures("cpu_rope")
 
 H, D = 8, 64
 
@@ -138,6 +141,8 @@ def test_gemma4_sliding_and_full_layers_share_one_triton_group(runtime_start_arg
     )
 
     net = dict(
+        max_seq_length=1024,
+        rope_theta=10000.0,
         num_attention_heads=4,
         num_key_value_heads=2,
         hidden_size=512,
@@ -170,6 +175,8 @@ def test_gpt_oss_layers_have_sinks_and_sliding_layers_a_window(runtime_start_arg
     )
 
     net = dict(
+        max_seq_length=1024,
+        rope_theta=10000.0,
         num_attention_heads=H,
         num_key_value_heads=2,
         hidden_size=H * D,
@@ -195,6 +202,8 @@ def test_neo_layers_attend_inside_image_spans_in_prefill_only(runtime_start_args
     )
 
     net = dict(
+        max_seq_length=1024,
+        rope_theta=10000.0,
         num_attention_heads=H,
         num_key_value_heads=2,
         hidden_size=H * D,
@@ -217,6 +226,8 @@ def test_dflash_layers_attend_only_in_decode_and_not_causally(sliding_window, ex
     )
 
     net = dict(
+        max_seq_length=1024,
+        rope_theta=10000.0,
         num_attention_heads=H,
         num_key_value_heads=2,
         hidden_size=H * D,
@@ -242,6 +253,8 @@ def test_dflash_decode_needs_an_implementation_of_non_causal_attention():
     )
 
     net = dict(
+        max_seq_length=1024,
+        rope_theta=10000.0,
         num_attention_heads=H,
         num_key_value_heads=2,
         hidden_size=H * D,
@@ -257,7 +270,10 @@ def test_dflash_decode_needs_an_implementation_of_non_causal_attention():
         bind_layers(model, layer)
 
 
-@pytest.mark.parametrize("rope_scaling", [None, {"type": "yarn", "factor": 40, "mscale_all_dim": 1.0}])
+@pytest.mark.parametrize(
+    "rope_scaling",
+    [None, {"type": "yarn", "factor": 40, "mscale_all_dim": 1.0, "original_max_position_embeddings": 4096}],
+)
 def test_deepseek2_layers_attend_over_expanded_keys_in_prefill_and_the_latent_cache_in_decode(
     runtime_start_args, rope_scaling
 ):
@@ -268,9 +284,10 @@ def test_deepseek2_layers_attend_over_expanded_keys_in_prefill_and_the_latent_ca
     from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import (
         Deepseek2TransformerLayerInfer,
     )
-    from lightllm.models.llama.yarn_rotary_utils import get_deepseek_mscale
 
     net = dict(
+        max_seq_length=1024,
+        rope_theta=10000.0,
         num_attention_heads=16,
         num_key_value_heads=16,
         hidden_size=1024,
@@ -289,7 +306,7 @@ def test_deepseek2_layers_attend_over_expanded_keys_in_prefill_and_the_latent_ca
         topk_group=1,
         rope_scaling=rope_scaling,
     )
-    scale = 192 ** -0.5 * (get_deepseek_mscale(40, 1.0) ** 2 if rope_scaling else 1.0)
+    scale = 192 ** -0.5 * ((1.0 + 0.1 * math.log(40.0)) ** 2 if rope_scaling else 1.0)
     model = make_model(None, backend="flashinfer")
     layers = [Deepseek2TransformerLayerInfer(i, net) for i in range(2)]
     bind_layers(model, *layers)

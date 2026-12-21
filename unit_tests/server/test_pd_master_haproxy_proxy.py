@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -86,6 +87,7 @@ def haproxy_proxy(tmp_path, request):
         "probe_status": {worker: {path: 200 for path in ("/liveness", "/readiness", "/health")} for worker in range(2)},
         "probe_delays": {},
         "probe_observations": [],
+        "delayed_probe_starts": [],
     }
     if getattr(request, "param", None) != "block_initial_health_checks":
         state["release_initial_probes"].set()
@@ -121,6 +123,8 @@ def haproxy_proxy(tmp_path, request):
             with state["lock"]:
                 status = state["probe_status"][self.server.worker_id].get(self.path, 200)
                 delay = state["probe_delays"].get((self.server.worker_id, self.path), 0)
+                if delay:
+                    state["delayed_probe_starts"].append(time.monotonic())
             if self.path in ("/liveness", "/readiness", "/health"):
                 state["release_initial_probes"].wait(timeout=15)
             if delay:
@@ -173,7 +177,15 @@ def haproxy_proxy(tmp_path, request):
         state_file = tmp_path / "haproxy-health.state"
         state_file.write_text(_build_initial_health_state(worker_ports), encoding="utf-8")
         config = tmp_path / "haproxy.cfg"
-        config.write_text(_build_haproxy_config(args, worker_ports, state_file), encoding="utf-8")
+        # Scale probe timing by 1/10 for real HAProxy tests. Keep routing and
+        # streaming timeouts intact. The launcher tests check production values.
+        config_text = _build_haproxy_config(args, worker_ports, state_file)
+        config_text = re.sub(
+            r"\b(inter|timeout check) (\d+)s\b",
+            lambda match: f"{match[1]} {int(match[2]) * 100}ms",
+            config_text,
+        )
+        config.write_text(config_text, encoding="utf-8")
         executable = str(Path(binary).resolve())
         check = subprocess.run([executable, "-c", "-f", str(config)], capture_output=True, text=True, timeout=5)
         assert check.returncode == 0, check.stderr
@@ -421,14 +433,20 @@ def test_real_haproxy_allows_slow_health_checks_and_rejects_a_timed_out_worker(h
     _wait_for_probe_response(opener, base_url, "/health", 503)
 
     # Recover from a known DOWN state so the initial UP default cannot hide a
-    # check timeout that is too short for the fixed-topology eight-second probe.
+    # check timeout that is too short for a 20s P/D probe (scaled by 1/10).
     with state["lock"]:
         state["probe_status"][1]["/health"] = 200
-        state["probe_delays"][(1, "/health")] = 8.5
-    _wait_for_probe_response(opener, base_url, "/health", 200, timeout=25)
+        state["probe_delays"][(1, "/health")] = 2.1
+    _wait_for_probe_response(opener, base_url, "/health", 200)
 
     with state["lock"]:
-        state["probe_delays"][(1, "/health")] = 13
-    _wait_for_probe_response(opener, base_url, "/health", 503, timeout=30)
+        state["probe_delays"][(1, "/health")] = 3.5
+    _wait_for_probe_response(opener, base_url, "/health", 503)
+    # Same worker and backend: HAProxy waits for completion (or timeout)
+    # before starting the next interval. Two timeouts are needed for DOWN.
+    with state["lock"]:
+        slow, first_timeout, second_timeout = state["delayed_probe_starts"]
+    assert first_timeout - slow >= 2.1 + 1.6 - 0.1
+    assert second_timeout - first_timeout >= 3.0 + 1.6 - 0.1
     assert _probe_response(opener, base_url, "/liveness")[0] == 200
     assert _probe_response(opener, base_url, "/readiness")[0] == 200

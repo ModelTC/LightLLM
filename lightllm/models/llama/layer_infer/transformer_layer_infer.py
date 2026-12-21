@@ -13,15 +13,14 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import s
 from lightllm.distributed.communication_op import all_gather_into_tensor, reduce_scatter_tensor
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.models.llama.layer_weights.transformer_layer_weight import LlamaTransformerLayerWeight
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
+from lightllm.common.rope import RopeConfig, get_rope
+from lightllm.utils import envs_utils
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
 
 class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
-    """ """
-
     def __init__(self, layer_num, network_config):
         super().__init__(layer_num, network_config)
         self.eps_ = network_config["rms_norm_eps"]
@@ -29,10 +28,23 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
         self.tp_k_head_num_ = max(network_config["num_key_value_heads"] // self.tp_world_size_, 1)
         self.tp_v_head_num_ = max(network_config["num_key_value_heads"] // self.tp_world_size_, 1)
         self.tp_o_head_num_ = self.tp_q_head_num_
-        self.head_dim_ = network_config["hidden_size"] // network_config["num_attention_heads"]
+        self.head_dim_ = network_config.get(
+            "head_dim", network_config["hidden_size"] // network_config["num_attention_heads"]
+        )
         self.embed_dim_ = network_config["hidden_size"]
         self._bind_func()
-        return
+        self.init_rope()
+
+    def init_rope(self):
+        layer_types = self.network_config_.get("layer_types") or ()
+        layer_type = layer_types[self.layer_num_] if self.layer_num_ < len(layer_types) else None
+        rope_config = RopeConfig.from_hf_config(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=self.network_config_["max_seq_length"],
+            layer_type=layer_type,
+        )
+        self.rope = get_rope(rope_config, dtype=envs_utils.get_llm_data_type())
 
     def attention_config(self, model: TpPartBaseModel) -> LayerAttentionConfig:
         args = model.args
@@ -110,16 +122,15 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
 
     def _get_qkv(
         self, input, infer_state: LlamaInferStateInfo, layer_weight: LlamaTransformerLayerWeight
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         input = self._tpsp_allgather(input, infer_state)
         q = layer_weight.q_proj.mm(input)
         cache_kv = layer_weight.kv_proj.mm(input).view(-1, (self.tp_k_head_num_ + self.tp_v_head_num_), self.head_dim_)
 
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q.view(-1, self.tp_q_head_num_, self.head_dim_),
             cache_kv[:, 0 : self.tp_k_head_num_, :],
-            infer_state.position_cos,
-            infer_state.position_sin,
         )
 
         return q, cache_kv

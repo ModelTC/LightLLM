@@ -1,5 +1,6 @@
 import json
 from dataclasses import asdict
+import numpy as np
 import pytest
 
 from lightllm.server.core.objs.req import Req
@@ -24,7 +25,7 @@ def test_qwen3_next_decode_cpu_pages_preserve_gdn_restore(
     monkeypatch.setattr("lightllm.server.core.objs.req.get_env_start_args", lambda: args)
     params = SamplingParams()
     params.init(tokenizer=None, max_new_tokens=1)
-    tokens = list(range(input_len))
+    tokens = np.arange(input_len, dtype=np.int64)
     req = local_req_memory()
     req.init(1, tokens, params, None)
 
@@ -46,7 +47,7 @@ def test_hybrid_decode_cpu_hashes_use_complete_kv_pages_independently_of_radix(m
     get_env_start_args.cache_clear()
     monkeypatch.setattr("lightllm.server.core.objs.req.is_hybrid_att_model", lambda _: True)
     try:
-        tokens = list(range(321))
+        tokens = np.arange(321, dtype=np.int64)
         req = Req()
         req.init(1, tokens, {"max_new_tokens": 1}, None)
         assert req.hybrid_token_hash_list.get_all() == compute_token_list_hash(tokens, 64)
@@ -94,7 +95,7 @@ def test_initialized_cpu_hashes_back_off_one_page_without_changing_radix(
     params = SamplingParams()
     params.init(tokenizer=None, max_new_tokens=1)
     params.pd_prefill_first = prefill_first
-    tokens = list(range(input_len))
+    tokens = np.arange(input_len, dtype=np.int64)
     req = local_req_memory()
     req.init(1, tokens, params, None)
     radix_hashes = compute_token_list_hash(tokens, 64)

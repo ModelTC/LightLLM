@@ -33,13 +33,14 @@ def test_grouped_output_projection_writes_directly_to_token_major_buffer(monkeyp
     )
     layer.tp_groups = groups
     layer.qk_rope_head_dim = 4
-    layer._select_rope = Mock(return_value=(None, None))
+    layer.rope = Mock()
     layer._tpsp_reduce = lambda input, infer_state: input
     layer.alloc_tensor = Mock(return_value=output_buffer)
     monkeypatch.setattr(transformer_layer_infer, "inverse_rotary_emb", Mock())
     weights = SimpleNamespace(o_proj_use_mm=False, wo_a_=projection, wo_b_=SimpleNamespace(mm=lambda value: value))
 
-    actual = layer._get_o(attention_output, SimpleNamespace(), weights)
+    state = SimpleNamespace(position_ids=torch.arange(rows, device=device))
+    actual = layer._get_o(attention_output, state, weights)
 
     assert actual.is_contiguous()
     assert actual.data_ptr() == output_buffer.data_ptr()

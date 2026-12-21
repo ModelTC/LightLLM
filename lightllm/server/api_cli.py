@@ -44,6 +44,15 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--detokenization_workers",
+        type=int,
+        default=None,
+        help=(
+            "Number of detokenization worker processes. When omitted, normal and prefill modes use 1, "
+            "and decode mode uses 2."
+        ),
+    )
+    parser.add_argument(
         "--disable_delay_response_start",
         action="store_true",
         help=(

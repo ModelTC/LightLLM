@@ -4,6 +4,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from lightllm.server.core.objs.io_objs import GroupReqIndexes
@@ -33,7 +34,7 @@ def test_only_unsafe_full_match_is_excluded_before_query(
     params = SamplingParams()
     params.init(tokenizer=None, max_new_tokens=1)
     params.pd_prefill_first = prefill_first
-    tokens = list(range(input_len))
+    tokens = np.arange(input_len, dtype=np.int64)
     req = local_req_memory()
     req.init(1, tokens, params, None)
     allowed = req.token_hash_list.get_all()

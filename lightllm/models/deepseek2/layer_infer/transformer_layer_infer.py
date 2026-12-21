@@ -1,5 +1,4 @@
 from lightllm.common.attention.state.full_att import FullAttentionState
-import os
 import torch
 from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Deepseek2TransformerLayerWeight
 from lightllm.common.attention.backend.backends.mla import (
@@ -10,12 +9,12 @@ from lightllm.common.attention.backend.backends.mla import (
 )
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.models.deepseek2.triton_kernel.sample_kv import sample_kv
+from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
 from functools import partial
 from typing import Generator
-from lightllm.models.llama.yarn_rotary_utils import get_deepseek_mscale
+from lightllm.utils import envs_utils
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -46,19 +45,21 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.n_group = network_config["n_group"]
         self.topk_group = network_config["topk_group"]
 
-        self.softmax_scale = (self.qk_nope_head_dim + self.qk_rope_head_dim) ** (-0.5)
-        if network_config.get("rope_scaling", None) is not None:
-            self.rope_scaling = network_config["rope_scaling"]
-            mscale_all_dim = self.rope_scaling.get("mscale_all_dim", 0)
-            scaling_factor = self.rope_scaling["factor"]
-            if mscale_all_dim:
-                mscale = get_deepseek_mscale(scaling_factor, mscale_all_dim)
-                self.softmax_scale = self.softmax_scale * mscale * mscale
-        self.enable_cc_method = not os.getenv("DISABLE_CC_METHOD", "False").upper() in ["ON", "TRUE", "1"]
         super().__init__(layer_num, network_config)
         self.num_heads = network_config["num_attention_heads"]
         self.num_kv_heads = network_config["num_key_value_heads"]
-        return
+
+        qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.softmax_scale = qk_head_dim ** -0.5 * self.rope.config.softmax_scale_factor
+
+    def init_rope(self):
+        rope_config = RopeConfig.from_hf_config(
+            self.network_config_,
+            head_dim=self.qk_rope_head_dim,
+            max_position=self.network_config_["max_seq_length"],
+            is_neox_style=False,
+        )
+        self.rope = get_rope(rope_config, dtype=envs_utils.get_llm_data_type())
 
     def attention_config(self, model) -> LayerAttentionConfig:
         # Prefill attends over keys and values expanded from the latent cache; decode over the
@@ -195,11 +196,10 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             layer_weight.kv_a_layernorm_(
                 cache_kv[:, :, : self.kv_lora_rank], eps=self.eps_, out=cache_kv[:, :, : self.kv_lora_rank]
             )
-            rotary_emb_fwd(
+            self.rope(
+                infer_state.position_ids,
                 q_rope,
                 cache_kv[:, :, self.kv_lora_rank :],
-                infer_state.position_cos,
-                infer_state.position_sin,
             )
 
             return q, cache_kv
@@ -218,11 +218,10 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             layer_weight.kv_a_layernorm_(
                 cache_kv[:, :, : self.kv_lora_rank], eps=self.eps_, out=cache_kv[:, :, : self.kv_lora_rank]
             )
-            rotary_emb_fwd(
+            self.rope(
+                infer_state.position_ids,
                 q_rope,
                 cache_kv[:, :, self.kv_lora_rank :],
-                infer_state.position_cos,
-                infer_state.position_sin,
             )
             return q, cache_kv
 

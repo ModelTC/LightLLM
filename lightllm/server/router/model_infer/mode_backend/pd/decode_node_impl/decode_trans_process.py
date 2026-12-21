@@ -302,13 +302,18 @@ class _DecodeTransModule:
                         remote_trans_task = notify_obj
                         if remote_trans_task.write_stage == "request":
                             with self.waiting_dict_lock:
-                                local_trans_task = self.waiting_dict.pop(remote_trans_task.get_key(), None)
+                                local_trans_task = self.waiting_dict.get(remote_trans_task.get_key())
+                                if local_trans_task is not None:
+                                    # 等页期间任务仍留在 waiting_dict 中，正常协议下同一任务只会收到一次 request。
+                                    assert (
+                                        local_trans_task.prefill_agent_name is None
+                                    ), f"duplicate WRITE request for waiting task: {local_trans_task.to_str()}"
+                                    local_trans_task.shared_time_out_mark.update()
+                                    local_trans_task.prefill_agent_name = remote_trans_task.prefill_agent_name
+                                    local_trans_task.prefill_agent_metadata = remote_trans_task.prefill_agent_metadata
+                                    local_trans_task.prefill_num_pages = remote_trans_task.prefill_num_pages
+                                    local_trans_task.prefill_page_reg_desc = remote_trans_task.prefill_page_reg_desc
                             if local_trans_task is not None:
-                                local_trans_task.shared_time_out_mark.update()
-                                local_trans_task.prefill_agent_name = remote_trans_task.prefill_agent_name
-                                local_trans_task.prefill_agent_metadata = remote_trans_task.prefill_agent_metadata
-                                local_trans_task.prefill_num_pages = remote_trans_task.prefill_num_pages
-                                local_trans_task.prefill_page_reg_desc = remote_trans_task.prefill_page_reg_desc
                                 self.request_page_task_queue.put(local_trans_task)
                                 if self.args.pd_detail_log:
                                     logger.debug(f"recv WRITE request from prefill: {remote_trans_task.to_str()}")
@@ -334,6 +339,11 @@ class _DecodeTransModule:
                         if remote_trans_task.write_stage == "done":
                             with self.waiting_dict_lock:
                                 local_trans_task = self.waiting_dict.pop(remote_trans_task.get_key(), None)
+                                if local_trans_task is not None:
+                                    # 正常协议下只有已分配暂存页并发送 READY 后才会收到 done。
+                                    assert (
+                                        local_trans_task.dst_page_index is not None
+                                    ), f"recv WRITE done before page assignment: {local_trans_task.to_str()}"
                             if local_trans_task is not None:
                                 local_trans_task.shared_time_out_mark.update()
                                 local_trans_task.first_gen_token_id = remote_trans_task.first_gen_token_id
@@ -378,12 +388,22 @@ class _DecodeTransModule:
         while True:
             dst_page_index = self.page_index_queue.get()
             trans_task: PDChunckedTransTask = self.request_page_task_queue.get()
-            trans_task.dst_page_index = dst_page_index
-            trans_task.start_trans_time = time.time()
             key = trans_task.get_key()
+            with self.waiting_dict_lock:
+                waiting_task = self.waiting_dict.get(key)
+                if waiting_task is None:
+                    # 任务在 request_page_task_queue 等页期间仍留在 waiting_dict 中，
+                    # 若已被 _abort、超时检查或对端错误通知移除，则直接归还刚取出的暂存页并跳过，
+                    # 避免过期任务继续分配页和发送 READY。page_index_queue 为无界队列，锁内 put 不会阻塞。
+                    self.page_index_queue.put(dst_page_index)
+                    continue
+                # 同 key 指向另一任务对象属于异常碰撞/重复派发，用 assert 暴露。
+                assert (
+                    waiting_task is trans_task
+                ), f"waiting task replaced before page assignment: {waiting_task.to_str()}"
+                trans_task.dst_page_index = dst_page_index
+                trans_task.start_trans_time = time.time()
             try:
-                with self.waiting_dict_lock:
-                    self.waiting_dict[key] = trans_task
                 self.transporter.send_write_ready_task_to_prefill_node(trans_task=trans_task)
             except BaseException as e:
                 # 发送 READY 期间，另一个线程可能已经处理了超时或收到了 Prefill 的回复。

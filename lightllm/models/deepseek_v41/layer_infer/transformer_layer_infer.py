@@ -23,7 +23,9 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         )
 
     def _init_compress_and_index(self):
-        self.index_infer = DeepseekV41IndexInfer(self.layer_num_, self.network_config_)
+        self.index_infer = DeepseekV41IndexInfer(layer_idx=self.layer_num_, network_config=self.network_config_)
+        if self.compress_ratio:
+            self.index_infer.rope = self.rope
 
     def _get_qkv(
         self,
@@ -43,10 +45,11 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         state = infer_state.swa_state
         swa, _ = infer_state.get_att_kv(self.layer_num_)
         fused_kv_norm_rope_to_swa(
-            kv=kv,
-            kv_norm_weight=layer_weight.kv_norm_.weight,
+            kv,
+            layer_weight.kv_norm_.weight,
             eps=self.eps_,
-            freqs_cis=self.freqs_cis,
+            cos_table=self.rope.cos_cached,
+            sin_table=self.rope.sin_cached,
             position_ids=infer_state.position_ids,
             swa_write_slots=infer_state.dsv4_swa_write_slots,
             swa_runtime_write_slots=infer_state.dsv4_swa_runtime_write_slots,
@@ -74,7 +77,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             q_in = wq_b.mm(q_lora).view(shape)
             q = self._alloc_q(tokens, infer_state, q_in)
             q_heads = q[:, : self.tp_q_head_num_, :]
-        apply_attention_query_rope(q_in, q_heads, self.freqs_cis, infer_state.position_ids)
+        apply_attention_query_rope(q_in, q_heads, self.rope.cos_cached, self.rope.sin_cached, infer_state.position_ids)
         return q
 
     def _hc_attn_in(self, input_embdings, infer_state, layer_weight):
@@ -190,10 +193,11 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
         self.index_infer.write_indexer_k(latent, infer_state, layer_weight)
         rotate_and_cache_compressed_kv(
             latent,
-            self.freqs_cis,
-            infer_state.mem_index,
-            infer_state.position_ids,
-            infer_state.get_compressed_kv_view(self.layer_num_).kv,
-            ratio,
-            infer_state.get_compressed_kv_state(self.layer_num_).config.block_token_size // ratio,
+            self.rope.cos_cached,
+            self.rope.sin_cached,
+            full_kv_slots=infer_state.mem_index,
+            position_ids=infer_state.position_ids,
+            compressed_kv_cache=infer_state.get_compressed_kv_view(self.layer_num_).kv,
+            compression_ratio=ratio,
+            compressed_page_size=infer_state.get_compressed_kv_state(self.layer_num_).config.block_token_size // ratio,
         )
