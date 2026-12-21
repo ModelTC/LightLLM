@@ -315,6 +315,7 @@ def test_pd_first_token_updates_constraint_before_sampling(
     for request in (req, good):
         init_request(compiler, request)
     req.pd_task_success_num = 0
+    req.infer_aborted = False
     req.shm_req.shm_prompt_ids.arr.append(0)
     req.shm_req.shm_logprobs = SimpleNamespace(arr=[None] * (req.shm_req.input_len + 1))
     req.set_next_gen_token_id = MethodType(infer_batch.InferReq.set_next_gen_token_id, req)

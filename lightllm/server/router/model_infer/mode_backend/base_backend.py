@@ -624,10 +624,11 @@ class ModeBackend:
                         req.pd_task_failed_num += 1
                     else:
                         req.pd_task_success_num += 1
-                        # pd decode 节点需要预填充 prefill 节点发送过来的产生的首token信息，以使
-                        # 推理过程可以继续。
+                        # pd decode 节点需要预填充 prefill 节点发送过来的产生的首 token 信息，以使
+                        # 推理过程可以继续。详见 decode_trans_process._ReqFirstTokenState；
+                        # 若请求在传输完成前已被 abort，这里丢弃首 token。
                         if self.is_pd_decode_mode:
-                            if obj.first_gen_token_id is not None:
+                            if obj.first_gen_token_id is not None and not req.infer_aborted:
                                 assert req.cur_output_len == 0
                                 req.cur_output_len += 1
                                 req_to_next_token_ids = (
