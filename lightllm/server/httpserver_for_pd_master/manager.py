@@ -198,6 +198,18 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         return await self.pd_manager.select_p_d_node(prompt, sampling_params, multimodal_params)
 
+    async def select_decode_node(
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+    ) -> PD_Client_Obj:
+        if not hasattr(self.pd_manager, "select_decode_node"):
+            _, d_node, _ = await self.select_p_d_node(
+                prompt=prompt,
+                sampling_params=sampling_params,
+                multimodal_params=multimodal_params,
+            )
+            return d_node
+        return await self.pd_manager.select_decode_node(prompt, sampling_params, multimodal_params)
+
     async def _wait_for_pd_master_request_slot(self) -> None:
         """PD Master 请求准入的预留接口，当前不执行限流。"""
         return
@@ -1083,3 +1095,12 @@ class PDManager:
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         return await self.selector.select_p_d_node(prompt, sampling_params, multimodal_params)
+
+    async def select_decode_node(
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+    ) -> PD_Client_Obj:
+        selector_method = getattr(self.selector, "select_decode_node", None)
+        if callable(selector_method):
+            return await selector_method(prompt, sampling_params, multimodal_params)
+        _, d_node, _ = await self.selector.select_p_d_node(prompt, sampling_params, multimodal_params)
+        return d_node

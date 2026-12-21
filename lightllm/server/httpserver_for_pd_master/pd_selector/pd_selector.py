@@ -38,10 +38,21 @@ class PDSelector:
         self.prefill_nodes = prefill_nodes
         self.decode_nodes = decode_nodes
 
+    def _check_available_decode_nodes(self):
+        if not self.decode_nodes:
+            raise ServerBusyError("No available decode nodes")
+
     async def select_p_d_node(
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         raise NotImplementedError("Subclass must implement this method")
+
+    async def select_decode_node(
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+    ) -> PD_Client_Obj:
+        """Select only Decode while retaining compatibility with custom selectors."""
+        _, d_node, _ = await self.select_p_d_node(prompt, sampling_params, multimodal_params)
+        return d_node
 
     def record_prompt_cache_hit_rate(self, cache_hit_rate: float) -> None:
         """记录推理侧返回的 prompt cache 命中率；非 cache-aware 策略无需处理。"""
@@ -61,6 +72,12 @@ class RandomSelector(PDSelector):
         p_node = random.choice(self.prefill_nodes)
         d_node = random.choice(self.decode_nodes)
         return p_node, d_node, PDSelectionExtraInfo()
+
+    async def select_decode_node(
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+    ) -> PD_Client_Obj:
+        self._check_available_decode_nodes()
+        return random.choice(self.decode_nodes)
 
 
 class RoundRobinSelector(PDSelector):
@@ -82,6 +99,15 @@ class RoundRobinSelector(PDSelector):
         self.decode_node_index += 1
         return p_node, d_node, PDSelectionExtraInfo()
 
+    async def select_decode_node(
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+    ) -> PD_Client_Obj:
+        self._check_available_decode_nodes()
+        self.decode_node_index %= len(self.decode_nodes)
+        d_node = self.decode_nodes[self.decode_node_index]
+        self.decode_node_index += 1
+        return d_node
+
 
 class AdaptiveLoadSelector(PDSelector):
     """基于负载使用情况的选择器"""
@@ -93,6 +119,12 @@ class AdaptiveLoadSelector(PDSelector):
         d_node = self._importance_sampling(self.decode_nodes)
 
         return p_node, d_node, PDSelectionExtraInfo()
+
+    async def select_decode_node(
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+    ) -> PD_Client_Obj:
+        self._check_available_decode_nodes()
+        return self._importance_sampling(self.decode_nodes)
 
     def _importance_sampling(self, nodes: List[PD_Client_Obj]):
         return random.choices(nodes, weights=[max(1.0 - e.run_status.total_token_usage_rate, 0.02) for e in nodes])[0]

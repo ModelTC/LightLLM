@@ -109,11 +109,11 @@ class HttpPdPrefillFirstManagerHelper:
 
             # 2. 还要继续生成时让 decode 占页，并开始等 upkv。upkv 到达就下发端点，与首 token 并行。
             if not only_gen_one_token:
-                # TODO: 这里再次调用 select_p_d_node。round_robin 每次都会把 prefill 和 decode 的下标都加 1。
-                # 请求开始时已经选过一次，这次只用返回的 decode，prefill 下标仍被空走一步。
-                # 两台节点时，真正用到的 prefill 会固定在同一台，decode 固定在另一台。
+                # Prefill was selected before this phase; keep selection_lock so
+                # custom/legacy paired-selection fallbacks stay serialized with
+                # the initial P/D selection and cache reservation.
                 async with self.pd_manager.selector.selection_lock:
-                    _, d_node, _ = await self.select_p_d_node(
+                    d_node = await self.select_decode_node(
                         prompt=prompt,
                         sampling_params=sampling_params,
                         multimodal_params=multimodal_params,
