@@ -1,3 +1,4 @@
+import os
 import torch
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -25,6 +26,16 @@ class TopkLogprobRow:
 
 
 TopkLogprobRows = List[Optional[TopkLogprobRow]]
+
+
+def is_fused_flashinfer_softmax_enabled() -> bool:
+    """Return whether sample() fuses temperature division + softmax via flashinfer.sampling.softmax (default OFF)."""
+    raw = os.getenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", "0").strip().lower()
+    if raw in ("0", "false", "off", "no", ""):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    raise ValueError(f"LIGHTLLM_FUSED_FLASHINFER_SOFTMAX must be boolean (0/1/true/false), got {raw!r}")
 
 
 def sample(
@@ -100,7 +111,19 @@ def sample(
             cu_invalid_token_num=cu_invalid_token_num,
         )
 
-    logits.div_(b_temperatures.view((-1, 1)))
+    topk_logprobs_rows, max_topk = _collect_topk_logprobs_rows(reqs=reqs, has_output=has_output)
+    use_fused_softmax = (
+        is_fused_flashinfer_softmax_enabled()
+        and not has_output_constraints
+        and not is_all_greedy
+        and not topk_logprobs_rows
+        and logits.is_cuda
+        and logits.dtype == torch.float32
+        # FlashInfer softmax 要求 logits 内存连续，非连续视图回退旧路径。
+        and logits.is_contiguous()
+    )
+    if not use_fused_softmax:
+        logits.div_(b_temperatures.view((-1, 1)))
     # Apply hard constraints after all penalties. In particular, the EOS length
     # penalty must not turn a masked -inf into NaN or re-enable a forbidden EOS.
     if has_output_constraints:
@@ -116,7 +139,12 @@ def sample(
     if is_all_greedy:
         next_token_ids, next_token_logprobs = local_vocab_greedy_logprob(logits)
     else:
-        probs = torch.softmax(logits, dim=-1)
+        if use_fused_softmax:
+            from flashinfer.sampling import softmax as flashinfer_softmax
+
+            probs = flashinfer_softmax(logits, temperature=b_temperatures)
+        else:
+            probs = torch.softmax(logits, dim=-1)
         if skip_top_k and skip_top_p:
             next_token_ids = _random_sample(probs, reqs, exist_req_use_random_seed)
             next_token_logprobs = probs.gather(1, next_token_ids.view(-1, 1)).log().view(-1)
@@ -126,7 +154,6 @@ def sample(
             )
 
     output_topk_logprobs: TopkLogprobRows = [None] * len(reqs)
-    topk_logprobs_rows, max_topk = _collect_topk_logprobs_rows(reqs=reqs, has_output=has_output)
     if topk_logprobs_rows:
         next_token_logprobs, output_topk_logprobs = _capture_topk_logprobs(
             logits=logits,
