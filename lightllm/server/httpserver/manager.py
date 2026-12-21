@@ -494,6 +494,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
             try:
                 for i, req_index in enumerate(alloced_req_indexes):
                     req_obj = await self.shm_req_manager.async_get_req_obj_by_index(req_index)
+                    # 必须先收集对象：后续 init 或写入编译语法都可能抛异常，异常分支需据此归还引用。
                     req_objs.append(req_obj)
                     req_obj.init(
                         group_request_id + i,
