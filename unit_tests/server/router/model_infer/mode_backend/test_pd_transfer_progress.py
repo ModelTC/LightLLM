@@ -126,6 +126,10 @@ def test_matched_notifications_refresh_local_siblings_only(monkeypatch, stage):
     monkeypatch.setattr(decode_trans_process.time, "time", lambda: now[0])
     monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _device: None)
     first, sibling, unrelated = make_task(1, 0), make_task(1, 1), make_task(2, 0)
+    if stage == "request":
+        first.prefill_agent_name = None
+    else:
+        first.dst_page_index = 0
     first.shared_time_out_mark = sibling.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
     unrelated.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
     module = make_module(first, sibling, unrelated)
@@ -147,12 +151,14 @@ def test_matched_notifications_refresh_local_siblings_only(monkeypatch, stage):
     assert target_queue.get_nowait() is first
 
     # The repeated notify cannot keep siblings alive once its waiting task was removed.
+    module.waiting_dict.pop(first.get_key(), None)
     now[0] = 110.0
     with monkeypatch.context() as patch:
         patch.setattr(module, "_check_tasks_time_out", Mock(side_effect=_StopLoop))
         with pytest.raises(_StopLoop):
             module.accept_peer_task_loop()
     assert sibling.shared_time_out_mark.time_mark == 109.0
+    assert target_queue.empty()
     module.transporter.send_error_info_to_prefill_node.assert_called_once()
 
 
@@ -182,6 +188,7 @@ def test_started_transfer_keeps_real_per_page_timeout(monkeypatch):
 def test_cancel_before_page_assignment(monkeypatch, reason):
     monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _: None)
     task = make_task(1, 0)
+    task.prefill_agent_name = None
     task.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
     module = make_module(task)
     remote = make_task(1, 0)
@@ -221,7 +228,6 @@ def test_request_page_loop_assigns_page_to_waiting_task(monkeypatch):
     monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _: None)
     task = make_task(1, 0)
     task.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
-    task._queued_for_page = True
     module = make_module(task)
     module.transporter.send_write_ready_task_to_prefill_node = Mock()
     module.request_page_task_queue = _SequenceQueue(task)
@@ -230,8 +236,39 @@ def test_request_page_loop_assigns_page_to_waiting_task(monkeypatch):
         module.request_page_loop()
     module.transporter.send_write_ready_task_to_prefill_node.assert_called_once_with(trans_task=task)
     assert task.dst_page_index == 5
-    assert not task._queued_for_page
     assert module.waiting_dict == {task.get_key(): task}
+
+
+def test_duplicate_request_raises_assertion(monkeypatch):
+    monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _: None)
+    task = make_task(1, 0)
+    task.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
+    module = make_module(task)
+    remote = make_task(1, 0)
+    remote.write_stage = "request"
+    module.transporter.get_new_notifs = lambda: {"prefill": [pickle.dumps(remote)]}
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_check_tasks_time_out", Mock(side_effect=_StopLoop))
+        with pytest.raises(AssertionError, match="duplicate WRITE request"):
+            module.accept_peer_task_loop()
+    assert module.request_page_task_queue.empty()
+
+
+@pytest.mark.parametrize("prefill_agent_name", [None, "prefill"])
+def test_premature_done_raises_assertion(monkeypatch, prefill_agent_name):
+    monkeypatch.setattr(decode_trans_process.torch.cuda, "set_device", lambda _: None)
+    task = make_task(1, 0)
+    task.prefill_agent_name = prefill_agent_name
+    task.shared_time_out_mark = decode_trans_process._SharedTimeOutMark()
+    module = make_module(task)
+    remote = make_task(1, 0)
+    remote.write_stage = "done"
+    module.transporter.get_new_notifs = lambda: {"prefill": [pickle.dumps(remote)]}
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_check_tasks_time_out", Mock(side_effect=_StopLoop))
+        with pytest.raises(AssertionError, match="before page assignment"):
+            module.accept_peer_task_loop()
+    assert module.ready_page_task_queue.empty()
 
 
 @pytest.mark.parametrize("mode", ["nixl", "nccl"])
