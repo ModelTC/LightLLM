@@ -246,9 +246,10 @@ def _process_reasoning_stream(
         )
     parser = reasoning_parser_dict[index]
     token_id = metadata.get("id")
-    if token_id is not None:
-        parser.update_reasoning_token_count(int(token_id))
-    return parser.parse_stream_chunk(delta)
+    parsed_token_id = int(token_id) if token_id is not None else None
+    if parsed_token_id is not None:
+        parser.update_reasoning_token_count(parsed_token_id, delta)
+    return parser.parse_stream_chunk(delta, token_id=parsed_token_id)
 
 
 def _process_tools_stream(index: int, delta: str, parser_dict: Dict, request: ChatCompletionRequest):
@@ -496,7 +497,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     reasoning_parser_dict[sub_req_id] = parser
                 token_id = metadata.get("id")
                 if token_id is not None:
-                    parser.update_reasoning_token_count(int(token_id))
+                    parser.update_reasoning_token_count(int(token_id), request_output)
             if finish_status.is_finished():
                 finish_reason_dict[sub_req_id] = finish_status.get_finish_reason()
                 prompt_tokens_dict[sub_req_id] = metadata["prompt_tokens"]
