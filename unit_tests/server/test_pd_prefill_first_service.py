@@ -950,7 +950,7 @@ def test_37_prefill_disconnect_fails_the_in_flight_request(prefill_first_service
     _run(prefill_first_service, scenario)
 
 
-def test_38_round_robin_second_select_pins_prefill_and_advances_decode(prefill_first_service):
+def test_38_round_robin_second_select_advances_only_decode(prefill_first_service):
     async def scenario(master):
         async with _open(master, nodes=_two_nodes()) as (peers, client):
             for _ in range(3):
@@ -962,11 +962,12 @@ def test_38_round_robin_second_select_pins_prefill_and_advances_decode(prefill_f
                 by_master[item["master_id"]]["prefill"].append(item["node_name"])
             for item in peers.decode_reqs:
                 by_master[item["master_id"]]["decode"].append(item["node_name"])
-            assert by_master
+            assert sum(len(names["prefill"]) for names in by_master.values()) == 3
+            assert any(len(names["prefill"]) > 1 for names in by_master.values())
             for names in by_master.values():
-                assert len(set(names["prefill"])) == 1
+                assert len(names["prefill"]) == len(names["decode"])
+                assert all(left != right for left, right in zip(names["prefill"], names["prefill"][1:]))
                 assert len(set(names["decode"])) == 1
-                assert names["prefill"][0].rsplit("-", 1)[-1] != names["decode"][0].rsplit("-", 1)[-1]
 
     _run(prefill_first_service, scenario)
 

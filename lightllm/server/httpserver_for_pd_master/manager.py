@@ -1083,3 +1083,10 @@ class PDManager:
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
         return await self.selector.select_p_d_node(prompt, sampling_params, multimodal_params)
+
+    async def select_decode_node(
+        self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
+    ) -> PD_Client_Obj:
+        if not self.decode_nodes:
+            raise ServerBusyError("No available decode nodes")
+        return await self.selector.select_decode_node(prompt, sampling_params, multimodal_params)

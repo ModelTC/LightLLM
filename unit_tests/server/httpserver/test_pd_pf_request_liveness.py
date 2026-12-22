@@ -60,6 +60,7 @@ class _Session:
         self.p_node = PD_Client_Obj(1, "prefill:8000", "prefill", {}, sub_connections={"p": self.p_ws})
         self.d_node = PD_Client_Obj(2, "decode:8000", "decode", {}, sub_connections={"d": self.d_ws})
         self.manager.select_p_d_node = AsyncMock(return_value=(self.p_node, self.d_node, None))
+        self.manager.pd_manager.select_decode_node = AsyncMock(return_value=self.d_node)
         if prefill_first:
             self.stream = self.manager.fetch_prefill_first_stream(
                 self.p_node, "prompt", self.params, MultimodalParams(), self.request, ORIGIN_ID
