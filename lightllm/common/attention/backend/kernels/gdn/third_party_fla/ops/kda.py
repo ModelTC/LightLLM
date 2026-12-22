@@ -971,6 +971,11 @@ def kda_gate_cumsum_fwd_kernel(
         )
         b_gate = b_a * b_softplus
 
+    # TODO: tl.cumsum and the original tl.dot implementation below use different FP32
+    # accumulation orders, so small numerical differences may occur.
+    # o_t = tl.arange(0, chunk_size)
+    # m_cumsum = tl.where(o_t[:, None] >= o_t[None, :], 1.0, 0.0)
+    # b_y = tl.dot(m_cumsum, b_gate, allow_tf32=False) * cumsum_scale
     b_y = tl.cumsum(b_gate, axis=0) * cumsum_scale
     tl.store(p_y, b_y.to(p_y.dtype.element_ty), boundary_check=(0, 1))
 
