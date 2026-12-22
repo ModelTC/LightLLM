@@ -121,8 +121,8 @@ def _select_topk(scores, weights, ids, valid_count, BLOCK: tl.constexpr, K: tl.c
         remaining = tl.where(match, -float("inf"), remaining)
         j += 1
     if fallback:
-        # Sort keys and indices only. Carrying a third vector through
-        # every bitonic stage is unnecessary even on the fallback path.
+        # Pass scores as the unused payload (Triton helpers cannot return None
+        # in a tuple) and gather weights once from the sorted indices.
         _, _, indexes = argsort(scores, scores, ids, descending=True, valid_count=valid_count)
         selected = tl.gather(weights, indexes, axis=0)
     return selected, indexes
@@ -136,11 +136,6 @@ def grouped_topk_kernel(
     correction_bias_ptr,
     correction_bias_stride,
     scores_buffer_ptr,  # [token_num, total_expert_num]
-    scores_stride_m,
-    scores_stride_n,
-    scores_stride_token_m,
-    scores_stride_group,
-    scores_stride_group_v,
     out_topk_weights,
     out_topk_weights_stride_m,
     out_topk_weights_stride_n,
@@ -160,7 +155,6 @@ def grouped_topk_kernel(
     RENORMALIZE: tl.constexpr,
     GROUP_SCORE_USED_TOPK_NUM: tl.constexpr,
     PARTIAL_K: tl.constexpr,
-    routed_scaling_factor,
 ):
     token_index = tl.program_id(axis=0)
     offs_n = tl.arange(0, EXPERT_BLOCK_SIZE)
@@ -187,14 +181,14 @@ def grouped_topk_kernel(
     else:
         offs_group = tl.arange(0, EXPERT_GROUP_NUM)
         offs_group_v = tl.arange(0, EXPERT_GROUP_SIZE)
-        tl.store(scores_buffer_ptr + scores_stride_m * token_index + offs_n, scores, mask=offs_n < total_expert_num)
+        scores_row_ptr = scores_buffer_ptr + total_expert_num * token_index
+        group_offs = offs_group[:, None] * group_expert_num + offs_group_v[None, :]
+        group_mask = (offs_group < group_num)[:, None] & (offs_group_v < group_expert_num)[None, :]
+        tl.store(scores_row_ptr + offs_n, scores, mask=offs_n < total_expert_num)
         tl.debug_barrier()
         group_scores = tl.load(
-            scores_buffer_ptr
-            + scores_stride_token_m * token_index
-            + offs_group[:, None] * scores_stride_group
-            + offs_group_v[None, :] * scores_stride_group_v,
-            mask=(offs_group < group_num)[:, None] & (offs_group_v < group_expert_num)[None, :],
+            scores_row_ptr + group_offs,
+            mask=group_mask,
             other=-10000000.0,
         )  # [group, group_size]
 
@@ -215,17 +209,10 @@ def grouped_topk_kernel(
             -10000000.0,
         )
 
-        tl.store(
-            scores_buffer_ptr
-            + scores_stride_token_m * token_index
-            + offs_group[:, None] * scores_stride_group
-            + offs_group_v[None, :] * scores_stride_group_v,
-            mask_group_scores,
-            mask=((offs_group < group_num)[:, None]) & ((offs_group_v < group_expert_num)[None, :]),
-        )  # [group, group_size]
+        tl.store(scores_row_ptr + group_offs, mask_group_scores, mask=group_mask)  # [group, group_size]
         tl.debug_barrier()
         mask_scores = tl.load(
-            scores_buffer_ptr + scores_stride_m * token_index + offs_n,
+            scores_row_ptr + offs_n,
             mask=offs_n < total_expert_num,
             other=-10000000.0,
         )
@@ -247,7 +234,7 @@ def grouped_topk_kernel(
         sorted_scores = sorted_scores / sum_scores
     tl.store(
         out_topk_weights + token_index * out_topk_weights_stride_m + offs_n,
-        sorted_scores * routed_scaling_factor,
+        sorted_scores,
         mask=offs_n < topk_num,
     )
     tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, sorted_indexes, mask=offs_n < topk_num)
@@ -263,7 +250,6 @@ def triton_grouped_topk(
     topk_group: int = 0,
     scoring_func: str = "softmax",
     group_score_used_topk_num=2,
-    routed_scaling_factor: float = 1.0,
 ):
 
     token_num, total_expert_num = gating_output.shape
@@ -277,13 +263,17 @@ def triton_grouped_topk(
     else:
         dtype = torch.float32
 
-    scores_buffer = None
-    if num_expert_group != 1:
-        scores_buffer = torch.empty((token_num, total_expert_num), dtype=dtype, device=gating_output.device)
+    scores_buffer = (
+        torch.empty((token_num, total_expert_num), dtype=dtype, device=gating_output.device)
+        if num_expert_group != 1
+        else None
+    )
     out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device=gating_output.device)
     out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device=gating_output.device)
 
     assert total_expert_num % num_expert_group == 0
+    group_expert_num = total_expert_num // num_expert_group
+    expert_block_size = triton.next_power_of_2(total_expert_num)
 
     # With one group we can select K maxima directly. Bound the unrolled
     # reductions by the depth of the reduction tree. A full bitonic sort
@@ -293,14 +283,11 @@ def triton_grouped_topk(
     partial_selection = (
         num_expert_group == 1
         and 0 < topk <= (total_expert_num - 1).bit_length()
-        and topk * 32 <= triton.next_power_of_2(total_expert_num)
+        and topk * 32 <= expert_block_size
         and gating_output.dtype == torch.float32
         and is_hopper(gating_output.device)
     )
-    if token_num <= 256 or partial_selection:
-        num_warps = 4
-    else:
-        num_warps = 1
+    num_warps = 4 if token_num <= 256 or partial_selection else 1
 
     grouped_topk_kernel[(token_num,)](
         gating_output,
@@ -308,29 +295,23 @@ def triton_grouped_topk(
         correction_bias,
         correction_bias.stride(0) if has_correction_bias else 0,
         scores_buffer,
-        total_expert_num,
-        1,
-        total_expert_num,
-        total_expert_num // num_expert_group,
-        1,
         out_topk_weights,
         *out_topk_weights.stride(),
         out_topk_ids,
         *out_topk_ids.stride(),
         group_num=num_expert_group,
-        group_expert_num=total_expert_num // num_expert_group,
+        group_expert_num=group_expert_num,
         total_expert_num=total_expert_num,
         topk_num=topk,
         group_topk_num=topk_group,
         IS_SIGMOID=scoring_func == "sigmoid",
         HAS_CORRECTION_BIAS=has_correction_bias,
-        EXPERT_BLOCK_SIZE=triton.next_power_of_2(total_expert_num),
+        EXPERT_BLOCK_SIZE=expert_block_size,
         EXPERT_GROUP_NUM=triton.next_power_of_2(num_expert_group),
-        EXPERT_GROUP_SIZE=triton.next_power_of_2(total_expert_num // num_expert_group),
+        EXPERT_GROUP_SIZE=triton.next_power_of_2(group_expert_num),
         RENORMALIZE=renormalize,
         GROUP_SCORE_USED_TOPK_NUM=group_score_used_topk_num,
         PARTIAL_K=topk if partial_selection else 0,
-        routed_scaling_factor=float(routed_scaling_factor),
         num_warps=num_warps,
         num_stages=1,
     )

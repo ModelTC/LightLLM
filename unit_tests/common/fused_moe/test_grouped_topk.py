@@ -114,7 +114,7 @@ def test_single_group_matches_selection_with_all_groups_active(token_count, bias
 
 @pytest.mark.parametrize("renormalize", [True, False])
 @pytest.mark.parametrize("rows", [8, 16, 32, 33])
-def test_single_group_top8_preserves_sort_and_scaled_weights(monkeypatch, rows, renormalize):
+def test_single_group_top8_preserves_sort_and_weights(monkeypatch, rows, renormalize):
     from lightllm.common.basemodel.triton_kernel.fused_moe import grouped_topk as routing
 
     logits = torch.randn((rows, 288), device="cuda", dtype=torch.float32)
@@ -131,19 +131,19 @@ def test_single_group_top8_preserves_sort_and_scaled_weights(monkeypatch, rows, 
     logits[5, :3] = float("inf")
     logits[:3, 9:] = -10
 
-    def route(scale):
-        return triton_grouped_topk(None, logits, bias, 8, renormalize, 1, 1, "sigmoid", routed_scaling_factor=scale)
+    def route():
+        return triton_grouped_topk(None, logits, bias, 8, renormalize, 1, 1, "sigmoid")
 
     def expert_device_is_hopper(device):
         assert device == logits.device
         return True
 
     monkeypatch.setattr(routing, "is_hopper", lambda device: False)
-    ref_weights, ref_ids = route(1.0)
+    ref_weights, ref_ids = route()
     monkeypatch.setattr(routing, "is_hopper", expert_device_is_hopper)
-    weights, ids = route(2.5)
+    weights, ids = route()
     assert torch.equal(ids, ref_ids)
-    torch.testing.assert_close(weights, ref_weights * 2.5, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize("experts,k", [(48, 3), (96, 6), (160, 4), (257, 7), (512, 8), (128, 12)])
@@ -161,7 +161,7 @@ def test_single_group_strided_matches_full_sort(monkeypatch, experts, k, scoring
         bias[: k + 1] = 2
 
     def route(x, b):
-        return triton_grouped_topk(None, x, b, k, True, 1, 1, scoring_func, routed_scaling_factor=1.75)
+        return triton_grouped_topk(None, x, b, k, True, 1, 1, scoring_func)
 
     monkeypatch.setattr(routing, "is_hopper", lambda device: False)
     contiguous, contiguous_ids = route(logits.contiguous(), bias.contiguous() if has_bias else None)
@@ -218,13 +218,13 @@ def test_hopper_detection_uses_the_requested_device(monkeypatch):
         is_hopper.cache_clear()
 
 
-if __name__ == "__main__":
-    pytest.main()
-
-
 @pytest.mark.parametrize("renormalize", [True, False])
 def test_softmax_excludes_padding_before_normalization(renormalize):
     logits = torch.full((5, 3), -2e7, device="cuda")
     weights, ids = triton_grouped_topk(None, logits, None, 2, renormalize, 1, 1, "softmax")
     assert (ids < logits.size(1)).all()
     torch.testing.assert_close(weights, torch.full_like(weights, 0.5 if renormalize else 1 / 3))
+
+
+if __name__ == "__main__":
+    pytest.main()

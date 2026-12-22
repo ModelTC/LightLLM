@@ -433,20 +433,20 @@ class Glm5NextTransformerLayerWeight(TransformerLayerWeight):
                     if source in weights:
                         weights[f"{prefix}.experts.{expert_id}.{projection}.{suffix}"] = weights[source]
 
+    def _maybe_reset_router_dtype(self, weights):
+        if not self.is_moe or self.data_type_ != torch.bfloat16 or get_env_start_args().get("enable_rl", False):
+            return
+        router = weights.get(self.moe_gate.weight_names[0])
+        if router is None or torch.version.cuda is None or not torch.cuda.is_bf16_supported(including_emulation=False):
+            return
+        # A BF16 checkpoint can use tensor cores without rounding an FP32 router.
+        dtype = torch.bfloat16 if router.dtype == torch.bfloat16 else torch.float32
+        if dtype != self.moe_gate.data_type_:
+            self.moe_gate = self._make_router_weight(dtype)
+
     def load_hf_weights(self, weights):
         add_language_model_aliases(weights)
-
-        if self.is_moe and self.data_type_ == torch.bfloat16 and not get_env_start_args().get("enable_rl", False):
-            router = weights.get(self.moe_gate.weight_names[0])
-            if (
-                router is not None
-                and torch.version.cuda is not None
-                and torch.cuda.is_bf16_supported(including_emulation=False)
-            ):
-                # A BF16 checkpoint can use tensor cores without rounding a FP32 router.
-                dtype = torch.bfloat16 if router.dtype == torch.bfloat16 else torch.float32
-                if dtype != self.moe_gate.data_type_:
-                    self.moe_gate = self._make_router_weight(dtype)
+        self._maybe_reset_router_dtype(weights)
 
         # Fused shared experts use the same tensor layout as routed experts.
         if self.num_fused_shared_experts > 0:

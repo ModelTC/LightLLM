@@ -372,7 +372,7 @@ def test_ep_ffn_uses_combined_output_and_replicated_shared_expert(
     weight.experts.e_score_correction_bias.copy_(torch.arange(4, device="cuda", dtype=torch.bfloat16))
     x = torch.linspace(-25, 25, 3 * 128, device="cuda", dtype=torch.bfloat16).view(3, 128)
     original = x.clone()
-    monkeypatch.setattr(weight.moe_gate, "mm", lambda x: torch.zeros(3, 4, device="cuda"))
+    monkeypatch.setattr(weight.moe_gate, "mm", lambda x, out=None: torch.zeros(3, 4, device="cuda"))
     monkeypatch.setattr(
         layer,
         "_tpsp_reduce",

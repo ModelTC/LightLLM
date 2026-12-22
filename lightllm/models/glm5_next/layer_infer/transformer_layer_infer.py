@@ -162,11 +162,8 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
     def _select_experts(self, input, layer_weight):
         experts = layer_weight.experts
         gate = layer_weight.moe_gate
-        if gate.data_type_ == torch.bfloat16:
-            logits = self.alloc_tensor((input.shape[0], gate.out_dims[0]), torch.float32, device=input.device)
-            router_logits = gate.mm(input.to(gate.data_type_), out=logits)
-        else:
-            router_logits = gate.mm(input.to(gate.data_type_))
+        logits = self.alloc_tensor((input.shape[0], gate.out_dims[0]), torch.float32, device=input.device)
+        router_logits = gate.mm(input.to(gate.data_type_), out=logits)
         topk_weights, topk_ids = select_experts(
             hidden_states=input,
             router_logits=router_logits,
@@ -177,8 +174,9 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             topk_group=self.topk_group,
             num_expert_group=self.n_group,
             scoring_func=experts.scoring_func,
-            routed_scaling_factor=experts.routed_scaling_factor,
         )
+        if experts.routed_scaling_factor != 1.0:
+            topk_weights.mul_(experts.routed_scaling_factor)
         return topk_weights, topk_ids
 
     def _moe_ffn_tp(self, input, infer_state, layer_weight, topk_weights, topk_ids):
