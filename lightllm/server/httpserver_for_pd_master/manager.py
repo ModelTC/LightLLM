@@ -790,15 +790,17 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         token_list, node_load_info = obj[1], obj[2]
                         self.pd_manager.update_node_load_info(node_load_info)
 
-                        # 生产者和消费者在同一个事件循环上，分组后直接批量发布，不持有 req_status.lock。
                         grouped_tokens = defaultdict(list)
                         for token in token_list:
                             grouped_tokens[convert_sub_id_to_group_id(token[0])].append(token)
                         for group_req_id, group_tokens in grouped_tokens.items():
-                            req_status: Optional[ReqStatus] = self.req_id_to_out_inf.get(group_req_id)
-                            if req_status is not None:
-                                req_status.out_token_info_list.extend(group_tokens)
-                                req_status.event.set()
+                            try:
+                                req_status: ReqStatus = self.req_id_to_out_inf[group_req_id]
+                                async with req_status.lock:
+                                    req_status.out_token_info_list.extend(group_tokens)
+                                    req_status.event.set()
+                            except:
+                                pass
                     elif obj[0] == ObjType.PD_PF_PREFILL_PROMPT_IDS:
                         self.record_pf_prefill_prompt_ids(reported=obj[1])
                     elif obj[0] == ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS:
