@@ -260,8 +260,9 @@ def merge_16x16_to_64x64_inverse_kernel(
     o_i = tl.arange(0, 16)
     m_A = o_i[:, None] > o_i[None, :]
     m_I = o_i[:, None] == o_i[None, :]
-    A += (bos * H + i_h) * BT
-    Ai += (bos * H + i_h) * BT
+    seq_head_offset = (bos.to(tl.int64) * H + i_h) * BT
+    A += seq_head_offset
+    Ai += seq_head_offset
 
     if USE_TMA:
         desc = make_tensor_descriptor(A, [T, BT], [H * BT, 1], [16, 16])
