@@ -413,7 +413,7 @@ class ModeBackend:
         timelog_every = int(os.getenv("LIGHTLLM_D_DECODE_TIMELOG_EVERY", "0"))
         if timelog_every:
             if (
-                self.run_mode != "decode"
+                self.run_mode not in ("decode", "normal")
                 or self.args.mtp_mode != "dspark"
                 or self.dp_size <= 1
                 or self.enable_decode_microbatch_overlap

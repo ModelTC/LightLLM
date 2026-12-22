@@ -1105,6 +1105,36 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             image_token_start=image_token_start,
             valid_rows=valid_rows,
         )
+        if (
+            not infer_state.is_prefill
+            and layer_weight.n_routed_experts == 384
+            and self.num_experts_per_tok == 6
+            and getattr(infer_state, "b_mtp_index", None) is not None
+        ):
+            _sg_eps = float(os.getenv("LIGHTLLM_SMOOTHGATE_EPS", "0.0") or "0.0")
+            if _sg_eps > 0.0 and topk_indices.dtype == torch.int64 and topk_weights.dtype == torch.float32:
+                _sg_mod = getattr(self, "_smoothgate_mod", None)
+                if _sg_mod is None:
+                    import importlib.util as _iu
+                    from pathlib import Path as _Path
+
+                    _so = _Path(__file__).resolve().parents[3] / "common/basemodel/cuda_kernel/dsv4_sm103/smoothgate_sm103.so"
+                    _sp = _iu.spec_from_file_location("smoothgate_sm103", str(_so))
+                    _sg_mod = _iu.module_from_spec(_sp)
+                    _sp.loader.exec_module(_sg_mod)
+                    self._smoothgate_mod = _sg_mod
+                    _mode_str = os.getenv("LIGHTLLM_SMOOTHGATE_MODE", "smoothgate").strip().lower()
+                    self._sg_mode = {"smoothgate": 0, "kflat": 1, "dflat": 2, "euclid": 3}.get(_mode_str, 0)
+                    self._sg_batch_pool = int(os.getenv("LIGHTLLM_SMOOTHGATE_BATCH_POOL", "0") or "0")
+                _sg_mod.smoothgate_causal_select(
+                    topk_indices,
+                    topk_weights,
+                    infer_state.b_mtp_index,
+                    384,
+                    _sg_eps,
+                    self._sg_mode,
+                    self._sg_batch_pool,
+                )
         if decode_counter is not None:
             _accumulate_decode_route_counts(decode_counter, topk_indices)
         return topk_weights, topk_indices, topk_indices if return_logical_ids else None

@@ -203,7 +203,7 @@ class DecodeTimeLog(threading.local):
         sample.update(requests=requests, verify_rows=verify_rows, accepted_tokens=accepted_tokens)
         self.samples.append(sample)
         now = time.monotonic()
-        if now - self.last_report < 60:
+        if now - self.last_report < float(os.getenv("LIGHTLLM_D_DECODE_TIMELOG_REPORT_SECS", "60")):
             return
         report = dict(
             rank=int(self.rank),
