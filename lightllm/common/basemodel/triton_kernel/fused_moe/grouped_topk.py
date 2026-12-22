@@ -8,20 +8,20 @@ from lightllm.utils.device_utils import is_hopper
 
 
 @triton.jit
-def _compare_and_swap(x, x_1, ids, flip, i: tl.core.constexpr, n_dims: tl.core.constexpr, valid_count):
+def _compare_and_swap(x, x_1, ids, flip, i: tl.core.constexpr, n_dims: tl.core.constexpr):
     n_outer: tl.core.constexpr = x.numel >> n_dims
     shape: tl.core.constexpr = [n_outer * 2 ** i, 2, 2 ** (n_dims - i - 1)]
     y = tl.core.reshape(x, shape)
     y_1 = tl.core.reshape(x_1, shape)
     # slice left/right with 'stride' 2**(n_dims - i - 1)
     mask = tl.core.arange(0, 2)[None, :, None]
-    left = tl.core.broadcast_to(sum(tl.where(mask == 0, y, 0.0), 1)[:, None, :], shape)
-    right = tl.core.broadcast_to(sum(tl.where(mask == 1, y, 0.0), 1)[:, None, :], shape)
+    left = tl.core.broadcast_to(sum(y * (1 - mask), 1)[:, None, :], shape)
+    right = tl.core.broadcast_to(sum(y * mask, 1)[:, None, :], shape)
     left = tl.core.reshape(left, x.shape)
     right = tl.core.reshape(right, x.shape)
 
-    left_1 = tl.core.broadcast_to(sum(tl.where(mask == 0, y_1, 0.0), 1)[:, None, :], shape)
-    right_1 = tl.core.broadcast_to(sum(tl.where(mask == 1, y_1, 0.0), 1)[:, None, :], shape)
+    left_1 = tl.core.broadcast_to(sum(y_1 * (1 - mask), 1)[:, None, :], shape)
+    right_1 = tl.core.broadcast_to(sum(y_1 * mask, 1)[:, None, :], shape)
     left_1 = tl.core.reshape(left_1, x_1.shape)
     right_1 = tl.core.reshape(right_1, x_1.shape)
     # idx
@@ -37,12 +37,7 @@ def _compare_and_swap(x, x_1, ids, flip, i: tl.core.constexpr, n_dims: tl.core.c
     iright = right.to(idtype, bitcast=True)
     ix = x.to(idtype, bitcast=True)
 
-    greater = left > right
-    if valid_count is not None:
-        # Padding sorts below every valid key, including -inf and the most
-        # negative representable bias. Keep the original order for ties.
-        greater = (left_idx < valid_count) & ((right_idx >= valid_count) | greater)
-    cond = (greater ^ flip).to(tl.int1)
+    cond = ((left > right) ^ flip).to(tl.int1)
 
     ret = ix ^ tl.core.where(cond, ileft ^ iright, zeros_like(ix))
 
@@ -52,16 +47,14 @@ def _compare_and_swap(x, x_1, ids, flip, i: tl.core.constexpr, n_dims: tl.core.c
     idtype_1 = tl.core.get_int_dtype(bitwidth=x_1.dtype.primitive_bitwidth, signed=True)
     ileft_1 = left_1.to(idtype_1, bitcast=True)
     iright_1 = right_1.to(idtype_1, bitcast=True)
-    ix_1 = x_1.to(idtype_1, bitcast=True)
+    ix_1 = x_1.to(idtype, bitcast=True)
     ret_1 = ix_1 ^ tl.core.where(cond, ileft_1 ^ iright_1, zeros_like(ix_1))
 
     return ret.to(x.dtype, bitcast=True), ret_1.to(x_1.dtype, bitcast=True), new_ids
 
 
 @triton.jit
-def _bitonic_merge(
-    x, x_1, ids, stage: tl.core.constexpr, order: tl.core.constexpr, n_dims: tl.core.constexpr, valid_count
-):
+def _bitonic_merge(x, x_1, ids, stage: tl.core.constexpr, order: tl.core.constexpr, n_dims: tl.core.constexpr):
     """
     order_type 0 == ascending
     order_type 1 == descending
@@ -81,14 +74,12 @@ def _bitonic_merge(
         flip = order
     # perform `stage` rounds of `compare-and-swap`
     for i in tl.core.static_range(stage):
-        x, x_1, ids = _compare_and_swap(x, x_1, ids, flip, i + (n_dims - stage), n_dims, valid_count)
+        x, x_1, ids = _compare_and_swap(x, x_1, ids, flip, i + (n_dims - stage), n_dims)
     return x, x_1, ids
 
 
 @triton.jit
-def argsort(
-    x, x_1, ids, dim: tl.core.constexpr = None, descending: tl.core.constexpr = tl.core.CONSTEXPR_0, valid_count=None
-):
+def argsort(x, x_1, ids, dim: tl.core.constexpr = None, descending: tl.core.constexpr = tl.core.CONSTEXPR_0):
     # handle default dimension or check that it is the most minor dim
     _dim: tl.core.constexpr = len(x.shape) - 1 if dim is None else dim
     tl.core.static_assert(_dim == len(x.shape) - 1, "only minor dimension is currently supported")
@@ -96,36 +87,69 @@ def argsort(
     n_dims: tl.core.constexpr = _log2(x.shape[_dim])
 
     for i in tl.core.static_range(1, n_dims + 1):
-        x, x_1, ids = _bitonic_merge(x, x_1, ids, i, 2 if i < n_dims else descending, n_dims, valid_count)
+        x, x_1, ids = _bitonic_merge(x, x_1, ids, i, 2 if i < n_dims else descending, n_dims)
     return x, x_1, ids
 
 
 @triton.jit
-def _select_topk(scores, weights, ids, valid_count, BLOCK: tl.constexpr, K: tl.constexpr):
-    # Only the first K positions are consumed by the caller. Resolve ties
-    # with the same ordering as the full sort, including at the Kth position.
-    remaining = scores
-    indexes = tl.full((BLOCK,), 0, tl.int32)
-    selected = tl.full((BLOCK,), 0.0, tl.float32)
-    fallback = tl.min(((ids >= valid_count) | (tl.abs(scores) < float("inf"))).to(tl.int32), axis=0) == 0
+def single_group_topk_kernel(
+    gating_output_ptr,
+    gating_output_stride_m,
+    correction_bias_ptr,
+    out_topk_weights,
+    out_topk_weights_stride_m,
+    out_topk_ids,
+    out_topk_ids_stride_m,
+    total_expert_num,
+    IS_SIGMOID: tl.constexpr,
+    HAS_CORRECTION_BIAS: tl.constexpr,
+    EXPERT_BLOCK_SIZE: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+    TOPK: tl.constexpr,
+):
+    token_index = tl.program_id(axis=0)
+    offs_n = tl.arange(0, EXPERT_BLOCK_SIZE)
+    hidden_states = tl.load(
+        gating_output_ptr + token_index * gating_output_stride_m + offs_n,
+        mask=offs_n < total_expert_num,
+        other=-float("inf"),
+    ).to(tl.float32)
+    if IS_SIGMOID:
+        old_scores = tl.sigmoid(hidden_states)
+    else:
+        old_scores = tl.softmax(hidden_states)
+    if HAS_CORRECTION_BIAS:
+        scores = old_scores + tl.load(correction_bias_ptr + offs_n, mask=offs_n < total_expert_num, other=0.0)
+    else:
+        scores = old_scores
+
+    mask_scores = tl.where(offs_n < total_expert_num, scores, -float("inf")).to(tl.float32)
+    remaining = mask_scores
+    indexes = tl.full((EXPERT_BLOCK_SIZE,), 0, tl.int32)
+    selected = tl.full((EXPERT_BLOCK_SIZE,), 0.0, tl.float32)
+    fallback = tl.min(((offs_n >= total_expert_num) | (tl.abs(mask_scores) < float("inf"))).to(tl.int32), axis=0) == 0
     # Stop on the first tie. A non-finite input bypasses selection entirely.
     j = 0
-    while (j < K) & ~fallback:
+    while (j < TOPK) & ~fallback:
         match = remaining == tl.max(remaining, axis=0)
         # With one match the sum is in [BLOCK, 2 * BLOCK). Two or more
         # matches always overflow that interval, even if one is expert 0.
-        code = tl.sum(tl.where(match, ids + BLOCK, 0), axis=0)
-        fallback = code >= 2 * BLOCK
-        indexes = tl.where(ids == j, code - BLOCK, indexes)
-        selected = tl.where(ids == j, tl.sum(tl.where(match, weights, 0.0), axis=0), selected)
+        code = tl.sum(tl.where(match, offs_n + EXPERT_BLOCK_SIZE, 0), axis=0)
+        fallback = code >= 2 * EXPERT_BLOCK_SIZE
+        indexes = tl.where(offs_n == j, code - EXPERT_BLOCK_SIZE, indexes)
+        selected = tl.where(offs_n == j, tl.sum(tl.where(match, old_scores, 0.0), axis=0), selected)
         remaining = tl.where(match, -float("inf"), remaining)
         j += 1
     if fallback:
-        # Pass scores as the unused payload (Triton helpers cannot return None
-        # in a tuple) and gather weights once from the sorted indices.
-        _, _, indexes = argsort(scores, scores, ids, descending=True, valid_count=valid_count)
-        selected = tl.gather(weights, indexes, axis=0)
-    return selected, indexes
+        # Reuse the existing bitonic sort with finite sentinel padding.
+        sort_scores = tl.where(offs_n < total_expert_num, scores, -10000000.0).to(tl.float32)
+        _, selected, indexes = argsort(sort_scores, old_scores, offs_n, descending=True)
+
+    if RENORMALIZE:
+        sum_scores = tl.sum(tl.where(offs_n < TOPK, selected, 0.0))
+        selected = selected / sum_scores
+    tl.store(out_topk_weights + token_index * out_topk_weights_stride_m + offs_n, selected, mask=offs_n < TOPK)
+    tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, indexes, mask=offs_n < TOPK)
 
 
 @triton.jit
@@ -134,8 +158,12 @@ def grouped_topk_kernel(
     gating_output_stride_m,
     gating_output_stride_n,
     correction_bias_ptr,
-    correction_bias_stride,
     scores_buffer_ptr,  # [token_num, total_expert_num]
+    scores_stride_m,
+    scores_stride_n,
+    scores_stride_token_m,
+    scores_stride_group,
+    scores_stride_group_v,
     out_topk_weights,
     out_topk_weights_stride_m,
     out_topk_weights_stride_n,
@@ -154,14 +182,13 @@ def grouped_topk_kernel(
     EXPERT_GROUP_SIZE: tl.constexpr,  # tl.next_power_two_of(group_expert_num)
     RENORMALIZE: tl.constexpr,
     GROUP_SCORE_USED_TOPK_NUM: tl.constexpr,
-    PARTIAL_K: tl.constexpr,
 ):
     token_index = tl.program_id(axis=0)
     offs_n = tl.arange(0, EXPERT_BLOCK_SIZE)
     hidden_states = tl.load(
-        gating_output_ptr + token_index * gating_output_stride_m + offs_n * gating_output_stride_n,
+        gating_output_ptr + token_index * gating_output_stride_m + offs_n,
         mask=offs_n < total_expert_num,
-        other=-float("inf"),
+        other=-10000000.0,
     ).to(tl.float32)
     if IS_SIGMOID:
         old_scores = tl.sigmoid(hidden_states)
@@ -169,75 +196,73 @@ def grouped_topk_kernel(
         old_scores = tl.softmax(hidden_states)
 
     if HAS_CORRECTION_BIAS:
-        scores = old_scores + tl.load(
-            correction_bias_ptr + offs_n * correction_bias_stride, mask=offs_n < total_expert_num, other=-10000000.0
-        )
+        scores = old_scores + tl.load(correction_bias_ptr + offs_n, mask=offs_n < total_expert_num, other=-10000000.0)
     else:
         scores = old_scores
 
-    if EXPERT_GROUP_NUM == 1:
-        storage_dtype: tl.constexpr = tl.float64 if gating_output_ptr.dtype.element_ty == tl.float64 else tl.float32
-        mask_scores = tl.where(offs_n < total_expert_num, scores, -float("inf")).to(storage_dtype)
-    else:
-        offs_group = tl.arange(0, EXPERT_GROUP_NUM)
-        offs_group_v = tl.arange(0, EXPERT_GROUP_SIZE)
-        scores_row_ptr = scores_buffer_ptr + total_expert_num * token_index
-        group_offs = offs_group[:, None] * group_expert_num + offs_group_v[None, :]
-        group_mask = (offs_group < group_num)[:, None] & (offs_group_v < group_expert_num)[None, :]
-        tl.store(scores_row_ptr + offs_n, scores, mask=offs_n < total_expert_num)
-        tl.debug_barrier()
-        group_scores = tl.load(
-            scores_row_ptr + group_offs,
-            mask=group_mask,
-            other=-10000000.0,
-        )  # [group, group_size]
+    offs_group = tl.arange(0, EXPERT_GROUP_NUM)
+    offs_group_v = tl.arange(0, EXPERT_GROUP_SIZE)
+    tl.store(scores_buffer_ptr + scores_stride_m * token_index + offs_n, scores, mask=offs_n < total_expert_num)
+    tl.debug_barrier()
+    group_scores = tl.load(
+        scores_buffer_ptr
+        + scores_stride_token_m * token_index
+        + offs_group[:, None] * scores_stride_group
+        + offs_group_v[None, :] * scores_stride_group_v,
+        mask=(offs_group < group_num)[:, None] & (offs_group_v < group_expert_num)[None, :],
+        other=-10000000.0,
+    )  # [group, group_size]
 
-        group_value = tl.sum(
-            tl.where(
-                (offs_group < group_num)[:, None] & (offs_group_v < GROUP_SCORE_USED_TOPK_NUM)[None, :],
-                tl.sort(group_scores, dim=1, descending=True),
-                0.0,
-            ),
-            axis=1,
-        )
+    group_value = tl.sum(
+        tl.where(
+            (offs_group < group_num)[:, None] & (offs_group_v < GROUP_SCORE_USED_TOPK_NUM)[None, :],
+            tl.sort(group_scores, dim=1, descending=True),
+            0.0,
+        ),
+        axis=1,
+    )
 
+    if EXPERT_GROUP_NUM > 1:
         sorted_group_value = tl.sort(group_value, descending=True)
-        group_topk_value = tl.sum(tl.where(offs_group == group_topk_num - 1, sorted_group_value, 0.0))
-        mask_group_scores = tl.where(
-            ((group_value >= group_topk_value)[:, None]) & ((offs_group_v < group_expert_num)[None, :]),
-            group_scores,
-            -10000000.0,
-        )
-
-        tl.store(scores_row_ptr + group_offs, mask_group_scores, mask=group_mask)  # [group, group_size]
-        tl.debug_barrier()
-        mask_scores = tl.load(
-            scores_row_ptr + offs_n,
-            mask=offs_n < total_expert_num,
-            other=-10000000.0,
-        )
-    if PARTIAL_K:
-        sorted_scores, sorted_indexes = _select_topk(
-            mask_scores, old_scores, offs_n, total_expert_num, EXPERT_BLOCK_SIZE, PARTIAL_K
-        )
     else:
-        _, sorted_scores, sorted_indexes = argsort(
-            mask_scores,
-            old_scores,
-            offs_n,
-            descending=True,
-            valid_count=total_expert_num if EXPERT_GROUP_NUM == 1 else None,
-        )
+        sorted_group_value = group_value
+    group_topk_value = tl.sum(tl.where(offs_group == group_topk_num - 1, sorted_group_value, 0.0))
+    mask_group_scores = tl.where(
+        ((group_value >= group_topk_value)[:, None]) & ((offs_group_v < group_expert_num)[None, :]),
+        group_scores,
+        -10000000.0,
+    )
+
+    tl.store(
+        scores_buffer_ptr
+        + scores_stride_token_m * token_index
+        + offs_group[:, None] * scores_stride_group
+        + offs_group_v[None, :] * scores_stride_group_v,
+        mask_group_scores,
+        mask=((offs_group < group_num)[:, None]) & ((offs_group_v < group_expert_num)[None, :]),
+    )  # [group, group_size]
+    tl.debug_barrier()
+    mask_scores = tl.load(
+        scores_buffer_ptr + scores_stride_m * token_index + offs_n, mask=offs_n < total_expert_num, other=-10000000.0
+    )
+    _, sorted_scores, sorted_indexes = argsort(mask_scores, old_scores, offs_n, descending=True)
 
     if RENORMALIZE:
         sum_scores = tl.sum(tl.where(offs_n < topk_num, sorted_scores, 0.0))
-        sorted_scores = sorted_scores / sum_scores
-    tl.store(
-        out_topk_weights + token_index * out_topk_weights_stride_m + offs_n,
-        sorted_scores,
-        mask=offs_n < topk_num,
-    )
-    tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, sorted_indexes, mask=offs_n < topk_num)
+        renormlize_scores = sorted_scores / sum_scores
+
+        tl.store(
+            out_topk_weights + token_index * out_topk_weights_stride_m + offs_n,
+            renormlize_scores,
+            mask=offs_n < topk_num,
+        )
+        tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, sorted_indexes, mask=offs_n < topk_num)
+    else:
+        tl.store(
+            out_topk_weights + token_index * out_topk_weights_stride_m + offs_n, sorted_scores, mask=offs_n < topk_num
+        )
+        tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, sorted_indexes, mask=offs_n < topk_num)
+    return
 
 
 def triton_grouped_topk(
@@ -252,66 +277,84 @@ def triton_grouped_topk(
     group_score_used_topk_num=2,
 ):
 
+    if correction_bias is not None:
+        has_correction_bias = True
+    else:
+        has_correction_bias = False
+
     token_num, total_expert_num = gating_output.shape
-    has_correction_bias = correction_bias is not None
-    if has_correction_bias:
-        if correction_bias.numel() != total_expert_num:
-            raise ValueError("Expected one correction bias per expert")
-        correction_bias = correction_bias.reshape(-1)
+    expert_block_size = triton.next_power_of_2(total_expert_num)
+    if (
+        num_expert_group == 1
+        and 0 < topk <= (total_expert_num - 1).bit_length()
+        and topk * 32 <= expert_block_size
+        and gating_output.dtype == torch.float32
+        and gating_output.stride(1) == 1
+        and (
+            not has_correction_bias or (correction_bias.numel() == total_expert_num and correction_bias.is_contiguous())
+        )
+        and is_hopper(gating_output.device)
+    ):
+        out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device=gating_output.device)
+        out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device=gating_output.device)
+        single_group_topk_kernel[(token_num,)](
+            gating_output,
+            gating_output.stride(0),
+            correction_bias,
+            out_topk_weights,
+            out_topk_weights.stride(0),
+            out_topk_ids,
+            out_topk_ids.stride(0),
+            total_expert_num=total_expert_num,
+            IS_SIGMOID=scoring_func == "sigmoid",
+            HAS_CORRECTION_BIAS=has_correction_bias,
+            EXPERT_BLOCK_SIZE=expert_block_size,
+            RENORMALIZE=renormalize,
+            TOPK=topk,
+            num_warps=4,
+            num_stages=1,
+        )
+        return out_topk_weights, out_topk_ids
+
     if gating_output.dtype == torch.float64:
         dtype = torch.float64
     else:
         dtype = torch.float32
 
-    scores_buffer = (
-        torch.empty((token_num, total_expert_num), dtype=dtype, device=gating_output.device)
-        if num_expert_group != 1
-        else None
-    )
-    out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device=gating_output.device)
-    out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device=gating_output.device)
+    scores_buffer = torch.empty((token_num, total_expert_num), dtype=dtype, device="cuda")
+    out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device="cuda")
+    out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device="cuda")
 
     assert total_expert_num % num_expert_group == 0
-    group_expert_num = total_expert_num // num_expert_group
-    expert_block_size = triton.next_power_of_2(total_expert_num)
 
-    # With one group we can select K maxima directly. Bound the unrolled
-    # reductions by the depth of the reduction tree. A full bitonic sort
-    # needs depth * (depth + 1) / 2 compare-and-swap stages. For small
-    # blocks the sort is mostly warp-local. Require at least one warp of
-    # candidates per maximum to amortize the cross-warp reductions.
-    partial_selection = (
-        num_expert_group == 1
-        and 0 < topk <= (total_expert_num - 1).bit_length()
-        and topk * 32 <= expert_block_size
-        and gating_output.dtype == torch.float32
-        and is_hopper(gating_output.device)
-    )
-    num_warps = 4 if token_num <= 256 or partial_selection else 1
+    if token_num <= 256:
+        num_warps = 4
+    else:
+        num_warps = 1
 
     grouped_topk_kernel[(token_num,)](
         gating_output,
         *gating_output.stride(),
         correction_bias,
-        correction_bias.stride(0) if has_correction_bias else 0,
         scores_buffer,
+        *scores_buffer.stride(),
+        *scores_buffer.view(token_num, num_expert_group, -1).stride(),
         out_topk_weights,
         *out_topk_weights.stride(),
         out_topk_ids,
         *out_topk_ids.stride(),
         group_num=num_expert_group,
-        group_expert_num=group_expert_num,
+        group_expert_num=total_expert_num // num_expert_group,
         total_expert_num=total_expert_num,
         topk_num=topk,
         group_topk_num=topk_group,
         IS_SIGMOID=scoring_func == "sigmoid",
         HAS_CORRECTION_BIAS=has_correction_bias,
-        EXPERT_BLOCK_SIZE=expert_block_size,
+        EXPERT_BLOCK_SIZE=triton.next_power_of_2(total_expert_num),
         EXPERT_GROUP_NUM=triton.next_power_of_2(num_expert_group),
-        EXPERT_GROUP_SIZE=triton.next_power_of_2(group_expert_num),
+        EXPERT_GROUP_SIZE=triton.next_power_of_2(total_expert_num // num_expert_group),
         RENORMALIZE=renormalize,
         GROUP_SCORE_USED_TOPK_NUM=group_score_used_topk_num,
-        PARTIAL_K=topk if partial_selection else 0,
         num_warps=num_warps,
         num_stages=1,
     )
