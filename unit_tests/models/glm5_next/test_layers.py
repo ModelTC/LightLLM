@@ -253,6 +253,28 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         torch.testing.assert_close(output.float(), expected, atol=1e-3, rtol=0.015)
 
 
+def test_router_outputs_fp32_logits_with_bf16_gate(config, monkeypatch):
+    if torch.version.cuda is None or not torch.cuda.is_bf16_supported(including_emulation=False):
+        pytest.skip("native CUDA BF16 required")
+    layer = Glm5NextTransformerLayerInfer(3, config)
+    weight = Glm5NextTransformerLayerWeight(3, torch.bfloat16, config, Quantcfg(config))
+    reference = torch.randn((config["n_routed_experts"], config["hidden_size"]), device="cuda", dtype=torch.bfloat16)
+    weight.load_hf_weights({"model.language_model.layers.3.mlp.gate.weight": reference})
+    assert weight.moe_gate.data_type_ == torch.bfloat16
+    x = torch.randn(37, config["hidden_size"], dtype=torch.bfloat16, device="cuda")
+    observed = []
+
+    def capture(**kwargs):
+        logits = kwargs["router_logits"]
+        observed.append(logits)
+        return logits.clone(), logits.argmax(-1)
+
+    monkeypatch.setattr("lightllm.models.glm5_next.layer_infer.transformer_layer_infer.select_experts", capture)
+    layer._select_experts(x, weight)
+    assert observed[0].dtype == torch.float32
+    torch.testing.assert_close(observed[0], x.float() @ reference.float().T, rtol=2e-5, atol=2e-5)
+
+
 @pytest.mark.parametrize("mode", ["dense", "moe", "fused_moe"])
 @pytest.mark.parametrize("is_prefill", [False, True])
 def test_ffn_dispatch_preserves_clamp_and_shared_expert(config, monkeypatch, mode, is_prefill):
@@ -339,7 +361,7 @@ def test_ep_ffn_uses_combined_output_and_replicated_shared_expert(
     weight.experts.e_score_correction_bias.copy_(torch.arange(4, device="cuda", dtype=torch.bfloat16))
     x = torch.linspace(-25, 25, 3 * 128, device="cuda", dtype=torch.bfloat16).view(3, 128)
     original = x.clone()
-    monkeypatch.setattr(weight.moe_gate, "mm", lambda x: torch.zeros(3, 4, device="cuda"))
+    monkeypatch.setattr(weight.moe_gate, "mm", lambda x, out=None: torch.zeros(3, 4, device="cuda"))
     monkeypatch.setattr(
         layer,
         "_tpsp_reduce",

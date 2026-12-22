@@ -192,7 +192,7 @@ class Glm5NextTransformerLayerWeight(TransformerLayerWeight):
             in_dim=self.n_embed,
             out_dims=[self.n_routed_experts],
             weight_names=f"{prefix}.gate.weight",
-            data_type=torch.float32,
+            data_type=torch.bfloat16,
             quant_method=None,
             tp_rank=0,
             tp_world_size=1,

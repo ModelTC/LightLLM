@@ -161,7 +161,9 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
 
     def _select_experts(self, input, layer_weight):
         experts = layer_weight.experts
-        router_logits = layer_weight.moe_gate.mm(input.to(layer_weight.moe_gate.data_type_))
+        gate = layer_weight.moe_gate
+        logits = self.alloc_tensor((input.shape[0], gate.out_dims[0]), torch.float32, device=input.device)
+        router_logits = gate.mm(input.to(gate.data_type_), out=logits)
         topk_weights, topk_ids = select_experts(
             hidden_states=input,
             router_logits=router_logits,
