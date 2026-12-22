@@ -29,6 +29,7 @@ from lightllm.common.basemodel.triton_kernel.mhc import (
 from lightllm.common.triton_utils.autotuner import Autotuner
 from lightllm.models.glm5_next.indexer import Glm5NextNsaInfer
 from lightllm.utils.config_utils import get_running_max_req_size_per_dp
+from lightllm.models.glm5_next.config import sparse_kv_format
 from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
@@ -102,7 +103,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             kv_lora_rank=self.kv_lora_rank,
             softmax_scale=self.softmax_scale,
             dtype=model.data_type,
-            kv_cache_format="fp8_group64_e8m0" if model.args.llm_kv_type == "fp8kv_dsa" else "bf16",
+            kv_cache_format=sparse_kv_format(kv_type=model.args.llm_kv_type),
             topk=self.network_config_["index_topk"],
             kpool=self.network_config_["index_kpool"],
         )
@@ -256,6 +257,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             infer_state=infer_state,
             layer_weight=layer_weight,
             nsa_metadata=infer_state.att_metadata[backend.att_config].query_rows,
+            return_logical=backend.att_config.kv_cache_format != "bf16",
         )
         del infer_state.get_topk_indices_params
         kv_state = infer_state.att_state_manager.get_state(
@@ -272,12 +274,9 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             current_kv=kv,
             fp8_workspace=self.get_fp8_sparse_prefill_workspace(microbatch_index=infer_state.microbatch_index),
         )
-        return backend.forward(
-            infer_state,
-            infer_state.att_metadata[backend.att_config],
-            inputs,
-            out=torch.empty((q.shape[0], q.shape[1], self.kv_lora_rank), dtype=q.dtype, device=q.device),
-        )
+        if out is None:
+            out = self.alloc_tensor(q.shape, dtype=q.dtype, device=q.device)
+        return backend.forward(infer_state, infer_state.att_metadata[backend.att_config], inputs, out=out)
 
     def _context_attention_wrapper_run(self, q, cache_kv, infer_state, layer_weight):
         """Capture GLM sparse attention with the indexer's graph inputs.
@@ -321,9 +320,9 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
 
         def sparse_att_func(new_infer_state):
             restore_indexer_inputs(new_infer_state)
-            tmp_output = self._context_attention_kernel(_q, _cache_kv, new_infer_state, layer_weight)
-            assert tmp_output.shape == _output.shape
-            _output.copy_(tmp_output)
+            self._context_attention_kernel(
+                q=_q, kv=_cache_kv, infer_state=new_infer_state, layer_weight=layer_weight, out=_output
+            )
 
         infer_state.prefill_cuda_graph_add_cpu_runnning_func(
             func=sparse_att_func,
@@ -346,6 +345,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             q_lora=infer_state.get_topk_indices_params["q_lora"],
             infer_state=infer_state,
             layer_weight=layer_weight,
+            return_logical=False,
         )
         del infer_state.get_topk_indices_params
         kv_state = infer_state.att_state_manager.get_state(

@@ -274,7 +274,8 @@ def test_kpool_chunk_boundaries_and_fragmented_token_kv(cuda_graph):
     lengths = torch.tensor(seqs, device="cuda", dtype=torch.int32)
     starts = torch.tensor([0, 9], device="cuda", dtype=torch.int32)
     groups = torch.tensor([[1, 0], [0, -1]], device="cuda", dtype=torch.int32)
-    out, relative = expand_topk(groups, lengths, req_idx, table, index_topk=8)
+    out, _ = expand_topk(groups, lengths, req_idx, table, index_topk=8, return_logical=False)
+    _, relative = expand_topk(groups, lengths, req_idx, table, index_topk=8)
     for batch, expected in enumerate([[4, 5, 6, 7, 0, 1, 2, 3, 8], list(range(7))]):
         assert relative[batch, : len(expected)].tolist() == expected
         assert (
@@ -663,7 +664,8 @@ def test_nope_attention_native_512_and_cuda_graph(heads):
 
 
 @pytest.mark.parametrize("max_kv_seq_len", [2065, 1 << 20])
-def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
+@pytest.mark.parametrize("stride", [1, 4])
+def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len, stride):
     from lightllm.models.glm5_next.indexer import Glm5NextNsaInfer
 
     tokens, heads, dim = 2065, 32, 128
@@ -680,9 +682,16 @@ def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
     )
     storage = torch.zeros(tokens + 9, 1, 584, device="cuda", dtype=torch.bfloat16)
     tail = torch.zeros(2, 4, 256, device="cuda", dtype=torch.bfloat16)
-    ragged = torch.randperm(tokens + 9, device="cuda", dtype=torch.int32)[:tokens]
+    if stride == 1:
+        ragged = torch.randperm(tokens + 9, device="cuda", dtype=torch.int32)[:tokens]
+    else:
+        # Permute complete pages so a closed pool maps to one physical indexer row.
+        pages = torch.randperm((tokens + 3) // 4, device="cuda", dtype=torch.int32)
+        ragged = (pages[:, None] * 4 + torch.arange(4, device="cuda", dtype=torch.int32)).flatten()[:tokens]
     full_att_state = SimpleNamespace(
-        get_layer_view=lambda logical_layer_id: SimpleNamespace(indexer_k=storage.view(torch.uint8)[:, :, -132:]),
+        get_layer_view=lambda logical_layer_id: SimpleNamespace(
+            indexer_k=storage.view(torch.uint8)[:, :, -132:], indexer_token_stride=stride
+        ),
     )
     infer = SimpleNamespace(
         att_state_role="main",
@@ -736,7 +745,7 @@ def test_kpool_indexer_long_prefill_and_cached_decode(max_kv_seq_len):
     # next pool boundary. Stale window data is irrelevant at a complete group boundary.
     prefix = 2060
     storage = storage.clone()
-    storage[ragged[prefix:].long()] = 0
+    storage[ragged[prefix:].long() // stride] = 0
     tail.fill_(19)
     infer.is_prefill = False
     infer.b1_cu_q_seq_len[1] = 1

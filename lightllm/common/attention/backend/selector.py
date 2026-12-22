@@ -48,6 +48,7 @@ from .backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
 from .backends.mla.triton_decode import TritonMLADecodeBackend
 from .backends.mla.triton_prefill import TritonMLAPrefillBackend
 from .backends.sparse_mla.nope import NopeSparseMLAAttConfig
+from .backends.sparse_mla.nope.nvfp4 import NVFP4NopeDecodeBackend, NVFP4NopePrefillBackend
 from .backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
 from .backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
 from .backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
@@ -226,12 +227,12 @@ _REGISTRY: dict[type, Family] = {
         {
             "prefill": {
                 "flashmla": (NopeFlashMLASparsePrefillBackend,),
-                "fa3": (NopeFA3SparseMLAPrefillBackend,),
+                "fa3": (NopeFA3SparseMLAPrefillBackend, NVFP4NopePrefillBackend),
                 "flashmla_sparse": (NopeFlashMLASparsePrefillBackend, NopeFA3SparseMLAPrefillBackend),
             },
             "decode": {
                 "flashmla": (NopeFP8SparseMLADecodeBackend,),
-                "fa3": (NopeFA3SparseMLADecodeBackend,),
+                "fa3": (NopeFA3SparseMLADecodeBackend, NVFP4NopeDecodeBackend),
                 "flashmla_sparse": (NopeFA3SparseMLADecodeBackend, NopeFP8SparseMLADecodeBackend),
             },
         },

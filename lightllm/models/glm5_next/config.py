@@ -3,12 +3,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 import dataclasses
 
+import torch
+
 from lightllm.utils.torch_dtype_utils import get_torch_dtype
 
 from lightllm.models.qwen3next.config import Qwen3NextResourceConfig
 
 if TYPE_CHECKING:
     from easydict import EasyDict
+    from lightllm.common.attention.state.full_att import PackedMLALogicalConfig
     from lightllm.server.core.objs.start_args_type import StartArgs
 
 
@@ -51,3 +54,41 @@ class Glm5NextResourceConfig(Qwen3NextResourceConfig):
             index_kpool=config["index_kpool"],
             index_head_dim=config["index_head_dim"],
         )
+
+
+def sparse_kv_format(kv_type: str) -> str:
+    """Resolve cache storage, backend selection and model validation from one format."""
+    formats = {"None": "bf16", "fp8kv_dsa": "fp8_group64_e8m0", "nvfp4kv": "nvfp4_block16"}
+    if kv_type not in formats:
+        raise ValueError("GLM-5.3 Flash supports unquantized KV, fp8kv_dsa, or nvfp4kv")
+    return formats[kv_type]
+
+
+def packed_mla_config(
+    config: dict[str, object],
+    args: StartArgs | EasyDict,
+    logical_layer_groups: tuple[tuple[int, ...], ...],
+    tp_rank: int,
+    tp_world_size: int,
+) -> PackedMLALogicalConfig:
+    """Main and native draft use the same NoPE cache and K-pool layout."""
+    from lightllm.common.attention.state.full_att import PackedMLALogicalConfig
+
+    kv_format = sparse_kv_format(kv_type=args.llm_kv_type)
+    if kv_format == "nvfp4_block16":
+        if config["index_head_dim"] != 128:
+            raise ValueError("GLM NVFP4 requires index_head_dim=128")
+        storage_format = "packed_nvfp4"
+    elif kv_format == "fp8_group64_e8m0":
+        storage_format = "packed_group64_e8m0"
+    else:
+        storage_format = "packed_fp16" if get_torch_dtype(args.data_type) == torch.float16 else "packed_bf16"
+    return PackedMLALogicalConfig(
+        logical_layer_groups=logical_layer_groups,
+        latent_dim=config["kv_lora_rank"],
+        tp_rank=tp_rank,
+        tp_world_size=tp_world_size,
+        format=storage_format,
+        rope_dim=0,
+        indexer_pool_size=config["index_kpool"] if storage_format == "packed_nvfp4" else 1,
+    )

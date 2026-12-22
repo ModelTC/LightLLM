@@ -11,8 +11,7 @@ from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from unit_tests.common.att_resources.model_helpers import create_full_attention_roles
 
 from lightllm.common.attention.state.full_att import (
-    PackedMLAFullAttentionState,
-    PackedMLAAttentionConfig,
+    create_packed_mla_state,
     PackedMLALogicalConfig,
 )
 from lightllm.server.router.model_infer.mode_backend.pd.resource_io import allocate_transfer_buffer, copy_page
@@ -46,7 +45,7 @@ def make_mems(monkeypatch, request):
     get_env_start_args.cache_clear()
     set_env_start_args(dataclasses.asdict(args))
 
-    def create(tp, target_mtp_step=None, mode="native"):
+    def create(tp, target_mtp_step=None, mode="native", nvfp4=False):
         local_mtp_step = mtp_step if target_mtp_step is None else target_mtp_step
         config = Glm5NextResourceConfig(
             tp_world_size=tp,
@@ -69,17 +68,17 @@ def make_mems(monkeypatch, request):
         for rank in range(tp):
             monkeypatch.setenv("LIGHTLLM_CURRENT_RANK_IN_DP", str(rank))
             monkeypatch.setenv("LIGHTLLM_DP_WORLD_SIZE", str(tp))
-            full = PackedMLAFullAttentionState(
-                PackedMLAAttentionConfig(
-                    logical_config=PackedMLALogicalConfig(
-                        logical_layer_groups=tuple((layer,) for layer in full_layer_ids),
-                        format="packed_bf16",
-                        tp_rank=rank,
-                        tp_world_size=tp,
-                        latent_dim=512,
-                    )
+            full = create_packed_mla_state(
+                PackedMLALogicalConfig(
+                    logical_layer_groups=tuple((layer,) for layer in full_layer_ids),
+                    format="packed_nvfp4" if nvfp4 else "packed_bf16",
+                    tp_rank=rank,
+                    tp_world_size=tp,
+                    latent_dim=512,
+                    rope_dim=0,
+                    indexer_pool_size=4 if nvfp4 else 1,
                 ),
-                page_size=args.page_size,
+                page_size=4 if nvfp4 else args.page_size,
             )
             full.allocate_storage(32)
             main, draft = create_full_attention_roles(full, config.all_layer_num)
@@ -303,9 +302,14 @@ def test_pd_kv_and_runtime_state_roundtrip(
     assert torch.equal(*outputs)
 
 
-def test_pd_page_capacity_includes_tail_without_resizing(make_mems, monkeypatch, caplog):
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_pd_page_capacity_includes_tail_without_resizing(make_mems, monkeypatch, caplog, nvfp4):
+    from lightllm.common.attention.state import pd_operator
+
+    # LightLLM loggers deliberately disable propagation to pytest's root handler.
+    monkeypatch.setattr(pd_operator.logger, "handlers", [*pd_operator.logger.handlers, caplog.handler])
     monkeypatch.setattr(get_env_start_args(), "pd_kv_page_size", 8)
-    mem = make_mems(1)[0]
+    mem = make_mems(1, nvfp4=nvfp4)[0]
     full_bytes = max(
         layout.byte_end for layout in mem.resources.get_pd_operator().get_pd_full_att_page_layouts().values()
     )

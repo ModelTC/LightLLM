@@ -1,6 +1,5 @@
 from typing import TYPE_CHECKING
 from copy import deepcopy
-import torch
 
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput
@@ -39,6 +38,14 @@ class Glm5NextMTPModel(TpPartBaseModel):
         # only does so for a single chained draft; later chains consume the
         # preceding draft output.
         return args.mtp_mode == "eagle_with_att" or (args.mtp_mode == "vanilla_with_att" and args.mtp_step == 1)
+
+    def _init_prefill_cuda_graph(self):
+        # Cache-only drafts write K-pools outside the main model's segmented attention.
+        # Token-count graph buckets cannot preserve request boundaries or pool offsets.
+        if self.args.llm_kv_type == "nvfp4kv" and self._supports_prefill_kv_only():
+            self.prefill_graph = None
+            return
+        super()._init_prefill_cuda_graph()
 
     def _create_inferstate(
         self,
@@ -112,23 +119,15 @@ class Glm5NextMTPModel(TpPartBaseModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """原生 GLM draft 的自有层采用 NoPE packed MLA，与 main 分别持有存储。"""
-        from lightllm.common.attention.state.full_att import PackedMLALogicalConfig, create_packed_mla_state
-        from lightllm.utils.torch_dtype_utils import get_torch_dtype
+        from lightllm.common.attention.state.full_att import create_packed_mla_state
+        from lightllm.models.glm5_next.config import packed_mla_config
 
         config = cls.normalize_model_config(model_config)
         logical_layer_groups = tuple((layer_id,) for layer_id in model_logical_layer_ids)
         if not logical_layer_groups:
             return []
         state = create_packed_mla_state(
-            config=PackedMLALogicalConfig(
-                logical_layer_groups=logical_layer_groups,
-                latent_dim=config["kv_lora_rank"],
-                tp_rank=tp_rank,
-                tp_world_size=tp_world_size,
-                format="packed_group64_e8m0"
-                if args.llm_kv_type == "fp8kv_dsa"
-                else ("packed_fp16" if get_torch_dtype(args.data_type) == torch.float16 else "packed_bf16"),
-            ),
+            config=packed_mla_config(config, args, logical_layer_groups, tp_rank, tp_world_size),
             page_size=args.page_size,
             device="meta",
         )
