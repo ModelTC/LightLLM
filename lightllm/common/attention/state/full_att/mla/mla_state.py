@@ -82,21 +82,22 @@ class MLAFullAttentionState(FullAttentionState):
     def allocate_storage(self, token_capacity: int) -> None:
         """按统一 token 容量分配本 State 的独立 KV 存储与 HOLD 页。"""
         self.capacity = token_capacity
+        width, dtype = self._storage_layout()
         self.storage = torch.empty(
             size=(
                 len(self.config.logical_layer_groups),
                 token_capacity + self.page_size,
                 1,
-                self.config.latent_dim,
+                width,
             ),
-            dtype=self.config.latent_dtype,
+            dtype=dtype,
             device=self.device,
         )
 
     def get_token_bytes(self) -> int:
         """由配置计算当前 TP rank 的单 token latent 字节数，无需分配存储。"""
-        config = self.config
-        return len(config.logical_layer_groups) * config.latent_dim * config.latent_dtype.itemsize
+        width, dtype = self._storage_layout()
+        return len(self.config.logical_layer_groups) * width * dtype.itemsize
 
     # ========================================================================
     # 二、Full attention：计算视图、KV 写入与完整 token 复制
@@ -275,21 +276,26 @@ class MLAFullAttentionState(FullAttentionState):
     # 六、私有辅助实现
     # ========================================================================
 
+    def _storage_layout(self) -> tuple[int, torch.dtype]:
+        """单行存储的物理元素数和类型，由分配、计费和传输共用。"""
+        return self.config.latent_dim, self.config.latent_dtype
+
     def _get_transfer_regions(self, page_tokens: int) -> tuple[TransferRegion, ...]:
         """各 rank 复制同一 latent，仅 rank 0 写出共享外部页，所有 rank 均可读回。"""
         config = self.config
-        shape = (len(config.logical_layer_groups), page_tokens, 1, config.latent_dim)
+        width, dtype = self._storage_layout()
+        shape = (len(config.logical_layer_groups), page_tokens, 1, width)
         return (
             TransferRegion(
                 field="kv",
                 byte_start=0,
-                byte_end=prod(shape) * config.latent_dtype.itemsize,
-                dtype=config.latent_dtype,
+                byte_end=prod(shape) * dtype.itemsize,
+                dtype=dtype,
                 axes=("layer", "token", "head", "dim"),
                 shape=shape,
                 axis_mappings=(
                     AxisMapping(axis="head", local_start=0, external_start=0, length=1),
-                    AxisMapping(axis="dim", local_start=0, external_start=0, length=config.latent_dim),
+                    AxisMapping(axis="dim", local_start=0, external_start=0, length=width),
                 ),
                 write_enabled=config.tp_rank == 0,
             ),

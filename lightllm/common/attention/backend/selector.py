@@ -40,6 +40,7 @@ from .backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBa
 from .backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
 from .backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
 from .backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
+from .backends.mla.nvfp4 import NVFP4MLAAttConfig, NVFP4MLADecodeBackend, NVFP4MLAPrefillBackend
 from .backends.mla.fa3_decode import FA3MLADecodeBackend
 from .backends.mla.fa3_prefill import FA3MLAPrefillBackend
 from .backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
@@ -180,6 +181,15 @@ _REGISTRY: dict[type, Family] = {
         },
         prefill_auto_priority=("fa3", "flashinfer", "triton"),
         decode_auto_priority=(),
+    ),
+    NVFP4MLAAttConfig: Family(
+        name="mla",
+        backend_paths={
+            "prefill": {"triton": (NVFP4MLAPrefillBackend,)},
+            "decode": {"triton": (NVFP4MLADecodeBackend,)},
+        },
+        prefill_auto_priority=("triton",),
+        decode_auto_priority=("triton",),
     ),
     MLADecodeAttConfig: Family(
         "mla",

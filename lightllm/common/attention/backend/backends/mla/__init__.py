@@ -5,6 +5,11 @@ import torch
 from .. import require_positive
 
 
+def mla_prefill_uses_absorbed_query(llm_kv_type: str) -> bool:
+    """Dense MLA with NVFP4 projects Q into latent space and never expands cached KV."""
+    return llm_kv_type == "nvfp4kv"
+
+
 @dataclass(frozen=True)
 class MLAPrefillAttConfig:
     """MLA prefill 的静态配置。query 和 key 先展开，不走吸收后的低秩形式。
@@ -79,5 +84,7 @@ class MLADecodeAttInputs:
     q_nope: torch.Tensor
     # 旋转 query，形状 [rows, num_heads, qk_rope_head_dim]。
     q_rope: torch.Tensor
-    # 借来的 cache，形状 [physical_slots, 1, kv_lora_rank + qk_rope_head_dim]。每行前面的 latent 同时作为 K 和 V。
+    # 借来的 cache，形状 [physical_slots, 1, kv_lora_rank + qk_rope_head_dim]。
+    # NVFP4 时最后一维以字节计，依次为打包 latent、每 16 个元素的 scale 和原精度 RoPE。
+    # 每行前面的 latent 同时作为 K 和 V。
     kv_cache: torch.Tensor
