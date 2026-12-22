@@ -157,8 +157,10 @@ def test_prefill_microbatches_use_independent_scratch_during_graph_replay(monkey
 
 
 def test_sparse_layer_passes_each_microbatch_its_reserved_workspace():
+    from lightllm.common.attention.backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+
     class CapturePrefill:
-        att_config = object()
+        att_config = NopeSparseMLAAttConfig(1, 512, 0.0625, torch.bfloat16, "fp8_group64_e8m0", 2048, 4)
 
         def forward(self, infer_state, att_metadata, inputs, *, out):
             return inputs.fp8_workspace

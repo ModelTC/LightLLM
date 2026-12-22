@@ -6,7 +6,7 @@ import torch
 import triton
 
 from lightllm.common.basemodel import TpPartBaseModel
-from lightllm.models.glm5_next.config import Glm5NextResourceConfig
+from lightllm.models.glm5_next.config import Glm5NextResourceConfig, sparse_kv_format
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.models.llama.layer_infer.post_layer_infer import LlamaPostLayerInfer
 from .layer_infer.pre_layer_infer import Glm5NextPreLayerInfer
@@ -130,11 +130,8 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """GLM full-attention 层采用 NoPE packed MLA，并保存压缩 indexer 字段。"""
-        from lightllm.common.attention.state.full_att import (
-            PackedMLALogicalConfig,
-            create_packed_mla_state,
-        )
-        from lightllm.utils.torch_dtype_utils import get_torch_dtype
+        from lightllm.common.attention.state.full_att import create_packed_mla_state
+        from lightllm.models.glm5_next.config import packed_mla_config
 
         config = cls.normalize_model_config(model_config)
         cfg = Glm5NextResourceConfig.from_model_config(config, args)
@@ -142,15 +139,7 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         if not logical_layer_groups:
             return []
         state = create_packed_mla_state(
-            config=PackedMLALogicalConfig(
-                logical_layer_groups=logical_layer_groups,
-                latent_dim=cfg.full_att_head_dim,
-                tp_rank=tp_rank,
-                tp_world_size=tp_world_size,
-                format="packed_group64_e8m0"
-                if args.llm_kv_type == "fp8kv_dsa"
-                else ("packed_fp16" if get_torch_dtype(args.data_type) == torch.float16 else "packed_bf16"),
-            ),
+            config=packed_mla_config(config, args, logical_layer_groups, tp_rank, tp_world_size),
             page_size=args.page_size,
             device="meta",
         )
@@ -165,12 +154,9 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         super()._verify_params()
         assert self.config["qk_rope_head_dim"] == 0, "GLM-5.3 Flash uses NoPE attention"
         assert not self.args.enable_tpsp_mix_mode, "GLM-5.3 Flash does not support TP/SP mixed mode"
-        if self.args.llm_kv_type not in ("None", "fp8kv_dsa"):
-            raise ValueError("GLM-5.3 Flash supports only unquantized KV or dynamic fp8kv_dsa")
-        if self.args.llm_kv_type == "fp8kv_dsa":
-            # group64/E8M0 编码与稀疏 attention 算子要求 BF16 输入和固定的 512 维 latent。
+        if sparse_kv_format(kv_type=self.args.llm_kv_type) != "bf16":
             if self.data_type != torch.bfloat16 or self.config["kv_lora_rank"] != 512:
-                raise ValueError("GLM-5.3 Flash FP8 KV requires BF16 computation and kv_lora_rank=512")
+                raise ValueError("GLM-5.3 Flash quantized MLA KV requires BF16 computation and kv_lora_rank=512")
 
     def _init_some_value(self):
         self.layers_num = self.config["n_layer"]

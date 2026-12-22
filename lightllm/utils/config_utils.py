@@ -39,8 +39,12 @@ def validate_kv_cache_config(args: "StartArgs") -> None:
 
 def auto_set_page_size(args) -> None:
     """Select the model's default KV page size."""
-    if args.page_size == 1 and get_model_type(args.model_dir) in ("deepseek_v4", "deepseek_v41"):
-        args.page_size = 256
+    if args.page_size == 1:
+        model_type = get_model_type(args.model_dir)
+        if model_type in ("deepseek_v4", "deepseek_v41"):
+            args.page_size = 256
+        elif model_type in ("glm5_next", "glm5_next_text") and args.llm_kv_type == "nvfp4kv":
+            args.page_size = 4
 
 
 def auto_set_cpu_cache_token_page_size(args, is_hybrid_model: bool) -> None:

@@ -80,10 +80,16 @@ def test_topk_direct_request_lookup_preserves_mtp_hold_and_strided_tables(dense)
         torch.testing.assert_close(mem, expected_mem, rtol=0, atol=0)
         torch.testing.assert_close(relative, expected_relative, rtol=0, atol=0)
 
-    check(expand_topk(groups, lengths, req, table, 8, dense=dense))
+    def both_spaces():
+        physical, no_logical = expand_topk(groups, lengths, req, table, 8, dense=dense, return_logical=False)
+        no_physical, logical = expand_topk(groups, lengths, req, table, 8, dense=dense, return_logical=True)
+        assert no_logical is None and no_physical is None
+        return physical, logical
+
+    check(both_spaces())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = expand_topk(groups, lengths, req, table, 8, dense=dense)
+        actual = both_spaces()
     req.copy_(tensor([0, 0, 2, 3, 3]))
     table.add_(10000)
     lengths[:2].add_(1)

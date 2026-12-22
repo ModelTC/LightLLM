@@ -176,6 +176,17 @@ def triton_mla():
     return ready(TritonMLADecodeBackend, MLADecodeAttConfig(**MLA_DECODE))
 
 
+def nvfp4_nope():
+    from lightllm.common.attention.backend.backends.sparse_mla.nope import NopeSparseMLAAttConfig
+    from lightllm.common.attention.backend.backends.sparse_mla.nope.nvfp4 import NVFP4NopeDecodeBackend
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("GLM NVFP4 requires Hopper FA3")
+    pytest.importorskip("sgl_kernel.flash_attn")
+    config = NopeSparseMLAAttConfig(16, 512, 0.0625, torch.bfloat16, "nvfp4_block16", 64, 4)
+    return ready(NVFP4NopeDecodeBackend, config, page_size=4)
+
+
 def fa3_sparse_mla():
     from lightllm.common.attention.backend.backends.sparse_mla.rope import RopeSparseMLAAttConfig
     from lightllm.common.attention.backend.backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeBackend
@@ -268,6 +279,7 @@ CASES = {
     "nvfp4_mla": (nvfp4_mla, list(LAYOUTS), no_extra, set()),
     "triton_mla": (triton_mla, ["one_row"], no_extra, set()),
     "flashinfer_mla": (flashinfer_mla, ["one_row"], no_extra, set()),
+    "nvfp4_nope": (nvfp4_nope, list(LAYOUTS), no_extra, set()),
     "fa3_sparse_mla": (fa3_sparse_mla, ["one_row"], no_extra, set()),
     "gdn_native": (
         recurrent(False),

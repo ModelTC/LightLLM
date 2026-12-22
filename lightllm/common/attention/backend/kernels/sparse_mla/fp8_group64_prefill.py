@@ -127,7 +127,7 @@ def _merge_att_output_kernel(
     previous_weight = tl.exp(previous_lse - maximum)
     chunk_weight = tl.exp(chunk_lse_block - maximum)
     denominator = previous_weight + chunk_weight
-    offset = (row * q_head_num + head[:, None]) * 512 + dim[None, :]
+    offset = (row.to(tl.int64) * q_head_num + head[:, None]) * 512 + dim[None, :]
     previous = tl.load(output + offset, (head[:, None] < q_head_num) & (previous_weight[:, None] > 0), 0)
     current = tl.load(chunk_output + offset, (head[:, None] < q_head_num) & (chunk_weight[:, None] > 0), 0).to(
         tl.float32
