@@ -857,8 +857,13 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 pass
 
             # 多机 TP slave 只跟随 master 执行，不能独立判定超时并中止请求。
-            # Once output is packaged the shared request slot may already have
-            # been recycled. It no longer describes the pending response.
+            # handle_loop 把输出（含终态 token）搬进 out_token_info_list 后，out_tokens_queue
+            # 即为空；若此时 detoken 已置 can_released_mark 且推理侧已归还引用计数，
+            # recycle_resource_loop 可能在当前协程消费首 token（is_first_token 仍为 True）前
+            # 就回收该共享请求槽。随后新请求复用此槽会重置 infer_start_time=0 并写入自己的
+            # router_arrival_time 与超时配置；当等待超时设为 0（或极小值）或事件循环严重卡顿时，
+            # 若仍调用 has_timed_out_waiting_for_inference()，会误读新请求状态并对已有打包输出的
+            # 请求错抛 ServerBusyError。因此已有输出时不再依据共享槽判定等待推理超时。
             if (
                 is_first_token
                 and not req_status.out_token_info_list

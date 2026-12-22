@@ -462,8 +462,7 @@ def test_packaged_decode_output_survives_reused_router_slot():
             ]
         )
         status.event.set()
-        # A new request has entered the router in the same shared slot
-        # before the HTTP consumer gets a chance to run.
+        # 在 HTTP 消费者被调度前，新请求已复用同一共享槽并进入 router。
         slot.infer_start_time = 0.0
         slot.router_arrival_time = 1.0
         slot.sample_params = SimpleNamespace(pd_node_resource_wait_timeout_seconds=0)
