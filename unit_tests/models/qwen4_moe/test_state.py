@@ -19,6 +19,7 @@ from lightllm.common.attention.state.full_att.qsa import (
 from lightllm.common.attention.state.types import StateTransferLayout
 from lightllm.models.qwen4_moe.infer_struct import PackedBatchMetadata
 from lightllm.models.qwen4_moe.model import Qwen4MoeTpPartModel
+from lightllm.models.qwen4_moe.triton_kernel.input_metadata import gather_qsa_cos_sin
 from lightllm.models.qwen4_moe.triton_kernel.ple import add_ple_convolution_, update_ple_history
 from lightllm.utils.envs_utils import get_env_start_args
 
@@ -260,6 +261,28 @@ def test_ple_prefix_and_pd_dp_restore_convolution_history():
     source.write_to_pd_page(1, pages, 1, 8, layout)
     target.read_from_pd_page(pages, 1, 1, 8, layout)
     check(1)
+
+
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "interleaved,axes",
+    [
+        (True, [0, 1, 2] * 10 + [0, 1]),
+        (False, [0] * 11 + [1] * 11 + [2] * 10),
+    ],
+)
+def test_gather_qsa_cos_sin(position_dtype, interleaved, axes):
+    cos, sin = torch.randn(2, 256, 32, device="cuda", dtype=torch.bfloat16)
+    positions = torch.randint(0, 256, (3, 13), device="cuda", dtype=position_dtype)
+
+    actual_cos, actual_sin = gather_qsa_cos_sin(
+        cos, sin, positions, mrope_section=(11, 11, 10), is_interleaved=interleaved
+    )
+
+    rows = positions[axes].T.long()
+    cols = torch.arange(32, device="cuda")
+    torch.testing.assert_close(actual_cos, cos[rows, cols], atol=0, rtol=0)
+    torch.testing.assert_close(actual_sin, sin[rows, cols], atol=0, rtol=0)
 
 
 def test_ple_prefill_updates_only_active_histories():

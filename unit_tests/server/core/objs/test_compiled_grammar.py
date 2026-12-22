@@ -5,6 +5,7 @@ import sys
 import uuid
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -45,7 +46,7 @@ def test_compiled_payload_is_published_explicitly_after_request_initialization(c
     sampling_params = SamplingParams()
     sampling_params.init(None, regular_constraint="ab")
     asyncio.run(sampling_params.verify_cpu_async(compiler))
-    grammar_req.init(1, [0], sampling_params, None)
+    grammar_req.init(1, np.array([0], dtype=np.int64), sampling_params, None)
     with pytest.raises(FileNotFoundError):
         grammar_req.get_compiled_grammar()
     payload = asyncio.run(sampling_params.get_compiled_grammar(compiler))
@@ -135,7 +136,7 @@ def test_pd_continuation_restores_state_from_shared_prompt(
         params.init(None, **serialized)
         asyncio.run(params.verify_cpu_async(compiler))
     # Delimiters and other text in the original prompt must never be replayed.
-    prompt_ids = list(b"original </think> prompt") + list(history)
+    prompt_ids = np.array(list(b"original </think> prompt") + list(history), dtype=np.int64)
     grammar_req.init(1, prompt_ids, params, None)
     grammar_req.set_compiled_grammar(asyncio.run(params.get_compiled_grammar(compiler)))
     shared_req = Req.from_buffer_copy(grammar_req)

@@ -3,6 +3,7 @@ import pickle
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 
 from lightllm.server.core.objs import StopStrMatchMode, FinishStatus, SamplingParams
@@ -56,7 +57,7 @@ def _make_manager(mode: NodeRole):
     manager.req_id_to_out_inf = {}
     manager._log_stage_timing = MagicMock()
     manager._log_req_header = AsyncMock()
-    manager._encode = AsyncMock(return_value=[10, 11, 12])
+    manager._encode = AsyncMock(return_value=np.array([10, 11, 12], dtype=np.int64))
     manager._check_and_repair_length = AsyncMock(side_effect=lambda prompt_ids, _params: prompt_ids)
     manager._release_multimodal_resources = AsyncMock()
     manager.abort = AsyncMock()
@@ -316,7 +317,7 @@ def test_prefill_upload_preserves_int64_multimodal_prompt_ids():
     async def run():
         manager = _make_manager(NodeRole.P)
         multimodal_token_id = 2 ** 32
-        manager._encode.return_value = [10, multimodal_token_id, 12]
+        manager._encode.return_value = np.array([10, multimodal_token_id, 12], dtype=np.int64)
         websocket = AsyncMock()
         pd_event = asyncio.Event()
         pd_event.decode_node_info = SimpleNamespace(ready_kv_len=2)

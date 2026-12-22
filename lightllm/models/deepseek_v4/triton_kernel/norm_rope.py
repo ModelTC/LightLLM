@@ -12,43 +12,11 @@ from lightllm.utils.custom_kernel_utis import get_pdl_launch_kwargs
 
 
 @triton.jit
-def _gather_rope_tables_kernel(
-    position_ids,
-    tables,
-    out,
-    rows,
-    POS_STRIDE: tl.constexpr,
-    WIDTH: tl.constexpr,
-    TABLE_STRIDES: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    size = rows * WIDTH
-    valid = offset < size
-    position = tl.load(position_ids + (offset // WIDTH) * POS_STRIDE, mask=valid, other=0)
-    column = offset % WIDTH
-    for index in tl.static_range(4):
-        stride_row, stride_col = TABLE_STRIDES[index]
-        value = tl.load(tables[index] + position * stride_row + column * stride_col, mask=valid, other=0)
-        tl.store(out + index * size + offset, value, mask=valid)
-
-
-def gather_rope_tables(position_ids: torch.Tensor, tables: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
-    rows, width = position_ids.numel(), tables[0].shape[1]
-    out = torch.empty((4, rows, width), dtype=tables[0].dtype, device=position_ids.device)
-    block = 256
-    if rows:
-        _gather_rope_tables_kernel[(triton.cdiv(rows * width, block),)](
-            position_ids, tables, out, rows, position_ids.stride(0), width, tuple(t.stride() for t in tables), block
-        )
-    return out.unbind(0)
-
-
-@triton.jit
 def _q_norm_rope_kernel(
     q_input,
     q_output,
-    freqs_cis,
+    cos_table,
+    sin_table,
     position_ids,
     q_input_stride,
     q_output_stride,
@@ -64,6 +32,7 @@ def _q_norm_rope_kernel(
     head = row % NUM_HEADS
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
+    pos = tl.load(position_ids + batch, mask=row < num_rows, other=0)
     x = tl.load(
         q_input + batch[:, None] * q_input_stride + head[:, None] * 512 + dim[None, :],
         mask=row[:, None] < num_rows,
@@ -80,11 +49,10 @@ def _q_norm_rope_kernel(
     rope = tl.load(rope_base + rope_dim[None, :], mask=row[:, None] < num_rows, other=0).to(tl.float32)
     rope = (rope * norm[:, None]).to(tl.bfloat16).to(tl.float32)
     real, imag = tl.split(tl.reshape(rope, (BLOCK_R, 32, 2)))
-    pos = tl.load(position_ids + batch, mask=row < num_rows, other=0)
-    freq = freqs_cis + pos[:, None] * 64 + pair[None, :] * 2
+    offsets = pos[:, None] * 32 + pair[None, :]
     mask = row[:, None] < num_rows
-    cos = tl.load(freq, mask=mask, other=1)
-    sin = tl.load(freq + 1, mask=mask, other=0)
+    cos = tl.load(cos_table + offsets, mask=mask, other=1)
+    sin = tl.load(sin_table + offsets, mask=mask, other=0)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     rope = tl.reshape(tl.join(real * cos - imag * sin, real * sin + imag * cos), (BLOCK_R, 64))
@@ -95,7 +63,8 @@ def _q_norm_rope_kernel(
 def _kv_norm_rope_to_swa_kernel(
     kv,
     kv_norm_weight,
-    freqs_cis,
+    cos_table,
+    sin_table,
     position_ids,
     swa_write_slots,
     swa_runtime_write_slots,
@@ -134,8 +103,9 @@ def _kv_norm_rope_to_swa_kernel(
     real, imag = tl.split(tl.reshape(x, (8, 32, 2)))
     pair = tl.arange(0, 32)
     pos = tl.load(position_ids + row)
-    cos = tl.load(freqs_cis + pos * 64 + pair * 2)
-    sin = tl.load(freqs_cis + pos * 64 + pair * 2 + 1)
+    offsets = pos * 32 + pair
+    cos = tl.load(cos_table + offsets)
+    sin = tl.load(sin_table + offsets)
     rope = tl.reshape(
         tl.join(real * cos[None, :] - imag * sin[None, :], real * sin[None, :] + imag * cos[None, :]), (8, 64)
     )
@@ -168,11 +138,11 @@ def _kv_norm_rope_to_swa_kernel(
 def _indexer_rope_hadamard_quant_kernel(
     q_input,
     weight,
-    freqs_cis,
+    cos_table,
+    sin_table,
     position_ids,
     q_fp8,
     weights_out,
-    num_rows,
     NUM_HEADS: tl.constexpr,
     WEIGHT_SCALE: tl.constexpr,
     BLOCK_R: tl.constexpr,
@@ -182,14 +152,15 @@ def _indexer_rope_hadamard_quant_kernel(
     dim = tl.arange(0, 128)
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
-    x = tl.load(q_input + row[:, None] * 128 + dim[None, :], mask=row[:, None] < num_rows, other=0).to(tl.float32)
+    head_weight = tl.load(weight + row).to(tl.float32)
+    x = tl.load(q_input + row[:, None] * 128 + dim[None, :]).to(tl.float32)
     real, imag = tl.split(tl.reshape(x, (BLOCK_R, 64, 2)))
     pair = tl.arange(0, 64)
-    pos = tl.load(position_ids + row // NUM_HEADS, mask=row < num_rows, other=0)
-    freq = freqs_cis + pos[:, None] * 64 + (pair[None, :] - 32) * 2
-    mask = (row[:, None] < num_rows) & (pair[None, :] >= 32)
-    cos = tl.load(freq, mask=mask, other=1)
-    sin = tl.load(freq + 1, mask=mask, other=0)
+    token_index = tl.program_id(0) // (NUM_HEADS // BLOCK_R)
+    pos = tl.load(position_ids + token_index)
+    offsets = pos * 32 + (pair - 32)
+    cos = tl.load(cos_table + offsets, mask=pair >= 32, other=1)[None, :]
+    sin = tl.load(sin_table + offsets, mask=pair >= 32, other=0)[None, :]
     x = tl.reshape(tl.join(real * cos - imag * sin, real * sin + imag * cos), (BLOCK_R, 128))
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -197,18 +168,15 @@ def _indexer_rope_hadamard_quant_kernel(
         x = _butterfly_stage(x, 64 >> stage, 1 << stage, BLOCK_R, 128)
     x = x * 0.08838834764831845
     scale = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-4) / 448
-    tl.store(
-        q_fp8 + row[:, None] * 128 + dim[None, :], tl.clamp(x / scale[:, None], -448, 448), mask=row[:, None] < num_rows
-    )
-    weight = tl.load(weight + row, mask=row < num_rows, other=0).to(tl.float32)
-    tl.store(weights_out + row, weight * WEIGHT_SCALE * scale, mask=row < num_rows)
+    tl.store(q_fp8 + row[:, None] * 128 + dim[None, :], tl.clamp(x / scale[:, None], -448, 448))
+    tl.store(weights_out + row, head_weight * WEIGHT_SCALE * scale)
 
 
 @torch.no_grad()
-def fused_q_norm_rope(q_input, q_output, eps, freqs_cis, position_ids):
+def fused_q_norm_rope(q_input, q_output, eps, cos_table, sin_table, position_ids):
     """RMSNorm/RoPE for BF16 Q [T, heads, 512], allowing padded head strides.
 
-    freqs_cis is contiguous complex64 [max_position, 32]; position_ids is int32/int64 [T].
+    Both RoPE tables are contiguous FP32 tensors of shape [max_position, 32].
     RMSNorm rounds to BF16 before interleaved RoPE on the last 64 dimensions.
     """
     rows = q_input.shape[0] * q_input.shape[1]
@@ -217,7 +185,8 @@ def fused_q_norm_rope(q_input, q_output, eps, freqs_cis, position_ids):
         _q_norm_rope_kernel[(triton.cdiv(rows, block_r),)](
             q_input,
             q_output,
-            torch.view_as_real(freqs_cis).flatten(-2),
+            cos_table,
+            sin_table,
             position_ids,
             q_input.stride(0),
             q_output.stride(0),
@@ -236,7 +205,8 @@ def fused_kv_norm_rope_to_swa(
     kv,
     kv_norm_weight,
     eps,
-    freqs_cis,
+    cos_table,
+    sin_table,
     position_ids,
     swa_write_slots,
     swa_kv_buffer,
@@ -245,13 +215,10 @@ def fused_kv_norm_rope_to_swa(
     req_to_swa=None,
     bf16_rounding=False,
 ):
-    """将 BF16 KV [T, 512] 归一化、旋转并写入 packed SWA。
+    """Normalize BF16 KV, apply RoPE, and write packed SWA pages.
 
-    swa_write_slots 对应当前 attention 使用的位置；swa_runtime_write_slots 将
-    长 prefill 的尾部同时保留到 req_to_swa，值为 -1 时跳过该 token。
-
-    Each uint8 page stores 576 data bytes per slot followed by 8 scale bytes per
-    slot. NoPE uses FP8 with UE8M0 scales; the last 64 dimensions use BF16 RoPE.
+    Each slot uses 576 bytes for FP8 NoPE and BF16 RoPE plus 8 bytes for scales.
+    Optional runtime slots retain the prefill tail in req_to_swa. A slot of -1 skips the write.
     """
     if kv.shape[0]:
         if bf16_rounding:
@@ -264,7 +231,8 @@ def fused_kv_norm_rope_to_swa(
         _kv_norm_rope_to_swa_kernel[(kv.shape[0],)](
             kv,
             kv_norm_weight,
-            torch.view_as_real(freqs_cis).flatten(-2),
+            cos_table,
+            sin_table,
             position_ids,
             swa_write_slots,
             swa_runtime_write_slots,
@@ -287,7 +255,8 @@ def fused_q_indexer_rope_hadamard_quant(
     q_input,
     weight,
     weight_scale,
-    freqs_cis,
+    cos_table,
+    sin_table,
     position_ids,
     q_fp8=None,
     weights_out=None,
@@ -303,15 +272,19 @@ def fused_q_indexer_rope_hadamard_quant(
         weights_out = torch.empty((*q_input.shape[:-1], 1), dtype=torch.float32, device=q_input.device)
     rows = q_input.shape[0] * q_input.shape[1]
     if rows:
-        block_r = 1 if rows <= 256 else min(32, triton.next_power_of_2(max(1, rows // 1024)))
-        _indexer_rope_hadamard_quant_kernel[(triton.cdiv(rows, block_r),)](
+        max_block_r = 8 if rows <= 32768 else 16
+        block_r = min(max_block_r, triton.next_power_of_2(max(1, rows // 1024)))
+        # Keep all heads in a block on the same token.
+        if q_input.shape[1] % block_r:
+            block_r = 1
+        _indexer_rope_hadamard_quant_kernel[(rows // block_r,)](
             q_input,
             weight,
-            torch.view_as_real(freqs_cis).flatten(-2),
+            cos_table,
+            sin_table,
             position_ids,
             q_fp8,
             weights_out,
-            rows,
             NUM_HEADS=q_input.shape[1],
             WEIGHT_SCALE=float(weight_scale),
             BLOCK_R=block_r,

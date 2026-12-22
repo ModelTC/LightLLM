@@ -5,6 +5,7 @@ from .mm_weight import (
     KVROWNMMWeight,
     ROWBMMWeight,
     QKVROWNMMWeight,
+    QKVGatedROWNMMWeight,
     COLMMWeight,
 )
 from .norm_weight import (

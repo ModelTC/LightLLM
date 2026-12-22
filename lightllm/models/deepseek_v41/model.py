@@ -11,7 +11,6 @@ from lightllm.models.deepseek_v4.config import create_swa_config
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.triton_kernel.mhc import hc_contract
 from lightllm.models.deepseek_v4.model import DeepseekV4LayerHiddenCollector, DeepseekV4TpPartModel
-from lightllm.models.deepseek_v4.layer_weights.pre_and_post_layer_weight import DeepseekV4EmbeddingAndHeadWeight
 from lightllm.models.deepseek_v4.swa_prefill_workspace import SwaPrefillBuffer
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 from .config import create_compressed_configs, create_compressor_configs
@@ -20,6 +19,9 @@ from .infer_struct import DeepseekV41InferStateInfo
 from .layer_infer.post_layer_infer import DeepseekV41PostLayerInfer
 from .layer_infer.transformer_layer_infer import DeepseekV41TransformerLayerInfer
 from .layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerWeight
+from .layer_weights.pre_and_post_layer_weight import DeepseekV41PreAndPostLayerWeight
+from .layer_weights.vision_pre_and_post_layer_weight import DeepseekV41VisionPreAndPostLayerWeight
+from .layer_weights.vision_transformer_layer_weight import DeepseekV41VisionTransformerLayerWeight
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -46,7 +48,7 @@ class DeepseekV41LayerHiddenCollector(DeepseekV4LayerHiddenCollector):
 
 class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
     # The last FFN supplies the head mixing coefficients.
-    pre_and_post_weight_class = DeepseekV4EmbeddingAndHeadWeight
+    pre_and_post_weight_class = DeepseekV41PreAndPostLayerWeight
     transformer_weight_class = DeepseekV41TransformerLayerWeight
     transformer_layer_infer_class = DeepseekV41TransformerLayerInfer
     post_layer_infer_class = DeepseekV41PostLayerInfer
@@ -142,7 +144,6 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
         assert self.config["candidate_block_size"] == 8, "the V4.1 indexer selects blocks of eight keys"
 
     def _init_custom(self):
-        self._init_to_get_rotary()
         # V4.1 uses this workspace for FlashMLA Q. Its C1/C2 compressors need neither V4 scratch buffer.
         self.dsv4_workspace = DeepseekV4Workspace(self)
         self.swa_prefill_buffer = SwaPrefillBuffer(self)
@@ -183,4 +184,6 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
 
 
 class DeepseekV41VisionTpPartModel(DeepseekV41TpPartModel):
+    pre_and_post_weight_class = DeepseekV41VisionPreAndPostLayerWeight
+    transformer_weight_class = DeepseekV41VisionTransformerLayerWeight
     has_vision = True

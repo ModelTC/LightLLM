@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import torch
 
 from lightllm.models.qwen3_5.infer_struct import Qwen35InferStateInfo
-from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwen4_prefill_metadata, combine_mrope
+from .triton_kernel.input_metadata import build_qwen4_decode_metadata, build_qwen4_prefill_metadata, gather_qsa_cos_sin
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,6 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
 
     def _prepare_qwen_state(self, model):
         super().init_some_extra_state(model)
-        config = self.qwen4_moe_config
         metadata = PackedBatchMetadata.prepare(
             self.b_req_idx,
             self.b_seq_len,
@@ -78,17 +77,21 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
         self.qwen4_q_kv_seq_len = metadata.visible_lengths
         self.qwen4_token_mask = metadata.token_mask
 
-        has_multimodal = self.is_prefill and any(params.get("images") for params in (self.multimodal_params or ()))
-        if has_multimodal and self.position_cos.ndim == 3:
-            self.qwen4_qsa_position_cos, self.qwen4_qsa_position_sin = combine_mrope(
-                self.position_cos,
-                self.position_sin,
-                config["rope_scaling"]["mrope_section"],
+        rope = model.qsa_rope
+        has_images = self.is_prefill and any(params.get("images") for params in (self.multimodal_params or ()))
+        if has_images and self.position_ids.ndim == 2:
+            self.qwen4_qsa_position_cos, self.qwen4_qsa_position_sin = gather_qsa_cos_sin(
+                rope.cos_cached,
+                rope.sin_cached,
+                self.position_ids,
+                mrope_section=rope.config.mrope_section,
+                is_interleaved=rope.config.mrope_interleaved,
             )
         else:
-            # 纯文本或 decode 时三轴一致，直接复用单轴连续视图，跳过合轴 kernel。
-            self.qwen4_qsa_position_cos = self.position_cos[0] if self.position_cos.ndim == 3 else self.position_cos
-            self.qwen4_qsa_position_sin = self.position_sin[0] if self.position_sin.ndim == 3 else self.position_sin
+            # Text and decode share the same position on all three axes.
+            pos = self.position_ids[0] if self.position_ids.ndim == 2 else self.position_ids
+            self.qwen4_qsa_position_cos = rope.cos_cached[pos]
+            self.qwen4_qsa_position_sin = rope.sin_cached[pos]
 
         hasher = model.engram_hasher
         if hasher is not None:

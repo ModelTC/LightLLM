@@ -2,7 +2,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from lightllm.models.qwen4_moe.layer_infer.indexer import Qwen4QSAIndexer
 from lightllm.models.qwen4_moe.layer_weights.pre_and_post_layer_weight import Qwen4MoeLMHeadWeight
 from lightllm.models.qwen4_moe.triton_kernel.hyper_connection import project_and_mix
 from lightllm.models.qwen4_moe.vision import Qwen4MoeVisionTransformer
@@ -33,7 +32,7 @@ def test_streamed_checkpoint_preserves_gdn_and_indexer_projections(config, weigh
     prefix = "model.language_model.layers.1.self_attn.indexer"
     angle = torch.randn(3, 2, device="cuda").repeat(1, 2)
     cos, sin = angle.cos().bfloat16(), angle.sin().bfloat16()
-    query, keys = Qwen4QSAIndexer(config).project(hidden, cos, sin, qsa)
+    query, keys = model.layers_infer[1].indexer.project(hidden, cos, sin, qsa)
     projected = F.linear(hidden, qsa_source[f"{prefix}.index_qk_proj.weight"].cuda())
     raw = projected[:, : -keys.shape[-1]].view_as(query).float()
     norm = qsa_source[f"{prefix}.q_layernorm.weight"].cuda().float()

@@ -1,11 +1,11 @@
-"""V4 权重加载时的 FP8 格式适配。"""
+"""权重加载时的 FP8 格式适配。"""
 
 import torch
 
 
 def _dequant_fp8_block_to_bf16(weight_e4m3: torch.Tensor, scale_e8m0: torch.Tensor, block_size: int = 128):
     """De-quantize an FP8 e4m3 weight [out, in] with block-[bs,bs] ue8m0 scale to bf16."""
-    from lightllm.models.deepseek2.triton_kernel.weight_dequant import weight_dequant
+    from lightllm.common.basemodel.triton_kernel.weight_dequant import weight_dequant
 
     w = weight_e4m3.cuda().contiguous()
     s = scale_e8m0.to(dtype=torch.float32, device=w.device).contiguous()

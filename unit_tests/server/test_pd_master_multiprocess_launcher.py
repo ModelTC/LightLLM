@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 from pathlib import Path
 import signal
 import sys
@@ -156,6 +157,8 @@ def test_haproxy_config_streams_without_request_replay():
     assert "fd-hard-limit 131072" in config
     assert f"server-state-file {state_path}" in config
     assert config.count("load-server-state-from-file global") == 3
+    assert config.count("default-server check inter 6s fall 2 rise 1") == 2
+    assert "timeout check 30s\n    default-server check inter 16s fall 2 rise 1" in config
     assert "maxconn 65536" not in config
     assert "server worker_0 10.0.0.1:8100" in config
     assert "server worker_1 10.0.0.1:8101" in config
@@ -397,3 +400,59 @@ def test_launcher_uses_process_manager_before_releasing_runtime_and_ports(monkey
     ports.close.assert_called_once_with()
     if failure_stage != "backend":
         assert config_check.call_args.args[0][0:3] == ["/bundled/haproxy", "-c", "-f"]
+
+
+def test_pd_master_launch_defaults_tokenizers_parallelism_false_and_preserves_override(monkeypatch, tmp_path):
+    from lightllm.server import api_start
+
+    seen_env = []
+    manager = SimpleNamespace(
+        processes=[],
+        process_names={},
+        terminate_all_processes=Mock(),
+        setup_signal_handlers=Mock(),
+        setup_exit_controller=Mock(),
+        start_submodule_processes=Mock(),
+        supervise_processes=Mock(),
+    )
+    monkeypatch.setattr(multiprocess, "process_manager", manager)
+    monkeypatch.setattr(multiprocess, "get_unique_server_name", lambda: "test-tok-env")
+    create_runtime = multiprocess.tempfile.TemporaryDirectory
+    monkeypatch.setattr(
+        multiprocess.tempfile,
+        "TemporaryDirectory",
+        lambda **kwargs: create_runtime(dir=tmp_path, **kwargs),
+    )
+    monkeypatch.setattr(
+        multiprocess, "_start_backends", lambda _n: seen_env.append(os.environ.get("TOKENIZERS_PARALLELISM"))
+    )
+    monkeypatch.setattr(multiprocess.subprocess, "run", Mock())
+    monkeypatch.setattr(multiprocess.psutil, "Process", Mock(return_value=object()))
+    monkeypatch.setattr(multiprocess.subprocess, "Popen", Mock(return_value=Mock(pid=3103)))
+
+    monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
+    multiprocess.start_multiprocess_pd_master(_args(), ports=_ports(close=Mock()), haproxy_binary="/bundled/haproxy")
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "true")
+    multiprocess.start_multiprocess_pd_master(_args(), ports=_ports(close=Mock()), haproxy_binary="/bundled/haproxy")
+    assert seen_env == ["false", "true"]
+
+    monkeypatch.setattr(api_start, "_validate_pd_features", Mock())
+    monkeypatch.setattr(api_start, "_set_envs_and_config", Mock())
+    monkeypatch.setattr(api_start, "set_unique_server_name", Mock())
+    monkeypatch.setattr(api_start, "auto_set_max_req_total_len", Mock())
+    monkeypatch.setattr(api_start, "auto_set_response_parsers", Mock())
+    monkeypatch.setattr(api_start, "validate_ports", Mock())
+    monkeypatch.setattr(api_start, "set_env_start_args", Mock())
+    monkeypatch.setattr(api_start, "process_manager", manager)
+    monkeypatch.setattr(api_start, "get_shm_port_args", lambda **kwargs: SimpleNamespace(port=8000))
+    monkeypatch.setattr(
+        api_start.subprocess,
+        "Popen",
+        lambda cmd: seen_env.append(os.environ.get("TOKENIZERS_PARALLELISM")) or Mock(pid=3104),
+    )
+
+    monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
+    api_start.pd_master_start(_args(httpserver_workers=1))
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "true")
+    api_start.pd_master_start(_args(httpserver_workers=1))
+    assert seen_env == ["false", "true", "false", "true"]
