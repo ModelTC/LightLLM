@@ -4,8 +4,6 @@ import triton
 import triton.language as tl
 from triton.language.standard import _log2, sum, zeros_like
 
-from lightllm.utils.device_utils import is_hopper
-
 
 @triton.jit
 def _compare_and_swap(x, x_1, ids, flip, i: tl.core.constexpr, n_dims: tl.core.constexpr):
@@ -286,14 +284,10 @@ def triton_grouped_topk(
     expert_block_size = triton.next_power_of_2(total_expert_num)
     if (
         num_expert_group == 1
-        and 0 < topk <= (total_expert_num - 1).bit_length()
-        and topk * 32 <= expert_block_size
+        and 0 < topk <= min((total_expert_num - 1).bit_length(), expert_block_size // 32)
         and gating_output.dtype == torch.float32
         and gating_output.stride(1) == 1
-        and (
-            not has_correction_bias or (correction_bias.numel() == total_expert_num and correction_bias.is_contiguous())
-        )
-        and is_hopper(gating_output.device)
+        and (not has_correction_bias or correction_bias.is_contiguous())
     ):
         out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device=gating_output.device)
         out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device=gating_output.device)

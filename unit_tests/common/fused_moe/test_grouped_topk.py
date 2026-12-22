@@ -114,8 +114,8 @@ def test_single_group_matches_selection_with_all_groups_active(token_count, bias
 
 @pytest.mark.parametrize("renormalize", [True, False])
 @pytest.mark.parametrize("rows", [8, 16, 32, 33])
-def test_single_group_top8_preserves_sort_and_weights(monkeypatch, rows, renormalize):
-    from lightllm.common.basemodel.triton_kernel.fused_moe import grouped_topk as routing
+def test_single_group_top8_preserves_sort_and_weights(rows, renormalize):
+    from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_topk import grouped_topk_kernel
 
     logits = torch.randn((rows, 288), device="cuda", dtype=torch.float32)
     bias = torch.randn(288, device="cuda", dtype=torch.bfloat16) * 0.025
@@ -131,17 +131,36 @@ def test_single_group_top8_preserves_sort_and_weights(monkeypatch, rows, renorma
     logits[5, :3] = float("inf")
     logits[:3, 9:] = -10
 
-    def route():
-        return triton_grouped_topk(None, logits, bias, 8, renormalize, 1, 1, "sigmoid")
-
-    def expert_device_is_hopper(device):
-        assert device == logits.device
-        return True
-
-    monkeypatch.setattr(routing, "is_hopper", lambda device: False)
-    ref_weights, ref_ids = route()
-    monkeypatch.setattr(routing, "is_hopper", expert_device_is_hopper)
-    weights, ids = route()
+    scores_buffer = torch.empty((rows, 288), dtype=torch.float32, device="cuda")
+    ref_weights = torch.empty((rows, 8), dtype=torch.float32, device="cuda")
+    ref_ids = torch.empty((rows, 8), dtype=torch.long, device="cuda")
+    grouped_topk_kernel[(rows,)](
+        logits,
+        *logits.stride(),
+        bias,
+        scores_buffer,
+        *scores_buffer.stride(),
+        *scores_buffer.view(rows, 1, -1).stride(),
+        ref_weights,
+        *ref_weights.stride(),
+        ref_ids,
+        *ref_ids.stride(),
+        group_num=1,
+        group_expert_num=288,
+        total_expert_num=288,
+        topk_num=8,
+        group_topk_num=1,
+        IS_SIGMOID=True,
+        HAS_CORRECTION_BIAS=True,
+        EXPERT_BLOCK_SIZE=512,
+        EXPERT_GROUP_NUM=1,
+        EXPERT_GROUP_SIZE=512,
+        RENORMALIZE=renormalize,
+        GROUP_SCORE_USED_TOPK_NUM=2,
+        num_warps=4,
+        num_stages=1,
+    )
+    weights, ids = triton_grouped_topk(None, logits, bias, 8, renormalize, 1, 1, "sigmoid")
     assert torch.equal(ids, ref_ids)
     torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0, equal_nan=True)
 
@@ -154,20 +173,6 @@ def test_single_group_padding_cannot_outrank_negative_bias(rows):
     weights, ids = triton_grouped_topk(None, logits, bias, 2, True, 1, 1, "sigmoid")
     assert torch.equal(ids, torch.arange(2, device="cuda").expand(rows, 2))
     torch.testing.assert_close(weights, torch.full_like(weights, 0.5))
-
-
-def test_hopper_detection_uses_the_requested_device(monkeypatch):
-    from lightllm.utils.device_utils import is_hopper
-
-    second_gpu = torch.device("cuda:1")
-    names = {0: "NVIDIA H200", second_gpu: "NVIDIA A100"}
-    monkeypatch.setattr(torch.cuda, "get_device_name", names.__getitem__)
-    is_hopper.cache_clear()
-    try:
-        assert is_hopper()
-        assert not is_hopper(second_gpu)
-    finally:
-        is_hopper.cache_clear()
 
 
 if __name__ == "__main__":
