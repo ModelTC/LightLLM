@@ -122,7 +122,7 @@ def flash_module(monkeypatch):
     module.fwd = flash_kda_fwd_matching_triton
     monkeypatch.setitem(sys.modules, "flash_kda", module)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     return module
 
 
@@ -455,10 +455,8 @@ def triton_reference(inputs, lengths):
     return output, final
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for the Triton prefill")
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_triton_fallback_preserves_empty_requests(state_dtype):
-    torch.manual_seed(53)
+def test_triton_fallback_preserves_empty_requests(cuda_flashkda, state_dtype):
     lengths = (0, 3, 129, 0)
     inputs = make_inputs(lengths, state_dtype, "cuda")
     expected, expected_state = triton_reference(inputs, lengths)
