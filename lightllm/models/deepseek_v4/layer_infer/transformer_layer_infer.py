@@ -1,3 +1,4 @@
+import os
 import torch
 import triton
 from lightllm.common.basemodel import TransformerLayerInferTpl
@@ -844,6 +845,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         topk_weights,
         topk_indices,
         logical_topk_ids=None,
+        early_shared=None,
     ):
         experts = layer_weight.experts
         from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
@@ -860,20 +862,23 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         ):
             import os as _os
             if _os.getenv("LIGHTLLM_NVLS_SE_OVERLAP", "0").strip() != "0":
-                main_stream = torch.cuda.current_stream(x.device)
-                se_stream, ev_fork, ev_done = self._get_se_overlap_state(x.device)
-                ev_fork.record(main_stream)
-                se_stream.wait_event(ev_fork)
-                x.record_stream(se_stream)
-                q_in = getattr(x, "_sm103_fp8_q", None)
-                if q_in is not None:
-                    q_in.record_stream(se_stream)
-                    if getattr(q_in, "scale", None) is not None:
-                        q_in.scale.record_stream(se_stream)
-                with torch.cuda.stream(se_stream):
-                    shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight, use_custom_tm=False)
-                    ev_done.record(se_stream)
-                shared.record_stream(main_stream)
+                if early_shared is not None:
+                    shared, ev_done = early_shared
+                else:
+                    main_stream = torch.cuda.current_stream(x.device)
+                    se_stream, ev_fork, ev_done = self._get_se_overlap_state(x.device)
+                    ev_fork.record(main_stream)
+                    se_stream.wait_event(ev_fork)
+                    x.record_stream(se_stream)
+                    q_in = getattr(x, "_sm103_fp8_q", None)
+                    if q_in is not None:
+                        q_in.record_stream(se_stream)
+                        if getattr(q_in, "scale", None) is not None:
+                            q_in.scale.record_stream(se_stream)
+                    with torch.cuda.stream(se_stream):
+                        shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight, use_custom_tm=False)
+                        ev_done.record(se_stream)
+                    shared.record_stream(main_stream)
                 return nvls_trtllm_moe_impl(
                     x,
                     experts.w13,
@@ -945,6 +950,39 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         eplb = getattr(ep_state, "eplb", None)
         has_eplb = eplb is not None and (infer_state.is_prefill is True or getattr(eplb, "enable_decode", False))
         need_logical_ids = has_eplb and get_moe_capture_callback(infer_state, self.layer_num_) is not None
+        early_shared = None
+        if (
+            self.enable_ep_moe
+            and not infer_state.is_prefill
+            and os.getenv("LIGHTLLM_NVLS_SE_EARLY", "0").strip() == "1"
+            and os.getenv("LIGHTLLM_NVLS_SE_OVERLAP", "0").strip() != "0"
+            and getattr(layer_weight, "shared_gate_up_weight_", None) is not None
+        ):
+            from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
+                use_sm103_nvls_trtllm_moe,
+            )
+            if use_sm103_nvls_trtllm_moe(
+                getattr(experts, "quant_method", None),
+                is_prefill=False,
+                num_experts=layer_weight.n_routed_experts,
+                topk=self.num_experts_per_tok,
+                w13=getattr(experts, "w13", None),
+            ):
+                main_stream = torch.cuda.current_stream(x.device)
+                se_stream, ev_fork, ev_done = self._get_se_overlap_state(x.device)
+                ev_fork.record(main_stream)
+                se_stream.wait_event(ev_fork)
+                x.record_stream(se_stream)
+                _q_in = getattr(x, "_sm103_fp8_q", None)
+                if _q_in is not None:
+                    _q_in.record_stream(se_stream)
+                    if getattr(_q_in, "scale", None) is not None:
+                        _q_in.scale.record_stream(se_stream)
+                with torch.cuda.stream(se_stream):
+                    _sh = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight, use_custom_tm=False)
+                    ev_done.record(se_stream)
+                _sh.record_stream(main_stream)
+                early_shared = (_sh, ev_done)
         topk_weights, topk_indices, logical_topk_ids = self._select_experts(
             x, infer_state, layer_weight, return_logical_ids=need_logical_ids
         )
@@ -956,6 +994,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
                 topk_weights,
                 topk_indices,
                 logical_topk_ids=logical_topk_ids,
+                early_shared=early_shared,
             )
         return self._ffn_tp(x, infer_state, layer_weight, topk_weights, topk_indices)
 
@@ -984,10 +1023,16 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
                 w_nk = (_gw_tensor.t() if _gw_tensor.shape[0] == x.shape[1] else _gw_tensor).contiguous()
                 layer_weight.gate_weight_._dg_w_nk = w_nk
             if w_nk is not None and w_nk.shape == (layer_weight.n_routed_experts, x.shape[1]):
-                import deep_gemm
+                if os.getenv("LIGHTLLM_CUDNN_ROUTER", "0").strip() == "1":
+                    import flashinfer
 
-                deep_gemm.bf16_gemm_nt(x, w_nk, logits)
-                _used_dg_router = True
+                    flashinfer.mm_bf16(x, w_nk.t(), out=logits, out_dtype=torch.float32, backend="cudnn")
+                    _used_dg_router = True
+                else:
+                    import deep_gemm
+
+                    deep_gemm.bf16_gemm_nt(x, w_nk, logits)
+                    _used_dg_router = True
         if not _used_dg_router:
             layer_weight.gate_weight_.mm(x, out=logits)
         correction_bias = None

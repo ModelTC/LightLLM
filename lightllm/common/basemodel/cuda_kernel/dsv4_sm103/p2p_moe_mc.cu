@@ -102,7 +102,7 @@ __global__ void p2p_mc_ag_push_kernel(
     uint32_t* tk_mc_dst = reinterpret_cast<uint32_t*>(mc_buf + tk_dst_off);
     for (int j = tid; j < total_tk; j += stride) {
         int64_t raw_id = static_cast<int64_t>(topk_ids[j]);
-        uint32_t id = (raw_id < 0) ? static_cast<uint32_t>(j % topk) : static_cast<uint32_t>(raw_id);
+        uint32_t id = (raw_id < 0) ? 0x7FFFu : static_cast<uint32_t>(raw_id);
         float w_val = (raw_id < 0) ? 0.0f : topk_weights[j];
         __nv_bfloat16 w_bf16 = __float2bfloat16_rn(w_val);
         uint16_t w_bits = *reinterpret_cast<uint16_t*>(&w_bf16);
@@ -205,7 +205,7 @@ __global__ void p2p_mc_ag_quant_push_kernel(
     uint32_t* tk_mc_dst = reinterpret_cast<uint32_t*>(mc_buf + tk_dst_off);
     for (int i = tid; i < total_tk; i += stride) {
         int64_t raw_id = static_cast<int64_t>(topk_ids[i]);
-        uint32_t id = (raw_id < 0) ? static_cast<uint32_t>(i % topk) : static_cast<uint32_t>(raw_id);
+        uint32_t id = (raw_id < 0) ? 0x7FFFu : static_cast<uint32_t>(raw_id);
         float w_val = (raw_id < 0) ? 0.0f : topk_weights[i];
         __nv_bfloat16 w_bf16 = __float2bfloat16_rn(w_val);
         uint16_t w_bits = *reinterpret_cast<uint16_t*>(&w_bf16);

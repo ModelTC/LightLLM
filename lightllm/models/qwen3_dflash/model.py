@@ -1,3 +1,4 @@
+import os
 import torch
 
 from lightllm.common.basemodel.attention.fa3.fp import Fa3AttBackend
@@ -37,7 +38,9 @@ class Qwen3DFlashModel(LlamaTpPartModel):
         super()._verify_params()
         assert not self.enable_tpsp_mix_mode, "Qwen3 DFlash draft model does not support TP-SP"
 
-        assert self.args.mtp_step <= self.config["block_size"]
+        import os as _os_b
+        if _os_b.getenv("LIGHTLLM_DSPARK_ALLOW_EXTRAPOLATE_BLOCK", "0") != "1":
+            assert self.args.mtp_step <= self.config["block_size"]
         self.config["block_size"] = self.args.mtp_step
 
     def _init_custom(self):

@@ -228,6 +228,11 @@ class DeepGEMMFP8w8a8B32QuantizationMethod(DeepGEMMFP8w8a8B128QuantizationMethod
         self.activation_quant_eps = 1e-4
         self.gemm_recipe = (1, 1, 32)
         self.weight_scale_suffix = "scale"
+        self._lowm_cute_max_m = (
+            int(os.getenv("LIGHTLLM_LOWM_CUTE_MXFP8_MAX_M", "32"))
+            if os.getenv("LIGHTLLM_LOWM_CUTE_MXFP8", "0").strip() == "1"
+            else 0
+        )
 
     @property
     def method_name(self):
@@ -238,7 +243,122 @@ class DeepGEMMFP8w8a8B32QuantizationMethod(DeepGEMMFP8w8a8B128QuantizationMethod
             raise ValueError("fp8w8a8-b32-deepgemm requires SM100 and UE8M0 weight scales")
         return super()._create_weight(out_dims, in_dim, dtype, device_id, num_experts)
 
+    @torch.no_grad()
+    def warmup(self, weight_pack: WeightPack, max_m: int, dtype: torch.dtype):
+        if self._lowm_cute_max_m > 0:
+            self._get_fi_cute_scale(weight_pack)
+        return super().warmup(weight_pack, max_m, dtype)
+
+    def _get_fi_cute_scale(self, weight_pack):
+        fi_sf = getattr(weight_pack, "_fi_cute_scale", None)
+        if fi_sf is not None:
+            return fi_sf
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        w = weight_pack.weight
+        ws = weight_pack.weight_scale
+        if w.ndim != 2 or ws is None or ws.ndim != 2 or ws.dtype != torch.int32:
+            return None
+        n, k = w.shape
+        if n % 128 != 0 or k % 128 != 0 or ws.shape != (n, k // 128):
+            return None
+        from flashinfer import block_scale_interleave
+
+        sf_u8 = ws.contiguous().view(torch.uint8).reshape(n, k // 32)
+        fi_sf = block_scale_interleave(sf_u8).view(-1).contiguous()
+        weight_pack._fi_cute_scale = fi_sf
+        return fi_sf
+
+    def apply(
+        self,
+        input_tensor: torch.Tensor,
+        weight_pack: "WeightPack",
+        out: Optional[torch.Tensor] = None,
+        workspace: Optional[torch.Tensor] = None,
+        use_custom_tensor_mananger: bool = True,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if (
+            self._lowm_cute_max_m > 0
+            and bias is None
+            and getattr(input_tensor, "scale", None) is None
+            and 1 <= input_tensor.shape[0] <= self._lowm_cute_max_m
+            and input_tensor.dtype == torch.bfloat16
+        ):
+            fi_sf = self._get_fi_cute_scale(weight_pack)
+            if fi_sf is not None:
+                from flashinfer import mm_mxfp8, mxfp8_quantize
+
+                alloc_func = torch.empty if not use_custom_tensor_mananger else self.cache_manager.empty
+                if out is None:
+                    out = alloc_func(
+                        (input_tensor.shape[0], weight_pack.weight.shape[0]),
+                        dtype=input_tensor.dtype,
+                        device=input_tensor.device,
+                    )
+                a_q, a_s = mxfp8_quantize(input_tensor.contiguous(), is_sf_swizzled_layout=True)
+                mm_mxfp8(
+                    a_q,
+                    weight_pack.weight.T,
+                    a_s.view(-1),
+                    fi_sf,
+                    out=out,
+                    out_dtype=input_tensor.dtype,
+                    backend="cute-dsl",
+                )
+                return out
+        return super().apply(
+            input_tensor,
+            weight_pack,
+            out=out,
+            workspace=workspace,
+            use_custom_tensor_mananger=use_custom_tensor_mananger,
+            bias=bias,
+        )
+
+    def apply_swiglu(self, input_tensor, weight_pack, limit=None, out=None, use_custom_tensor_mananger=True, bias=None):
+        if (
+            self._lowm_cute_max_m > 0
+            and bias is None
+            and limit is None
+            and 1 <= input_tensor.shape[0] <= self._lowm_cute_max_m
+            and input_tensor.dtype == torch.bfloat16
+            and self._get_fi_cute_scale(weight_pack) is not None
+        ):
+            from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
+
+            alloc_func = self.cache_manager.empty if use_custom_tensor_mananger else torch.empty
+            act = alloc_func(
+                (input_tensor.shape[0], input_tensor.shape[1] // 2),
+                dtype=input_tensor.dtype,
+                device=input_tensor.device,
+            )
+            silu_and_mul_fwd(input_tensor, act)
+            return self.apply(
+                act, weight_pack, out=out, use_custom_tensor_mananger=use_custom_tensor_mananger, bias=bias
+            )
+        return super().apply_swiglu(
+            input_tensor, weight_pack, limit=limit, out=out,
+            use_custom_tensor_mananger=use_custom_tensor_mananger, bias=bias
+        )
+
     def apply_rmsnorm(self, input_tensor, weight_pack, norm_weight, eps, bias=None):
+        # For M <= _lowm_cute_max_m, rmsnorm + cute-dsl MXFP8 beats fused DeepGEMM.
+        if (
+            self._lowm_cute_max_m > 0
+            and bias is None
+            and 1 <= input_tensor.shape[0] <= self._lowm_cute_max_m
+            and input_tensor.dtype == torch.bfloat16
+            and self._get_fi_cute_scale(weight_pack) is not None
+        ):
+            from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
+
+            normalized = self.cache_manager.empty(
+                input_tensor.shape, dtype=input_tensor.dtype, device=input_tensor.device
+            )
+            rmsnorm_forward(input_tensor, norm_weight.weight, eps, out=normalized)
+            out = self.apply(normalized, weight_pack, bias=bias)
+            return normalized, out
         # Small batches save a launch. Large prefill batches use the separate kernels.
         if input_tensor.shape[0] > 512:
             return super().apply_rmsnorm(input_tensor, weight_pack, norm_weight, eps, bias=bias)
