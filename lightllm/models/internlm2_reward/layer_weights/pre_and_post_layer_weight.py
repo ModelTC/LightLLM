@@ -16,7 +16,8 @@ class Internlm2RewardPreAndPostLayerWeight(PreAndPostLayerWeight):
         self.score_head_ = ROWMMWeight(
             weight_names="v_head.weight",
             data_type=self.data_type_,
-            name="score_head",
+            in_dim=hidden_size,
+            out_dims=[1],
             tp_rank=0,
             tp_world_size=1,
         )

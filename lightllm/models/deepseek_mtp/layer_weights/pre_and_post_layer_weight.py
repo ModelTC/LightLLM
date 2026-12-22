@@ -11,14 +11,13 @@ from lightllm.common.quantization import Quantcfg
 class Deepseek3MTPPreAndPostLayerWeight(PreAndPostLayerWeight):
     def __init__(self, data_type, network_config, quant_cfg: Quantcfg):
         super().__init__(data_type, network_config)
-        self.quant_cfg: Quantcfg = quant_cfg
         hidden_size = network_config["hidden_size"]
         self.eh_proj_weight_ = ROWMMWeight(
             in_dim=hidden_size * 2,
             out_dims=[hidden_size],
             weight_names="model.layers.0.eh_proj.weight",
             data_type=self.data_type_,
-            quant_method=self.quant_cfg.get_quant_method(0, "eh_proj"),
+            quant_method=quant_cfg.get_quant_method(0, "eh_proj"),
             tp_rank=0,
             tp_world_size=1,
         )

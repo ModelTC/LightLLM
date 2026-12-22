@@ -303,16 +303,19 @@ class ChatCompletionRequest(BaseModel):
     def sync_thinking_chat_template_kwargs(self):
         """Use one explicit switch for both prompt rendering and reasoning parsing."""
         kwargs = self.chat_template_kwargs or {}
-        enabled = self.thinking.type == "enabled" if self.thinking is not None else None
+        top_enabled = self.thinking.type == "enabled" if self.thinking is not None else None
+        kwargs_enabled = None
         for key in ("thinking", "enable_thinking"):
             if key in kwargs:
                 value = kwargs[key]
                 if not isinstance(value, bool):
                     raise ValueError(f"chat_template_kwargs.{key} must be a boolean")
-                if enabled is not None and value != enabled:
+                if kwargs_enabled is not None and value != kwargs_enabled:
                     raise ValueError("Explicit thinking settings must agree")
-                enabled = value
+                kwargs_enabled = value
 
+        # Top-level explicit thinking overrides chat_template_kwargs defaults.
+        enabled = top_enabled if top_enabled is not None else kwargs_enabled
         if enabled is None and self.reasoning_effort is not None:
             enabled = self.reasoning_effort != "none"
         if enabled is not None:

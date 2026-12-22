@@ -10,12 +10,14 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
     silu_and_mul_quant_fp8,
 )
 from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
+from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight import DeepseekV4TransformerLayerWeight
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.dist_utils import get_global_world_size
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from .compressor import CompressorInfer
 from .indexer import DeepseekV4IndexInfer
+from ..config import select_rope_params
 from ..triton_kernel.rotary_emb import inverse_rotary_emb
 from ..infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.triton_kernel.topk_softplus_sqrt import topk_softplus_sqrt
@@ -51,13 +53,6 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.has_vision = network_config.get("vision_n_layers", 0) > 0
         self.vocab_size = network_config["vocab_size"]
         self.is_last_layer = layer_num == network_config["n_layer"] - 1
-        # complex64 rope table for this layer's variant (sliding / compressed); set by
-        # DeepseekV4TpPartModel._init_to_get_rotary once the tables are built. The full compress
-        # cos/sin tables (compressor entry rope uses entry positions, not token positions) are
-        # wired there too.
-        self.freqs_cis = None
-        self.cos_compress_table = None
-        self.sin_compress_table = None
         self.num_experts_per_tok = network_config["num_experts_per_tok"]
         self.routed_scaling_factor = network_config["routed_scaling_factor"]
         self.swiglu_limit = float(network_config["swiglu_limit"])
@@ -67,6 +62,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.flashmla_q_head_num_ = ((self.tp_q_head_num_ + 63) // 64) * 64
         self.tp_groups = self.o_groups // self.tp_world_size_
         self.enable_ep_moe = get_env_start_args().enable_ep_moe
+        self.init_rope()
         self._init_compress_and_index()
 
     def attention_config(self, model) -> LayerAttentionConfig:
@@ -80,6 +76,16 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         )
         return LayerAttentionConfig(config, config)
 
+    def init_rope(self):
+        config = self.network_config_
+        rope_config = RopeConfig.from_hf_config(
+            select_rope_params(config, compress=bool(self.compress_ratio)),
+            head_dim=self.qk_rope_head_dim,
+            max_position=max(config.get("max_seq_length", 0), config["max_position_embeddings"]),
+            is_neox_style=False,
+        )
+        self.rope = get_rope(rope_config, dtype=torch.float32)
+
     def _init_compress_and_index(self):
         self.compressor = CompressorInfer(
             layer_idx=self.layer_num_, network_config=self.network_config_, tp_world_size=self.tp_world_size_
@@ -87,6 +93,12 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.index_infer = DeepseekV4IndexInfer(
             layer_idx=self.layer_num_, network_config=self.network_config_, tp_world_size=self.tp_world_size_
         )
+
+        if self.compress_ratio:
+            self.compressor.rope = self.rope
+        if self.compress_ratio == 4:
+            self.index_infer.rope = self.rope
+            self.index_infer.indexer_compressor.rope = self.rope
 
     def _hc_attn_in(self, input_embdings, layer_weight: DeepseekV4TransformerLayerWeight):
         """Run attention pre + norm. Later layers also finish the previous FFN post.
@@ -367,10 +379,11 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         swa, _ = infer_state.get_att_kv(self.layer_num_)
         # 一次完成 RMSNorm、RoPE、FP8 打包和 SWA 写入。
         fused_kv_norm_rope_to_swa(
-            kv=kv,
-            kv_norm_weight=layer_weight.kv_norm_.weight,
+            kv,
+            layer_weight.kv_norm_.weight,
             eps=self.eps_,
-            freqs_cis=self.freqs_cis,
+            cos_table=self.rope.cos_cached,
+            sin_table=self.rope.sin_cached,
             position_ids=infer_state.position_ids,
             swa_write_slots=infer_state.dsv4_swa_write_slots,
             swa_runtime_write_slots=infer_state.dsv4_swa_runtime_write_slots,
@@ -409,25 +422,30 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         fused_q_norm_rope(
             q_in,
             q[:, : self.tp_q_head_num_, :],
-            self.eps_,
-            self.freqs_cis,
-            infer_state.position_ids,
+            eps=self.eps_,
+            cos_table=self.rope.cos_cached,
+            sin_table=self.rope.sin_cached,
+            position_ids=infer_state.position_ids,
         )
         return q
 
     def _get_o(self, o, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
         # o: [T, tp_q_head_num_, head_dim_] after inverse rope -> grouped low-rank O -> [T, embed_dim_]
-        if self.compress_ratio:
-            position_cos, position_sin = infer_state.position_cos_compress, infer_state.position_sin_compress
-        else:
-            position_cos, position_sin = infer_state.position_cos_sliding, infer_state.position_sin_sliding
-        inverse_rotary_emb(o[..., -self.qk_rope_head_dim :], position_cos, position_sin)
+        inverse_rotary_emb(
+            o[..., -self.qk_rope_head_dim :],
+            cos_table=self.rope.cos_cached,
+            sin_table=self.rope.sin_cached,
+            position_ids=infer_state.position_ids,
+        )
         T = o.shape[0]
         if layer_weight.o_proj_use_mm:
             o = layer_weight.wo_a_.mm(o.reshape(T, -1))  # [T, o_lora]
         else:
             o = o.reshape(T, self.tp_groups, -1).transpose(0, 1)  # [groups, T, per_group_in]
-            o = layer_weight.wo_a_.bmm(o).transpose(0, 1).reshape(T, -1)  # [T, groups*o_lora]
+            o_lora_rank = layer_weight.wo_a_.weight.shape[2]
+            output = self.alloc_tensor((T, self.tp_groups, o_lora_rank), dtype=o.dtype)
+            layer_weight.wo_a_.bmm(o, out=output.transpose(0, 1))
+            o = output.view(T, self.tp_groups * o_lora_rank)
         o = layer_weight.wo_b_.mm(o)
         return self._tpsp_reduce(input=o, infer_state=infer_state)
 
@@ -470,7 +488,6 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         return self._context_attention_kernel(q, q_lora, x, infer_state, layer_weight)
 
     def _compress_and_index(self, q_lora, x, infer_state: DeepseekV4InferStateInfo, layer_weight):
-        cos_table, sin_table = self.cos_compress_table, self.sin_compress_table
         c4_aux = infer_state.dsv4_workspace.c4_prefill_aux if infer_state.dsv4_workspace is not None else None
         if (
             infer_state.is_prefill
@@ -489,8 +506,6 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
                     x,
                     infer_state,
                     layer_weight,
-                    cos_table,
-                    sin_table,
                     use_custom_tensor_manager=False,
                     c4_aux_workspace=c4_aux,
                 )
@@ -502,16 +517,16 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
                     use_custom_tensor_manager=False,
                     c4_aux_workspace=c4_aux,
                 )
-            self.compressor.compress(x, infer_state, layer_weight, cos_table, sin_table)
+            self.compressor.compress(x, infer_state, layer_weight)
             main_stream.wait_stream(aux_stream)  # join before prefill_att reads the indices / latent KV
             # C4 indices and lengths are allocated on aux and consumed on main.
             meta["extra_indices"].record_stream(main_stream)
             meta["extra_lengths"].record_stream(main_stream)
             return meta
 
-        self.compressor.compress(x, infer_state, layer_weight, cos_table, sin_table)
+        self.compressor.compress(x, infer_state, layer_weight)
         # write c4 Lightning-Indexer keys BEFORE build_metadata so the scorer reads fresh+accumulated entries.
-        self.index_infer.write_indexer_k(x, infer_state, layer_weight, cos_table, sin_table)
+        self.index_infer.write_indexer_k(x, infer_state, layer_weight)
         return self.index_infer.build_metadata(x, q_lora, infer_state, layer_weight)
 
     def _context_attention_kernel(

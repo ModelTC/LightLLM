@@ -71,19 +71,32 @@ def _input_items_to_messages(items: List[Any]) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             raise ValueError("input items must be objects")
         itype = item.get("type")
-        if itype == "function_call":
-            # Responses output emits assistant text before calls from the same turn.
-            if not messages or messages[-1]["role"] != "assistant":
-                assistant_message = {"role": "assistant", "content": ""}
-                messages.append(assistant_message)
-            messages[-1].setdefault("tool_calls", []).append(
+        if itype in ("function_call", "custom_tool_call"):
+            if item.get("namespace"):
+                raise ValueError("namespaced tool calls are not supported")
+            if assistant_message is None:
+                if messages and messages[-1]["role"] == "assistant":
+                    assistant_message = messages[-1]
+                else:
+                    assistant_message = {"role": "assistant", "content": ""}
+                    messages.append(assistant_message)
+            if itype == "custom_tool_call":
+                raw_input = item.get("input")
+                arguments = json.dumps(
+                    {"input": "" if raw_input is None else raw_input},
+                    ensure_ascii=False,
+                    escape_forward_slashes=False,
+                )
+            else:
+                arguments = item.get("arguments") or ""
+            assistant_message.setdefault("tool_calls", []).append(
                 {
                     "id": item.get("call_id") or item.get("id"),
                     "type": "function",
-                    "function": {"name": item.get("name"), "arguments": item.get("arguments") or ""},
+                    "function": {"name": item.get("name"), "arguments": arguments},
                 }
             )
-        elif itype == "function_call_output":
+        elif itype in ("function_call_output", "custom_tool_call_output"):
             assistant_message = None
             output = item.get("output")
             if isinstance(output, list):

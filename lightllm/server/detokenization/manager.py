@@ -1,3 +1,4 @@
+import os
 import uvloop
 import asyncio
 import setproctitle
@@ -25,15 +26,17 @@ class DeTokenizationManager:
     def __init__(
         self,
         args: StartArgs,
+        worker_id: int = 0,
     ):
         self.args = args
+        self.worker_id = worker_id
         ports = get_shm_port_args()
         context = zmq.Context(2)
         self.zmq_recv_socket = context.socket(zmq.PULL)
-        self.zmq_recv_socket.bind(f"{args.zmq_mode}127.0.0.1:{ports.detokenization_port}")
+        self.zmq_recv_socket.bind(f"{args.zmq_mode}127.0.0.1:{ports.detokenization_ports[worker_id]}")
 
         self.pub_to_httpserver = context.socket(zmq.PUB)
-        self.pub_to_httpserver.bind(f"{args.zmq_mode}127.0.0.1:{ports.http_server_port}")
+        self.pub_to_httpserver.bind(f"{args.zmq_mode}127.0.0.1:{ports.http_server_ports[worker_id]}")
         logger.info(f"pub_to_httpserver sendhwm {self.pub_to_httpserver.getsockopt(zmq.SNDHWM)}")
         self.tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
         self.all_special_ids = set(self.tokenizer.all_special_ids)
@@ -130,14 +133,18 @@ class DeTokenizationManager:
         return
 
 
-def start_detokenization_process(args, pipe_writer):
+def start_detokenization_process(args, worker_id, pipe_writer):
+    # 反分词按请求组在进程间并行，逐条解码无需额外的 Rayon 线程池。
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
     # 注册graceful 退出的处理
     graceful_registry(inspect.currentframe().f_code.co_name)
-    setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::detokenization_server")
+    setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::detokenization_server_{worker_id}")
 
     try:
         manager = DeTokenizationManager(
             args=args,
+            worker_id=worker_id,
         )
     except Exception as e:
         pipe_writer.send(str(e))

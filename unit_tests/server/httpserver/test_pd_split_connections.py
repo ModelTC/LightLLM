@@ -307,6 +307,54 @@ def test_reported_load_key_matches_registered_connection_without_rewriting(monke
     assert updated_nodes[0].run_status.total_token_usage_rate == 0.7
 
 
+def test_queue_skips_batch_wait_by_default_and_on_timeout(monkeypatch):
+    async def run():
+        queue = pd_loop.AsyncQueue()
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+
+        await queue.put("a")
+        assert await queue.wait_to_get_all_data() == ["a"]
+
+        # 模拟空队列等待超时，此时即使启用了合并也应立即返回。
+        monkeypatch.setattr(queue, "wait_to_ready", AsyncMock())
+        assert await queue.wait_to_get_all_data(batch_wait_window_ms=3) == []
+        sleep.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "role, wait_ms, expected",
+    [("prefill", 3, ["a"]), ("decode", 0, ["a"]), ("decode", 7, ["a", "b"])],
+)
+def test_token_forwarding_batch_wait(monkeypatch, role, wait_ms, expected):
+    async def run():
+        queue = pd_loop.AsyncQueue()
+        await queue.put("a")
+        sent = []
+
+        # 用第二条数据入队模拟等待期间另一个请求产生输出，避免测试依赖实际调度时序。
+        async def put_during_wait(delay):
+            assert delay == wait_ms / 1000
+            await queue.put("b")
+
+        async def send(payload):
+            sent.append(pickle.loads(payload)[1])
+            # 只检查第一次发送的内容，随后结束常驻的转发协程。
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(pd_loop, "get_env_start_args", lambda: SimpleNamespace(run_mode=role))
+        monkeypatch.setattr(pd_loop, "get_pd_decode_token_batch_wait_ms", lambda: wait_ms)
+        monkeypatch.setattr(pd_loop, "_get_load_info", lambda _: {})
+        monkeypatch.setattr(asyncio, "sleep", put_during_wait)
+        with pytest.raises(asyncio.CancelledError):
+            await pd_loop._up_tokens_to_pd_master(queue, SimpleNamespace(send=send))
+        assert sent == [expected]
+
+    asyncio.run(run())
+
+
 def test_token_packs_split_before_they_exceed_the_websocket_limit(monkeypatch):
     from lightllm.server.httpserver.async_queue import AsyncQueue
 

@@ -1,7 +1,10 @@
+from copy import deepcopy
 from typing import TYPE_CHECKING
-import os
-import json
+
+import numpy as np
 import torch
+from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
+
 from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokenizer
 from lightllm.models.gemma3.infer_struct import Gemma3InferStateInfo
 from lightllm.models.gemma3.layer_infer.post_layer_infer import Gemma3PostLayerInfer
@@ -12,8 +15,7 @@ from lightllm.models.gemma3.layer_weights.transformer_layer_weight import Gemma3
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.server.multimodal_params import AudioItem, MultimodalParams, ImageItem
 from lightllm.server.core.objs import SamplingParams
-from lightllm.common.build_utils import repair_config
-from transformers import AutoConfig
+from lightllm.utils.error_utils import InvalidRequestError
 from lightllm.utils.log_utils import init_logger
 
 if TYPE_CHECKING:
@@ -56,29 +58,81 @@ class Gemma3Tokenizer(BaseMultiModalTokenizer):
         raise NotImplementedError
 
     # only change the impl of the encode func:
-    def encode(self, prompt, multimodal_params: MultimodalParams = None, add_special_tokens=False):
+    def encode(self, prompt: str, add_special_tokens=False, **kwargs) -> np.ndarray:
+        if not isinstance(prompt, str):
+            raise ValueError(f"Unsupported prompt type: {type(prompt)}")
+        ids_chunks = [self.tokenizer(chunk).input_ids for chunk in prompt.split(self.boi_token)]
+        origin_ids = list(ids_chunks[0])
+        for chunk_ids in ids_chunks[1:]:
+            origin_ids.append(self.boi_token_index)
+            origin_ids.extend(chunk_ids)
+        return np.ascontiguousarray(origin_ids, dtype=np.int64)
+
+    def expand_multimodal_token_ids(
+        self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
+    ) -> np.ndarray:
+        """校验并将已编码文本中的 ``boi_token_index`` 占位展开为 ``[boi, virtual..., eoi]``。
+
+        多模态 token 格式：
+        - ``encode()`` 将每个 ``<start_of_image>`` 转为 ``boi_token_index``；
+        - 展开时保留 ``boi_token_index``，紧后插入固定长度 ``self.image_length`` 的虚拟图像 ID，
+          并以 ``eoi_token_index`` 结尾（若后侧已有 ``eoi_token_index`` 则消费去重）。
+        """
+        assert isinstance(prompt_ids, np.ndarray)
         if multimodal_params is None:
-            return self.tokenizer(prompt).input_ids
+            return prompt_ids
+        images = getattr(multimodal_params, "images", ())
 
-        ids_chunks = [self.tokenizer(x).input_ids for x in prompt.split(self.boi_token)]
-        input_ids = ids_chunks[0]
-        image_id = 0
+        # 阶段 1：定位全部 boi_token_index，在修改任何 start_idx 之前校验图片数量与单图 token 长度
+        boi_positions = np.flatnonzero(prompt_ids == self.boi_token_index)
+        if len(images) != boi_positions.size:
+            raise InvalidRequestError(f"invalid image tag num: {len(images)} images vs {boi_positions.size} tags")
+        for image in images:
+            if image.token_num != self.image_length:
+                raise InvalidRequestError(f"invalid token num: {image.token_num} vs {self.image_length}!")
+        if not images:
+            return prompt_ids
 
-        for ids in ids_chunks[1:]:
-            token_id = multimodal_params.images[image_id].token_id
-            token_num = multimodal_params.images[image_id].token_num
-            assert token_num == self.image_length, "invalid token num: {} vs {}!".format(token_num, self.image_length)
+        # 阶段 2：规划每个插入点并回填 image.start_idx
+        expand_plans = []
+        read_pos = 0
+        write_pos = 0
+        for image, boi_pos in zip(images, boi_positions.tolist()):
+            insert_pos = boi_pos + 1
+            write_pos += insert_pos - read_pos
+            image.start_idx = write_pos
+            write_pos += self.mm_tokens_per_image + 1  # +1 为结尾的 eoi_token_index
+            next_read_pos = (
+                insert_pos + 1
+                if insert_pos < prompt_ids.size and prompt_ids[insert_pos] == self.eoi_token_index
+                else insert_pos
+            )
+            expand_plans.append((insert_pos, next_read_pos, image.token_id, self.mm_tokens_per_image))
+            read_pos = next_read_pos
 
-            input_ids.append(self.boi_token_index)
-            multimodal_params.images[image_id].start_idx = len(input_ids)
-            input_ids.extend(range(token_id, token_id + self.mm_tokens_per_image))
-            input_ids.append(self.eoi_token_index)
-            input_ids.extend(ids)
-            image_id += 1
-        if multimodal_params:
-            image_cnt = len(multimodal_params.images)
-            assert image_cnt == image_id, "invalid image tag num: {} vs {}!".format(image_cnt, image_id)
-        return input_ids
+        # 阶段 3：一次性预分配目标数组，依次拷贝前置文本（含 boi）、写入虚拟 ID + eoi、拷贝末尾文本
+        total_len = write_pos + (prompt_ids.size - read_pos)
+        expanded_ids = np.empty(total_len, dtype=np.int64)
+        read_pos = 0
+        write_pos = 0
+        for insert_pos, next_read_pos, virtual_start_id, virtual_len in expand_plans:
+            text_len = insert_pos - read_pos
+            if text_len > 0:
+                expanded_ids[write_pos : write_pos + text_len] = prompt_ids[read_pos:insert_pos]
+                write_pos += text_len
+            if virtual_len > 0:
+                expanded_ids[write_pos : write_pos + virtual_len] = np.arange(
+                    virtual_start_id, virtual_start_id + virtual_len, dtype=np.int64
+                )
+                write_pos += virtual_len
+            expanded_ids[write_pos] = self.eoi_token_index
+            write_pos += 1
+            read_pos = next_read_pos
+
+        tail_len = prompt_ids.size - read_pos
+        if tail_len > 0:
+            expanded_ids[write_pos : write_pos + tail_len] = prompt_ids[read_pos:]
+        return expanded_ids
 
 
 class Gemma3TpPartModel(LlamaTpPartModel):
@@ -93,55 +147,11 @@ class Gemma3TpPartModel(LlamaTpPartModel):
 
     infer_state_class = Gemma3InferStateInfo
 
-    def __init__(self, kvargs):
-        self.head_dim_ = 256
-        super().__init__(kvargs)
-        return
-
-    def _init_to_get_rotary(self, default_base=10000.0):
-        partial_head_dim = int(self.config.get("partial_rotary_factor", 1) * self.head_dim_)
-        if self.config.get("rope_scaling", {}) is None:
-            rope_scaling_factor = 1.0
-        else:
-            rope_scaling_factor = self.config.get("rope_scaling", {}).get("factor", 1.0)
-
-        if "max_sequence_length" in self.config:
-            max_seq_len = self.config["max_sequence_length"]
-        else:
-            max_position_embeddings = self.config.get("max_position_embeddings", 16384)
-            max_seq_len = max_position_embeddings * rope_scaling_factor
-
-        inv_freq_local = 1.0 / (
-            10000.0 ** (torch.arange(0, partial_head_dim, 2, dtype=torch.int64).float().cuda() / partial_head_dim)
-        )
-        inv_freq_global = (
-            1.0
-            / (1000000.0 ** (torch.arange(0, partial_head_dim, 2, dtype=torch.int64).float().cuda() / partial_head_dim))
-            / rope_scaling_factor
-        )
-        # local default
-        # global linear
-        # print(inv_freq_local, inv_freq_global, partial_head_dim)
-        t = torch.arange(max(max_seq_len + 1024 * 128, self.max_seq_length), dtype=torch.float32).to(
-            inv_freq_local.device
-        )
-
-        freqs_global = torch.outer(t, inv_freq_global)
-        freqs_local = torch.outer(t, inv_freq_local)
-
-        self._cos_cached = torch.cos(freqs_global).to(torch.float32).cuda()
-        self._sin_cached = torch.sin(freqs_global).to(torch.float32).cuda()
-
-        self._cos_cached_global = torch.cos(freqs_global).to(torch.float32).cuda()
-        self._sin_cached_global = torch.sin(freqs_global).to(torch.float32).cuda()
-
-        self._cos_cached_local = torch.cos(freqs_local).to(torch.float32).cuda()
-        self._sin_cached_local = torch.sin(freqs_local).to(torch.float32).cuda()
-        return
-
-    def _init_custom(self):
-        self.head_dim_ = 256
-        self._init_to_get_rotary()
+    @classmethod
+    def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:
+        config = super().normalize_model_config(model_config)
+        # Transformers fills layer_types and updates nested RoPE parameters in place.
+        return Gemma3TextConfig.from_dict(deepcopy(config)).to_dict()
 
     @classmethod
     def create_full_att_states(
@@ -153,7 +163,7 @@ class Gemma3TpPartModel(LlamaTpPartModel):
         tp_rank: int = 0,
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
-        """Gemma3 使用固定 256 维 BF16 KV，不随权重精度改变。"""
+        """Keep the KV cache in BF16 regardless of weight dtype."""
         from lightllm.common.attention.state.full_att import GQAAttentionConfig, create_gqa_state
 
         config = cls.normalize_model_config(model_config)
@@ -163,8 +173,8 @@ class Gemma3TpPartModel(LlamaTpPartModel):
         state = create_gqa_state(
             config=GQAAttentionConfig(
                 logical_layer_groups=logical_layer_groups,
-                global_head_num=config.get("num_key_value_heads", config["num_attention_heads"]),
-                head_dim=256,
+                global_head_num=config["num_key_value_heads"],
+                head_dim=config["head_dim"],
                 dtype=torch.bfloat16,
                 tp_rank=tp_rank,
                 tp_world_size=tp_world_size,
@@ -175,16 +185,3 @@ class Gemma3TpPartModel(LlamaTpPartModel):
             device="meta",
         )
         return [state]
-
-    def _init_config(self):
-        with open(os.path.join(self.weight_dir_, "config.json"), "r") as json_file:
-            self.config = json.load(json_file)
-        # rename keys
-        if "text_config" in self.config:
-            config = AutoConfig.from_pretrained(self.weight_dir_, trust_remote_code=True)
-            self.config = config.text_config.to_dict()
-
-        repair_config(self.config, same_names=["num_attention_heads", "n_head"])
-        repair_config(self.config, same_names=["hidden_size", "n_embd", "n_embed"])
-        repair_config(self.config, same_names=["num_hidden_layers", "n_layer"])
-        return

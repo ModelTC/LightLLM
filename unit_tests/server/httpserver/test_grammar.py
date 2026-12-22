@@ -358,7 +358,9 @@ def test_http_preserves_finish_status_and_inflight_token(status):
 
     async def collect():
         manager = HttpServerManager.__new__(HttpServerManager)
-        manager.args = SimpleNamespace(use_reward_model=False, enable_return_routed_experts=False)
+        manager.args = SimpleNamespace(
+            use_reward_model=False, enable_return_routed_experts=False, detokenization_workers=1
+        )
         manager.tokenizer = None
         manager.is_multinode_tp_slave = False
         manager.pd_mode = NodeRole.NORMAL

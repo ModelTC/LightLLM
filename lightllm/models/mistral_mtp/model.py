@@ -36,11 +36,6 @@ class MistralMTPModel(MistralTpPartModel):
         self.layers_num = 1
         return
 
-    def _init_custom(self):
-        self._cos_cached = self.main_model._cos_cached
-        self._sin_cached = self.main_model._sin_cached
-        return
-
     def _init_weights(self, start_layer_index=None):
         assert start_layer_index is None
         self.config["n_layer"] = 1

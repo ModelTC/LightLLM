@@ -4,7 +4,6 @@ from typing import Optional, List, Union, Tuple
 
 from lightllm.common.quantization.quantize_method import QuantizationMethod, WeightPack
 from lightllm.common.quantization.registry import QUANTMETHODS
-from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import per_token_group_quant_fp8
 from lightllm.utils.device_utils import is_sm100_gpu
 from lightllm.utils.log_utils import init_logger
 
@@ -49,6 +48,9 @@ class DeepGEMMBaseQuantizationMethod(QuantizationMethod):
 class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
     def __init__(self):
         super().__init__()
+        from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import per_token_group_quant_fp8
+
+        self.per_token_group_quant_fp8 = per_token_group_quant_fp8
         self.block_size = 128
         self.weight_suffix = "weight"
         self.weight_zero_point_suffix = None
@@ -102,7 +104,7 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
         m, k = input_tensor.shape
         n = qweight.shape[0]
         if input_scale is None:
-            qinput_tensor, input_scale = per_token_group_quant_fp8(
+            qinput_tensor, input_scale = self.per_token_group_quant_fp8(
                 input_tensor,
                 self.block_size,
                 dtype=qweight.dtype,

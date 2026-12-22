@@ -168,15 +168,20 @@ class ShmPortArgs:
     def router_profiler_port(self) -> int:
         return self._get_from_args_or_alloc("router_profiler_port")
 
-    # [dynamic] detokenization zmq port
+    # [dynamic] detokenization zmq ports (list, len=detokenization_workers)
     @property
-    def detokenization_port(self) -> int:
-        return self._get_from_args_or_alloc("detokenization_port")
+    def detokenization_ports(self) -> List[int]:
+        return self._get_detoken_port_list("detokenization_ports")
 
-    # [dynamic] http server internal zmq port
+    # [dynamic] http server internal zmq ports (list, len=detokenization_workers)
     @property
-    def http_server_port(self) -> int:
-        return self._get_from_args_or_alloc("http_server_port")
+    def http_server_ports(self) -> List[int]:
+        return self._get_detoken_port_list("http_server_ports")
+
+    def _get_detoken_port_list(self, name: str) -> List[int]:
+        count = int(getattr(get_env_start_args(), "detokenization_workers", None) or 1)
+        ports = self._get_from_args_or_alloc(name, count=count)
+        return [ports] if isinstance(ports, int) else ports
 
     # [dynamic] visual server zmq port
     @property

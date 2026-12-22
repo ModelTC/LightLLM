@@ -9,7 +9,6 @@ from lightllm.common.attention.state.full_att.compressed_att.compressed_att_stat
     CompressedAttentionState,
     CompressedAttentionLayerView,
 )
-from .triton_kernel.norm_rope import gather_rope_tables
 
 C4_PREFILL_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 
@@ -79,10 +78,6 @@ class DeepseekV4InferStateInfo(InferStateInfo):
 
     def __init__(self):
         super().__init__()
-        self.position_cos_sliding = None
-        self.position_sin_sliding = None
-        self.position_cos_compress = None
-        self.position_sin_compress = None
         # Layer-independent indices are built once per forward in init_some_extra_state.
         self.dsv4_sparse_req_idx = None
         self.dsv4_swa_indices = None
@@ -107,18 +102,11 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         self.c4_indexer_metadata: C4IndexerMetadata | None = None
 
     def init_some_extra_state(self, model):
-        self.first_logical_layer_id = model.layers_infer[0].layer_num_
-        self.first_c4_logical_layer_id = None
-        has_c128_layer = False
-        ratios = model.config["compress_ratios"]
-        self.dsv4_layer_compress_ratios = {}
-        for layer in model.layers_infer:
-            compress_ratio = ratios[layer.layer_num_] if layer.layer_num_ < len(ratios) else 0
-            self.dsv4_layer_compress_ratios[layer.layer_num_] = compress_ratio
-            if compress_ratio == 4 and self.first_c4_logical_layer_id is None:
-                self.first_c4_logical_layer_id = layer.layer_num_
-            if compress_ratio == 128:
-                has_c128_layer = True
+        # TODO: Read logical layer IDs and compression metadata from model_config.
+        # Pass workspaces and CUDA graph state separately to remove the model dependency.
+        self.first_logical_layer_id = model.first_logical_layer_id
+        self.first_c4_logical_layer_id = model.first_c4_layer
+        self.dsv4_layer_compress_ratios = model.layer_compress_ratios
         self.c4_indexer_metadata = None  # Rebuild for each eager forward or graph capture.
         self.dsv4_c4_indices = None
         self.dsv4_c4_lengths = None
@@ -127,20 +115,6 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         super().init_some_extra_state(model)  # sets position_ids, b_q_seq_len, b_q_start_loc (prefill)
         self.swa_prefill_workspace = model.swa_prefill_buffer.prepare(infer_state=self) if self.is_prefill else None
         pos = self.position_ids
-        (
-            self.position_cos_sliding,
-            self.position_sin_sliding,
-            self.position_cos_compress,
-            self.position_sin_compress,
-        ) = gather_rope_tables(
-            pos,
-            (
-                model._cos_cached_sliding,
-                model._sin_cached_sliding,
-                model._cos_cached_compress,
-                model._sin_cached_compress,
-            ),
-        )
         # Per-token request id (decode: one token per req; prefill: ragged -> repeat by q-len).
         # Layer-independent; the swa kernel + build_metadata's c4/c128 readers all reuse it.
         if self.is_prefill:
@@ -159,7 +133,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         self._init_swa_metadata(model)
 
         # 当前模型没有 C128 层时，不分配或构建这组索引；draft 只检查自身拥有的层。
-        if not has_c128_layer:
+        if not model.has_c128_layer:
             return
 
         from lightllm.models.deepseek_v4.triton_kernel.build_compressed_kv_indices import build_compressed_kv_indices

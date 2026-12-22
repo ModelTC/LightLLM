@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import resource_tracker, shared_memory
 from threading import Event
+from uuid import uuid4
 
 import pytest
 
@@ -27,7 +28,7 @@ def test_create_or_link_shm_passes_scoped_name_to_shared_memory_layer(monkeypatc
     monkeypatch.setattr(
         shm_utils,
         "_force_create_shm",
-        lambda name, expected_size: created_names.append((name, expected_size)) or object(),
+        lambda name, expected_size, init_fn=None: created_names.append((name, expected_size)) or object(),
     )
 
     shm_utils.create_or_link_shm("token_load", 128, force_mode="create")
@@ -86,3 +87,93 @@ def test_service_shm_concurrent_calls_restore_tracker(monkeypatch, method, track
 
     assert not overlapped, "Concurrent calls entered the patched operation together"
     assert getattr(resource_tracker, tracker_method) is original_tracker_method
+
+
+def test_create_or_link_shm_runs_init_fn_only_on_create(monkeypatch):
+    service_name = "shm_utils_test_" + uuid4().hex
+    monkeypatch.setattr(shm_utils, "get_unique_server_name", lambda: service_name)
+    calls = []
+
+    def init_word(shm, value):
+        calls.append(value)
+        shm.buf.cast("i")[0] = value
+
+    owner = shm_utils.create_or_link_shm(
+        name="word",
+        expected_size=4,
+        init_fn=lambda shm: init_word(shm=shm, value=7),
+    )
+    attached = None
+    recreated = None
+    try:
+        assert owner.buf.cast("i")[0] == 7
+        assert calls == [7]
+
+        owner.buf.cast("i")[0] = 42
+        attached = shm_utils.create_or_link_shm(
+            name="word",
+            expected_size=4,
+            init_fn=lambda shm: init_word(shm=shm, value=9),
+        )
+        assert attached.buf.cast("i")[0] == 42
+        assert calls == [7]
+
+        recreated = shm_utils.create_or_link_shm(
+            name="word",
+            expected_size=4,
+            force_mode="create",
+            init_fn=lambda shm: init_word(shm=shm, value=11),
+        )
+        assert recreated.buf.cast("i")[0] == 11
+        assert calls == [7, 11]
+    finally:
+        for shm in (attached, owner, recreated):
+            if shm is not None:
+                shm.close()
+        if recreated is not None:
+            recreated.unlink()
+        else:
+            owner.unlink()
+
+
+def test_create_or_link_shm_ignores_init_fn_on_force_link(monkeypatch):
+    service_name = "shm_utils_test_" + uuid4().hex
+    monkeypatch.setattr(shm_utils, "get_unique_server_name", lambda: service_name)
+    calls = []
+
+    owner = shm_utils.create_or_link_shm(name="word", expected_size=4)
+    attached = None
+    try:
+        owner.buf.cast("i")[0] = 42
+        attached = shm_utils.create_or_link_shm(
+            name="word",
+            expected_size=4,
+            force_mode="link",
+            init_fn=lambda shm: calls.append(shm),
+        )
+        assert attached.buf.cast("i")[0] == 42
+        assert calls == []
+    finally:
+        for shm in (attached, owner):
+            if shm is not None:
+                shm.close()
+        owner.unlink()
+
+
+def test_create_or_link_shm_logs_and_raises_when_init_fn_fails(monkeypatch, caplog):
+    service_name = "shm_utils_test_" + uuid4().hex
+    monkeypatch.setattr(shm_utils, "get_unique_server_name", lambda: service_name)
+    created = []
+
+    def fail_init(shm):
+        created.append(shm)
+        raise RuntimeError("boom")
+
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            shm_utils.create_or_link_shm(name="word", expected_size=4, init_fn=fail_init)
+        assert f"Failed to initialize shared memory {service_name}_word" in caplog.text
+    finally:
+        for shm in created:
+            shm.unlink()
+            shm.close()

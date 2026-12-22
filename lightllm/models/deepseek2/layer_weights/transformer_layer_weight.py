@@ -1,62 +1,46 @@
-import os
 import torch
-import math
-import numpy as np
+
 from lightllm.common.basemodel import TransformerLayerWeight
-from lightllm.utils.envs_utils import enable_env_vars, get_env_start_args
 from lightllm.common.basemodel.layer_weights.meta_weights import (
-    ROWMMWeight,
-    ROWBMMWeight,
     COLMMWeight,
-    RMSNormWeight,
     FusedMoeWeight,
+    RMSNormWeight,
+    ROWBMMWeight,
+    ROWMMWeight,
 )
-from ..triton_kernel.weight_dequant import weight_dequant
+from lightllm.common.basemodel.triton_kernel.weight_dequant import weight_dequant
+from lightllm.utils.envs_utils import get_env_start_args
 
 
 class Deepseek2TransformerLayerWeight(TransformerLayerWeight):
     def __init__(self, layer_num, data_type, network_config, quant_cfg=None):
-        self.enable_cc_method = not os.getenv("DISABLE_CC_METHOD", "False").upper() in ["ON", "TRUE", "1"]
         super().__init__(layer_num, data_type, network_config, quant_cfg)
-        return
 
-    def _parse_config(self):
-        super()._parse_config()
         self.is_moe = (
-            self.network_config_["n_routed_experts"] is not None
-            and self.layer_num_ >= self.network_config_["first_k_dense_replace"]
-            and self.layer_num_ % self.network_config_.get("moe_layer_freq", 1) == 0
+            network_config["n_routed_experts"] is not None
+            and layer_num >= network_config["first_k_dense_replace"]
+            and layer_num % network_config.get("moe_layer_freq", 1) == 0
         )
-        self.tp_q_head_num_ = self.network_config_["num_attention_heads"]
-        self.tp_q_head_num_ = self.tp_q_head_num_ // self.tp_world_size_
-        self.n_routed_experts = self.network_config_["n_routed_experts"]
-        self.q_lora_rank = self.network_config_["q_lora_rank"]
-        self.qk_nope_head_dim = self.network_config_["qk_nope_head_dim"]
-        self.qk_rope_head_dim = self.network_config_["qk_rope_head_dim"]
-        self.v_head_dim = self.network_config_["v_head_dim"]
-        self.num_attention_heads = self.network_config_["num_attention_heads"]
-        self.kv_lora_rank = self.network_config_["kv_lora_rank"]
+        self.n_routed_experts = network_config["n_routed_experts"]
+        self.q_lora_rank = network_config["q_lora_rank"]
+        self.qk_nope_head_dim = network_config["qk_nope_head_dim"]
+        self.qk_rope_head_dim = network_config["qk_rope_head_dim"]
+        self.v_head_dim = network_config["v_head_dim"]
+        self.num_attention_heads = network_config["num_attention_heads"]
+        self.kv_lora_rank = network_config["kv_lora_rank"]
         self.num_fused_shared_experts = 0
         start_args = get_env_start_args()
         if start_args.enable_fused_shared_experts and not start_args.enable_ep_moe and self.is_moe:
             # fused shared experts can only work with tensor parallelism
-            self.num_fused_shared_experts = self.network_config_.get("n_shared_experts", 0)
-        self.n_embed = self.network_config_["hidden_size"]
-        self.n_inter = self.network_config_["intermediate_size"]
-        self.moe_inter = self.network_config_.get("moe_intermediate_size", self.n_inter)
+            self.num_fused_shared_experts = network_config.get("n_shared_experts", 0)
+        self.n_embed = network_config["hidden_size"]
+        self.n_inter = network_config["intermediate_size"]
+        self.moe_inter = network_config.get("moe_intermediate_size", self.n_inter)
         self.q_out_dim = self.num_attention_heads * (self.qk_nope_head_dim + self.qk_rope_head_dim)
         self.kv_a_out_dim = self.kv_lora_rank + self.qk_rope_head_dim
         self.kv_b_out_dim = self.num_attention_heads * (self.qk_nope_head_dim + self.v_head_dim)
         self.o_in_dim = self.num_attention_heads * self.v_head_dim
 
-    def _init_weight_names(self):
-        if self.q_lora_rank is None:
-            self.rope_weight_name = f"model.layers.{self.layer_num_}.self_attn.q_proj.weight"
-        else:
-            self.rope_weight_name = f"model.layers.{self.layer_num_}.self_attn.q_b_proj.weight"
-        self.e_score_correction_bias_name = f"model.layers.{self.layer_num_}.mlp.gate.e_score_correction_bias"
-
-    def _init_weight(self):
         self._init_qkvo()
         if self.is_moe:
             self._init_moe()
@@ -168,14 +152,13 @@ class Deepseek2TransformerLayerWeight(TransformerLayerWeight):
             data_type=self.data_type_,
             quant_method=None,
         )
-        if self.enable_cc_method:
-            self.cc_kv_b_proj_ = ROWMMWeight(
-                in_dim=self.kv_lora_rank,
-                out_dims=[self.kv_b_out_dim],
-                weight_names=f"model.layers.{self.layer_num_}.self_attn.kv_b_proj.weight",
-                data_type=self.data_type_,
-                quant_method=self.get_quant_method("cc_kv_b_proj"),
-            )
+        self.cc_kv_b_proj_ = ROWMMWeight(
+            in_dim=self.kv_lora_rank,
+            out_dims=[self.kv_b_out_dim],
+            weight_names=f"model.layers.{self.layer_num_}.self_attn.kv_b_proj.weight",
+            data_type=self.data_type_,
+            quant_method=self.get_quant_method("cc_kv_b_proj"),
+        )
 
         self.o_weight_ = COLMMWeight(
             in_dim=self.o_in_dim,
@@ -246,7 +229,7 @@ class Deepseek2TransformerLayerWeight(TransformerLayerWeight):
             gate_proj_name="gate_proj",
             down_proj_name="down_proj",
             up_proj_name="up_proj",
-            e_score_correction_bias_name=self.e_score_correction_bias_name,
+            e_score_correction_bias_name=f"model.layers.{self.layer_num_}.mlp.gate.e_score_correction_bias",
             weight_prefix=f"model.layers.{self.layer_num_}.mlp.experts",
             n_routed_experts=self.n_routed_experts,
             hidden_size=self.n_embed,

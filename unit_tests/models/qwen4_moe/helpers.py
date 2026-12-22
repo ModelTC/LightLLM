@@ -58,7 +58,8 @@ def qwen4_config():
         eos_token_id=63,
         vocab_size=64,
         partial_rotary_factor=0.25,
-        rope_scaling={"mrope_section": [1, 1, 0]},
+        rope_theta=10000.0,
+        rope_scaling={"mrope_section": [1, 1, 0], "mrope_interleaved": True},
         tie_word_embeddings=False,
     )
 
@@ -189,6 +190,7 @@ def make_model(config, args, main=None):
     model.is_mtp_draft_model = main is not None
     model.max_req_num, model.max_total_token_num = 4, 64
     model.max_seq_length = 64
+    config["max_seq_length"] = model.max_seq_length
     model.graph_max_batch_size = 4
     model.graph_max_len_in_batch = 64
     model.num_kv_heads = config["num_key_value_heads"]
@@ -213,6 +215,7 @@ def qwen4_weight_environment(runtime_start_args, monkeypatch):
     monkeypatch.setenv("LIGHTLLM_DP_SIZE", "1")
     monkeypatch.setenv("LIGHTLLM_GLOBAL_RANK", "0")
     monkeypatch.setenv("LIGHTLLM_GLOBAL_WORLD_SIZE", "1")
+    monkeypatch.setattr("lightllm.utils.envs_utils.get_llm_data_type", lambda: torch.bfloat16)
     return get_env_start_args()
 
 
@@ -253,8 +256,6 @@ def qwen4_runtime(config, weight_environment, kv_allocator_environment, tmp_path
         attention_backend_manager=attention_backends,
     )
     model.prepare_attention_states()
-    angle = torch.randn(16, 2, device="cuda")
-    model._cos_cached, model._sin_cached = angle.cos().bfloat16(), angle.sin().bfloat16()
     models = [model]
     if args.mtp_step:
         draft = make_model(config, args, model)

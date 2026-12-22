@@ -62,6 +62,9 @@ def start_multiprocess_pd_master(
         )
         # 启动中途失败时也通过统一进程管理器清理已经注册的子进程。
         resources.callback(process_manager.terminate_all_processes)
+        # PD Master 由专用线程池控制请求级分词并发；默认关闭 tokenizers 的 rayon 线程池，
+        # 避免每个 worker 进程按宿主机核数拉起大量多余 OS 线程；保留外部显式配置入口（建议配合 RAYON_NUM_THREADS 限流）。
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
         worker_ports = ports.pd_master_multi_ports
         _start_backends(len(worker_ports))
 
@@ -149,7 +152,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
     for name, interval, timeout, success_body, failure_body in (
         ("liveness", "6s", "6s", {"status": "ok"}, {"status": "not alive"}),
         ("readiness", "6s", "6s", {"status": "ok"}, {"status": "not ready"}),
-        ("health", "10s", "12s", {"message": "Ok"}, {"message": "Error"}),
+        ("health", "16s", "30s", {"message": "Ok"}, {"message": "Error"}),
     ):
         backend_name = f"pd_master_{name}"
         success_json = json.dumps(success_body, separators=(",", ":"))
@@ -163,7 +166,8 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
                 f"    option httpchk GET /{name}",
                 "    http-check expect status 200",
                 f"    timeout check {timeout}",
-                f"    default-server check inter {interval} fall 1 rise 1",
+                # 连续两次失败才下线，避免单次探测超时导致整个入口返回 503。
+                f"    default-server check inter {interval} fall 2 rise 1",
                 (
                     "    http-request return status 503 content-type application/json "
                     f"string '{failure_json}' unless {{ nbsrv({backend_name}) eq {worker_count} }}"

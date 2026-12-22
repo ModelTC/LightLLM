@@ -720,6 +720,8 @@ def llama_layer():
     return LlamaTransformerLayerInfer(
         3,
         {
+            "max_seq_length": 128,
+            "rope_theta": 10000.0,
             "rms_norm_eps": 1e-6,
             "num_attention_heads": 8,
             "num_key_value_heads": 2,
@@ -740,7 +742,7 @@ def model_with_state(state, **args):
     return model
 
 
-def test_llama_layer_creates_its_attention_from_startup_quant(runtime_start_args):
+def test_llama_layer_creates_its_attention_from_startup_quant(cpu_rope, runtime_start_args):
     model = model_with_state(FakeState(), llm_kv_type="int8kv", llm_kv_quant_group_size=8)
     model.layers_infer = [llama_layer()]
     ((prefill, decode),) = layer_backends(register_model(model), "draft0", [3])
@@ -749,7 +751,7 @@ def test_llama_layer_creates_its_attention_from_startup_quant(runtime_start_args
     assert backend_types(model, "decode")[0].__name__ == "TritonQuantGQADecodeBackend"
 
 
-def test_only_prefill_attends_inside_image_spans(runtime_start_args):
+def test_only_prefill_attends_inside_image_spans(cpu_rope, runtime_start_args):
     from lightllm.models.neo_chat.layer_infer.transformer_layer_infer import (
         NeoChatTransformerLayerInfer,
     )
@@ -757,6 +759,8 @@ def test_only_prefill_attends_inside_image_spans(runtime_start_args):
     layer = NeoChatTransformerLayerInfer(
         3,
         {
+            "max_seq_length": 128,
+            "rope_theta": 10000.0,
             "rms_norm_eps": 1e-6,
             "num_attention_heads": 8,
             "num_key_value_heads": 2,
@@ -768,7 +772,7 @@ def test_only_prefill_attends_inside_image_spans(runtime_start_args):
     assert layer.attention_config(model) == LayerAttentionConfig(gqa(bidirectional_image_spans=True), gqa())
 
 
-def test_unsupported_att_configs_fail_when_the_model_loads(runtime_start_args):
+def test_unsupported_att_configs_fail_when_the_model_loads(cpu_rope, runtime_start_args):
     # FlashInfer cannot run the static FP8 per-head cache that only FA3 supports.
     model = model_with_state(
         FakeState(),
@@ -822,13 +826,17 @@ def test_models_with_attention_states_create_their_layers_attention():
     "ssm_state_mode, decode",
     [("native", "TritonGDNDecodeBackend"), ("replay", "ReplayGDNDecodeBackend")],
 )
-def test_qwen3next_layers_split_into_full_and_linear_attention_groups(runtime_start_args, ssm_state_mode, decode):
+def test_qwen3next_layers_split_into_full_and_linear_attention_groups(
+    cpu_rope, runtime_start_args, ssm_state_mode, decode
+):
     from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
     from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
         Qwen3NextTransformerLayerInfer,
     )
 
     net = {
+        "max_seq_length": 128,
+        "rope_theta": 10000.0,
         "rms_norm_eps": 1e-6,
         "num_attention_heads": 8,
         "num_key_value_heads": 2,

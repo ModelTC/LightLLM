@@ -87,7 +87,8 @@ class RouterManager(RouterMultiNodeTpHelper, RouterRlOpHelper, object):
         self.zmq_recv_socket.bind(f"{args.zmq_mode}127.0.0.1:{ports.router_port}")
 
         self.send_to_detokenization = context.socket(zmq.PUSH)
-        self.send_to_detokenization.connect(f"{args.zmq_mode}127.0.0.1:{ports.detokenization_port}")
+        for port in ports.detokenization_ports:
+            self.send_to_detokenization.connect(f"{args.zmq_mode}127.0.0.1:{port}")
 
         if self.is_multinode_tp:
             self.mulitnode_group = dist.init_process_group(

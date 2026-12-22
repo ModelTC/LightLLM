@@ -135,7 +135,8 @@ def compress_and_normalize_kv_pairs(
 @triton.jit
 def _rotate_and_cache_compressed_kv_kernel(
     kv,
-    rope_cos_sin,
+    cos_table,
+    sin_table,
     full_kv_slots,
     position_ids,
     compressed_kv_cache,
@@ -161,11 +162,10 @@ def _rotate_and_cache_compressed_kv_kernel(
     complex_pair_indices = tl.arange(0, KV_DIM // 2)
     kv_real = tl.load(kv + token_row * KV_DIM + complex_pair_indices * 2).to(tl.float32)
     kv_imag = tl.load(kv + token_row * KV_DIM + complex_pair_indices * 2 + 1).to(tl.float32)
-    rope_frequency = (
-        rope_cos_sin + (position_id - COMPRESSION_RATIO + 1) * ROPE_DIM + (complex_pair_indices - NOPE_DIM // 2) * 2
-    )
-    cos = tl.load(rope_frequency, complex_pair_indices >= NOPE_DIM // 2, 1.0)
-    sin = tl.load(rope_frequency + 1, complex_pair_indices >= NOPE_DIM // 2, 0.0)
+    group_start = position_id - COMPRESSION_RATIO + 1
+    rope_offsets = group_start * (ROPE_DIM // 2) + (complex_pair_indices - NOPE_DIM // 2)
+    cos = tl.load(cos_table + rope_offsets, mask=complex_pair_indices >= NOPE_DIM // 2, other=1.0)
+    sin = tl.load(sin_table + rope_offsets, mask=complex_pair_indices >= NOPE_DIM // 2, other=0.0)
     rotated_kv = tl.reshape(tl.join(kv_real * cos - kv_imag * sin, kv_real * sin + kv_imag * cos), (KV_DIM,))
     rotated_kv = rotated_kv.to(tl.bfloat16).to(tl.float32)
     grouped_kv = tl.reshape(rotated_kv, (KV_DIM // FP8_GROUP_SIZE, FP8_GROUP_SIZE))
@@ -196,18 +196,19 @@ def _rotate_and_cache_compressed_kv_kernel(
 
 
 def rotate_and_cache_compressed_kv(
-    kv, freqs_cis, full_kv_slots, position_ids, compressed_kv_cache, compression_ratio, compressed_page_size
+    kv, cos_table, sin_table, full_kv_slots, position_ids, compressed_kv_cache, compression_ratio, compressed_page_size
 ):
     """Apply RoPE and write FP8 NoPE and BF16 RoPE fields to the Hopper FlashMLA cache."""
     _rotate_and_cache_compressed_kv_kernel[(kv.shape[0],)](
         kv,
-        torch.view_as_real(freqs_cis).flatten(-2),
+        cos_table,
+        sin_table,
         full_kv_slots,
         position_ids,
         compressed_kv_cache,
-        compression_ratio,
-        compressed_page_size,
-        compressed_kv_cache.stride(0),
+        COMPRESSION_RATIO=compression_ratio,
+        COMPRESSED_PAGE_SIZE=compressed_page_size,
+        CACHE_PAGE_STRIDE_BYTES=compressed_kv_cache.stride(0),
         enable_fp_fusion=False,
     )
 

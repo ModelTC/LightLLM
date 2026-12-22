@@ -45,8 +45,9 @@ def test_dflash_runtime_and_cpu_state_use_overridden_config(
     model = model_class.__new__(model_class)
     model.weight_dir_ = str(tmp_path)
     model.finetune_config = None
+    model.max_seq_length, model.batch_max_tokens = 1024, 2048
     model._init_config()
-    assert model.config == cpu_config
+    assert model.config == {**cpu_config, "max_seq_length": 2048}
     assert cpu_config["num_hidden_layers"] == cpu_config["n_layer"] == 4
     assert cpu_config["num_attention_heads"] == cpu_config["n_head"] == 4
     assert cpu_config["hidden_size"] == cpu_config["n_embd"] == cpu_config["n_embed"] == 512
@@ -87,9 +88,10 @@ def test_native_mtp_runtime_matches_normalized_config(
     model.finetune_config = None
     model.tp_world_size_ = 1
     model.main_model = SimpleNamespace(config=text_config)
+    model.max_seq_length, model.batch_max_tokens = 1024, None
     model._init_config()
 
-    assert model.config == config
+    assert model.config == {**config, "max_seq_length": 1024}
     assert config["num_hidden_layers"] == config["n_layer"] == 1
     assert model_class.normalize_model_config(config) == config
     assert text_config == original
@@ -97,6 +99,42 @@ def test_native_mtp_runtime_matches_normalized_config(
         assert config["full_attention_interval"] == 1
     else:
         assert config["mtp_checkpoint_layer_start"] == 32
+
+
+@pytest.mark.parametrize(
+    "model_class,start,count",
+    [(Glm4MoeLiteMTPModel, 47, 1), (Glm4MoeLiteMTPModel, 47, 2), (Glm5NextMTPModel, 45, 1)],
+)
+def test_glm_mtp_quantization_uses_checkpoint_layer_ids(
+    model_class: type[TpPartBaseModel], start: int, count: int, tmp_path: Path
+) -> None:
+    model = model_class.__new__(model_class)
+    model.config = model_class.normalize_model_config(
+        {"num_hidden_layers": start, "num_nextn_predict_layers": count, "expert_dtype": "fp8"}
+    )
+    model.quant_type = "none"
+    model.quant_cfg_path = None
+    model.expert_dtype = None
+    model._init_quant()
+
+    fp8 = "fp8w8a8-b128-deepgemm"
+    for layer in range(start, start + count):
+        assert model.quant_cfg.get_quant_type(layer, "fused_moe") == fp8
+    assert model.quant_cfg.get_quant_type(start + count, "fused_moe") == "none"
+
+    model.quant_cfg_path = tmp_path / "quant.yaml"
+    model.quant_cfg_path.write_text(
+        "quant_type: none\nmix_bits:\n"
+        f"  - {{name: fused_moe, layer_nums: [{start}], quant_type: none}}\n"
+        f"  - {{name: q_b_proj, quant_type: {fp8}}}\n"
+    )
+    model._init_quant()
+    assert model.quant_cfg.get_quant_type(start, "fused_moe") == "none"
+    assert model.quant_cfg.get_quant_type(start, "q_b_proj") == fp8
+    model.expert_dtype = "fp8"
+    model._init_quant()
+    assert model.quant_cfg.get_quant_type(start, "fused_moe") == fp8
+    assert model.config["n_layer"] == model.config["num_hidden_layers"] == count
 
 
 @pytest.mark.parametrize("model_class", [Glm4MoeLiteMTPModel, Glm5NextMTPModel])
@@ -216,9 +254,10 @@ def test_multimodal_cpu_layout_matches_runtime(model_type, text_model_type, wrap
         cls = get_model_class(raw)
         model = cls.__new__(cls)
         model.weight_dir_, model.finetune_config = str(tmp_path), None
+        model.max_seq_length, model.batch_max_tokens = 2048, 1024
         model._init_config()
         normalized = cls.normalize_model_config(raw)
-        assert model.config == normalized
+        assert model.config == {**normalized, "max_seq_length": 2048}
         assert cls.normalize_model_config(normalized) == normalized
         assert raw == original
         manager = AttentionStateManager(request_capacity=0)

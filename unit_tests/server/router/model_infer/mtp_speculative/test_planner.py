@@ -278,6 +278,16 @@ def test_scatter_mtp_next_tokens_ignores_empty_schedule_scores(monkeypatch):
     assert scatter_args["schedule_scores"] is None
 
 
+def test_infer_cost_estimate_before_and_after_first_measurement():
+    costs = _InferCostMsTable()
+    assert costs.estimate(4) == 4000.0
+
+    costs.update(batch_size=4, infer_cost_ms=1.5)
+    assert costs.estimate(2) == 1.5
+    assert costs.estimate(4) == 1.5
+    assert costs.estimate(8) == 3.0
+
+
 def test_infer_cost_candidates_include_feasible_boundaries():
     costs = _InferCostMsTable()
     costs.update(batch_size=4, infer_cost_ms=1.0)

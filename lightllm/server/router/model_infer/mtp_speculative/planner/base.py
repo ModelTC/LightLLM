@@ -94,6 +94,8 @@ class _InferCostMsTable:
         """Estimate an uncaptured batch without applying the graph-miss penalty."""
 
         batch_size = int(batch_size)
+        if not self.infer_cost_ms_table:
+            return self._get(batch_size)
         max_batch_size, max_cost_ms = self.infer_cost_ms_table.peekitem(-1)
         if batch_size <= max_batch_size:
             return self._get(batch_size)
