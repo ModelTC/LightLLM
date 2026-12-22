@@ -33,7 +33,7 @@ class EagleWithAttProposer(BaseSpecProposer):
             b_next_token_ids=target_next_token_ids,
             mtp_draft_input_hiddens=target_model_output.mtp_collector.spec_hidden,
         )
-        self.backend.draft_models[0].forward(draft_input)
+        self.backend.draft_models[0].forward([draft_input])
 
     def propose_next(
         self,
@@ -73,7 +73,7 @@ class EagleWithAttProposer(BaseSpecProposer):
         verify_draft_input = copy.copy(target_model_input)
         verify_draft_input.input_ids = target_next_token_ids
         verify_draft_input.mtp_draft_input_hiddens = target_model_output.mtp_collector.spec_hidden
-        extend_output = draft_model.forward(verify_draft_input)
+        extend_output = draft_model.forward([verify_draft_input])[0]
 
         # 只在 req_num 行 logits 上进行 argmax，避免为未接受的 verify 行执行
         # vocabulary reduction。第一列 proposal 来自每个请求的 accepted tail。
@@ -139,7 +139,7 @@ class EagleWithAttProposer(BaseSpecProposer):
             draft_input.mtp_draft_input_hiddens = draft_hidden
             draft_input.max_kv_seq_len = max_kv_seq_len + step
             draft_input.total_token_num = req_num * draft_input.max_kv_seq_len
-            draft_output = draft_model.forward(draft_input)
+            draft_output = draft_model.forward([draft_input])[0]
             draft_hidden = draft_output.mtp_collector.spec_hidden
 
             if self.enable_dynmaic_mtp:

@@ -20,7 +20,7 @@ class InferStateInfo:
     """
 
     def __init__(self):
-        # AttConfig → 这一步该配置的 metadata。create_att_metadata_by_group 填入，
+        # AttConfig → 这一步该配置的 metadata。create_att_metadata 填入，
         # 层用 att_metadata[backend.att_config] 读取。metadata 不持有 InferStateInfo。
         self.att_metadata: dict = {}
 
@@ -154,16 +154,6 @@ class InferStateInfo:
                 kept = getattr(old_state, name, None)
                 if isinstance(kept, torch.Tensor) and kept.data_ptr() != value.data_ptr():
                     kept.copy_(value, non_blocking=True)
-
-    def call_overlap_hook(self):
-        """
-        overlap_hook 是在 microbatch overlap 的运行模式下，用于调用绑定在inferstate上的hook函数，用于
-        实现折叠通信和计算的效果，普通模式并不调用这个函数。这是个快速调用函数，用于减少重复代码。
-        """
-        if getattr(self, "hook", None) is not None:
-            self.hook()
-            self.hook = None
-        return
 
     # 用于 prefill cuda graph 的专用功能接口
     def prefill_cuda_graph_create_graph_obj(self):

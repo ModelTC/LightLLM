@@ -86,7 +86,7 @@ def test_decode_attention_tunes_before_capture_only(capture_env, tmp_path, monke
     outputs = [object() for _ in states]
     forward_calls = []
 
-    def decode_func(*infer_states):
+    def decode_func(infer_states):
         forward_calls.append(capture_env.capturing)
         assert Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.DECODE_ATTENTION) == (not capture_env.capturing)
         for original, state in zip(states, infer_states):
@@ -95,10 +95,10 @@ def test_decode_attention_tunes_before_capture_only(capture_env, tmp_path, monke
             state.temporary_buffer = object()
             general(state.input_ids.shape[0])
             attention(state.input_ids.shape[0])
-        return tuple(outputs) if overlap else outputs[0]
+        return tuple(outputs)
 
-    result = graph.capture_decode(decode_func, *states)
-    assert result == (tuple(outputs) if overlap else outputs[0])
+    result = graph.capture_decode(decode_func, tuple(states))
+    assert result == tuple(outputs)
     assert forward_calls == [False, True]
     assert not Autotuner.is_autotune_warmup()
     assert capture_env.capture_count == 1
@@ -117,13 +117,13 @@ def test_warmup_failure_restores_phase_without_capturing(capture_env, overlap):
     graph = CudaGraph(1, 2, 1, max_batch_size=2)
     states = [SimpleNamespace(input_ids=torch.ones(2, dtype=torch.int64)) for _ in range(2 if overlap else 1)]
 
-    def decode_func(*infer_states):
+    def decode_func(infer_states):
         assert Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.DECODE_ATTENTION)
         raise RuntimeError("decode warmup failed")
 
     with Autotuner.autotune_warmup(AutotuneKernelType.GENERAL):
         with pytest.raises(RuntimeError, match="decode warmup failed"):
-            graph.capture_decode(decode_func, *states)
+            graph.capture_decode(decode_func, tuple(states))
         assert Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL)
     assert not Autotuner.is_autotune_warmup()
     assert capture_env.capture_count == 0

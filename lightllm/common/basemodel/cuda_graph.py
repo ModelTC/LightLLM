@@ -5,7 +5,6 @@ import copy
 import bisect
 import math
 import triton
-from typing import Optional
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.distributed import dist_group_manager
@@ -70,7 +69,6 @@ class CudaGraph:
         self.args = get_env_start_args()
         self.max_batch_size = max_batch_size
         self.graph_max_len_in_batch = max_len_in_batch
-        self.enable_decode_microbatch_overlap = self.args.enable_decode_microbatch_overlap
         self.torch_memory_saver = TorchMemorySaverWrapper(self.args.enable_torch_memory_saver)
         self.capture_infer_cost = capture_infer_cost
         self.infer_cost_ms_by_batch_size = {}
@@ -102,82 +100,6 @@ class CudaGraph:
         else:
             return None
 
-    def _capture_decode(self, decode_func, infer_state: InferStateInfo):
-        graph_obj = torch.cuda.CUDAGraph()
-        input_ids = infer_state.input_ids
-        batch_size = input_ids.shape[0]
-        infer_state.max_kv_seq_len = self.graph_max_len_in_batch
-        infer_state.total_token_num = self.graph_max_len_in_batch * batch_size
-        # warmup
-        # 因为有些推理过程的代码，会通过判断infer_state中是否存在某些属性来在一层上
-        # 做一些初始化的操作，后续层可以复用这些计算的结果，如
-        # lightllm/models/deepseek2/triton_kernel/gqa_flash_decoding.py
-        # 中做的一些操作，所以在 warmup 的时候，需要调用infer_state的copy函数做一个
-        # 浅拷贝，不然后续传入到cuda graph捕获过程中后，infer_state因为提前拥有了这些属性，
-        # 导致不会重新初始化，这样捕获过程中会不能捕获这些临时添加到 infer_state 管理对象
-        # 中的 tensor。
-
-        for _ in range(1):
-            # 记录原始存在的变量
-            pure_para_set = set(vars(infer_state).keys())
-            torch.cuda.synchronize()
-            # 在正式捕获前调优 decode attention，退出作用域后再捕获选定的配置。
-            with Autotuner.autotune_warmup(AutotuneKernelType.DECODE_ATTENTION):
-                decode_func(copy.copy(infer_state))
-            torch.cuda.synchronize()
-            for param_name in set(vars(infer_state).keys()):
-                if param_name not in pure_para_set:
-                    delattr(infer_state, param_name)
-
-        with self.torch_memory_saver.cuda_graph(graph_obj, pool=self.mempool):
-            model_output = decode_func(infer_state)
-        self.graph[batch_size] = (graph_obj, infer_state, model_output)
-        graph_obj.replay()
-        self._measure_replay_cost(graph_obj=graph_obj, batch_size=batch_size)
-        return model_output
-
-    def _capture_decode_overlap(
-        self,
-        decode_func,
-        infer_state: InferStateInfo,
-        infer_state1: InferStateInfo,
-    ):
-        graph_obj = torch.cuda.CUDAGraph()
-        input_ids = infer_state.input_ids
-        batch_size = input_ids.shape[0]
-        infer_state.max_kv_seq_len = self.graph_max_len_in_batch
-        infer_state.total_token_num = self.graph_max_len_in_batch * batch_size
-        infer_state1.max_kv_seq_len = self.graph_max_len_in_batch
-        infer_state1.total_token_num = self.graph_max_len_in_batch * batch_size
-        # warmup
-        for _ in range(1):
-            # 记录原始存在的变量
-            pure_para_set = set(vars(infer_state).keys())
-            pure_para_set1 = set(vars(infer_state1).keys())
-            torch.cuda.synchronize()
-            with Autotuner.autotune_warmup(AutotuneKernelType.DECODE_ATTENTION):
-                decode_func(copy.copy(infer_state), copy.copy(infer_state1))
-            torch.cuda.synchronize()
-            for para_name in set(vars(infer_state).keys()):
-                if para_name not in pure_para_set:
-                    delattr(infer_state, para_name)
-            for para_name in set(vars(infer_state1).keys()):
-                if para_name not in pure_para_set1:
-                    delattr(infer_state1, para_name)
-
-        with self.torch_memory_saver.cuda_graph(graph_obj, pool=self.mempool):
-            model_output, model_output1 = decode_func(infer_state, infer_state1)
-        self.graph[batch_size] = (
-            graph_obj,
-            infer_state,
-            infer_state1,
-            model_output,
-            model_output1,
-        )
-        graph_obj.replay()
-        self._measure_replay_cost(graph_obj=graph_obj, batch_size=batch_size)
-        return model_output, model_output1
-
     def _measure_replay_cost(self, graph_obj: torch.cuda.CUDAGraph, batch_size: int) -> None:
         if not self.capture_infer_cost:
             return
@@ -196,58 +118,44 @@ class CudaGraph:
             device="cuda",
         )
         dist.all_reduce(infer_cost_ms_tensor, op=dist.ReduceOp.MIN, group=dist.group.WORLD)
-        if self.enable_decode_microbatch_overlap:
-            # overlap graph 每次 replay 同时处理两个等容量 microbatch。
-            batch_size *= 2
         self.infer_cost_ms_by_batch_size[batch_size] = float(infer_cost_ms_tensor.item())
 
     def capture_decode(
         self,
         decode_func,
-        infer_state: InferStateInfo,
-        infer_state1: Optional[InferStateInfo] = None,
-    ):
-        """
-        Capture the cuda graph for the decoding stage.
-        input_ids1 and infer_state1 is used for the overlap.
-        """
-        if self.enable_decode_microbatch_overlap:
-            return self._capture_decode_overlap(decode_func, infer_state, infer_state1)
-        else:
-            assert infer_state1 is None
-            return self._capture_decode(decode_func, infer_state)
+        infer_states: tuple[InferStateInfo, ...],
+    ) -> tuple[ModelOutput, ...]:
+        """Capture the CUDA Graph for one or two decode microbatches."""
+        graph_obj = torch.cuda.CUDAGraph()
+        batch_size = infer_states[0].input_ids.shape[0]
+        for infer_state in infer_states:
+            infer_state.max_kv_seq_len = self.graph_max_len_in_batch
+            infer_state.total_token_num = self.graph_max_len_in_batch * batch_size
+        # Warm up shallow copies so lazy attributes added on infer_state are re-created during capture.
+        pure_para_sets = [set(vars(state).keys()) for state in infer_states]
+        torch.cuda.synchronize()
+        with Autotuner.autotune_warmup(AutotuneKernelType.DECODE_ATTENTION):
+            decode_func(tuple(copy.copy(state) for state in infer_states))
+        torch.cuda.synchronize()
+        for state, pure_para_set in zip(infer_states, pure_para_sets):
+            for param_name in set(vars(state).keys()) - pure_para_set:
+                delattr(state, param_name)
 
-    def _replay(self, infer_state: InferStateInfo):
-        batch_size = infer_state.input_ids.shape[0]
-        graph_obj, graph_infer_state, graph_output = self.graph[batch_size]
-        graph_infer_state.copy_for_cuda_graph(infer_state)
+        with self.torch_memory_saver.cuda_graph(graph_obj, pool=self.mempool):
+            model_outputs = decode_func(infer_states)
+        self.graph[batch_size] = (graph_obj, infer_states, model_outputs)
         graph_obj.replay()
-        return graph_output
+        self._measure_replay_cost(graph_obj=graph_obj, batch_size=batch_size * len(infer_states))
+        return model_outputs
 
-    def _replay_overlap(
-        self,
-        infer_state: InferStateInfo,
-        infer_state1: InferStateInfo,
-    ):
-        batch_size = infer_state.input_ids.shape[0]
-        (
-            graph_obj,
-            graph_infer_state,
-            graph_infer_state1,
-            graph_model_output,
-            graph_model_output1,
-        ) = self.graph[batch_size]
-        graph_infer_state.copy_for_cuda_graph(infer_state)
-        graph_infer_state1.copy_for_cuda_graph(infer_state1)
+    def replay(self, infer_states: tuple[InferStateInfo, ...]) -> tuple[ModelOutput, ...]:
+        batch_size = infer_states[0].input_ids.shape[0]
+        graph_obj, graph_infer_states, graph_outputs = self.graph[batch_size]
+        assert len(graph_infer_states) == len(infer_states)
+        for graph_infer_state, infer_state in zip(graph_infer_states, infer_states):
+            graph_infer_state.copy_for_cuda_graph(infer_state)
         graph_obj.replay()
-        return graph_model_output, graph_model_output1
-
-    def replay(self, infer_state, infer_state1=None):
-        if self.enable_decode_microbatch_overlap:
-            return self._replay_overlap(infer_state, infer_state1)
-        else:
-            assert infer_state1 is None
-            return self._replay(infer_state)
+        return graph_outputs
 
     @torch.no_grad()
     def warmup(self, model):
@@ -286,7 +194,7 @@ class CudaGraph:
                 multimodal_params=[{"images": [], "audios": []} for _ in range(batch_size)],
                 **model._gen_special_model_input(batch_size),
             )
-            model_output: ModelOutput = model.forward(model_input)
+            model_output: ModelOutput = model.forward([model_input])[0]
             del model_output
             del input_ids
             del b_req_idx
@@ -314,7 +222,7 @@ class CudaGraph:
         model: TpPartBaseModel = model
         for batch_size in self.cuda_graph_batch_sizes[::-1]:
             decode_batches = []
-            for micro_batch_index in [0, 1]:
+            for _ in (0, 1):
                 # dummy decoding, capture the cudagraph
                 seq_len = 2
                 total_token_num = batch_size * seq_len
@@ -352,7 +260,7 @@ class CudaGraph:
                         del locals()[var_name]
                 torch.cuda.empty_cache()
 
-            _, _ = model.microbatch_overlap_decode(decode_batches[0], decode_batches[1])
+            _ = model.forward(decode_batches)
 
             model.att_state_manager.full_att_allocator.free_all()
             model.req_manager.free_all()

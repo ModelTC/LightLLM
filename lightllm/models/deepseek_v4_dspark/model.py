@@ -145,13 +145,15 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         self.mask_token_id = self.config["dspark_noise_token_id"]
         self.layers_infer[0].context_wkv_weight = self.context_wkv_weight
 
-    def _decode(self, model_input: ModelInput) -> ModelOutput:
+    def _run_decode(self, model_inputs: list[ModelInput]) -> list[ModelOutput]:
+        assert len(model_inputs) == 1
+        model_input = model_inputs[0]
         if model_input.mtp_draft_input_hiddens is None:
-            return super()._decode(model_input)
+            return super()._run_decode(model_inputs)
         # KV-only commits have no collectives. Empty DP ranks only participate
         # in the subsequent full draft proposal, through the ordinary padding.
         if model_input.batch_size == 0:
-            return ModelOutput(logits=model_input.mtp_draft_input_hiddens.new_empty((0, 1)))
+            return [ModelOutput(logits=model_input.mtp_draft_input_hiddens.new_empty((0, 1)))]
 
         assert model_input.mtp_draft_input_hiddens.shape[0] == model_input.batch_size
         # The stages only write their KV cache here, so this step does not ask for attention metadata.
@@ -160,7 +162,7 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         hidden = self.pre_infer.context_forward(None, infer_state, self.pre_post_weight)
         for layer, layer_weight in zip(self.layers_infer, self.trans_layers_weight):
             hidden = layer.context_forward(hidden, infer_state, layer_weight)
-        return ModelOutput(logits=hidden.new_empty((model_input.batch_size, 1)))
+        return [ModelOutput(logits=hidden.new_empty((model_input.batch_size, 1)))]
 
     def _gen_special_model_input(self, token_num: int):
         assert token_num % self.block_size == 0

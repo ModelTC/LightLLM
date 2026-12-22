@@ -228,32 +228,12 @@ class AttentionBackendManager:
             configs for phase_groups in self.group_backends[model_role].values() for configs in phase_groups.values()
         )
 
-    # --- 每步 ---
-    def create_att_metadata_by_group(self, infer_state: InferStateInfo) -> dict[Any, Any]:
-        """重置 reused 游标，并为单个非 overlap 步构造所属角色与阶段各 AttConfig 组的 metadata。"""
+    # --- Per step ---
+    def create_att_metadata(self, infer_states: tuple[InferStateInfo, ...]) -> tuple[dict[Any, Any], ...]:
+        """Reset the reused cursor once and build attention metadata for one step."""
         self._require_backend_registration()
         self._reset_reused_bytes()
-        return self._create_att_metadata(infer_state)
-
-    def create_microbatch_overlap_att_metadata(
-        self,
-        infer_state: InferStateInfo,
-        infer_state1: InferStateInfo,
-    ) -> tuple[dict[Any, Any], dict[Any, Any]]:
-        """在同一个 reused 游标周期内连续构造 overlap 两个 microbatch（0 和 1）的 metadata。
-
-        两个 infer_state 必须属于同一角色与同一阶段且 microbatch_index 分别为 0 和 1；
-        仅在最开始重置一次游标，保证 microbatch 1 切出的 reused 区间排在 microbatch 0 之后互不覆盖。
-        """
-        self._require_backend_registration()
-        assert infer_state.att_state_role == infer_state1.att_state_role, "overlap microbatches must share one role"
-        assert infer_state.is_prefill == infer_state1.is_prefill, "overlap microbatches must share one phase"
-        assert (infer_state.microbatch_index, infer_state1.microbatch_index) == (
-            0,
-            1,
-        ), "overlap microbatches must use indexes 0 and 1"
-        self._reset_reused_bytes()
-        return self._create_att_metadata(infer_state), self._create_att_metadata(infer_state1)
+        return tuple(self._create_att_metadata(infer_state) for infer_state in infer_states)
 
     @lru_cache(maxsize=1)
     def _max_backend_scratch_bytes(self) -> int:

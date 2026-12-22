@@ -1,0 +1,43 @@
+# 双微批次计算与通信重叠
+
+每个前向只处理一个微批次。两个前向在同一个线程里通过 `greenlet` 轮流向 GPU 提交工作。模型层保持普通同步写法，无需 `yield from`。只有 DeepEP 中显式调用 `yield_microbatch()` 的通信边界会把执行权交给另一批次。
+
+## 模型与调度器
+
+`--enable_prefill_microbatch_overlap` 和 `--enable_decode_microbatch_overlap` 分别启用两个阶段的双批次调度。每路持有自己的 `InferStateInfo`，`microbatch_index` 用于选择通信组、attention metadata 和工作区。
+
+双批次沿用原有的输入准备流程。Prefill 按每路实际 token 数独立补齐。Decode 取两路中较大的 batch size 和 KV 长度选择同一张图，再为每路创建对应模式的 attention metadata。前向结束后，每路按自己的原始长度裁剪输出。
+
+模型对外保留同步的 `forward`、prefill 和 decode 入口。内部通过 `lightllm/common/tbo.py` 调度：
+
+- 单路时直接内联执行 `fn(item)`，**不导入 `greenlet`**（关闭 TBO 时可在无 `greenlet` 环境下正常运行）。
+- 多路时通过 `run_microbatches(fn, items)` 为每路创建一个 `greenlet`，在 `yield_microbatch()` 处交替推进；一方先结束则继续执行另一方，最终按输入顺序返回 tuple 结果。
+- 异常退出时先通过 `GreenletExit` 展开并清理挂起的前向，再释放张量缓存。多路使用相同的 OS 线程，切换前应退出仅属于当前微批次的 CUDA Stream 等线程局部作用域。
+
+## 模型层接入
+
+所有模型层和 MoE 后端都保持普通同步函数并直接返回 Tensor 或 tuple，无需感知 `greenlet` 或 `yield_microbatch()`。
+
+## MoE 内部的切换点
+
+DeepSeek-V2/V3 和 Qwen3 MoE 的 EP 路径调用 `experts()` 从路由 logits 选择专家。DeepSeek-V4 调用 `experts_with_topk()`，传入自定义 TopK 结果。两条路径都先采集逻辑专家 ID，再映射到实际执行布局。
+
+`grouped_fused_moe_ep/prefill_decode_sync.py` 负责 DeepEP 的量化、dispatch、专家计算和 combine。双批次时，直接调用 `yield_microbatch()` 把执行权交回调度器，恢复后由计算流等待对应 CUDA Event 再使用通信结果。密集层、TP 和 SM100 Mega MoE 不经过这些切换点。
+
+DeepSeek-V2/V3 和 DeepSeek-V4 在 DeepEP 路径上都传入共享专家的计算函数。单批次和双批次 prefill 都在异步 combine 期间执行它，双批次 decode 在量化前执行。
+
+| 阶段 | 切换点 | 恢复后 |
+| --- | --- | --- |
+| Decode 1 | dispatch 提交后 | 计算流等待接收完成，执行专家 GEMM 和归约 |
+| Decode 2 | combine 提交后 | 计算流等待 combine，返回路由结果 |
+| Prefill 1 | dispatch 输入就绪后 | 发起需要 CPU 读取专家行数的 dispatch |
+| Prefill 2 | dispatch 提交后 | 计算流等待接收完成，执行专家 GEMM 和异步 combine |
+| Prefill 3 | combine 提交后 | 计算共享专家（若有），等待 combine，返回路由结果 |
+
+Prefill 在发起 dispatch 和 combine 前各自记录事件。第一次切换让对方先提交 attention，第二次切换保证两路 dispatch 都先进入通信流，同时让批次 0 的 combine 与批次 1 的专家 GEMM 重叠。两种阶段的最后一次切换都允许批次 0 在批次 1 的 combine 期间进入下一层。每层返回后才收集 hidden。DeepSeek-V4 跨层传递的张量只供融合 mHC post/pre 算子使用。
+
+## CUDA Graph 和回归验证
+
+Decode 捕获时，两路输出都完成后才调用 `to_no_ref_tensor()`，避免第二路复用第一路的输出存储。回放复用捕获的操作和事件依赖。单批次 prefill 保留分段捕获，双批次 prefill 使用 eager 模式，两路共享一次张量缓存作用域。
+
+`unit_tests/common/basemodel/test_tbo.py` 覆盖同线程切换、单路免 `greenlet`、异常清理、跨层顺序和输出收集。`unit_tests/common/fused_moe/test_tbo_deepep.py` 在两张支持 NCCL GIN 的 Hopper GPU 上用真实 DeepEP 对比串行和双批次执行，并在变更输入后验证 CUDA Graph 回放。

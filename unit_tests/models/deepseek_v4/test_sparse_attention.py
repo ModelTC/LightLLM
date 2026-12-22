@@ -316,16 +316,14 @@ def test_decode_cuda_graph_reads_updated_query_and_lengths(monkeypatch, heads, r
         state_info.case = case
         cases.append((state_info, case.decoded, case.extra_decoded, params))
 
-    def decode_func(*states):
-        outputs = tuple(
+    def decode_func(states):
+        return tuple(
             state.case.layer._token_attention_kernel(state.case.q, None, None, state, state.case.layer_weight)
             for state in states
         )
-        return outputs if overlap else outputs[0]
 
     # Exercise the framework's warmup + capture directly, with no operator-specific reset.
-    outputs = runner.capture_decode(decode_func, *(case[0] for case in cases))
-    outputs = outputs if overlap else (outputs,)
+    outputs = runner.capture_decode(decode_func, tuple(case[0] for case in cases))
     for state_info, _, _, _ in cases:
         att_state = state_info.att_metadata[state_info.case.backends["decode"].att_config]
         eager_meta = att_state.sched_meta

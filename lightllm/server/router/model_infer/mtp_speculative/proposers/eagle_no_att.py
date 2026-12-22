@@ -85,7 +85,7 @@ class EagleNoAttProposer(BaseSpecProposer):
         for _ in range(draft_step):
             draft_input.input_ids = draft_token_ids
             draft_input.mtp_draft_input_hiddens = draft_hidden
-            draft_output = draft_model.forward(draft_input)
+            draft_output = draft_model.forward([draft_input])[0]
             draft_hidden = draft_output.mtp_collector.spec_hidden
 
             if self.enable_dynmaic_mtp:

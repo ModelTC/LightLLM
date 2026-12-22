@@ -72,21 +72,19 @@ def test_overlap_handoff_completes_postprocessing_before_sampling(
     second_forward = Event()
     order, errors = [], []
 
-    def forward(model_input):
+    def forward(inputs):
+        if len(inputs) == 2:
+            return [forward([inputs[0]])[0], SimpleNamespace(logits=torch.zeros(0, 257), prompt_logics=None)]
+        model_input = inputs[0]
         step = sum(event.startswith("forward") for event in order)
         order.append(f"forward{step}")
         if step == 1:
             second_forward.set()
         logits = torch.zeros(model_input.b_req_idx.numel(), 257)
         logits[:, ord("a") + step] = 1
-        return SimpleNamespace(logits=logits, prompt_logics=None)
+        return [SimpleNamespace(logits=logits, prompt_logics=None)]
 
-    def forward_microbatch(first, second):
-        return forward(first), SimpleNamespace(logits=torch.zeros(0, 257), prompt_logics=None)
-
-    backend.model = SimpleNamespace(
-        forward=forward, microbatch_overlap_prefill=forward_microbatch, microbatch_overlap_decode=forward_microbatch
-    )
+    backend.model = SimpleNamespace(forward=forward)
 
     def sample(**kwargs):
         if second_forward.is_set():

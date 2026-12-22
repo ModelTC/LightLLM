@@ -25,11 +25,3 @@ class Glm5NextMTPTransformerLayerInfer(Glm5NextTransformerLayerInfer):
         # BaseModel pads empty ranks to at least one row. An empty result marks
         # the discarded draft output for our post layer without retaining hiddens.
         return input_embeddings.new_empty((0, self.embed_dim_))
-
-    def overlap_tpsp_context_forward(
-        self, input_embeddings, input_embeddings1, infer_state, infer_state1, layer_weight
-    ):
-        return (
-            self.context_forward(input_embeddings, infer_state, layer_weight),
-            self.context_forward(input_embeddings1, infer_state1, layer_weight),
-        )

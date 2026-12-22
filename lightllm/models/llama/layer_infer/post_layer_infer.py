@@ -4,7 +4,6 @@ from lightllm.common.basemodel.batch_objs import PostLayerOutput
 import torch.functional as F
 import torch.distributed as dist
 import numpy as np
-from lightllm.common.basemodel.layer_weights.base_layer_weight import BaseLayerWeight
 from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaPreAndPostLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.common.basemodel import PostLayerInferTpl
@@ -242,18 +241,3 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
     ) -> PostLayerOutput:
 
         return self._token_forward(input_embdings=input_embdings, infer_state=infer_state, layer_weight=layer_weight)
-
-    def overlap_tpsp_token_forward(
-        self,
-        input_embdings: torch.Tensor,
-        input_embdings1: torch.Tensor,
-        infer_state: LlamaInferStateInfo,
-        infer_state1: LlamaInferStateInfo,
-        layer_weight: BaseLayerWeight,
-    ) -> tuple[PostLayerOutput, PostLayerOutput]:
-
-        output = self.token_forward(input_embdings, infer_state, layer_weight=layer_weight)
-
-        output1 = self.token_forward(input_embdings1, infer_state1, layer_weight=layer_weight)
-
-        return output, output1

@@ -6,6 +6,7 @@ import torch
 from lightllm.common.basemodel.batch_objs import PostLayerOutput
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.hidden_collector import NoopHiddenCollector
+from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.basemodel.triton_kernel.local_vocab_topk import local_vocab_topk
 from lightllm.common.basemodel.triton_kernel.pack_vocab_parallel_topk import (
     pack_vocab_parallel_topk,
@@ -310,9 +311,25 @@ def test_gemma_softcap_preserves_candidate_ids(monkeypatch) -> None:
 
 
 def test_overlap_keeps_each_microbatch_mapping() -> None:
-    head = llama_post.LlamaPostLayerInfer.__new__(llama_post.LlamaPostLayerInfer)
+    model = TpPartBaseModel.__new__(TpPartBaseModel)
+    model.layers_num = 0
+    model.pre_post_weight = None
+    model.pre_infer = SimpleNamespace(
+        token_forward=lambda ids, state, weight: ids,
+        _tpsp_sp_split=lambda input, infer_state: input,
+    )
     outputs = [PostLayerOutput(torch.ones(1, 2), torch.tensor([[10, 20]])), PostLayerOutput(torch.ones(1, 3))]
-    head.token_forward = lambda hidden, state, layer_weight: outputs[state]
-    output0, output1 = head.overlap_tpsp_token_forward(None, None, 0, 1, None)
-    assert output0 is outputs[0]
-    assert output1 is outputs[1]
+    model.post_infer = SimpleNamespace(
+        _tpsp_allgather=lambda input, infer_state: input,
+        token_forward=lambda hidden, state, weight: outputs[state.microbatch_index],
+    )
+    states = [InferStateInfo(), InferStateInfo()]
+    for index, state in enumerate(states):
+        state.microbatch_index = index
+        state.is_prefill = False
+        state.hidden_collector = NoopHiddenCollector()
+    output0, output1 = model._decode_forward(tuple(states))
+    assert output0.logits_token_ids is outputs[0].logits_token_ids
+    assert output1.logits_token_ids is None
+    assert output0.logits is outputs[0].logits
+    assert output1.logits is outputs[1].logits

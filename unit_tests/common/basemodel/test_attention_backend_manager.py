@@ -160,7 +160,7 @@ def test_different_att_configs_build_separate_metadata(monkeypatch):
     for is_prefill, representative, other in zip((True, False), sliding, full):
         assert representative is not other
         state = step(is_prefill)
-        state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(state)
+        (state.att_metadata,) = model.attention_backend_manager.create_att_metadata((state,))
         assert set(state.att_metadata) == {representative.att_config, other.att_config}
         assert state.att_metadata[representative.att_config] is not state.att_metadata[other.att_config]
     assert prepared_by == [sliding[0], full[0], sliding[1], full[1]]
@@ -177,10 +177,10 @@ def test_layer_attention_state_belongs_to_its_microbatch(prefill):
     model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     first = step(prefill)
-    first.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(first)
+    (first.att_metadata,) = model.attention_backend_manager.create_att_metadata((first,))
     second = step(prefill)
     second.microbatch_index = 1
-    second.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(second)
+    (second.att_metadata,) = model.attention_backend_manager.create_att_metadata((second,))
     state = first.att_metadata[backend.att_config]
     assert state is not second.att_metadata[backend.att_config]
     assert state.b_req_idx is first.b_req_idx
@@ -423,7 +423,7 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
     model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     prefill = step(prefill=True)
-    prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
+    (prefill.att_metadata,) = model.attention_backend_manager.create_att_metadata((prefill,))
     # Building one phase does not construct the other phase again.
     assert sorted(created) == [
         ("fake_decode", 1),
@@ -443,13 +443,13 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
     assert len(batches) == 1
 
     decode = step(prefill=False)
-    decode.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(decode)
+    (decode.att_metadata,) = model.attention_backend_manager.create_att_metadata((decode,))
     first_metadata = decode.att_metadata[first_decode.att_config]
     assert first_decode is not second_decode
     assert first_metadata is not decode.att_metadata[second_decode.att_config]
     overlap = step(prefill=False, batch_size=3)
     overlap.microbatch_index = 1
-    overlap.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(overlap)
+    (overlap.att_metadata,) = model.attention_backend_manager.create_att_metadata((overlap,))
     assert overlap.att_metadata[first_decode.att_config] is not overlap.att_metadata[second_decode.att_config]
     assert overlap.att_metadata[first_decode.att_config].batch.microbatch_index == 1
     assert decode.att_metadata[first_decode.att_config] is first_metadata
@@ -476,11 +476,11 @@ def test_decode_only_layers_build_no_prefill_att_state(model_with_fake_backends)
     model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     prefill = step(prefill=True)
-    prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
+    (prefill.att_metadata,) = model.attention_backend_manager.create_att_metadata((prefill,))
     assert prefill.att_metadata == {} and created == [("fake_decode", 1)]
 
     decode = step(prefill=False)
-    decode.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(decode)
+    (decode.att_metadata,) = model.attention_backend_manager.create_att_metadata((decode,))
     assert set(decode.att_metadata) == {decode_backend.att_config} and created == [("fake_decode", 1)]
 
 
@@ -526,7 +526,7 @@ def test_models_without_layers_build_no_att_state(model_with_fake_backends):
     state = step(prefill=True)
     manager = register_model(model_with_fake_backends)
     manager.finish_backend_registration()
-    state.att_metadata = manager.create_att_metadata_by_group(state)
+    (state.att_metadata,) = manager.create_att_metadata((state,))
     assert state.att_metadata == {}
 
 
@@ -552,7 +552,7 @@ def test_roles_share_the_manager_but_not_backend_instances():
     # Each step builds its own role's states.
     state = step(prefill=False)
     state.att_state_role = "draft0"
-    state.att_metadata = manager.create_att_metadata_by_group(state)
+    (state.att_metadata,) = manager.create_att_metadata((state,))
     assert list(state.att_metadata) == [draft_decode.att_config]
 
 

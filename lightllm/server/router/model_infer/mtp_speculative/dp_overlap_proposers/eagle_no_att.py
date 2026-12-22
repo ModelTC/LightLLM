@@ -122,7 +122,7 @@ class DpOverlapEagleNoAttProposer(BaseDpOverlapProposer):
                 draft_input.input_ids = draft_token_ids_by_batch[batch_index]
                 draft_input.mtp_draft_input_hiddens = draft_hiddens_by_batch[batch_index]
 
-            draft_outputs = draft_model._microbatch_overlap_decode_cuda(*draft_inputs)
+            draft_outputs = draft_model._run_decode(list(draft_inputs))
             for batch_index, draft_output in enumerate(draft_outputs):
                 if self.enable_dynmaic_mtp:
                     draft_token_ids, draft_token_probs = self.backend._gen_argmax_token_ids_and_prob(draft_output)
