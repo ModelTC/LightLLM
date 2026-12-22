@@ -42,8 +42,6 @@ BBOX_SYSTEM_PROMPT = (
     "do not generate explanatory text."
 )
 
-VISION_MAX_TOKENS = 10_000
-
 
 def as_text(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))

@@ -19,7 +19,6 @@ from fastapi.responses import JSONResponse, Response
 
 from lightllm.models.sensenova_decision.protocol import (
     PreparedQuestion,
-    VISION_MAX_TOKENS,
     build_decision_labels,
     format_question_answer,
     image_source_to_lightllm_item,
@@ -235,10 +234,6 @@ async def lightllm_decision(
 
             if raw_scores is None:
                 raise RuntimeError(f"Decision backend did not return scores for question {pq.qid!r}")
-            if pq.images and prompt_tokens > VISION_MAX_TOKENS:
-                raise InvalidRequestError(
-                    f"Image question {pq.qid!r} has {prompt_tokens} tokens, exceeding limit {VISION_MAX_TOKENS}"
-                )
             answer = format_question_answer(pq, raw_scores, force_jev_official=force_jev_official)
             return pq.qid, answer, prompt_tokens
 
