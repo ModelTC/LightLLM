@@ -253,25 +253,14 @@ def test_sparse_layer_prefill_and_decode_match_dense_nope_attention(config):
         torch.testing.assert_close(output.float(), expected, atol=1e-3, rtol=0.015)
 
 
-@pytest.mark.parametrize(
-    "source_dtype,enable_rl,expected_dtype",
-    [
-        (torch.bfloat16, False, torch.bfloat16),
-        (torch.float32, False, torch.float32),
-        (torch.bfloat16, True, torch.float32),
-    ],
-)
-def test_router_preserves_checkpoint_precision(config, monkeypatch, source_dtype, enable_rl, expected_dtype):
+def test_router_outputs_fp32_logits_with_bf16_gate(config, monkeypatch):
     if torch.version.cuda is None or not torch.cuda.is_bf16_supported(including_emulation=False):
         pytest.skip("native CUDA BF16 required")
-    args = StartArgs(enable_rl=enable_rl)
-    monkeypatch.setenv("LIGHTLLM_START_ARGS", json.dumps(dataclasses.asdict(args)))
-    get_env_start_args.cache_clear()
     layer = Glm5NextTransformerLayerInfer(3, config)
     weight = Glm5NextTransformerLayerWeight(3, torch.bfloat16, config, Quantcfg(config))
-    reference = torch.randn((config["n_routed_experts"], config["hidden_size"]), device="cuda", dtype=source_dtype)
+    reference = torch.randn((config["n_routed_experts"], config["hidden_size"]), device="cuda", dtype=torch.bfloat16)
     weight.load_hf_weights({"model.language_model.layers.3.mlp.gate.weight": reference})
-    assert weight.moe_gate.data_type_ == expected_dtype
+    assert weight.moe_gate.data_type_ == torch.bfloat16
     x = torch.randn(37, config["hidden_size"], dtype=torch.bfloat16, device="cuda")
     observed = []
 

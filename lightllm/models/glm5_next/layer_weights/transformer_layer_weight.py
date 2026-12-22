@@ -185,20 +185,17 @@ class Glm5NextTransformerLayerWeight(TransformerLayerWeight):
             **tp_kwargs,
         )
 
-    def _make_router_weight(self, dtype):
-        return ROWMMWeight(
+    def _init_moe(self):
+        prefix = f"model.layers.{self.layer_num_}.mlp"
+        self.moe_gate = ROWMMWeight(
             in_dim=self.n_embed,
             out_dims=[self.n_routed_experts],
-            weight_names=f"model.layers.{self.layer_num_}.mlp.gate.weight",
-            data_type=dtype,
+            weight_names=f"{prefix}.gate.weight",
+            data_type=torch.bfloat16,
             quant_method=None,
             tp_rank=0,
             tp_world_size=1,
         )
-
-    def _init_moe(self):
-        prefix = f"model.layers.{self.layer_num_}.mlp"
-        self.moe_gate = self._make_router_weight(torch.float32)
         if self.num_fused_shared_experts == 0:
             self._init_mlp(f"{prefix}.shared_experts", self.moe_inter)
         self.experts = FusedMoeWeight(
@@ -433,20 +430,8 @@ class Glm5NextTransformerLayerWeight(TransformerLayerWeight):
                     if source in weights:
                         weights[f"{prefix}.experts.{expert_id}.{projection}.{suffix}"] = weights[source]
 
-    def _maybe_reset_router_dtype(self, weights):
-        if not self.is_moe or self.data_type_ != torch.bfloat16 or get_env_start_args().get("enable_rl", False):
-            return
-        router = weights.get(self.moe_gate.weight_names[0])
-        if router is None or torch.version.cuda is None or not torch.cuda.is_bf16_supported(including_emulation=False):
-            return
-        # A BF16 checkpoint can use tensor cores without rounding an FP32 router.
-        dtype = torch.bfloat16 if router.dtype == torch.bfloat16 else torch.float32
-        if dtype != self.moe_gate.data_type_:
-            self.moe_gate = self._make_router_weight(dtype)
-
     def load_hf_weights(self, weights):
         add_language_model_aliases(weights)
-        self._maybe_reset_router_dtype(weights)
 
         # Fused shared experts use the same tensor layout as routed experts.
         if self.num_fused_shared_experts > 0:
