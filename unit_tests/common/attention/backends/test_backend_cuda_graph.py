@@ -170,6 +170,16 @@ def fa3_sparse_mla():
     return ready(RopeFA3SparseMLADecodeBackend, RopeSparseMLAAttConfig(**MLA_DECODE, topk=64))
 
 
+def nvfp4_triton_gqa():
+    from lightllm.common.attention.backend.backends.gqa import gqa_att_config
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton import NVFP4TritonDecodeBackend
+
+    if torch.cuda.get_device_capability() < (8, 9) or torch.version.hip:
+        pytest.skip("NVFP4 requires E4M3 conversion")
+    config = gqa_att_config(num_heads=8, num_kv_heads=2, head_dim=128, dtype=torch.bfloat16, llm_kv_type="nvfp4kv")
+    return ready(NVFP4TritonDecodeBackend, config)
+
+
 def recurrent(replay):
     def factory():
         from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
@@ -200,6 +210,7 @@ def recurrent(replay):
 # Hints select kernel configs or bound nothing a replay reads: kernels read actual lengths on the GPU.
 # FlashInfer page-index buffers are valid only up to their indptr's last entry.
 CASES = {
+    "nvfp4_triton_gqa": (nvfp4_triton_gqa, list(LAYOUTS), no_extra, set()),
     "triton_gqa": (
         triton_gqa,
         ["one_row", "fixed_rows", "dynamic_rows"],

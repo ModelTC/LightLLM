@@ -28,6 +28,7 @@ from lightllm.utils.config_utils import (
     is_hybrid_att_model,
     auto_set_max_req_total_len,
     auto_set_page_size,
+    validate_kv_cache_config,
     auto_set_cpu_cache_token_page_size,
     auto_set_fused_shared_experts,
     auto_set_response_parsers,
@@ -368,6 +369,7 @@ def _launch_subprocesses(args: StartArgs):
 
         args.data_type = get_dtype(args.model_dir)
         assert args.data_type in ["fp16", "float16", "bf16", "bfloat16", "fp32", "float32"]
+    validate_kv_cache_config(args=args)
 
     set_unique_server_name(args)
 
