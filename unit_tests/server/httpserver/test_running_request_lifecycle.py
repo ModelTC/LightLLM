@@ -176,8 +176,7 @@ def test_http_forwards_packaged_tokens_and_preserves_stop_policy(mode, include, 
         manager.shm_req_manager.async_get_req_obj_by_index = AsyncMock(return_value=MagicMock())
         manager.transfer_to_next_module_or_node = AsyncMock()
 
-        async def results(_start_time, prompt_tokens, *_args):
-            assert prompt_tokens == 3
+        async def results(*args):
             yield 123, "hello", {"id": 1}, FinishStatus()
             yield 123, "END" if include else "", {"id": 2}, FinishStatus(FinishStatus.FINISHED_STOP)
 
@@ -435,7 +434,7 @@ def test_pd_node_returns_busy_while_first_token_request_waits_in_router(mode):
             req.router_arrival_time = 1.0
             output_generator = manager._wait_to_token_package(
                 start_time=0,
-                prompt_tokens=0,
+                prompt_ids=[],
                 group_request_id=123,
                 sampling_params=sampling_params,
                 req_status=req_status,
@@ -471,7 +470,7 @@ def test_packaged_decode_output_survives_reused_router_slot():
         assert status.has_timed_out_waiting_for_inference()
         params = _sampling_params()
         params.best_of = 1
-        stream = manager._wait_to_token_package(0, 3, 123, params, status, None)
+        stream = manager._wait_to_token_package(0, [1, 2, 3], 123, params, status, None)
         try:
             assert (await stream.__anext__())[1] == "first"
             assert (await stream.__anext__())[1] == "last"
@@ -499,7 +498,7 @@ def test_multinode_tp_slave_does_not_apply_router_wait_timeout():
             assert req_status.has_timed_out_waiting_for_inference() is True
             output_generator = manager._wait_to_token_package(
                 start_time=0,
-                prompt_tokens=0,
+                prompt_ids=[],
                 group_request_id=123,
                 sampling_params=_sampling_params(),
                 req_status=req_status,
@@ -641,7 +640,9 @@ def test_real_supported_max_req_total_len_reserves_mtp_overlap_tokens():
     assert manager.get_real_supported_max_req_total_len() == 951
 
 
-def test_wait_to_token_package_preserves_appends_while_consumer_is_suspended():
+def test_wait_to_token_package_releases_lock_while_consumer_is_suspended():
+    # 慢速流式客户端会让生成器停在 yield 处；此时若仍持有 req_status.lock，
+    # handle_loop 无法继续搬运 token，请求资源也就无法回收。
     async def run():
         manager = _make_manager(NodeRole.NORMAL)
         manager.first_time_costs = MagicMock()
@@ -659,7 +660,7 @@ def test_wait_to_token_package_preserves_appends_while_consumer_is_suspended():
         req_status.event.set()
         output_generator = manager._wait_to_token_package(
             start_time=0,
-            prompt_tokens=3,
+            prompt_ids=[1, 2, 3],
             group_request_id=123,
             sampling_params=sampling_params,
             req_status=req_status,
@@ -667,9 +668,14 @@ def test_wait_to_token_package_preserves_appends_while_consumer_is_suspended():
         )
 
         first = await output_generator.__anext__()
-        assert not req_status.out_token_info_list
-        req_status.out_token_info_list.append(token("c", FinishStatus.FINISHED_STOP))
-        req_status.event.set()
+        assert not req_status.lock.locked()
+
+        async def produce():
+            async with req_status.lock:
+                req_status.out_token_info_list.append(token("c", FinishStatus.FINISHED_STOP))
+                req_status.event.set()
+
+        await asyncio.wait_for(produce(), timeout=1)
         rest = [item async for item in output_generator]
         assert [first[1]] + [item[1] for item in rest] == ["a", "b", "c"]
 
@@ -691,7 +697,7 @@ def test_decode_capacity_failure_before_first_token_uses_busy_channel(mode, coun
         req_status.event.set()
         params = _sampling_params()
         params.best_of = 1
-        output = manager._wait_to_token_package(0, 3, 123, params, req_status, None)
+        output = manager._wait_to_token_package(0, [1, 2, 3], 123, params, req_status, None)
         try:
             if busy:
                 with pytest.raises(ServerBusyError, match="before the first token"):
