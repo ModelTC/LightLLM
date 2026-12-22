@@ -447,6 +447,39 @@ def test_pd_node_returns_busy_while_first_token_request_waits_in_router(mode):
     asyncio.run(run())
 
 
+def test_packaged_decode_output_survives_reused_router_slot():
+    async def run():
+        manager = _make_manager(NodeRole.D)
+        manager.first_time_costs = MagicMock()
+        manager.per_token_costs = MagicMock()
+        manager.metric_client = MagicMock()
+        manager.latest_success_infer_time_mark = _ValueMark()
+        slot = SimpleNamespace(infer_start_time=1.0)
+        status = _req_status([slot])
+        status.out_token_info_list.extend(
+            [
+                (123, "first", {"count_output_tokens": 1}, FinishStatus(FinishStatus.NO_FINISH)),
+                (123, "last", {"count_output_tokens": 2}, FinishStatus(FinishStatus.FINISHED_STOP)),
+            ]
+        )
+        status.event.set()
+        # 在 HTTP 消费者被调度前，新请求已复用同一共享槽并进入 router。
+        slot.infer_start_time = 0.0
+        slot.router_arrival_time = 1.0
+        slot.sample_params = SimpleNamespace(pd_node_resource_wait_timeout_seconds=0)
+        assert status.has_timed_out_waiting_for_inference()
+        params = _sampling_params()
+        params.best_of = 1
+        stream = manager._wait_to_token_package(0, [1, 2, 3], 123, params, status, None)
+        try:
+            assert (await stream.__anext__())[1] == "first"
+            assert (await stream.__anext__())[1] == "last"
+        finally:
+            await stream.aclose()
+
+    asyncio.run(run())
+
+
 def test_multinode_tp_slave_does_not_apply_router_wait_timeout():
     async def run():
         manager = _make_manager(NodeRole.D)
