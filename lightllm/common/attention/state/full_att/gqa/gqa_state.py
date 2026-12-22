@@ -120,7 +120,13 @@ class GQAFullAttentionState(FullAttentionState):
     def get_token_bytes(self) -> int:
         """由配置累计当前 TP rank 的 K/V 单 token 开销，无需分配存储。"""
         config = self.config
-        return len(config.logical_layer_groups) * 2 * config.head_num * config.head_dim * self.storage_dtype.itemsize
+        return (
+            len(config.logical_layer_groups)
+            * 2
+            * config.head_num
+            * self._storage_shape()[-1]
+            * self.storage_dtype.itemsize
+        )
 
     # ========================================================================
     # 二、Full attention：计算视图、KV 写入与完整 token 复制
@@ -335,9 +341,10 @@ class GQAFullAttentionState(FullAttentionState):
             page_tokens,
         )
         # 阶段一：按本方案固定字段计算形状和 dtype，不分配 meta 存储。
+        width = self._storage_shape()[-1]
         field_specs = (
-            ("k", self.storage_dtype, config.head_dim, "dim"),
-            ("v", self.storage_dtype, config.head_dim, "dim"),
+            ("k", self.storage_dtype, width, "dim"),
+            ("v", self.storage_dtype, width, "dim"),
         )
         for field_name, field_dtype, field_width, last_axis in field_specs:
             axes = ("layer", "token", "head", last_axis)
