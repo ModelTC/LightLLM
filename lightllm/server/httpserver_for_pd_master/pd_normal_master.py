@@ -190,11 +190,9 @@ class HttpPdNormalManagerHelper:
             if not await req_status.can_read(self.req_id_to_out_inf):
                 continue
 
-            # Earlier batches contain only Decode tokens. Inspect each arrival once.
-            incoming = await req_status.pop_all_tokens()
-            offset = len(new_tokens)
-            new_tokens.extend(incoming)
-            for index, token in enumerate(incoming, start=offset):
+            new_tokens.extend(await req_status.pop_all_tokens())
+
+            for index, token in enumerate(new_tokens):
                 metadata = token[2]
                 if metadata.get("node_mode") == "prefill":
                     prompt_cache_len = metadata.get("prompt_cache_len", 0)

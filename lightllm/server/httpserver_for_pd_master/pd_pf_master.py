@@ -281,17 +281,18 @@ class HttpPdPrefillFirstManagerHelper:
             if not await req_status.can_read(self.req_id_to_out_inf):
                 await req_status.wait_to_ready()
                 continue
-            incoming = await req_status.pop_all_tokens()
-            offset = len(pending_tokens)
-            pending_tokens.extend(incoming)
-            for index, item in enumerate(incoming, start=offset):
-                if item[2].get("node_mode") == "prefill":
-                    prefill_token = pending_tokens.pop(index)
-                    break
-            else:
+            pending_tokens.extend(await req_status.pop_all_tokens())
+            prefill_token = None
+            other_tokens = []
+            for item in pending_tokens:
+                if prefill_token is None and item[2].get("node_mode") == "prefill":
+                    prefill_token = item
+                else:
+                    other_tokens.append(item)
+            if prefill_token is None:
                 continue
-            if pending_tokens:
-                await req_status.put_tokens_to_front(token_list=pending_tokens)
+            if other_tokens:
+                await req_status.put_tokens_to_front(token_list=other_tokens)
             sub_req_id, request_output, metadata, finish_status = prefill_token
             # Prefill 为了只采样首 token，把 max_new_tokens 临时改成了 1。真实长度不是 1 时，这次长度结束改回未结束。
             if saved_max_new_tokens != 1 and finish_status.is_finished_length():

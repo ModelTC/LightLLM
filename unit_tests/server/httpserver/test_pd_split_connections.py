@@ -388,45 +388,6 @@ def test_token_packs_split_before_they_exceed_the_websocket_limit(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("prefill_first", [False, True])
-def test_delayed_prefill_only_scans_new_decode_tokens(prefill_first):
-    class Metadata(dict):
-        visits = 0
-
-        def get(self, key, default=None):
-            if key == "node_mode":
-                self.visits += 1
-            return super().get(key, default)
-
-    async def run():
-        manager = object.__new__(HttpServerManagerForPDMaster)
-        manager.raise_if_request_stopped = lambda req_id: None
-        status = pd_master_manager.ReqStatus(8, None, None, None, None)
-        manager.req_id_to_out_inf = {8: status}
-        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
-        finish = FinishStatus(FinishStatus.NO_FINISH)
-        decode = [(8, str(i), Metadata(node_mode="decode"), finish) for i in range(1025)]
-        prefill = (8, "P", Metadata(node_mode="prefill", prompt_cache_len=13), finish)
-        batches = [decode[start : start + 256] for start in range(0, 1024, 256)]
-        batches.append([prefill, decode[-1]])
-
-        async def deliver():
-            await status.put_tokens_to_front(batches.pop(0))
-
-        status.wait_to_ready = deliver
-        if prefill_first:
-            assert await manager._wait_prefill_first_token(status, request, 8, 8) == prefill
-            assert await status.pop_all_tokens() == decode
-        else:
-            assert await manager._wait_for_prefill_token_if_needed(status, request, 8, True, 0) == 13
-            assert await status.pop_all_tokens() == [prefill, *decode]
-        assert not batches
-        assert all(token[2].visits == 1 for token in decode[:-1])
-        assert prefill[2].visits == 1
-
-    asyncio.run(run())
-
-
 def test_pd_master_token_packets_keep_order_and_yield_across_legacy_frames(monkeypatch):
     """Master fairness applies to old large packets and consecutive small packets."""
 
