@@ -25,3 +25,6 @@ Triton 支持预填充和解码，在计算时逐块解码。自动选择时，�
 和 MTP block decode。此 GQA 路径不支持 ALiBi、attention sink、双向图像区间和非默认 attention scale。
 
 在兼容的 Hopper GPU 上，预填充优先使用 FA3。滑窗只解码本步可见的历史后缀。临时 K/V 超过 256 MiB 或单批请求超过 65,535 时自动回退到 Triton。
+
+自动预填充依次尝试 FA3、FlashInfer、Triton。开启 EP MoE 后，自动选择会跳过 FlashInfer。
+FlashInfer 可直接读取 head_dim 为 128 或 256 的量化页和块 scale。在受支持的设备上，单行因果解码优先使用 FlashInfer。MTP、非因果或滑窗解码使用 Triton。

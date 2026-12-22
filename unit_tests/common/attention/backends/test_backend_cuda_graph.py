@@ -180,6 +180,21 @@ def nvfp4_triton_gqa():
     return ready(NVFP4TritonDecodeBackend, config)
 
 
+def nvfp4_flashinfer_gqa():
+    from lightllm.common.attention.backend.backends.gqa import gqa_att_config
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.flashinfer import NVFP4FlashInferDecodeBackend
+
+    pytest.importorskip("flashinfer")
+    if (
+        torch.version.hip
+        or torch.cuda.get_device_capability() < (8, 9)
+        or torch.cuda.get_device_capability() == (10, 7)
+    ):
+        pytest.skip("NVFP4 FlashInfer unavailable")
+    config = gqa_att_config(num_heads=8, num_kv_heads=2, head_dim=128, dtype=torch.bfloat16, llm_kv_type="nvfp4kv")
+    return ready(NVFP4FlashInferDecodeBackend, config, page_size=1)
+
+
 def recurrent(replay):
     def factory():
         from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
@@ -211,6 +226,7 @@ def recurrent(replay):
 # FlashInfer page-index buffers are valid only up to their indptr's last entry.
 CASES = {
     "nvfp4_triton_gqa": (nvfp4_triton_gqa, list(LAYOUTS), no_extra, set()),
+    "nvfp4_flashinfer_gqa": (nvfp4_flashinfer_gqa, ["one_row"], no_extra, set()),
     "triton_gqa": (
         triton_gqa,
         ["one_row", "fixed_rows", "dynamic_rows"],

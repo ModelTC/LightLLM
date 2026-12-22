@@ -29,3 +29,8 @@ attention scales are unsupported on this GQA path.
 
 On compatible Hopper GPUs, prefill prefers FA3. Sliding windows only decode the visible suffix.
 Prefill falls back to Triton above 256 MiB of temporary K/V or 65,535 requests.
+
+Automatic prefill selection tries FA3, FlashInfer and Triton in order. With EP MoE,
+automatic selection skips FlashInfer for both phases.
+FlashInfer reads quantized pages and block scales directly for head dimensions 128 and 256.
+Compatible single-row causal decode prefers FlashInfer. MTP, noncausal and windowed decode use Triton.
