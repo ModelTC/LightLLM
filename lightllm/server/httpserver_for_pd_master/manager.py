@@ -8,6 +8,7 @@ import ujson as json
 import pickle
 import httpx
 import numpy as np
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from contextvars import copy_context
@@ -797,13 +798,14 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         token_list, node_load_info = obj[1], obj[2]
                         self.pd_manager.update_node_load_info(node_load_info)
 
-                        for sub_req_id, text, metadata, finish_status in token_list:
-                            finish_status: FinishStatus = finish_status
-                            group_req_id = convert_sub_id_to_group_id(sub_req_id)
+                        grouped_tokens = defaultdict(list)
+                        for token in token_list:
+                            grouped_tokens[convert_sub_id_to_group_id(token[0])].append(token)
+                        for group_req_id, group_tokens in grouped_tokens.items():
                             try:
                                 req_status: ReqStatus = self.req_id_to_out_inf[group_req_id]
                                 async with req_status.lock:
-                                    req_status.out_token_info_list.append((sub_req_id, text, metadata, finish_status))
+                                    req_status.out_token_info_list.extend(group_tokens)
                                     req_status.event.set()
                             except:
                                 pass
@@ -847,6 +849,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                             await req_status.set_error(error_info, is_server_busy=True)
                     else:
                         logger.error(f"recevie error obj {obj}")
+            except asyncio.CancelledError:
+                raise
             except BaseException as e:
                 logger.exception(str(e))
         return

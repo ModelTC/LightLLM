@@ -10,7 +10,7 @@ from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs import FinishStatus, SamplingParams, StartArgs
 from lightllm.server.httpserver import pd_loop
 from lightllm.server.httpserver.manager import HttpServerManager
-from lightllm.server.httpserver_for_pd_master.manager import PDManager
+from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster, PDManager, ReqStatus
 from lightllm.server.pd_io_struct import ObjType, PD_Master_Obj
 from lightllm.utils.websocket_utils import PD_WEBSOCKET_WRITE_LIMIT
 
@@ -383,6 +383,74 @@ def test_token_packs_split_before_they_exceed_the_websocket_limit(monkeypatch):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         assert [message[1] for message in sent] == [["a"], ["b"]]
+
+    asyncio.run(run())
+
+
+def test_pd_master_handle_loop_groups_tokens_and_drops_missing_requests():
+    async def run():
+        master = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+        master.args = SimpleNamespace(config_server_host=None, config_server_port=None)
+        master.timer_log = AsyncMock()
+        load_updates = []
+        master.pd_manager = SimpleNamespace(update_node_load_info=load_updates.append)
+        status_a = ReqStatus(8, None, None, None, None)
+        status_b = ReqStatus(16, None, None, None, None)
+        master.req_id_to_out_inf = {8: status_a, 16: status_b}
+        running = FinishStatus(FinishStatus.NO_FINISH)
+        stopped = FinishStatus(FinishStatus.FINISHED_STOP)
+        packet = [
+            (8, "a0", {"index": 0}, running),
+            (24, "dropped-0", {"index": 0}, running),
+            (16, "b0", {"index": 0}, running),
+            (9, "a1", {"index": 1}, running),
+            (17, "b1", {"index": 1}, running),
+            (24, "dropped-1", {"index": 1}, stopped),
+            (8, "a2", {"index": 2}, stopped),
+        ]
+
+        task = asyncio.create_task(master.handle_loop())
+        try:
+            await asyncio.sleep(0)
+            await master.put_to_handle_queue((ObjType.TOKEN_PACKS, packet, {"load": 1}))
+            await asyncio.wait_for(status_a.event.wait(), timeout=1)
+            await asyncio.wait_for(status_b.event.wait(), timeout=1)
+            assert [item[1] for item in status_a.out_token_info_list] == ["a0", "a1", "a2"]
+            assert status_a.out_token_info_list[-1][3].is_stopped()
+            assert [item[1] for item in status_b.out_token_info_list] == ["b0", "b1"]
+            assert list(master.req_id_to_out_inf) == [8, 16]
+            assert load_updates == [{"load": 1}]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_pd_master_handle_loop_propagates_cancellation():
+    async def run():
+        master = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
+        master.args = SimpleNamespace(config_server_host=None, config_server_port=None)
+        master.timer_log = AsyncMock()
+        master.pd_manager = SimpleNamespace(update_node_load_info=lambda _: None)
+        entered = asyncio.Event()
+
+        async def pause(_status):
+            entered.set()
+            await asyncio.Event().wait()
+
+        master.update_req_status = pause
+        task = asyncio.create_task(master.handle_loop())
+        try:
+            await asyncio.sleep(0)
+            await master.put_to_handle_queue((ObjType.PD_UPLOAD_KV_STATUS, None))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
 
