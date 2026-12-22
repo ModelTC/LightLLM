@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import numpy as np
+import pytest
 
 from lightllm.server.core.objs import FinishStatus, SamplingParams, StartArgs
 from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster, PDManager
@@ -19,6 +20,7 @@ from lightllm.server.httpserver_for_pd_master.pd_selector.pd_selector import (
 )
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.server.pd_io_struct import ObjType, PD_Client_Obj, PdPfPrefillPromptIds
+from lightllm.utils.error_utils import ServerBusyError
 
 
 def _selector_nodes():
@@ -76,17 +78,6 @@ def test_cache_aware_decode_only_does_not_enter_prefill_selection():
         selected = await selector.select_decode_node("prompt", SamplingParams(), MultimodalParams())
         assert selected.name == "d1"
         selector.select_p_d_node.assert_not_awaited()
-
-    asyncio.run(run())
-
-
-def test_manager_falls_back_for_legacy_pd_manager():
-    async def run():
-        manager = HttpServerManagerForPDMaster.__new__(HttpServerManagerForPDMaster)
-        manager.pd_manager = SimpleNamespace(select_p_d_node=AsyncMock(return_value=("prefill", "decode", object())))
-        selected = await manager.select_decode_node("prompt", SamplingParams(), MultimodalParams())
-        assert selected == "decode"
-        manager.pd_manager.select_p_d_node.assert_awaited_once()
 
     asyncio.run(run())
 
@@ -186,6 +177,7 @@ def test_custom_selector_fallback_serializes_with_initial_selection():
         )
         selector = CustomSelector(p_node, d_node, first_entered, release_first, second_reached)
         pd_manager = PDManager.__new__(PDManager)
+        pd_manager.decode_nodes = [d_node]
         pd_manager.selector = selector
         manager.pd_manager = pd_manager
 
@@ -238,5 +230,19 @@ def test_custom_selector_fallback_serializes_with_initial_selection():
             "second:select_exit",
             "second:lock_release",
         ]
+
+    asyncio.run(run())
+
+
+def test_pd_manager_select_decode_node_raises_when_no_decode_nodes():
+    async def run():
+        pd_manager = PDManager.__new__(PDManager)
+        pd_manager.decode_nodes = []
+        pd_manager.selector = SimpleNamespace(
+            select_decode_node=AsyncMock(side_effect=AssertionError("selector must not be called"))
+        )
+        with pytest.raises(ServerBusyError, match="No available decode nodes"):
+            await pd_manager.select_decode_node("prompt", SamplingParams(), MultimodalParams())
+        pd_manager.selector.select_decode_node.assert_not_awaited()
 
     asyncio.run(run())

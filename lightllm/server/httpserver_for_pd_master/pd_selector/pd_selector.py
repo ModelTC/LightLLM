@@ -38,10 +38,6 @@ class PDSelector:
         self.prefill_nodes = prefill_nodes
         self.decode_nodes = decode_nodes
 
-    def _check_available_decode_nodes(self):
-        if not self.decode_nodes:
-            raise ServerBusyError("No available decode nodes")
-
     async def select_p_d_node(
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
@@ -76,7 +72,6 @@ class RandomSelector(PDSelector):
     async def select_decode_node(
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> PD_Client_Obj:
-        self._check_available_decode_nodes()
         return random.choice(self.decode_nodes)
 
 
@@ -102,7 +97,6 @@ class RoundRobinSelector(PDSelector):
     async def select_decode_node(
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> PD_Client_Obj:
-        self._check_available_decode_nodes()
         self.decode_node_index %= len(self.decode_nodes)
         d_node = self.decode_nodes[self.decode_node_index]
         self.decode_node_index += 1
@@ -123,7 +117,6 @@ class AdaptiveLoadSelector(PDSelector):
     async def select_decode_node(
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> PD_Client_Obj:
-        self._check_available_decode_nodes()
         return self._importance_sampling(self.decode_nodes)
 
     def _importance_sampling(self, nodes: List[PD_Client_Obj]):

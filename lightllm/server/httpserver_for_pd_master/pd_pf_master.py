@@ -113,7 +113,7 @@ class HttpPdPrefillFirstManagerHelper:
                 # custom/legacy paired-selection fallbacks stay serialized with
                 # the initial P/D selection and cache reservation.
                 async with self.pd_manager.selector.selection_lock:
-                    d_node = await self.select_decode_node(
+                    d_node = await self.pd_manager.select_decode_node(
                         prompt=prompt,
                         sampling_params=sampling_params,
                         multimodal_params=multimodal_params,
