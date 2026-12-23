@@ -1,21 +1,15 @@
 import enum
 import random
-import pickle
-from functools import lru_cache
 import time
 import copy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 
 from lightllm.server.httpserver.req_id_generator_server import convert_sub_id_to_group_id
 
 from lightllm.utils.log_utils import init_logger
-
-if TYPE_CHECKING:
-    from lightllm.server.core.objs import SamplingParams
-    from lightllm.server.multimodal_params import MultimodalParams
 
 logger = init_logger(__name__)
 
@@ -99,122 +93,6 @@ class _PD_Client_RunStatus:
     total_token_usage_rate: float = 0.0  # pd 节点上的 token 使用率
 
 
-@dataclass(frozen=True, eq=False)
-class PDTextPrompt:
-    """Initial text and reusable tokens owned by the PD Master."""
-
-    text: str
-    packed_ids: bytes
-    tokenizer_signature: str
-
-    @staticmethod
-    def signature_for(tokenizer) -> str | None:
-        # Older workers advertise only the tokenizer digest or use an incompatible array format.
-        digest = getattr(tokenizer, "pd_text_tokenizer_signature", None)
-        return "uint24-v1:" + digest if digest else None
-
-    @staticmethod
-    def prepare(
-        tokenizer, prompt: str, add_special_tokens: bool, max_message_size: int, max_req_total_len: int
-    ) -> tuple[int, bytes | None]:
-        token_ids = tokenizer.encode_pd_text_ids(prompt, add_special_tokens=add_special_tokens)
-        count = len(token_ids)
-        # A zero limit requests only the length, including during rolling upgrades.
-        # Leave length errors and output-length repair to the existing admission check.
-        if not max_message_size or not 0 < count < max_req_total_len:
-            return count, None
-        packed_size = 3 * count
-        # Reject dense ASCII before checking the envelope or allocating encoded text.
-        if packed_size > len(prompt) and prompt.isascii():
-            return count, None
-        if not PDTextPrompt.fits_handshake(prompt, packed_size, max_message_size):
-            return count, None
-        # The existing text is pickled as UTF-8. Never grow a message on a slow link.
-        if packed_size > len(prompt) and packed_size > len(prompt.encode("utf-8")):
-            return count, None
-        if not tokenizer.can_reuse_pd_text_ids(token_ids):
-            return count, None
-        return count, PDTextPrompt.pack(token_ids)
-
-    @staticmethod
-    @lru_cache(maxsize=1)
-    def _empty_request_size() -> int:
-        # Measure the fixed sampling structure once. Its size depends on the server configuration.
-        from lightllm.server.core.objs import SamplingParams
-        from lightllm.server.multimodal_params import MultimodalParams
-
-        return len(pickle.dumps((ObjType.REQ, (b"", SamplingParams(), MultimodalParams()))))
-
-    @staticmethod
-    def fits_handshake(text: str, packed_size: int, limit: int, request_size: int | None = None) -> bool:
-        # Keep the original local rejection near the limit. The compact REQ must not
-        # admit a text request that used to be too large, then break the shared
-        # connection when Prefill returns int64 IDs. Reserve the whole compact
-        # request for framing and metadata, and fall back to the exact text check.
-        if request_size is None:
-            request_size = packed_size + PDTextPrompt._empty_request_size()
-        raw_text_bound = len(text) if text.isascii() else 4 * len(text)
-        reply_ids_size = (packed_size // 3) * 8
-        return request_size + max(raw_text_bound, reply_ids_size) <= limit
-
-    def serialize_prefill_request(
-        self,
-        capability: Optional["PDPrefillTextCapability"],
-        max_message_size: int,
-        sampling_params: "SamplingParams",
-        multimodal_params: "MultimodalParams",
-    ) -> bytes:
-        # Recheck the actual connection after tokenization, including on a busy retry.
-        if capability is not None and capability.tokenizer_signature == self.tokenizer_signature:
-            limit = min(capability.max_message_size, max_message_size)
-            packed_size = len(self.packed_ids)
-            if self.fits_handshake(self.text, packed_size, limit):
-                payload = pickle.dumps((ObjType.REQ, (self.packed_ids, sampling_params, multimodal_params)))
-                if self.fits_handshake(self.text, packed_size, limit, len(payload)):
-                    return payload
-                del payload
-        return pickle.dumps((ObjType.REQ, (self.text, sampling_params, multimodal_params)))
-
-    @staticmethod
-    def pack(token_ids: np.ndarray) -> bytes | None:
-        # uint24 on the wire: the little-endian low words followed by the high bytes.
-        # Never narrow an out-of-range ID. The Prefill worker still validates its vocabulary.
-        if not token_ids.size or token_ids.min() < 0 or token_ids.max() >= 1 << 24:
-            return None
-        return token_ids.astype("<u2").tobytes() + (token_ids >> 16).astype("u1").tobytes()
-
-    @staticmethod
-    def unpack(payload: bytes) -> np.ndarray:
-        count, remainder = divmod(len(payload), 3)
-        if not count or remainder:
-            raise ValueError("Invalid packed PD text prompt size")
-        ids = np.frombuffer(payload, dtype="u1", offset=2 * count).astype(np.int64)
-        ids <<= 16
-        ids += np.frombuffer(payload, dtype="<u2", count=count)
-        return ids
-
-
-@dataclass(frozen=True)
-class PDPrefillTextCapability:
-    tokenizer_signature: str
-    max_message_size: int
-
-    @classmethod
-    def from_registration(cls, start_args: dict) -> Optional["PDPrefillTextCapability"]:
-        # Detailed Prefill logging includes the original text, not just IDs.
-        # In multi-node pure TP, rank 0 forwards the original prompt to every peer.
-        # Expanding packed IDs to int64 before that hop could increase network traffic.
-        if start_args.get("detail_log") or (start_args.get("dp", 1) == 1 and start_args.get("nnodes", 1) != 1):
-            return None
-        value = start_args.get("pd_text_prompt")
-        if isinstance(value, dict):
-            signature = value.get("tokenizer_signature")
-            limit = value.get("max_message_size")
-            if isinstance(signature, str) and signature and type(limit) is int and limit > 0:
-                return cls(signature, limit)
-        return None
-
-
 @dataclass
 class PD_Client_Obj:
     node_id: int
@@ -230,7 +108,6 @@ class PD_Client_Obj:
     dp_index: Optional[int] = None
     # connection_id -> 该 httpserver worker 到本 Master 的存活 websocket。断开后从这里 pop 掉。
     sub_connections: Dict[Optional[str], object] = field(default_factory=dict)
-    text_prompt_capabilities: Dict[Optional[str], PDPrefillTextCapability] = field(default_factory=dict)
 
     @staticmethod
     def make_connection_key(client_ip_port: str, dp_index: Optional[int]) -> str:
@@ -255,12 +132,6 @@ class PD_Client_Obj:
         if not self.sub_connections:
             return None
         return random.choice(list(self.sub_connections.values()))
-
-    def get_text_prompt_capability(self, websocket) -> Optional[PDPrefillTextCapability]:
-        for connection_id, connection in self.sub_connections.items():
-            if connection is websocket:
-                return self.text_prompt_capabilities.get(connection_id)
-        return None
 
 
 @dataclass

@@ -18,7 +18,7 @@ from typing import Literal, Union, List, Tuple, Dict, Optional, AsyncGenerator, 
 from websockets import ClientConnection
 from fastapi import Request
 from ..tokenizer import encode_to_numpy, get_tokenizer
-from ..pd_io_struct import NodeRole, ObjType, PDDecodeNodeInfo, PDTextPrompt
+from ..pd_io_struct import NodeRole, ObjType, PDDecodeNodeInfo
 from ..embed_cache.utils import get_shm_name_data, create_shm
 from ..multimodal_params import AudioItem, MultimodalParams, ImageItem
 from .req_id_generator_client import ReqIDGenerator
@@ -125,8 +125,6 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         self.pd_mode: NodeRole = NodeRole(self.args.run_mode)
         assert self.pd_mode in [NodeRole.NORMAL, NodeRole.P, NodeRole.D]
-        if self.pd_mode.is_P():
-            self.pd_text_tokenizer_signature = PDTextPrompt.signature_for(self.tokenizer)
         self.id_gen = ReqIDGenerator()
         self.first_time_costs = MovingAverage()
         self.per_token_costs = MovingAverage()
