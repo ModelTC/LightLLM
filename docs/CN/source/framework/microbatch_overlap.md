@@ -10,8 +10,8 @@
 
 模型对外保留同步的 `forward`、prefill 和 decode 入口。内部通过 `lightllm/common/tbo.py` 调度：
 
-- 单路时直接内联执行 `fn(item)`，**不导入 `greenlet`**（关闭 TBO 时可在无 `greenlet` 环境下正常运行）。
-- 多路时通过 `run_microbatches(fn, items)` 为每路创建一个 `greenlet`，在 `yield_microbatch()` 处交替推进；一方先结束则继续执行另一方，最终按输入顺序返回 tuple 结果。
+- 单路时直接内联执行 `fn(item)`，不依赖 `greenlet`（未安装 `greenlet` 且关闭 TBO 时仍可正常运行）。
+- 多路时通过 `run_microbatches(fn, items)` 为每路创建一个 `greenlet`（未安装则抛出 `ModuleNotFoundError`），在 `yield_microbatch()` 处交替推进；一方先结束则继续执行另一方，最终按输入顺序返回 tuple 结果。
 - 异常退出时先通过 `GreenletExit` 展开并清理挂起的前向，再释放张量缓存。多路使用相同的 OS 线程，切换前应退出仅属于当前微批次的 CUDA Stream 等线程局部作用域。
 
 ## 模型层接入

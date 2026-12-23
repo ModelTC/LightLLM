@@ -2,7 +2,7 @@ import torch
 import triton
 from typing import Any, Callable, Optional
 
-from lightllm.common.tbo import yield_microbatch
+from lightllm.common.tbo import is_microbatch_overlap_active, yield_microbatch
 from lightllm.distributed import dist_group_manager
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
@@ -101,7 +101,7 @@ def fused_experts_impl(
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
     num_routed_experts: Optional[int] = None,
 ):
-    """Run routed EP MoE, pausing the current greenlet inside DeepEP when TBO is enabled."""
+    """Run routed EP MoE, yielding inside DeepEP only while multiple microbatches interleave."""
     assert hidden_states.shape[1] == w1.shape[2], "Hidden size mismatch"
     assert topk_weights.shape == topk_idx.shape, "topk shape mismatch"
     assert hidden_states.is_contiguous(), "Hidden_states must be contiguous"
@@ -112,7 +112,7 @@ def fused_experts_impl(
     assert block_size_k == 128, "block_size_k must be 128"
 
     args = get_env_start_args()
-    microbatch_overlap = args.enable_prefill_microbatch_overlap if is_prefill else args.enable_decode_microbatch_overlap
+    microbatch_overlap = is_microbatch_overlap_active()
     use_full_sms = previous_event is None and not (
         args.enable_prefill_microbatch_overlap or args.enable_decode_microbatch_overlap
     )

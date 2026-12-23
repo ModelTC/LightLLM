@@ -1,27 +1,37 @@
-"""Drive model forwards on the calling thread with greenlets. Only DeepEP pauses."""
+"""Drive model forwards on the calling thread with greenlets. Only DeepEP yields."""
 
 from typing import Any, Callable, Iterable, TypeVar
+
+try:
+    import greenlet
+except ImportError:
+    greenlet = None
 
 Item = TypeVar("Item")
 Output = TypeVar("Output")
 
 
+def is_microbatch_overlap_active() -> bool:
+    """Return True only while running inside a microbatch greenlet."""
+    return greenlet is not None and greenlet.getcurrent().parent is not None
+
+
 def yield_microbatch() -> None:
     """Suspend the current microbatch greenlet so the scheduler can run the peer."""
-    import greenlet
-
+    if greenlet is None:
+        return
     current = greenlet.getcurrent()
     if current.parent is not None:
         current.parent.switch()
 
 
 def run_microbatches(fn: Callable[[Item], Output], items: Iterable[Item]) -> tuple[Output, ...]:
-    """Run one item inline (without importing greenlet), or alternate multiple items on yield_microbatch()."""
+    """Run one item inline (without requiring greenlet), or alternate multiple items on yield_microbatch()."""
     item_list = list(items)
     if len(item_list) <= 1:
         return tuple(fn(item) for item in item_list)
-
-    import greenlet
+    if greenlet is None:
+        raise ModuleNotFoundError("Microbatch overlap requires greenlet (`pip install greenlet`).")
 
     pending: list[greenlet.greenlet | None] = [greenlet.greenlet(fn) for _ in item_list]
     started = [False] * len(pending)

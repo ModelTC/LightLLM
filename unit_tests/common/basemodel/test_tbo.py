@@ -18,6 +18,7 @@ from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe import fused_moe_weight
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl import deepgemm_impl
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import fp4_mega, prefill_decode_sync as ep
+from lightllm.common import tbo
 from lightllm.common.tbo import run_microbatches, yield_microbatch
 from lightllm.models.deepseek2.layer_infer import transformer_layer_infer as ds2
 from lightllm.models.deepseek_v4.layer_infer import transformer_layer_infer as v4
@@ -375,9 +376,11 @@ def test_routed_output_is_ready_before_ffn_postprocessing(monkeypatch, cls):
 
 
 def test_single_microbatch_runs_inline_without_greenlet(monkeypatch):
-    monkeypatch.setitem(sys.modules, "greenlet", None)
+    monkeypatch.setattr(tbo, "greenlet", None)
     assert run_microbatches(lambda x: x + 1, (3,)) == (4,)
     assert run_microbatches(lambda x: x + 1, ()) == ()
+    with pytest.raises(ModuleNotFoundError, match="greenlet"):
+        run_microbatches(lambda x: x + 1, (1, 2))
 
 
 @pytest.mark.parametrize("draft", [False, True])
@@ -515,3 +518,109 @@ def test_fused_experts_impl_exposes_explicit_signature():
         param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
         for param in impl_params.values()
     )
+
+
+@pytest.mark.parametrize("prefill", [False, True])
+def test_single_batch_moe_skips_overlap_and_greenlet(monkeypatch, prefill):
+    monkeypatch.setattr(tbo, "greenlet", None)
+    monkeypatch.setattr(
+        ep,
+        "get_env_start_args",
+        lambda: SimpleNamespace(
+            enable_prefill_microbatch_overlap=prefill,
+            enable_decode_microbatch_overlap=not prefill,
+        ),
+    )
+    monkeypatch.setattr(ep, "per_token_group_quant_fp8", lambda x, *args, **kw: (x, x))
+    monkeypatch.setattr(ep, "get_mk_alignment_for_contiguous_layout", lambda: 128)
+    monkeypatch.setattr(ep, "get_deepep_num_max_dispatch_tokens_per_rank_prefill", lambda: 16)
+    monkeypatch.setattr(ep, "get_deepep_num_max_dispatch_tokens_per_rank_decode", lambda: 16)
+    monkeypatch.setattr(ep, "get_ep_num_sms", lambda overlap_with_compute: 8)
+    monkeypatch.setattr(ep, "use_full_deepgemm_sms", lambda *args, **kw: nullcontext())
+    monkeypatch.setattr(ep, "ep_reduce_decode_output", lambda **kw: (kw["expert_output"], None))
+    monkeypatch.setattr(ep, "decode_masked_group_gemm", lambda **kw: kw["recv_x"][0])
+    monkeypatch.setattr(ep, "chunked_expanded_moe_forward", lambda **kw: kw["recv_x"][0])
+
+    seen_async = []
+
+    def dispatch(x, **kw):
+        seen_async.append(kw["async_with_compute_stream"])
+        handle = SimpleNamespace(
+            num_recv_tokens_per_expert_list=[len(x[0])],
+            num_unaligned_recv_tokens_per_expert=None,
+            recv_src_metadata=None,
+            psum_num_recv_tokens_per_expert=None,
+            psum_num_recv_tokens_per_scaleup_rank=[len(x[0])],
+            expert_alignment=128,
+        )
+        return x, None, kw["topk_weights"], handle, None
+
+    def combine(x, *args, **kw):
+        seen_async.append(kw["async_with_compute_stream"])
+        return x, None, None
+
+    buffer = SimpleNamespace(dispatch=dispatch, combine=combine, num_ranks=4)
+    hidden = torch.ones(2, 4)
+    out = ep.fused_experts_impl(
+        hidden,
+        torch.ones(8, 8, 4),
+        torch.ones(8, 4, 4),
+        torch.ones(2, 1),
+        torch.zeros(2, 1, dtype=torch.int64),
+        num_experts=8,
+        buffer=buffer,
+        is_prefill=prefill,
+        use_fp8_w8a8=True,
+        use_fp8_all2all=True,
+    )
+    assert torch.equal(out, hidden)
+    assert seen_async == [False, False]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph requires a GPU")
+def test_cuda_graph_capture_decode_and_replay_two_microbatches(monkeypatch):
+    from lightllm.common.basemodel.cuda_graph import CudaGraph
+
+    monkeypatch.setattr(
+        "lightllm.common.basemodel.cuda_graph.get_env_start_args",
+        lambda: SimpleNamespace(enable_torch_memory_saver=False, enable_tpsp_mix_mode=False),
+    )
+    comm = torch.cuda.Stream()
+
+    def forward(hidden, state, weight):
+        compute = torch.cuda.current_stream()
+        comm.wait_stream(compute)
+        with torch.cuda.stream(comm):
+            received = hidden * 2
+        yield_microbatch()
+        compute.wait_stream(comm)
+        return hidden + received
+
+    layer = SimpleNamespace(token_forward=forward)
+    model = _model([layer, layer], [None, None])
+    captured_states = tuple(_state(i, False) for i in range(2))
+    for i, state in enumerate(captured_states):
+        state.input_ids = torch.full((2, 4), float(i + 1), device="cuda")
+        state.graph_mode = GraphMode.CAPTURE
+
+    cuda_graph = CudaGraph(
+        batch_step_size_before_split=1,
+        split_batch_size=4,
+        batch_step_size_after_split=1,
+        max_batch_size=4,
+        max_len_in_batch=16,
+    )
+    captured = cuda_graph.capture_decode(model._decode_forward, captured_states)
+    assert captured[0].logits.data_ptr() != captured[1].logits.data_ptr()
+    for state, output in zip(captured_states, captured):
+        torch.testing.assert_close(output.logits, state.input_ids * 9)
+
+    for step in (3, 7):
+        replay_states = tuple(_state(i, False) for i in range(2))
+        for i, state in enumerate(replay_states):
+            state.input_ids = torch.full((2, 4), float(step + i), device="cuda")
+            state.graph_mode = GraphMode.REPLAY
+        replayed = cuda_graph.replay(replay_states)
+        for state, output in zip(replay_states, replayed):
+            torch.testing.assert_close(output.logits, state.input_ids * 9)
+    cuda_graph.graph[2][0].reset()

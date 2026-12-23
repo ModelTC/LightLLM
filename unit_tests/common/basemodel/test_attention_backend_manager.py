@@ -700,6 +700,41 @@ def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
         backend.create_att_metadata(decode_step(rows=1, max_kv_len=capacities["max_seq_len"] + 1, microbatch_index=0))
 
 
+def test_create_att_metadata_isolates_reused_workspace_for_two_microbatches(monkeypatch):
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+    from lightllm.common.basemodel.triton_kernel import fa3_utils
+
+    monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: None)
+    manager = AttentionBackendManager()
+    config = gqa()
+    capacities = dict(page_size=16, max_seq_len=1024, max_decode_rows=8, graph_max_batch_size=4)
+    backend = init_backend(FA3GQADecodeBackend, config, **capacities)
+    manager.group_backends["main"] = {"decode": [{config: backend}, {config: backend}]}
+    manager._reused = torch.empty(1 << 20, dtype=torch.int8)
+    manager._workspace_initialized = True
+    manager.finish_backend_registration()
+
+    def make_state(rows, max_kv_len, index):
+        state = step(prefill=False, batch_size=rows)
+        state.att_state_role = "main"
+        state.microbatch_index = index
+        state.max_kv_seq_len = max_kv_len
+        state.attention_backend_manager = manager
+        state.b_seq_len.fill_(max_kv_len)
+        state.b1_cu_q_seq_len = torch.arange(rows + 1, dtype=torch.int32)
+        state.b1_cu_kv_seq_len = torch.arange(rows + 1, dtype=torch.int32) * max_kv_len
+        return state
+
+    first_meta, second_meta = manager.create_att_metadata((make_state(3, 100, 0), make_state(2, 64, 1)))
+    t0, t1 = first_meta[config].page_table, second_meta[config].page_table
+    base = manager._reused.data_ptr()
+    assert t0.untyped_storage().data_ptr() == base
+    assert t1.untyped_storage().data_ptr() == base
+    assert t0.data_ptr() + t0.numel() * t0.element_size() <= t1.data_ptr()
+    again_meta, _ = manager.create_att_metadata((make_state(3, 100, 0), make_state(2, 64, 1)))
+    assert again_meta[config].page_table.data_ptr() == t0.data_ptr()
+
+
 class FakeState:
     def __init__(self, kv_heads=2, scales=None):
         self.k = torch.empty(16, kv_heads, 64)
