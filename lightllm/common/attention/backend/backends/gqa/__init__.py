@@ -13,6 +13,7 @@ _GQA_KV_QUANT = {
     "int4kv": "int4_group",
     "fp8kv_sph": "fp8_per_head",
     "fp8kv_spt": "fp8_per_tensor",
+    "nvfp4kv": "nvfp4_block16",
 }
 
 
@@ -63,10 +64,11 @@ def gqa_att_config(
     has_alibi: bool = False,
     bidirectional_image_spans: bool = False,
 ):
-    """按启动时的 cache 格式构造未量化、分组整数或 FP8 的配置。"""
+    """按启动时的 cache 格式构造未量化、分组整数、FP8 或 NVFP4 的配置。"""
     from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv import FP8KVAttConfig
     from lightllm.common.attention.backend.backends.gqa.gqa_intxkv import IntXKVAttConfig
     from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4 import NVFP4AttConfig
 
     quant = gqa_kv_quant_fields(
         llm_kv_type=llm_kv_type,
@@ -76,6 +78,19 @@ def gqa_att_config(
     kv_quant = quant["kv_quant"]
     if kv_quant is None:
         return GQAAttConfig(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            sliding_window=sliding_window,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            has_sinks=has_sinks,
+            has_alibi=has_alibi,
+            bidirectional_image_spans=bidirectional_image_spans,
+        )
+    if kv_quant == "nvfp4_block16":
+        return NVFP4AttConfig(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
@@ -126,7 +141,7 @@ def gqa_att_inputs(
     sink_logits: Optional[torch.Tensor] = None,
     alibi_slopes: Optional[torch.Tensor] = None,
 ):
-    """按 scale 的类型组装未量化、分组整数或 FP8 的一次调用输入。"""
+    """按 scale 的类型组装未量化、分组整数、FP8 或 NVFP4 的一次调用输入。"""
     from lightllm.common.attention.backend.backends.gqa.gqa_fp8kv import FP8KVAttInputs, FP8KVScales
     from lightllm.common.attention.backend.backends.gqa.gqa_intxkv import IntXKVAttInputs, IntXKVScales
     from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttInputs
