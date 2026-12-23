@@ -523,6 +523,9 @@ class HttpServerManager(HttpRlManagerHelper, object):
             except BaseException:
                 await self._release_unregistered_shm_reqs(alloced_req_indexes, req_objs)
                 raise
+            # The payload can be hundreds of MiB. It is copied into SHM above and must not
+            # remain reachable from this async-generator frame while tokens are streamed.
+            compiled_grammar = None
             # RL：请求已登记到 req_id_to_out_inf 并即将转发下游，从 admission gate
             # 注销，避免 pause 统计里仍把它算作“等待准入”的 pending 请求。
             if self.rl_controller is not None:

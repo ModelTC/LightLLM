@@ -552,6 +552,17 @@ class SamplingParams(ctypes.Structure):
 
     async def verify_output_constraint(self, compiler) -> None:
         """在请求准入或发送流式响应头前完成编译校验；结果由编译器缓存，不保存在采样参数对象上。"""
+        if compiler is not None and getattr(compiler, "validate_only", False) and hasattr(compiler, "validate"):
+            self._verify_non_grammar_constraints(compiler)
+            for kind, constraint in (
+                ("grammar", self.constraint_out_params.guided_grammar),
+                ("regex", self.constraint_out_params.regular_constraint),
+                ("json", self.constraint_out_params.guided_json),
+            ):
+                if constraint.length:
+                    await compiler.validate(kind, constraint.to_str())
+                    return
+            return
         await self.get_compiled_grammar(compiler)
 
     def _check_thinking_budget_config(self) -> None:
@@ -569,9 +580,7 @@ class SamplingParams(ctypes.Structure):
         if args.target_vocab_topk_sampling is not None:
             raise ValueError("thinking_token_budget requires disabling --target_vocab_topk_sampling")
 
-    async def get_compiled_grammar(self, compiler) -> Optional[bytes]:
-        """获取编译器缓存中的结果，未命中时执行异步编译；无输出约束时返回 None。"""
-        # P/D node admission also uses this boundary for forwarded SamplingParams.
+    def _verify_non_grammar_constraints(self, compiler) -> None:
         self._check_thinking_budget_config()
         reasoning_end = self.constraint_out_params.guided_reasoning_end.to_list()
         if reasoning_end:
@@ -586,6 +595,11 @@ class SamplingParams(ctypes.Structure):
             for token_id in reasoning_end:
                 if not 0 <= token_id < vocab_size:
                     raise ValueError(f"guided_reasoning_end token ID {token_id} must be in [0, {vocab_size})")
+
+    async def get_compiled_grammar(self, compiler) -> Optional[bytes]:
+        """获取编译器缓存中的结果，未命中时执行异步编译；无输出约束时返回 None。"""
+        # P/D node admission also uses this boundary for forwarded SamplingParams.
+        self._verify_non_grammar_constraints(compiler)
         for kind, constraint in (
             ("grammar", self.constraint_out_params.guided_grammar),
             ("regex", self.constraint_out_params.regular_constraint),
