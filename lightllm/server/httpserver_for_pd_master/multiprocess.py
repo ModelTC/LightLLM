@@ -124,6 +124,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         "    option abortonclose",
         "    option forwardfor",
         "    no option http-buffer-request",
+        "    option http-no-delay",
         "    retries 0",
         "    retry-on none",
         "    timeout connect 10s",
