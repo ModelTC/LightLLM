@@ -8,7 +8,8 @@ import pytest
 import torch
 
 from lightllm.common.attention.state import AttentionStateManager
-from lightllm.common.attention.state.bounded_att import FP8E8M0SlidingWindowState
+from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
+from lightllm.common.attention.state.bounded_att import FP8E8M0SlidingWindowState, PackedSlidingWindowState
 from lightllm.common.attention.backend.manager import AttentionBackendManager
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
@@ -16,13 +17,17 @@ from lightllm.utils.envs_utils import get_env_start_args
 
 
 @pytest.fixture
-def cache(monkeypatch):
+def cache(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
+    kv_type = getattr(request, "param", "fp8kv_dsa")
     for key in ("LIGHTLLM_DP_WORLD_SIZE", "LIGHTLLM_CURRENT_RANK_IN_DP", "LIGHTLLM_CURRENT_DEVICE_ID"):
         monkeypatch.setenv(key, "1" if key.endswith("WORLD_SIZE") else "0")
     monkeypatch.setenv(
         "LIGHTLLM_START_ARGS",
         json.dumps(
             dict(
+                llm_kv_type=kv_type,
+                llm_prefill_att_backend=["fa3" if kv_type == "nvfp4kv" else "flashmla_sparse"],
+                llm_decode_att_backend=["fa3" if kv_type == "nvfp4kv" else "flashmla_sparse"],
                 page_size=256,
                 pd_kv_page_size=256,
                 run_mode="normal",
@@ -43,7 +48,7 @@ def cache(monkeypatch):
         sliding_window=128,
         num_attention_heads=64,
     )
-    args = SimpleNamespace(llm_kv_type="None", page_size=256, mtp_step=3)
+    args = SimpleNamespace(llm_kv_type=kv_type, page_size=256, mtp_step=3)
     manager = AttentionStateManager(request_capacity=3)
     for state in DeepseekV4TpPartModel.create_full_att_states(
         model_config=config,
@@ -61,7 +66,7 @@ def cache(monkeypatch):
     )
     for state in bounded:
         manager.register_state("main", state)
-    window = next(state for state in bounded if isinstance(state, FP8E8M0SlidingWindowState))
+    window = next(state for state in bounded if isinstance(state, PackedSlidingWindowState))
     manager.finish_state_registration()
     manager.allocate_storage(token_capacity=8192, page_size=256, big_page_tokens=2048, small_page_capacity=2)
 
@@ -73,13 +78,19 @@ def cache(monkeypatch):
         attention_backend_manager=AttentionBackendManager(),
         has_vision=False,
         config=config,
+        data_type=torch.bfloat16,
         tp_rank_=0,
         tp_world_size_=1,
         max_req_num=2,
         batch_max_tokens=2048,
         layers_infer=[SimpleNamespace(layer_num_=i) for i in range(3)],
         att_state_role="main",
-        args=SimpleNamespace(run_mode="normal", enable_prefill_microbatch_overlap=True),
+        args=SimpleNamespace(
+            run_mode="normal",
+            llm_kv_type=kv_type,
+            enable_prefill_microbatch_overlap=True,
+            enable_decode_microbatch_overlap=True,
+        ),
     )
     model.swa_prefill_buffer = SwaPrefillBuffer(model)
     yield manager, window, model
@@ -95,11 +106,17 @@ def make_infer(manager, window, infer_class=DeepseekV4InferStateInfo):
     return infer
 
 
-def read_packed_rows(buffer, slots, page_tokens):
+def read_packed_rows(buffer: torch.Tensor, slots: torch.Tensor, page_tokens: int, layout: PackedKVLayout | None = None):
     """独立参考读取 packed 数据/scale 分区，不复用 State 搬运算子。"""
+
+    layout = layout or PackedKVLayout(kv_dim=512, rope_dim=64)
     page_ids, rows = slots // page_tokens, slots % page_tokens
-    data = rows[:, None] * 576 + torch.arange(576, device=slots.device)
-    scale = page_tokens * 576 + rows[:, None] * 8 + torch.arange(8, device=slots.device)
+    data = rows[:, None] * layout.data_bytes + torch.arange(layout.data_bytes, device=slots.device)
+    scale = (
+        page_tokens * layout.data_bytes
+        + rows[:, None] * layout.scale_bytes
+        + torch.arange(layout.scale_bytes, device=slots.device)
+    )
     return torch.cat((buffer[page_ids[:, None], data], buffer[page_ids[:, None], scale]), dim=-1)
 
 
@@ -118,12 +135,13 @@ def test_infer_state_reads_owned_state_views(cache):
             assert compressed.data_ptr() == infer.get_compressed_kv_view(layer).kv.data_ptr()
 
 
+@pytest.mark.parametrize(argnames="cache", argvalues=["fp8kv_dsa", "nvfp4kv"], indirect=True)
 @pytest.mark.parametrize("ratio,layer,is_indexer", [(4, 0, False), (4, 0, True), (128, 1, False)])
 def test_real_compressor_continues_after_checkpoint_restore(cache, ratio, layer, is_indexer):
     from lightllm.models.deepseek_v4.layer_infer.compressor import fused_compress
     from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 
-    manager, window, _ = cache
+    manager, window, backend = cache
     length, boundary = 1024, 512
     head_dim = 128 if is_indexer else 512
     workspace = DeepseekV4Workspace(SimpleNamespace(tp_world_size_=1, batch_max_tokens=length))
@@ -181,14 +199,18 @@ def test_real_compressor_continues_after_checkpoint_restore(cache, ratio, layer,
         source = slots[0][boundary + ratio - 1 : length : ratio].long() // ratio
         target = slots[1][boundary + ratio - 1 : length : ratio].long() // ratio
         torch.testing.assert_close(
-            read_packed_rows(reference_kv, source, 256 // ratio),
-            read_packed_rows(actual, target, 256 // ratio),
+            read_packed_rows(
+                buffer=reference_kv, slots=source, page_tokens=256 // ratio, layout=window.config.kv_layout
+            ),
+            read_packed_rows(buffer=actual, slots=target, page_tokens=256 // ratio, layout=window.config.kv_layout),
             rtol=0,
             atol=0,
         )
 
 
-@pytest.mark.parametrize("v41", [False, True], ids=["v4", "v4.1"])
+@pytest.mark.parametrize(
+    argnames="cache,v41", argvalues=[("fp8kv_dsa", False), ("fp8kv_dsa", True), ("nvfp4kv", False)], indirect=["cache"]
+)
 def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
     from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
     from lightllm.models.deepseek_v4.triton_kernel.norm_rope import fused_kv_norm_rope_to_swa
@@ -196,7 +218,9 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
     from lightllm.models.deepseek_v41.layer_infer.transformer_layer_infer import DeepseekV41TransformerLayerInfer
 
     manager, window, model = cache
-    reference = torch.zeros((17, 74880), dtype=torch.uint8, device="cuda")
+    layout = window.config.kv_layout
+    page_bytes = window.config.get_packed_kv_bytes(token_count=128)
+    reference = torch.zeros((17, page_bytes), dtype=torch.uint8, device="cuda")
     kv = torch.randn((2048, 512), dtype=torch.bfloat16, device="cuda")
     weight, angles = torch.randn(512, dtype=torch.bfloat16, device="cuda"), torch.randn((2048, 32), device="cuda")
     cos, sin = angles.cos(), angles.sin()
@@ -230,16 +254,35 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
             swa_kv_buffer=reference,
             swa_page_token_num=128,
             bf16_rounding=v41,
+            kv_format=window.config.kv_format,
         )
         visible = torch.arange(max(0, start - 127), end, device="cuda")
         offset = prefill.swa_prefill_workspace_offsets[0] + visible - max(0, start - 127) // 128 * 128
-        actual = read_packed_rows(prefill.swa_buffer[2].view(-1, 74880), offset.long(), 128)
-        torch.testing.assert_close(actual[:, :-1], read_packed_rows(reference, visible, 128)[:, :-1], rtol=0, atol=0)
+        actual = read_packed_rows(
+            buffer=prefill.swa_buffer[2].view(-1, page_bytes), slots=offset.long(), page_tokens=128, layout=layout
+        )
+        torch.testing.assert_close(
+            actual=actual[:, :-1],
+            expected=read_packed_rows(buffer=reference, slots=visible, page_tokens=128, layout=layout)[:, :-1],
+            rtol=0,
+            atol=0,
+        )
         tail = torch.arange(max(0, end - window.config.window_size), end, device="cuda")
-        actual = read_packed_rows(window.swa_buffer[2, 0].view(-1, 74880), tail % window.swa_capacity_tokens, 128)
-        torch.testing.assert_close(actual[:, :-1], read_packed_rows(reference, tail, 128)[:, :-1], rtol=0, atol=0)
+        actual = read_packed_rows(
+            buffer=window.swa_buffer[2, 0].view(-1, page_bytes),
+            slots=tail % window.swa_capacity_tokens,
+            page_tokens=128,
+            layout=layout,
+        )
+        torch.testing.assert_close(
+            actual=actual[:, :-1],
+            expected=read_packed_rows(buffer=reference, slots=tail, page_tokens=128, layout=layout)[:, :-1],
+            rtol=0,
+            atol=0,
+        )
 
 
+@pytest.mark.parametrize(argnames="cache", argvalues=["fp8kv_dsa", "nvfp4kv"], indirect=True)
 @pytest.mark.parametrize("draft_kind", ["mtp", "dspark"])
 def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypatch):
     from contextlib import nullcontext
@@ -250,6 +293,7 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
     from lightllm.models.deepseek_v4_dspark.model import DeepseekV4DSparkModel
 
     _, _, model = cache
+    kv_type = model.args.llm_kv_type
     config = dict(
         model.config,
         compress_ratios=[4, 128, 0, 0, 0],
@@ -259,16 +303,18 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
         dspark_markov_rank=4,
     )
     args = SimpleNamespace(
-        llm_kv_type="None",
+        llm_kv_type=kv_type,
         page_size=256,
         mtp_step=3,
         mtp_mode="vanilla_with_att",
         run_mode="decode",
         enable_prefill_microbatch_overlap=False,
+        enable_decode_microbatch_overlap=False,
     )
     main = DeepseekV4TpPartModel.__new__(DeepseekV4TpPartModel)
     main.config, main.args, main.max_req_num, main.tp_rank_, main.tp_world_size_ = config, args, 2, 0, 1
     main.batch_max_tokens = 2048
+    main.data_type = torch.bfloat16
     main.layers_infer = [SimpleNamespace(layer_num_=i) for i in range(3)]
     main.torch_memory_saver = SimpleNamespace(region=lambda **kwargs: nullcontext())
     att_state_manager = AttentionStateManager(request_capacity=main.max_req_num + 1)
@@ -287,6 +333,7 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
         assert draft.config == cls.normalize_model_config(draft.config)
         draft.args, draft.max_req_num, draft.tp_rank_, draft.tp_world_size_ = args, 2, 0, 1
         draft.batch_max_tokens = main.batch_max_tokens
+        draft.data_type = main.data_type
         draft.torch_memory_saver = main.torch_memory_saver
         first_layer = 3 + sum(len(model.layers_infer) for model in drafts)
         draft.layers_infer = [
@@ -314,7 +361,7 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
             layer.compress_ratio = config["compress_ratios"][layer.layer_num_] if model is main else 0
         model._init_att_backend()
         states = manager.get_bounded_attention_states(model.att_state_role)
-        state = next(item for item in states if isinstance(item, FP8E8M0SlidingWindowState))
+        state = next(item for item in states if isinstance(item, PackedSlidingWindowState))
         from lightllm.models.deepseek_v4.config import create_swa_config
 
         assert state.config == create_swa_config(
@@ -322,6 +369,7 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
             model_logical_layer_ids=tuple(layer.layer_num_ for layer in model.layers_infer),
             tp_rank=model.tp_rank_,
             tp_world_size=model.tp_world_size_,
+            kv_type=kv_type,
         )
         assert state.config.logical_layer_ids == tuple(layer.layer_num_ for layer in model.layers_infer)
         assert state.swa_buffer.is_cuda

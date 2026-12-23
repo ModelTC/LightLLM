@@ -347,7 +347,7 @@ class DeepseekV4ReqManager(ReqManager):
                 index_head_dim=config.indexer_head_dim,
                 sliding_window=config.sliding_window,
             ),
-            args=SimpleNamespace(mtp_step=mtp_step),
+            args=SimpleNamespace(mtp_step=mtp_step, llm_kv_type="fp8kv_dsa"),
             model_logical_layer_ids=tuple(range(config.layer_num)),
             request_capacity=count + 1,
             device="cuda",

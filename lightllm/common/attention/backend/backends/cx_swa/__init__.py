@@ -17,7 +17,7 @@ from .. import require_positive
 class CxSWAAttConfig:
     """CxSWA 的静态配置。x 是本层的 compress_ratio。"""
 
-    # 本 rank 的头数，补齐到 FlashMLA 的 64 头一块。
+    # 本 rank 的计算头数。FlashMLA 补齐到 64 的倍数，NVFP4 使用实际头数。
     num_heads: int
     # value 和输出的通道数。
     v_head_dim: int
@@ -42,13 +42,13 @@ class CxSWAAttInputs:
 
     # query，形状 [rows, num_heads, head_dim]。
     q: torch.Tensor
-    # 打包 FP8 滑窗 cache 的 FlashMLA 视图。
+    # 滑窗 cache 的分页视图，编码由具体后端配置决定。
     swa_cache: torch.Tensor
     # 每行在滑窗 cache 里选中的下标。
     swa_indices: torch.Tensor
     # 每行滑窗下标里有效的个数。
     swa_lengths: torch.Tensor
-    # 压缩 cache 的 FlashMLA 视图。没有压缩时为空。
+    # 压缩 cache 的分页视图。没有压缩时为空。
     compressed_cache: Optional[torch.Tensor] = None
     # 每行在压缩 cache 里选中的下标。
     compressed_indices: Optional[torch.Tensor] = None

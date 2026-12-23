@@ -1,0 +1,497 @@
+"""V4 NVFP4 storage and attention against independent byte/numerical oracles."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
+from lightllm.common.basemodel.infer_struct import InferStateInfo
+from lightllm.common.attention.state.bounded_att import NVFP4SlidingWindowState, PackedSlidingWindowState
+from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttInputs
+from lightllm.common.attention.backend.backends.cx_swa.nvfp4 import (
+    NVFP4CxSWAAttConfig,
+    NVFP4CxSWADecodeBackend,
+    NVFP4CxSWAPrefillBackend,
+)
+from lightllm.common.attention.backend.manager import AttentionBackendManager
+from unit_tests.common.attention.build_info import build_info
+from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
+from lightllm.models.deepseek_v4_mtp.model import DeepseekV4MTPModel
+from lightllm.models.deepseek_v4_dspark.model import DeepseekV4DSparkModel
+from unit_tests.common.att_resources.test_nvfp4 import encode_reference, decode_reference
+
+CUDA = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None or torch.cuda.get_device_capability() < (8, 9),
+    reason="NVFP4 CUDA packing requires NVIDIA SM89 or newer",
+)
+HOPPER = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="NVFP4 native CxSWA attention requires Hopper",
+)
+
+
+def model_config(heads: int = 64):
+    return dict(
+        num_hidden_layers=3,
+        compress_ratios=[4, 128, 0],
+        head_dim=512,
+        qk_rope_head_dim=64,
+        index_head_dim=128,
+        sliding_window=128,
+        num_attention_heads=heads,
+    )
+
+
+@pytest.mark.parametrize(
+    argnames="model_class", argvalues=[DeepseekV4TpPartModel, DeepseekV4MTPModel, DeepseekV4DSparkModel]
+)
+def test_main_and_draft_factories_select_nvfp4(model_class: type):
+    config = model_config()
+    args = SimpleNamespace(llm_kv_type="nvfp4kv", page_size=256, mtp_step=3)
+    ids = (0, 1, 2) if model_class is DeepseekV4TpPartModel else (3, 4)
+    full = model_class.create_full_att_states(model_config=config, args=args, model_logical_layer_ids=ids)
+    assert [s.config.token_slot_bytes for s in full] == ([129, 3] if ids[0] == 0 else [])
+    bounded = model_class.create_bounded_att_states(
+        model_config=config, args=args, model_logical_layer_ids=ids, request_capacity=3, device="meta"
+    )
+    swa = next(s for s in bounded if isinstance(s, PackedSlidingWindowState))
+    assert isinstance(swa, NVFP4SlidingWindowState)
+    assert swa.config.kv_bytes == 384
+    assert swa.config.logical_layer_ids == ids
+    assert swa.swa_buffer.shape[-1] == 384
+    assert swa.get_state_type().endswith("nvfp4_block16")
+    for state in full:
+        assert state.get_state_type().endswith("nvfp4_block16")
+        state.allocate_storage(token_capacity=512)
+        assert (
+            state.get_layer_view(logical_layer_id=ids[0] if state.config.compress_ratio == 4 else ids[1]).kv.dtype
+            == torch.uint8
+        )
+
+
+def make_backend(
+    heads: int,
+    ratio: int,
+    backend_type: type[NVFP4CxSWAPrefillBackend] | type[NVFP4CxSWADecodeBackend],
+    microbatch: int = 0,
+):
+    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
+    config = NVFP4CxSWAAttConfig(
+        num_heads=heads,
+        v_head_dim=512,
+        softmax_scale=512 ** -0.5,
+        dtype=torch.bfloat16,
+        compress_ratio=ratio,
+        has_sinks=True,
+        layout=layout,
+    )
+    return backend_type(
+        role="main", microbatch_index=microbatch, att_config=config, build_info=build_info(page_size=256)
+    )
+
+
+def make_runtime(backend: NVFP4CxSWAPrefillBackend | NVFP4CxSWADecodeBackend):
+    manager = AttentionBackendManager()
+    manager.finish_backend_registration()
+    manager._scratch = torch.empty(backend.get_scratch_buffer_bytes(), dtype=torch.uint8, device="cuda")
+    return SimpleNamespace(attention_backend_manager=manager)
+
+
+def metadata_for(
+    backend: NVFP4CxSWAPrefillBackend | NVFP4CxSWADecodeBackend,
+    infer: SimpleNamespace | InferStateInfo,
+    params: dict[str, torch.Tensor | int | float | None],
+):
+    infer.dsv4_swa_lengths = params["swa_lengths"]
+    if params["compress_ratio"] == 128:
+        infer.dsv4_c128_indices = params["extra_indices"][:, 0]
+        infer.dsv4_c128_lengths = params["extra_lengths"]
+    return backend.create_att_metadata(infer_state=infer)
+
+
+def inputs(
+    q: torch.Tensor,
+    pool: tuple[torch.Tensor, torch.Tensor | None],
+    params: dict[str, torch.Tensor | int | float | None],
+):
+    swa, extra = pool
+    swa_cache = swa[:, : 128 * 384].view(-1, 128, 1, 384)
+    compressed = None
+    if extra is not None:
+        page = 256 // params["compress_ratio"]
+        compressed = extra[:, : page * 384].view(-1, page, 1, 384)
+    return CxSWAAttInputs(
+        q=q,
+        swa_cache=swa_cache,
+        swa_indices=params["swa_indices"],
+        swa_lengths=params["swa_lengths"],
+        compressed_cache=compressed,
+        compressed_indices=params["extra_indices"],
+        compressed_lengths=params["extra_lengths"],
+        sink_logits=params["attn_sink"],
+    )
+
+
+def pack_reference(raw: torch.Tensor, page_tokens: int, padding: int = 0):
+    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
+    count = raw.shape[0]
+    values = raw[:, :448].float().reshape(count, 28, 16)
+    amax = values.abs().amax(-1)
+    scales = (amax / 6).clamp(max=448).to(torch.float8_e4m3fn)
+    inv = torch.where(amax > 0, scales.float().reciprocal().clamp(max=torch.finfo(torch.float32).max), 0)
+    codes = encode_reference(values=(values * inv[..., None]).clamp(-6, 6)).reshape(count, 224)
+    tail = raw[:, 448:].bfloat16().contiguous()
+    data = torch.cat((codes, tail.view(torch.uint8)), -1)
+    scale_bytes = torch.zeros(count, 32, dtype=torch.uint8, device=raw.device)
+    scale_bytes[:, :28] = scales.view(torch.uint8)
+    pages = count // page_tokens
+    packed = torch.full(
+        (pages, layout.packed_bytes(tokens=page_tokens) + padding), 171, dtype=torch.uint8, device=raw.device
+    )
+    packed[:, : page_tokens * 352].view(pages, page_tokens, 352).copy_(data.view(pages, page_tokens, 352))
+    packed[:, page_tokens * 352 : page_tokens * 384].view(pages, page_tokens, 32).copy_(
+        scale_bytes.view(pages, page_tokens, 32)
+    )
+    decoded = torch.cat(
+        (
+            (decode_reference(packed=codes).reshape(count, 28, 16) * scales.float()[..., None]).reshape(count, 448),
+            tail.float(),
+        ),
+        -1,
+    ).bfloat16()
+    return packed[:, : layout.packed_bytes(tokens=page_tokens)], decoded
+
+
+@CUDA
+@pytest.mark.parametrize(argnames="ratio", argvalues=[4, 128])
+def test_compressor_packing_matches_independent_bytes(ratio: int):
+    from lightllm.models.deepseek_v4.triton_kernel.compressor import _compress_norm_rope_pack_kernel
+
+    page = 256 // ratio
+    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
+    stride = layout.packed_bytes(tokens=page) + 64
+    slots = torch.tensor([0, page - 1, -1, page + 1, 2 * page - 1], device="cuda", dtype=torch.int64)
+    scratch = torch.ones(5, 512, device="cuda") * (2.0 ** torch.arange(5, device="cuda"))[:, None]
+    weight = torch.linspace(-3, 3, 512, device="cuda").bfloat16()
+    weight[:16] = 2.0 ** -10
+    weight[16:32] = 4096.0
+    positions = torch.arange(5, device="cuda", dtype=torch.int32) * ratio
+    cos = torch.ones(5 * ratio, 32, device="cuda")
+    sin = torch.zeros_like(cos)
+    actual = torch.full((3, stride), 171, dtype=torch.uint8, device="cuda")
+    _compress_norm_rope_pack_kernel[(5,)](
+        compress_scratch=scratch,
+        norm_weight=weight,
+        rms_eps=0.0,
+        position_ids=positions,
+        compressed_kv_slots=slots,
+        cos_table=cos,
+        cos_stride0=cos.stride(0),
+        cos_stride1=cos.stride(1),
+        sin_table=sin,
+        sin_stride0=sin.stride(0),
+        sin_stride1=sin.stride(1),
+        out_buffer=actual,
+        HEAD_DIM=512,
+        COMPRESS_RATIO=ratio,
+        ROPE_HEAD_DIM=64,
+        FP8_MAX=448.0,
+        AMAX_MIN=1e-4,
+        NOPE_DIM=448,
+        QUANT_BLOCK=64,
+        SCALE_BYTES=32,
+        PAGE_SIZE=page,
+        BYTES_PER_PAGE=stride,
+        BLOCK=512,
+        IS_IN_INDEXER=False,
+        NVFP4=True,
+    )
+    packed, _ = pack_reference(raw=weight.repeat(3 * page, 1), page_tokens=page)
+    expected = torch.full_like(actual, 171)
+    for slot in slots.tolist():
+        if slot < 0:
+            continue
+        block, token = divmod(slot, page)
+        data = token * layout.data_bytes
+        scale = page * layout.data_bytes + token * layout.scale_bytes
+        expected[block, data : data + layout.data_bytes] = packed[block, data : data + layout.data_bytes]
+        expected[block, scale : scale + layout.scale_bytes] = packed[block, scale : scale + layout.scale_bytes]
+    assert torch.equal(actual, expected)
+
+
+def reference(
+    q: torch.Tensor,
+    decoded: torch.Tensor,
+    extra_decoded: torch.Tensor | None,
+    params: dict[str, torch.Tensor | int | float | None],
+    heads: int,
+):
+    results = []
+    for row in range(q.shape[0]):
+        chosen = []
+        for source, name, length_name in [
+            (decoded, "swa_indices", "swa_lengths"),
+            (extra_decoded, "extra_indices", "extra_lengths"),
+        ]:
+            if source is None:
+                continue
+            index = params[name][row, 0, : int(params[length_name][row])].long()
+            chosen.append(source[index[index >= 0]])
+        kv = torch.cat(chosen).float()
+        scores = q[row, :heads].float() @ kv.T * params["softmax_scale"]
+        scores = torch.cat((scores, params["attn_sink"][:heads, None]), -1)
+        probabilities = scores.softmax(-1)[:, :-1]
+        results.append((probabilities @ kv).to(q.dtype))
+    return torch.stack(results)
+
+
+def attention_case(heads: int, ratio: int, rows: int = 5):
+    torch.manual_seed(seed=740 + ratio + heads + rows)
+    padded_heads = heads
+    q = torch.randn(rows, padded_heads, 512, device="cuda", dtype=torch.bfloat16) * 0.5
+    pool, decoded = pack_reference(raw=torch.randn(256, 512, device="cuda", dtype=q.dtype) * 0.3, page_tokens=128)
+    page = 256 // ratio if ratio else 1
+    extra, extra_decoded = (
+        pack_reference(
+            raw=torch.randn(3 * page, 512, device="cuda", dtype=q.dtype) * 0.3,
+            page_tokens=page,
+            padding=128 * 64 // ratio if ratio else 0,
+        )
+        if ratio
+        else (None, None)
+    )
+    indices = torch.randint(0, 256, (rows, 1, 128), device="cuda", dtype=torch.int32)
+    if ratio == 4:
+        indices[:, :, ::7] = -1
+    indices[0] = -1
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32).mul_(17).clamp_max_(128)
+    extra_indices = (
+        torch.randint(0, extra_decoded.shape[0], (rows, 1, 128), device="cuda", dtype=torch.int32) if ratio else None
+    )
+    extra_lengths = lengths.clone() if ratio else None
+    if ratio == 4:
+        extra_indices[:, :, ::5] = -1
+    if ratio == 128:
+        extra_indices[0] = -1
+        extra_lengths[0] = 1
+    params = dict(
+        compress_ratio=ratio,
+        head_dim_v=512,
+        softmax_scale=512 ** -0.5,
+        swa_indices=indices,
+        swa_lengths=lengths,
+        extra_indices=extra_indices,
+        extra_lengths=extra_lengths,
+        attn_sink=torch.linspace(-3, 3, padded_heads, device="cuda"),
+    )
+    return q, (pool, extra), decoded, extra_decoded, params
+
+
+@CUDA
+@pytest.mark.parametrize(argnames="heads", argvalues=[8, 16, 64])
+@pytest.mark.parametrize(argnames="ratio", argvalues=[0, 4, 128])
+@pytest.mark.parametrize(argnames="rows", argvalues=[5, 65])
+@HOPPER
+def test_prefill_and_decode_match_reference(heads: int, ratio: int, rows: int):
+    q, pool, decoded, extra_decoded, params = attention_case(heads=heads, ratio=ratio, rows=rows)
+    prefill = make_backend(heads=q.shape[1], ratio=ratio, backend_type=NVFP4CxSWAPrefillBackend)
+    decode = make_backend(heads=q.shape[1], ratio=ratio, backend_type=NVFP4CxSWADecodeBackend)
+    expected = reference(q=q, decoded=decoded, extra_decoded=extra_decoded, params=params, heads=heads)
+    for backend in (prefill, decode):
+        infer = make_runtime(backend=backend)
+        metadata = metadata_for(backend=backend, infer=infer, params=params)
+        out = torch.empty_like(q)
+        assert (
+            backend.forward(
+                infer_state=infer, att_metadata=metadata, att_inputs=inputs(q=q, pool=pool, params=params), out=out
+            )
+            is out
+        )
+        # FP32 reference on decoded rows. BF16 accumulation and sink rescaling round the output.
+        torch.testing.assert_close(actual=out[:, :heads], expected=expected, rtol=0.02, atol=0.002)
+
+
+@CUDA
+@pytest.mark.parametrize(argnames="ratio", argvalues=[0, 4, 128])
+@HOPPER
+def test_two_microbatch_graphs_replay_serially_with_shared_scratch(ratio: int):
+    from lightllm.common.basemodel.cuda_graph import CudaGraph
+
+    def make_step(
+        backend: NVFP4CxSWAPrefillBackend | NVFP4CxSWADecodeBackend,
+        params: dict[str, torch.Tensor | int | float | None],
+    ):
+        step = InferStateInfo()
+        step.attention_backend_manager = manager
+        step.input_ids = torch.zeros(5, dtype=torch.int64, device="cuda")
+        step.att_metadata = {backend.att_config: metadata_for(backend=backend, infer=step, params=params)}
+        return step
+
+    cases = []
+    for slot in range(2):
+        q, pool, decoded, extra_decoded, params = attention_case(heads=16, ratio=ratio)
+        backend = make_backend(heads=q.shape[1], ratio=ratio, backend_type=NVFP4CxSWADecodeBackend, microbatch=slot)
+        if slot == 0:
+            manager = make_runtime(backend=backend).attention_backend_manager
+
+        def run(
+            step: InferStateInfo,
+            backend: NVFP4CxSWAPrefillBackend | NVFP4CxSWADecodeBackend = backend,
+            q: torch.Tensor = q,
+            pool: tuple[torch.Tensor, torch.Tensor | None] = pool,
+            params: dict[str, torch.Tensor | int | float | None] = params,
+        ):
+            return backend.forward(
+                infer_state=step,
+                att_metadata=step.att_metadata[backend.att_config],
+                att_inputs=inputs(q=q, pool=pool, params=params),
+                out=torch.empty_like(q),
+            )
+
+        graph = CudaGraph(
+            batch_step_size_before_split=5,
+            split_batch_size=5,
+            batch_step_size_after_split=5,
+            max_batch_size=5,
+            max_len_in_batch=16384,
+        )
+        graph.capture_decode(decode_func=run, infer_state=make_step(backend=backend, params=params))
+        # Keep the cache allocation alive for the entire CUDA Graph lifetime.
+        cases.append((backend, q, decoded, extra_decoded, params, graph, pool))
+
+    for length in (128, 1, 65):
+        results = []
+        for slot, (backend, q, decoded, extra_decoded, params, graph, _) in enumerate(cases):
+            q.normal_()
+            params["swa_indices"].random_(0, 256)
+            params["swa_lengths"].fill_(length if slot == 0 else 129 - length)
+            if ratio:
+                params["extra_indices"].random_(0, extra_decoded.shape[0])
+                params["extra_lengths"].fill_(length)
+                if length == 1:
+                    params["extra_indices"][0].fill_(-1)
+            # Production prepares fresh metadata outside capture and copies it on replay.
+            results.append(graph.replay(infer_state=make_step(backend=backend, params=params)))
+        for out, (_, q, decoded, extra_decoded, params, _, _) in zip(results, cases):
+            torch.testing.assert_close(
+                actual=out[:, :16],
+                expected=reference(q=q, decoded=decoded, extra_decoded=extra_decoded, params=params, heads=16),
+                rtol=0.02,
+                atol=0.003,
+            )
+
+
+@CUDA
+def test_fused_swa_nvfp4_bytes_and_runtime_tail_match_independent_encoder():
+    from lightllm.models.deepseek_v4.triton_kernel.norm_rope import fused_kv_norm_rope_to_swa
+    from unit_tests.models.deepseek_v4.test_kernels import rope_reference
+
+    tokens = 257
+    positions = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    kv = torch.ones(tokens, 512, dtype=torch.bfloat16, device="cuda")
+    kv[0].zero_()
+    weight = torch.linspace(-1.5, 1.5, 512, device="cuda").bfloat16()
+    weight[:16] = 2.0 ** -10
+    weight[16:32] = 4096.0
+    angles = torch.arange(tokens, device="cuda")[:, None].float() * torch.linspace(0.001, 0.05, 32, device="cuda")
+    cos, sin = angles.cos(), angles.sin()
+    values = kv.float() * torch.rsqrt(kv.float().square().mean(-1, keepdim=True) + 1e-6) * weight.float()
+    raw = values.clone()
+    raw[:, 448:] = rope_reference(x=values, cos=cos, sin=sin, positions=positions).bfloat16().float()
+    padded = torch.cat((raw, torch.zeros(384 - tokens, 512, device="cuda")))
+    expected, _ = pack_reference(raw=padded, page_tokens=128)
+    buffer = torch.full_like(expected, 73)
+    runtime = torch.full((2, 128 * 384), 19, dtype=torch.uint8, device="cuda")
+    runtime_slots = torch.where(positions >= tokens - 256, positions % 256, -1)
+    fused_kv_norm_rope_to_swa(
+        kv=kv,
+        kv_norm_weight=weight,
+        eps=1e-6,
+        cos_table=cos,
+        sin_table=sin,
+        position_ids=positions,
+        swa_write_slots=positions,
+        swa_kv_buffer=buffer,
+        swa_page_token_num=128,
+        swa_runtime_write_slots=runtime_slots,
+        req_to_swa=runtime,
+        kv_format="nvfp4_block16",
+    )
+    # Codes, scales and padding are exact. RoPE keeps the existing fused-FMA
+    # numerical tolerance; a separate PyTorch rotation can round one BF16 ULP
+    # differently. Runtime and prefill copies must still be byte-identical.
+    for token in range(tokens):
+        page, offset = divmod(token, 128)
+        for begin, count in [(offset * 352, 352), (128 * 352 + offset * 32, 32)]:
+            actual_bytes = buffer[page, begin : begin + count]
+            expected_bytes = expected[page, begin : begin + count]
+            exact = 224 if count == 352 else count
+            different = torch.nonzero(actual_bytes[:exact] != expected_bytes[:exact]).flatten()
+            assert not different.numel(), (
+                token,
+                begin,
+                different.tolist(),
+                actual_bytes[different].tolist(),
+                expected_bytes[different].tolist(),
+            )
+            if count == 352:
+                torch.testing.assert_close(
+                    actual=actual_bytes[224:].view(torch.bfloat16),
+                    expected=expected_bytes[224:].view(torch.bfloat16),
+                    rtol=0.01,
+                    atol=0.02,
+                )
+            if token >= tokens - 256:
+                runtime_page, runtime_offset = divmod(token % 256, 128)
+                target = runtime_offset * 352 if count == 352 else 128 * 352 + runtime_offset * 32
+                assert torch.equal(runtime[runtime_page, target : target + count], actual_bytes)
+
+
+@CUDA
+@HOPPER
+def test_long_hca_history_uses_bounded_staging_and_rebuilds_lengths():
+    q, pool, decoded, _, params = attention_case(heads=16, ratio=128, rows=17)
+    backend = make_backend(heads=q.shape[1], ratio=128, backend_type=NVFP4CxSWADecodeBackend)
+    extra, extra_decoded = pack_reference(
+        raw=torch.randn(8192, 512, dtype=torch.bfloat16, device="cuda") * 0.3, page_tokens=2
+    )
+    params["extra_indices"] = torch.arange(8192, dtype=torch.int32, device="cuda").view(1, 1, -1).expand(17, 1, -1)
+    params["extra_lengths"] = torch.full((17,), 8192, dtype=torch.int32, device="cuda")
+    infer = make_runtime(backend=backend)
+    for length in (8192, 1, 4097):
+        params["extra_lengths"].fill_(length)
+        step = metadata_for(backend=backend, infer=infer, params=params)
+        out = backend.forward(
+            infer_state=infer,
+            att_metadata=step,
+            att_inputs=inputs(q=q, pool=(pool[0], extra), params=params),
+            out=torch.empty_like(q),
+        )
+        torch.testing.assert_close(
+            actual=out[:, :16],
+            expected=reference(q=q, decoded=decoded, extra_decoded=extra_decoded, params=params, heads=16),
+            rtol=0.02,
+            atol=0.002,
+        )
+    assert backend.staged_bytes == 64 * 1024 * 1024
+
+
+@pytest.mark.parametrize(argnames="dim,rope", argvalues=[(512, 128), (576, 64)])
+def test_reject_layout_incompatible_with_fused_qkv(dim: int, rope: int):
+    from lightllm.models.deepseek_v4.config import create_attention_config
+
+    cfg = model_config()
+    cfg.update(head_dim=dim, qk_rope_head_dim=rope)
+    with pytest.raises(ValueError, match="512.*64"):
+        create_attention_config(model_config=cfg, model_logical_layer_ids=(0,), kv_type="nvfp4kv")
+    with pytest.raises(ValueError, match="512.*64"):
+        NVFP4CxSWAAttConfig(
+            num_heads=16,
+            v_head_dim=dim,
+            softmax_scale=0.0625,
+            dtype=torch.bfloat16,
+            compress_ratio=4,
+            has_sinks=True,
+            layout=PackedKVLayout(kv_dim=dim, rope_dim=rope, format="nvfp4_block16"),
+        )
