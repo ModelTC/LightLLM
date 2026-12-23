@@ -24,6 +24,28 @@ from unit_tests.server.grammar_helpers import (
 from lightllm.server.router.model_infer import infer_batch
 
 
+def test_model_grammar_cache_enforces_byte_budget():
+    from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
+
+    calls = []
+
+    def load(payload):
+        calls.append(payload)
+        return object()
+
+    cache = _DigestGrammarCache(load, maxsize=2, max_cache_bytes=5, max_entry_bytes=4)
+    first = cache(b"1234")
+    assert cache(b"1234") is first
+    assert cache(b"12345") is not first
+    assert cache.cache_info().hits == 1
+    assert cache.cache_info().misses == 2
+    assert cache.cache_info().currsize == 1
+
+    cache(b"abcd")
+    assert cache.cache_info().currsize == 1
+    assert len(calls) == 3
+
+
 def test_sampling_preparation_without_constraint_buffers():
     req = make_req()
     manager = SimpleNamespace(req_to_bitmask=None, req_to_bitmask_enabled=None)

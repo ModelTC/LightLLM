@@ -496,6 +496,9 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 if compiled_grammar is not None:
                     req_obj.set_compiled_grammar(compiled_grammar)
                 req_objs.append(req_obj)
+            # The payload can be hundreds of MiB. It is copied into SHM above and must not
+            # remain reachable from this async-generator frame while tokens are streamed.
+            compiled_grammar = None
             self._log_stage_timing(
                 group_request_id,
                 start_time,

@@ -338,3 +338,103 @@ def test_http_preserves_finish_status_and_inflight_token(status):
     assert metadata["id"] == ord("!") and metadata["logprob"] == pytest.approx(-0.2)
     assert metadata["logprobs"] == {"token": "!"}
     req.merge_final_token_metadata.assert_awaited_once()
+
+
+def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler, monkeypatch):
+    compiler._max_cache_bytes = 20
+    compiler._max_entry_bytes = 12
+    payloads = {"a": b"1" * 10, "b": b"2" * 10, "c": b"3" * 10, "huge": b"4" * 15}
+    calls = []
+
+    def fake_compile(kind, value):
+        calls.append(value)
+        return payloads[value]
+
+    monkeypatch.setattr(compiler, "_compile", fake_compile)
+
+    async def run():
+        assert await compiler.compile("regex", "a") == payloads["a"]
+        assert await compiler.compile("regex", "b") == payloads["b"]
+        assert compiler._cache_bytes == 20
+        assert await compiler.compile("regex", "c") == payloads["c"]
+        assert compiler._cache_bytes == 20
+        assert ("regex", "a") not in compiler._cache
+        # Oversized payload (> max_entry_bytes) is returned but never cached.
+        assert await compiler.compile("regex", "huge") == payloads["huge"]
+        assert ("regex", "huge") not in compiler._cache
+        assert compiler._cache_bytes == 20
+        # Calling huge again recompiles; calling b hits cache.
+        assert await compiler.compile("regex", "huge") == payloads["huge"]
+        assert await compiler.compile("regex", "b") == payloads["b"]
+
+    asyncio.run(run())
+    assert calls == ["a", "b", "c", "huge", "huge"]
+
+
+def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkeypatch, tmp_path):
+    from lightllm.server.core.objs import StartArgs
+    from lightllm.server.httpserver.grammar import create_output_grammar_compiler
+
+    (tmp_path / "config.json").write_text('{"model_type":"llama","vocab_size":257,"eos_token_id":256}')
+    args = StartArgs(run_mode="pd_master", model_dir=str(tmp_path), eos_id=None)
+    info = xgr.TokenizerInfo([bytes([i]) for i in range(256)] + [b"<eos>"], stop_token_ids=[256])
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
+        compiler = create_output_grammar_compiler(args, object())
+    try:
+        assert compiler.validate_only is True
+        compile_calls = []
+
+        class FakeGrammar:
+            def serialize_json(self):
+                raise AssertionError("pd_master validation must not serialize compiled grammar")
+
+        def fake_compile_grammar(kind, value):
+            compile_calls.append((kind, value))
+            if value == "[":
+                raise RuntimeError("bad regex")
+            return FakeGrammar()
+
+        monkeypatch.setattr(compiler, "_compile_grammar", fake_compile_grammar)
+
+        p_ok = SamplingParams()
+        p_ok.init(None, regular_constraint="ab")
+        asyncio.run(p_ok.verify_cpu_async(compiler))
+        asyncio.run(p_ok.verify_cpu_async(compiler))
+        assert compile_calls == [("regex", "ab")]
+        assert compiler._cache_bytes == 0
+        assert len(compiler._cache) == 0
+        assert ("regex", "ab") in compiler._validated_keys
+
+        p_bad = SamplingParams()
+        p_bad.init(None, regular_constraint="[")
+        with pytest.raises(ValueError, match="Failed to compile regex grammar"):
+            asyncio.run(p_bad.verify_cpu_async(compiler))
+    finally:
+        compiler.shutdown()
+
+
+def test_digest_grammar_cache_enforces_byte_budget_and_skips_oversized():
+    from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
+
+    loaded = []
+
+    def fake_deser(payload):
+        loaded.append(len(payload))
+        return object()
+
+    cache = _DigestGrammarCache(fake_deser, maxsize=10, max_cache_bytes=20, max_entry_bytes=12)
+    p1, p2, p3, phuge = b"a" * 10, b"b" * 10, b"c" * 10, b"d" * 15
+    g1 = cache(p1)
+    cache(p2)
+    assert cache._cache_bytes == 20
+    assert cache(p1) is g1  # hit
+    g3 = cache(p3)
+    assert cache._cache_bytes == 20
+    assert cache.get_cached(cache._make_key(p2)) is None  # p2 was LRU evicted
+    assert cache.get_cached(cache._make_key(p1)) is g1
+    assert cache.get_cached(cache._make_key(p3)) is g3
+    gh1 = cache(phuge)
+    gh2 = cache(phuge)
+    assert gh1 is not gh2  # oversized entry not cached
+    assert cache._cache_bytes == 20
+    assert loaded == [10, 10, 10, 15, 15]

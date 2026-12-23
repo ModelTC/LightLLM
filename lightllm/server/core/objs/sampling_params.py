@@ -515,6 +515,16 @@ class SamplingParams(ctypes.Structure):
 
     async def verify_output_constraint(self, compiler) -> None:
         """在请求准入或发送流式响应头前完成编译校验；结果由编译器缓存，不保存在采样参数对象上。"""
+        if compiler is not None and getattr(compiler, "validate_only", False) and hasattr(compiler, "validate"):
+            for kind, constraint in (
+                ("grammar", self.constraint_out_params.guided_grammar),
+                ("regex", self.constraint_out_params.regular_constraint),
+                ("json", self.constraint_out_params.guided_json),
+            ):
+                if constraint.length:
+                    await compiler.validate(kind, constraint.to_str())
+                    return
+            return
         await self.get_compiled_grammar(compiler)
 
     async def get_compiled_grammar(self, compiler) -> Optional[bytes]:
