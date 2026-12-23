@@ -822,6 +822,17 @@ Sampling and Generation Parameters
     * ``triton``: Use torch and triton kernel (default)
     * ``sglang_kernel``: Use sglang_kernel implementation
 
+    Additionally, the environment variable ``LIGHTLLM_FUSED_FLASHINFER_SOFTMAX`` controls whether
+    temperature scaling and ``softmax`` are fused on the sampling hot path (following
+    ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1``, case-insensitive, to enable;
+    disabled by default; requires a service restart to take effect). When enabled, clean CUDA FP32
+    contiguous, unconstrained, non-all-greedy requests without ``output_top_logprobs`` and with
+    ``temperature >= 0.1`` use ``flashinfer.sampling.softmax`` instead of in-place ``logits.div_``
+    followed by ``torch.softmax``, avoiding one HBM round-trip on ``[batch, vocab]`` FP32 logits
+    (~``1.76x~2.55x`` faster in H200 microbenchmarks); all other cases fall back to the legacy path.
+    Because FlashInfer ``OnlineSoftmax`` Path A has tiny FMA residuals, keep this flag disabled if
+    strict ``logprob <= 0`` is required.
+
 .. option:: --enable_prompt_logprobs
 
     Enable prompt top-k logprobs capture
