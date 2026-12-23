@@ -2,6 +2,7 @@ import copy
 import importlib.util
 import json
 import os
+import sys
 
 import numpy as np
 
@@ -154,6 +155,7 @@ class DeepSeekV4Tokenizer:
             return self._encoding_module
         spec = importlib.util.spec_from_file_location("lightllm_deepseek_v4_encoding_dsv4", self._get_encoding_path())
         module = importlib.util.module_from_spec(spec)
+        sys.modules["lightllm_deepseek_v4_encoding_dsv4"] = module
         spec.loader.exec_module(module)
         self._encoding_module = module
         return module
