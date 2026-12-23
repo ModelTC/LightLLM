@@ -172,7 +172,7 @@ def fa3_sparse_mla():
 
 def nvfp4_triton_gqa():
     from lightllm.common.attention.backend.backends.gqa import gqa_att_config
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton import NVFP4TritonDecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton_decode import NVFP4TritonDecodeBackend
 
     if torch.cuda.get_device_capability() < (8, 9) or torch.version.hip:
         pytest.skip("NVFP4 requires E4M3 conversion")
@@ -182,7 +182,7 @@ def nvfp4_triton_gqa():
 
 def nvfp4_flashinfer_gqa():
     from lightllm.common.attention.backend.backends.gqa import gqa_att_config
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.flashinfer import NVFP4FlashInferDecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.flashinfer_decode import NVFP4FlashInferDecodeBackend
 
     pytest.importorskip("flashinfer")
     if (

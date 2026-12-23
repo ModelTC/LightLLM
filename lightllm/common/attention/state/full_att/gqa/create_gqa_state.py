@@ -18,7 +18,7 @@ def create_gqa_state(
     page_size: int = 1,
     device: str | torch.device = "cuda",
     group_size: int = 8,
-) -> GQAFullAttentionState | GroupQuantizedFullAttentionState | StaticFP8FullAttentionState:
+) -> GQAFullAttentionState | GroupQuantizedFullAttentionState | StaticFP8FullAttentionState | NVFP4FullAttentionState:
     """按编码参数创建 GQA（含 MHA/MQA）State，普通 token 容量由后续流程分配。
 
     config 描述逻辑 KV 维度和 TP 信息；kv_type 沿用启动参数中的编码名称。

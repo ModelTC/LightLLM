@@ -165,16 +165,18 @@ def _prefill(
     maximum = tl.full((BM,), -float("inf"), tl.float32)
     denominator = tl.zeros((BM,), tl.float32)
     acc = tl.zeros((BM, DIM), tl.float32)
+    ks0 = tl.cast(KS[0], tl.int64)
+    vs0 = tl.cast(VS[0], tl.int64)
     for offset in range(begin + split * BN, end, splits * BN):
         positions = offset + n
         cache_valid = positions < end
-        slots = tl.load(TABLE + req * TS[0] + positions * TS[1], cache_valid, other=0).to(tl.int64)
+        slots = tl.load(TABLE + req * TS[0] + positions * TS[1], cache_valid, other=0)
         kp = tl.load(
-            K + slots[None, :] * KS[0] + kv_head * KS[1] + (d[:, None] // 2) * KS[2], cache_valid[None, :], other=0
+            K + slots[None, :] * ks0 + kv_head * KS[1] + (d[:, None] // 2) * KS[2], cache_valid[None, :], other=0
         )
         k = decode_e2m1(packed=kp, feature_offsets=d[:, None]).to(tl.float32)
         sf = tl.load(
-            K + slots[None, :] * KS[0] + kv_head * KS[1] + (DIM // 2 + d[:, None] // 16) * KS[2],
+            K + slots[None, :] * ks0 + kv_head * KS[1] + (DIM // 2 + d[:, None] // 16) * KS[2],
             cache_valid[None, :],
             other=0,
         )
@@ -196,11 +198,11 @@ def _prefill(
         p = tl.exp2(logits - safe_max[:, None])
         denominator = denominator * alpha + tl.sum(p, 1)
         vp = tl.load(
-            V + slots[:, None] * VS[0] + kv_head * VS[1] + (d[None, :] // 2) * VS[2], cache_valid[:, None], other=0
+            V + slots[:, None] * vs0 + kv_head * VS[1] + (d[None, :] // 2) * VS[2], cache_valid[:, None], other=0
         )
         v = decode_e2m1(packed=vp, feature_offsets=d[None, :]).to(tl.float32)
         sf = tl.load(
-            V + slots[:, None] * VS[0] + kv_head * VS[1] + (DIM // 2 + d[None, :] // 16) * VS[2],
+            V + slots[:, None] * vs0 + kv_head * VS[1] + (DIM // 2 + d[None, :] // 16) * VS[2],
             cache_valid[:, None],
             other=0,
         )

@@ -169,17 +169,19 @@ def _decode(
     denominator = tl.zeros((ROWS,), tl.float32)
     acc = tl.zeros((ROWS, DIM), tl.float32)
     first_visible = tl.maximum(0, tl.min(tl.where(valid, positions, 0x7FFFFFFF), 0) - LEFT) if LEFT >= 0 else 0
+    ks0 = tl.cast(KS[0], tl.int64)
+    vs0 = tl.cast(VS[0], tl.int64)
     for block_start in range(first_visible + split * SPLIT, maximum_length, tl.num_programs(2) * SPLIT):
         end = tl.minimum(block_start + SPLIT, maximum_length)
         for offset in range(block_start, end, BN):
             tokens = offset + n
-            slots = tl.load(TABLE + req * TS[0] + tokens * TS[1], tokens < end, other=0).to(tl.int64)
+            slots = tl.load(TABLE + req * TS[0] + tokens * TS[1], tokens < end, other=0)
             kp = tl.load(
-                K + slots[None, :] * KS[0] + kv_head * KS[1] + (d[:, None] // 2) * KS[2], tokens[None, :] < end, other=0
+                K + slots[None, :] * ks0 + kv_head * KS[1] + (d[:, None] // 2) * KS[2], tokens[None, :] < end, other=0
             )
             k = decode_e2m1(packed=kp, feature_offsets=d[:, None]).to(tl.float32)
             sf = tl.load(
-                K + slots[None, :] * KS[0] + kv_head * KS[1] + (DIM // 2 + d[:, None] // 16) * KS[2],
+                K + slots[None, :] * ks0 + kv_head * KS[1] + (DIM // 2 + d[:, None] // 16) * KS[2],
                 tokens[None, :] < end,
                 other=0,
             )
@@ -198,11 +200,11 @@ def _decode(
             p = tl.exp2(logits - safe_max[:, None])
             denominator = denominator * alpha + tl.sum(p, 1)
             vp = tl.load(
-                V + slots[:, None] * VS[0] + kv_head * VS[1] + (d[None, :] // 2) * VS[2], tokens[:, None] < end, other=0
+                V + slots[:, None] * vs0 + kv_head * VS[1] + (d[None, :] // 2) * VS[2], tokens[:, None] < end, other=0
             )
             v = decode_e2m1(packed=vp, feature_offsets=d[None, :]).to(tl.float32)
             sf = tl.load(
-                V + slots[:, None] * VS[0] + kv_head * VS[1] + (DIM // 2 + d[None, :] // 16) * VS[2],
+                V + slots[:, None] * vs0 + kv_head * VS[1] + (DIM // 2 + d[None, :] // 16) * VS[2],
                 tokens[:, None] < end,
                 other=0,
             )

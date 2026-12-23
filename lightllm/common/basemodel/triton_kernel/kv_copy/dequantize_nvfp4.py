@@ -114,9 +114,11 @@ def _dequantize(
     token = tile * BT + tl.arange(0, BT)
     dim = tl.arange(0, DIM)
     request = tl.load(REQ + batch).to(tl.int64)
-    slot = tl.load(TABLE + request * TS[0] + (prefix + token) * TS[1], token < length, other=0).to(tl.int64)
-    km = slot[:, None] * KS[0] + head * KS[1]
-    vm = slot[:, None] * VS[0] + head * VS[1]
+    ks0 = tl.cast(KS[0], tl.int64)
+    vs0 = tl.cast(VS[0], tl.int64)
+    slot = tl.load(TABLE + request * TS[0] + (prefix + token) * TS[1], token < length, other=0)
+    km = slot[:, None] * ks0 + head * KS[1]
+    vm = slot[:, None] * vs0 + head * VS[1]
     mask = token[:, None] < length
     kd = decode_e2m1(packed=tl.load(K + km + (dim[None, :] // 2) * KS[2], mask, other=0), feature_offsets=dim[None, :])
     vd = decode_e2m1(packed=tl.load(V + vm + (dim[None, :] // 2) * VS[2], mask, other=0), feature_offsets=dim[None, :])
