@@ -1,8 +1,10 @@
+from collections.abc import Callable
+
 import pytest
 import torch
 
 from lightllm.common.basemodel.triton_kernel.fused_moe import grouped_fused_moe_ep as ep
-from lightllm.common.basemodel.triton_kernel.fused_moe import moe_silu_and_mul as activation_kernel
+from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import deepgemm as ep_deepgemm
 from lightllm.common.quantization import Quantcfg
 
 
@@ -36,13 +38,30 @@ def test_grouped_gemm_activation_matches_reference(monkeypatch, is_prefill, use_
     activation_args = dict(alpha=alpha, limit=limit, clamp_up_add_one=add_one)
 
     launches = []
-    launch = activation_kernel._launch_silu_and_mul_quant_fp8
+    launch = ep_deepgemm.try_silu_and_mul_quant_fp8_float_scale
 
-    def capture(*args, **kwargs):
-        launches.append(kwargs["use_ue8m0_scales"])
-        return launch(*args, **kwargs)
+    def capture(
+        input: torch.Tensor,
+        group_size: int,
+        dtype: torch.dtype,
+        *,
+        limit: float | None,
+        alpha: float | None,
+        alloc_func: Callable = torch.empty,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        fused = launch(
+            input=input,
+            group_size=group_size,
+            dtype=dtype,
+            limit=limit,
+            alpha=alpha,
+            alloc_func=alloc_func,
+        )
+        if fused is not None:
+            launches.append(True)
+        return fused
 
-    monkeypatch.setattr(activation_kernel, "_launch_silu_and_mul_quant_fp8", capture)
+    monkeypatch.setattr(target=ep_deepgemm, name="try_silu_and_mul_quant_fp8_float_scale", value=capture)
     if is_prefill:
         recv = torch.zeros(2, padded, dim, device="cuda", dtype=torch.float8_e4m3fn)
         recv[0, :3] = x[:3]
@@ -93,8 +112,14 @@ def test_grouped_gemm_activation_matches_reference(monkeypatch, is_prefill, use_
         )
         actual = torch.cat([output[starts[0] : starts[0] + 3], output[starts[1] : starts[1] + 2]])
 
-    should_fuse = is_prefill and torch.cuda.get_device_capability()[0] == 9 and limit is not None and not add_one
-    assert launches == ([use_ue8m0_scales] if should_fuse else [])
+    should_fuse_float_scale = (
+        is_prefill
+        and not use_ue8m0_scales
+        and torch.cuda.get_device_capability()[0] == 9
+        and limit is not None
+        and not add_one
+    )
+    assert launches == ([True] if should_fuse_float_scale else [])
     gate = (x.float() * 2).bfloat16().float()
     up = (x.float() * 3).bfloat16().float()
     if limit is not None:

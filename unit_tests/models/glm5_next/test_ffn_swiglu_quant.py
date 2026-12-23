@@ -1,10 +1,10 @@
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight.mm_weight import MMWeightTpl
-from lightllm.common.basemodel.triton_kernel.fused_moe import moe_silu_and_mul as activation
 from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import per_token_group_quant_fp8
 from lightllm.common.basemodel.triton_kernel.quantization.fp8w8a8_block_quant_kernel import weight_quant
 from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
@@ -44,17 +44,44 @@ def test_ffn_matches_main_and_preserves_quantization(
     hidden = 256
     x = torch.randn(size=(rows, hidden), device="cuda", dtype=torch.bfloat16) * 8
     # Observe one dispatch, even if the autotuner warms several cached configurations.
-    seen = []
-    select = activation.try_fuse_swiglu_fp8
+    seen_ue8m0 = []
+    seen_float = []
+    fused_ue8m0 = glm.silu_and_mul_quant_fp8
+    fused_float = glm.try_silu_and_mul_quant_fp8_float_scale
 
-    def capture(*args, **kwargs):
-        fused = select(*args, **kwargs)
+    def capture_ue8m0(
+        input: torch.Tensor,
+        group_size: int,
+        dtype: torch.dtype,
+        limit: float,
+        alpha: float,
+        alloc_func: Callable,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q, scale = fused_ue8m0(
+            input=input, group_size=group_size, dtype=dtype, limit=limit, alpha=alpha, alloc_func=alloc_func
+        )
+        seen_ue8m0.append((q.clone(), scale.clone()))
+        return q, scale
+
+    def capture_float(
+        input: torch.Tensor,
+        group_size: int,
+        dtype: torch.dtype,
+        *,
+        limit: float | None,
+        alpha: float | None,
+        alloc_func: Callable = torch.empty,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        fused = fused_float(
+            input=input, group_size=group_size, dtype=dtype, limit=limit, alpha=alpha, alloc_func=alloc_func
+        )
         if fused is not None:
             q, scale = fused
-            seen.append((q.clone(), scale.clone()))
+            seen_float.append((q.clone(), scale.clone()))
         return fused
 
-    monkeypatch.setattr(activation, "try_fuse_swiglu_fp8", capture)
+    monkeypatch.setattr(target=glm, name="silu_and_mul_quant_fp8", value=capture_ue8m0)
+    monkeypatch.setattr(target=glm, name="try_silu_and_mul_quant_fp8_float_scale", value=capture_float)
     gate_up = make_weight(
         values=torch.randn(size=(2 * intermediate, hidden), device="cuda", dtype=x.dtype) * 0.1,
         quantized=quantized,
@@ -74,7 +101,9 @@ def test_ffn_matches_main_and_preserves_quantization(
     expected = down.mm(input_tensor=activated)
     actual = layer._ffn_tp(input=x, infer_state=None, layer_weight=weights)
     torch.testing.assert_close(actual=actual, expected=expected, atol=0, rtol=0)
-    assert len(seen) == int(quantized)
+    assert len(seen_ue8m0) == int(quantized and ue8m0)
+    assert len(seen_float) == int(quantized and not ue8m0)
+    seen = seen_ue8m0 or seen_float
     if seen:
         q, s = per_token_group_quant_fp8(
             x=activated, group_size=128, column_major_scales=True, scale_tma_aligned=True, use_ue8m0_scales=ue8m0
@@ -84,7 +113,7 @@ def test_ffn_matches_main_and_preserves_quantization(
 
 
 @pytest.mark.parametrize("ue8m0", [True, False])
-def test_ffn_cuda_graph_reads_changed_inputs(ue8m0) -> None:
+def test_ffn_cuda_graph_reads_changed_inputs(ue8m0: bool) -> None:
     torch.manual_seed(seed=5513)
     hidden, intermediate, rows = 256, 2048, 7
     x = torch.randn(size=(rows, hidden), device="cuda", dtype=torch.bfloat16)

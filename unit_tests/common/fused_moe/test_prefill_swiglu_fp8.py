@@ -37,7 +37,9 @@ def test_explicit_alpha_preserves_activation_rounding_and_ue8m0(rows: int, dtype
 
 @pytest.mark.parametrize("rows, width, alpha", [(1, 2048, 1.0), (19, 128, 1.702), (4096, 2048, 1.0)])
 @pytest.mark.parametrize("use_sgl", [True, False])
-def test_float_scale_clamped_swiglu_matches_two_step_quantization(rows, width, alpha, use_sgl, monkeypatch):
+def test_float_scale_clamped_swiglu_matches_two_step_quantization(
+    rows: int, width: int, alpha: float, use_sgl: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul as activation
     import lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel as quantization
 
@@ -45,26 +47,23 @@ def test_float_scale_clamped_swiglu_matches_two_step_quantization(rows, width, a
         pytest.skip("Floating-scale fusion requires Hopper")
     if use_sgl and not quantization.HAS_SGL_KERNEL:
         pytest.skip("SGL quantizer unavailable")
-    monkeypatch.setattr(activation, "HAS_SGL_KERNEL", use_sgl)
-    monkeypatch.setattr(quantization, "HAS_SGL_KERNEL", use_sgl)
+    monkeypatch.setattr(target=activation, name="HAS_SGL_KERNEL", value=use_sgl)
+    monkeypatch.setattr(target=quantization, name="HAS_SGL_KERNEL", value=use_sgl)
     torch.manual_seed(5243)
     x = (6 * torch.randn(rows, 2 * width + 16, device="cuda", dtype=torch.bfloat16))[:, : 2 * width]
     x[0, :128] = 0
     x[0, 128:256] = 1e-8
     activated = torch.empty(rows, width, device="cuda", dtype=x.dtype)
-    silu_and_mul_fwd(x, activated, alpha=alpha, limit=10.0, clamp_up_add_one=False)
+    silu_and_mul_fwd(input=x, output=activated, alpha=alpha, limit=10.0, clamp_up_add_one=False)
     expected, scale = per_token_group_quant_fp8(
-        activated, 128, column_major_scales=True, scale_tma_aligned=True, use_ue8m0_scales=False
+        x=activated, group_size=128, column_major_scales=True, scale_tma_aligned=True, use_ue8m0_scales=False
     )
-    actual, actual_scale = activation.try_fuse_swiglu_fp8(
-        x,
-        128,
-        torch.float8_e4m3fn,
+    actual, actual_scale = activation.try_silu_and_mul_quant_fp8_float_scale(
+        input=x,
+        group_size=128,
+        dtype=torch.float8_e4m3fn,
         limit=10.0,
         alpha=alpha,
-        clamp_up_add_one=False,
-        is_ep=False,
-        use_ue8m0_scales=False,
     )
     assert actual_scale.stride() == scale.stride()
     assert torch.equal(actual_scale, scale)
@@ -88,25 +87,35 @@ def test_default_activation_path_still_matches_unfused(rows: int) -> None:
 @pytest.mark.parametrize(
     "change",
     [
-        {"is_autotune_warmup": True},
-        {"clamp_up_add_one": True},
         {"limit": None, "alpha": None},
+        {"limit": None},
+        {"alpha": None},
         {"group_size": 32},
         {"dtype": torch.float16},
-        {"use_ue8m0_scales": True, "use_packed_ue8m0": True, "is_ep": False},
+        {"input_dtype": torch.float16},
+        {"input_ndim": 3},
+        {"non_contig": True},
     ],
 )
-def test_swiglu_fusion_preserves_two_step_paths(change):
-    from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import try_fuse_swiglu_fp8
-
-    x = torch.zeros((8, 4096), device="cuda", dtype=torch.bfloat16)
-    args = dict(
-        group_size=128,
-        dtype=torch.float8_e4m3fn,
-        limit=10.0,
-        alpha=1.0,
-        clamp_up_add_one=False,
-        is_ep=True,
-        use_ue8m0_scales=False,
+def test_swiglu_float_scale_fusion_preserves_two_step_paths(change: dict) -> None:
+    from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
+        try_silu_and_mul_quant_fp8_float_scale,
     )
-    assert try_fuse_swiglu_fp8(x, **{**args, **change}) is None
+
+    input_dtype = change.get("input_dtype", torch.bfloat16)
+    if change.get("input_ndim") == 3:
+        x = torch.zeros((2, 4, 4096), device="cuda", dtype=input_dtype)
+    elif change.get("non_contig"):
+        x = torch.zeros((8, 8192), device="cuda", dtype=input_dtype)[:, ::2]
+    else:
+        x = torch.zeros((8, 4096), device="cuda", dtype=input_dtype)
+    assert (
+        try_silu_and_mul_quant_fp8_float_scale(
+            input=x,
+            group_size=change.get("group_size", 128),
+            dtype=change.get("dtype", torch.float8_e4m3fn),
+            limit=change["limit"] if "limit" in change else 10.0,
+            alpha=change["alpha"] if "alpha" in change else 1.0,
+        )
+        is None
+    )
