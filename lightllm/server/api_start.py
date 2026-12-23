@@ -487,6 +487,14 @@ def _launch_subprocesses(args: StartArgs):
         start_args=[(args,)],
     )
 
+    if args.output_constraint_mode == "xgrammar":
+        from .grammar_cache.server import start_grammar_cache_server
+
+        process_manager.start_submodule_processes(
+            start_funcs=[start_grammar_cache_server],
+            start_args=[(args,)],
+        )
+
     if args.run_mode in ("prefill", "decode"):
         from .pd_report.manager import start_pd_report_process
 
@@ -654,6 +662,13 @@ def pd_master_multi_worker_start(args: StartArgs):
         start_funcs=[start_prompt_cache_tree_server],
         start_args=[(args,)],
     )
+    if args.output_constraint_mode == "xgrammar":
+        from .grammar_cache.server import start_grammar_cache_server
+
+        process_manager.start_submodule_processes(
+            start_funcs=[start_grammar_cache_server],
+            start_args=[(args,)],
+        )
     return start_multiprocess_pd_master(
         args,
         ports=ports,

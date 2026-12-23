@@ -506,37 +506,88 @@ def get_pd_master_haproxy_keep_alive_timeout_seconds() -> int:
 
 @lru_cache(maxsize=None)
 def get_grammar_cache_max_items() -> int:
-    """HTTP 侧 XGrammar 编译结果缓存的最大条目数（默认 512，正整数，重启生效）。
+    """节点级共享 XGrammar 产物缓存池（及 ``pd_master`` 共享校验 key LRU）的最大条目数（默认 512，正整数，重启生效）。
 
-    作用：与字节上限共同限制 HTTP 进程内已序列化语法缓存的规模，并作为 pd_master 仅校验模式 key LRU 的条目上限。
-    价值：防止海量不同短语法无限累积导致进程常驻内存（RSS）膨胀。
-    约束：非法值或小于 1 的值会记录警告并回退到默认值 512；仅控制条目数，单条与总内存占用另受字节上限约束。
+    作用：限制单节点 ``GrammarMetadataServer`` 共享常驻产物数（不再按 HTTP worker 数量重复乘算）。
+    价值：防止海量不同短语法无限累积导致 ``/dev/shm`` 或进程常驻内存膨胀。
+    约束：非法值或小于 1 的值会记录警告并回退到默认值 512；总字节另受字节上限与 SHM 硬上限约束。
     """
     return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS", default=512, min_value=1)
 
 
 @lru_cache(maxsize=None)
 def get_grammar_cache_max_bytes() -> int:
-    """HTTP 侧 XGrammar 序列化语法缓存的总字节上限（默认 256 MiB，非负整数，重启生效）。
+    """节点级共享 XGrammar 常驻产物池的总字节上限（默认 256 MiB，非负整数，重启生效）。
 
-    作用：按序列化 JSON 的 UTF-8 字节数限制 HTTP 进程缓存总量，超过上限时按 LRU 淘汰旧条目。
-    价值：避免复杂 JSON Schema/EBNF 序列化后达数十至数百 MiB 时仅靠条目数限制引发 OOM。
-    约束：单位为字节；设为 0 表示关闭 HTTP 侧序列化缓存；负数或非法值会记录警告并回退默认值；
-    实际单条缓存上限不会超过本值。
+    作用：按序列化 JSON 的 UTF-8 字节数限制节点级共享 POSIX SHM 池常驻总量，超过上限时按 LRU 淘汰旧条目。
+    价值：多 HTTP worker 共享同一份产物池，避免 ``W × 256 MiB`` 重复缓存与重复编译。
+    约束：单位为字节；设为 0 表示关闭共享 SHM 缓存（单次编译结果仍直接写入请求槽并随槽释放回收）；
+    负数或非法值会记录警告并回退默认值；实际单条常驻上限不会超过本值。
     """
     return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES", default=256 * 1024 * 1024, min_value=0)
 
 
 @lru_cache(maxsize=None)
 def get_grammar_cache_max_entry_bytes() -> int:
-    """HTTP 侧允许写入 XGrammar 缓存的单条序列化语法字节上限（默认 32 MiB，非负整数，重启生效）。
+    """节点级共享 XGrammar 缓存池允许写入的单条序列化语法字节上限（默认 32 MiB，非负整数，重启生效）。
 
-    作用：超大语法仍会正常编译并供当前请求使用，但不会写入缓存挤占热语法空间或长期驻留内存。
-    价值：防止单条超大语法驱逐大量高频中小语法并推高 HTTP 进程稳态 RSS。
-    约束：单位为字节；设为 0 表示不缓存任何条目；负数或非法值会记录警告并回退默认值；
-    实际生效值为与 LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES 的较小值。
+    作用：超限语法跳过共享缓存池，直接返回给当前请求写入请求槽 SHM，槽位释放后立即 ``unlink`` 归还 ``/dev/shm``。
+    价值：防止单条超大语法驱逐高频中小语法或长期占用 ``/dev/shm``。
+    约束：单位为字节；设为 0 表示不写入共享缓存；负数或非法值会记录警告并回退默认值；
+    实际生效值为与 ``LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES`` 的较小值。
     """
     return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=0)
+
+
+@lru_cache(maxsize=None)
+def get_grammar_cache_max_total_shm_bytes() -> int:
+    """节点级共享 XGrammar 缓存池的 ``/dev/shm`` 硬上限（resident + writing，重启生效）。
+
+    作用：限制共享缓存池常驻与写入中预留字节总量；超限时跳过写入共享缓存，当前请求仍可继续使用本地编译结果。
+    价值：防止并发写入预留叠加打爆 ``/dev/shm``。
+    约束：单位为字节，非负整数；未设置时取 ``max(512 MiB, LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES)``；
+    非法值或负数会记录警告并回退该默认值。
+    """
+    default_total = max(512 * 1024 * 1024, get_grammar_cache_max_bytes())
+    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", default=default_total, min_value=0)
+
+
+@lru_cache(maxsize=None)
+def get_grammar_shm_reserve_bytes() -> int:
+    """写入共享 XGrammar SHM 产物前要求 ``/dev/shm`` 保留的最低空闲字节数（默认 256 MiB，非负整数，重启生效）。
+
+    作用：写入前通过 ``fstatvfs`` 检查可用空间，空间不足时先尝试淘汰未引用常驻条目，仍不足则拒绝写入返回 503。
+    价值：避免 Linux POSIX SHM 延迟分配触发 ``SIGBUS`` 导致服务进程崩溃。
+    约束：单位为字节，非负整数；负数或非法值会记录警告并回退默认值 256 MiB。
+    """
+    return _parse_int_env(name="LIGHTLLM_GRAMMAR_SHM_RESERVE_BYTES", default=256 * 1024 * 1024, min_value=0)
+
+
+@lru_cache(maxsize=None)
+def get_grammar_cache_write_timeout_s() -> float:
+    """元数据 LRU 服务等待客户端完成 POSIX SHM 写入的超时时间（默认 60.0 秒，正数，重启生效）。
+
+    作用：客户端向元数据服务申请创建 SHM 后，若写入中途崩溃/卡死未及时 commit 或 abort，
+    超过该时间后后台回收线程与惰性扫描会自动回收预留字节并 ``unlink`` 该 SHM 段。
+    价值：防止异常写入长期占用 ``/dev/shm`` 或阻塞同 key 后续请求。
+    约束：单位为秒，必须大于 0（且为有限浮点数）；非法值或非正数会记录警告并回退默认值 60.0。
+    """
+    import math
+
+    name = "LIGHTLLM_GRAMMAR_CACHE_WRITE_TIMEOUT_S"
+    default = 60.0
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid %s=%r; using default %g", name, raw, default)
+        return default
+    if not math.isfinite(value) or value <= 0:
+        logger.warning("Ignoring %s=%r (must be finite and > 0); using default %g", name, raw, default)
+        return default
+    return value
 
 
 @lru_cache(maxsize=None)
@@ -555,10 +606,9 @@ def get_model_grammar_cache_max_items(default: int = 512) -> int:
 def get_model_grammar_cache_max_bytes() -> int:
     """推理进程侧 XGrammar 语法缓存的总字节上限（默认 256 MiB，非负整数，重启生效）。
 
-    作用：按输入序列化 payload 的字节数限制推理进程 CompiledGrammar LRU 缓存总量，并以 SHA-256 摘要作为 key。
-    价值：消除旧 lru_cache 长期持有完整序列化 bytes key 与反序列化对象导致的推理进程内存膨胀。
-    约束：单位为字节（按序列化 payload 估算，实际 C++ CompiledGrammar 占用通常更小）；设为 0 表示关闭缓存；
-    负数或非法值会记录警告并回退默认值。
+    作用：按 ``CompiledGrammar.memory_size_bytes`` 限制推理进程 LRU 缓存总量，并以输入 payload 的 SHA-256 摘要作为 key。
+    价值：避免序列化 JSON 与 C++ 对象大小偏差（可达数倍），消除旧 lru_cache 长期持有完整序列化 bytes key 的内存膨胀。
+    约束：单位为字节；设为 0 表示关闭缓存；负数或非法值会记录警告并回退默认值。
     """
     return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES", default=256 * 1024 * 1024, min_value=0)
 
@@ -570,7 +620,7 @@ def get_model_grammar_cache_max_entry_bytes() -> int:
     作用：超出上限的语法仍会按请求反序列化执行，但跳过摘要计算与缓存写入，避免驱逐高频语法或长期驻留内存。
     价值：保护推理进程稳态 RSS 并避免超大语法对缓存命中率与 SHA-256 计算的冲击。
     约束：单位为字节；设为 0 表示不缓存任何条目；负数或非法值会记录警告并回退默认值；
-    实际生效值为与 LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES 的较小值。
+    实际生效值为与 ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES`` 的较小值。
     """
     return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=0)
 

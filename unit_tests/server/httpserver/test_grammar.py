@@ -162,7 +162,7 @@ def test_copied_and_pickled_params_get_artifact_from_compiler_cache(compiler, mo
         patcher.setattr(compiler._executor, "submit", MagicMock(side_effect=AssertionError("Cache miss")))
         patcher.setattr(xgr, "GrammarCompiler", MagicMock(side_effect=AssertionError("Backend recompiled")))
         payload = asyncio.run(copied.get_compiled_grammar(compiler))
-        assert payload is asyncio.run(sampling_params.get_compiled_grammar(compiler))
+        assert payload == asyncio.run(sampling_params.get_compiled_grammar(compiler))
         grammar = compiler.output_constraint_state_factory.get_grammar(payload)
         matcher = xgr.GrammarMatcher(grammar)
         assert all(matcher.accept_token(token) for token in text)
@@ -179,13 +179,13 @@ def test_completed_artifact_is_returned_without_executor_work(compiler, monkeypa
         monkeypatch.setattr(
             compiler._executor, "submit", MagicMock(side_effect=AssertionError("Cache hit reached executor"))
         )
-        assert await compiler.compile("regex", "ab") is payload
+        assert await compiler.compile("regex", "ab") == payload
 
     asyncio.run(run())
 
 
 def test_completed_artifact_cache_evicts_least_recently_used(compiler, monkeypatch):
-    compiler._cache_size = 2
+    compiler.metadata_store._max_items = 2
     compile_grammar = MagicMock(wraps=compiler._compile)
     monkeypatch.setattr(compiler, "_compile", compile_grammar)
 
@@ -206,7 +206,7 @@ def test_failed_compilation_is_retried_before_caching_success(compiler, monkeypa
             await compiler.compile("regex", "ab")
         payload = await compiler.compile("regex", "ab")
         assert payload == b"compiled artifact"
-        assert await compiler.compile("regex", "ab") is payload
+        assert await compiler.compile("regex", "ab") == payload
 
     asyncio.run(run())
     assert compile_grammar.call_count == 2
@@ -236,48 +236,43 @@ def test_getter_uses_current_constraints_after_reinitialization(compiler):
 
 
 @pytest.mark.parametrize("stop_waiter", ["cancel", "timeout"])
-def test_cold_requests_compile_independently_and_cache_only_success(compiler, monkeypatch, stop_waiter):
+def test_singleflight_isolates_waiter_cancel_and_timeout(compiler, monkeypatch, stop_waiter):
     release = Event()
-    compile_grammar = compiler._compile
+    compile_calls = []
 
     async def run():
         loop = asyncio.get_running_loop()
         started, finished = asyncio.Event(), asyncio.Event()
 
-        def slow_first_compile(*args):
+        def slow_compile(*args):
+            compile_calls.append(args)
             loop.call_soon_threadsafe(started.set)
             try:
                 assert release.wait(5)
-                return b"late artifact"
+                return b"shared artifact"
             finally:
                 loop.call_soon_threadsafe(finished.set)
 
-        monkeypatch.setattr(compiler, "_compile", slow_first_compile)
-        compiler.timeout = 0.02 if stop_waiter == "timeout" else 5
+        monkeypatch.setattr(compiler, "_compile", slow_compile)
+        compiler.timeout = 0.05 if stop_waiter == "timeout" else 5
         first = asyncio.create_task(compiler.compile("regex", "ab"))
-        try:
-            await asyncio.wait_for(started.wait(), timeout=5)
-            # The same grammar can finish on another worker while the first job
-            # is blocked. Neither a cache hit nor shared pending work is involved.
-            second_compile = MagicMock(wraps=compile_grammar)
-            monkeypatch.setattr(compiler, "_compile", second_compile)
-            compiler.timeout = 5
-            payload = await compiler.compile("regex", "ab")
-            second_compile.assert_called_once_with("regex", "ab")
+        await asyncio.wait_for(started.wait(), timeout=5)
+        compiler.timeout = 5
+        second = asyncio.create_task(compiler.compile("regex", "ab"))
+        await asyncio.sleep(0.01)
 
-            if stop_waiter == "cancel":
-                first.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await first
-            else:
-                with pytest.raises(ValueError, match="timed out"):
-                    await first
-        finally:
-            release.set()
+        if stop_waiter == "cancel":
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        else:
+            with pytest.raises(ValueError, match="timed out"):
+                await first
 
+        release.set()
         await asyncio.wait_for(finished.wait(), timeout=5)
-        # The abandoned worker's eventual result must not replace a cached success.
-        assert await compiler.compile("regex", "ab") is payload
+        assert await second == b"shared artifact"
+        assert compile_calls == [("regex", "ab")]
 
     try:
         asyncio.run(run())
@@ -287,9 +282,13 @@ def test_cold_requests_compile_independently_and_cache_only_success(compiler, mo
 
 @pytest.mark.parametrize("explicit_eos", [None, [255]])
 def test_pd_master_compiler_resolves_eos_before_model_loading(monkeypatch, tmp_path, explicit_eos):
+    import uuid
     from lightllm.server.core.objs import StartArgs
-    from lightllm.server.httpserver.grammar import create_output_grammar_compiler
+    from lightllm.server.httpserver.grammar import OutputGrammarCompiler, create_output_grammar_compiler
+    from lightllm.utils.envs_utils import get_unique_server_name
 
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "test_pd_eos_" + uuid.uuid4().hex)
+    get_unique_server_name.cache_clear()
     (tmp_path / "config.json").write_text('{"model_type":"llama","vocab_size":257,"eos_token_id":256}')
     args = StartArgs(run_mode="pd_master", model_dir=str(tmp_path), eos_id=explicit_eos)
     stop_ids = explicit_eos if explicit_eos is not None else [256]
@@ -299,12 +298,20 @@ def test_pd_master_compiler_resolves_eos_before_model_loading(monkeypatch, tmp_p
         compiler = create_output_grammar_compiler(args, tokenizer)
     try:
         create_info.assert_called_once_with(tokenizer, vocab_size=257, stop_token_ids=stop_ids)
-        payload = asyncio.run(compiler.compile("regex", "a"))
+        assert compiler.validate_only is True
+        asyncio.run(compiler.validate("regex", "a"))
+    finally:
+        compiler.shutdown()
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
+        local_compiler = OutputGrammarCompiler(tokenizer, 257, stop_ids)
+    try:
+        payload = asyncio.run(local_compiler.compile("regex", "a"))
         matcher = xgr.GrammarMatcher(xgr.CompiledGrammar.deserialize_json(payload.decode(), info))
         assert matcher.accept_token(ord("a"))
         assert matcher.accept_token(stop_ids[0]) and matcher.is_terminated()
     finally:
-        compiler.shutdown()
+        local_compiler.shutdown()
+        get_unique_server_name.cache_clear()
 
 
 def test_dictionary_schema_is_serialized_during_initialization():
@@ -390,15 +397,25 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
 
     compiler._max_cache_bytes = 20
     compiler._max_entry_bytes = 12
+    store = compiler.metadata_store
+    store._max_cache_bytes = 20
+    store._max_entry_bytes = 12
+    store._max_total_shm_bytes = 100
+    store._shm_reserve_bytes = 0
     compiler._malloc_trim_min_bytes = 10
     payloads = {"a": b"1" * 10, "b": b"2" * 10, "c": b"3" * 10, "huge": b"4" * 15}
     calls = []
     trim_threads = []
     loop_thread_id = []
 
-    def fake_compile(kind, value):
+    def fake_compile_grammar(kind, value):
         calls.append(value)
-        return payloads[value]
+
+        class FakeCompiled:
+            def serialize_json(self):
+                return payloads[value].decode("utf-8")
+
+        return FakeCompiled()
 
     def fake_trim(force=False, min_interval_s=10.0):
         import threading
@@ -406,7 +423,7 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
         trim_threads.append(threading.get_ident())
         return True
 
-    monkeypatch.setattr(compiler, "_compile", fake_compile)
+    monkeypatch.setattr(compiler, "_compile_grammar", fake_compile_grammar)
     monkeypatch.setattr(grammar_module, "maybe_malloc_trim", fake_trim)
 
     async def run():
@@ -415,18 +432,17 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
         loop_thread_id.append(threading.get_ident())
         assert await compiler.compile("regex", "a") == payloads["a"]
         assert await compiler.compile("regex", "b") == payloads["b"]
-        assert compiler._cache_bytes == 20
+        assert store.stats()["resident_bytes"] == 20
         assert await compiler.compile("regex", "c") == payloads["c"]
-        assert compiler._cache_bytes == 20
-        assert ("regex", "a") not in compiler._cache
-        # Oversized payload (> max_entry_bytes) is returned but never cached.
+        assert store.stats()["resident_bytes"] == 20
+        assert compiler._make_key("regex", "a") not in store._resident
+        # Oversized payload (> max_entry_bytes) is returned directly and never cached.
         assert await compiler.compile("regex", "huge") == payloads["huge"]
-        assert ("regex", "huge") not in compiler._cache
-        assert compiler._cache_bytes == 20
+        assert compiler._make_key("regex", "huge") not in store._resident
+        assert store.stats()["resident_bytes"] == 20
         # Calling huge again recompiles; calling b hits cache.
         assert await compiler.compile("regex", "huge") == payloads["huge"]
         assert await compiler.compile("regex", "b") == payloads["b"]
-        await asyncio.sleep(0)
 
     asyncio.run(run())
     compiler.shutdown()
@@ -439,6 +455,8 @@ def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(comp
 
     compiler._max_cache_bytes = 20
     compiler._max_entry_bytes = 12
+    compiler.metadata_store._max_cache_bytes = 20
+    compiler.metadata_store._max_entry_bytes = 12
     calls = []
 
     def fake_compile(kind, value):
@@ -452,7 +470,7 @@ def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(comp
     async def run():
         compiled = await sampling_params.verify_cpu_async(compiler)
         assert compiled == b"x" * 15
-        assert ("regex", "huge") not in compiler._cache
+        assert compiler.metadata_store.stats()["resident_items"] == 0
 
         manager = HttpServerManager.__new__(HttpServerManager)
         manager.output_grammar_compiler = compiler
@@ -507,9 +525,8 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
         assert asyncio.run(p_ok.verify_cpu_async(compiler)) is None
         assert asyncio.run(p_ok.verify_cpu_async(compiler)) is None
         assert compile_calls == [("regex", "ab")]
-        assert compiler._cache_bytes == 0
-        assert len(compiler._cache) == 0
-        assert ("regex", "ab") in compiler._validated_keys
+        assert compiler.metadata_store.stats()["resident_bytes"] == 0
+        assert compiler.metadata_store.stats()["validated_keys"] == 1
         assert trim_calls == []
 
         p_bad = SamplingParams()

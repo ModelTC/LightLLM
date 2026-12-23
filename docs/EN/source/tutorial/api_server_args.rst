@@ -475,14 +475,17 @@ Output Constraint Parameters
     HTTP grammar compilation wait timeout in seconds. Defaults to ``30.0`` and must be positive.
     Invalid grammars, compilation failures, or timeouts return HTTP 400 before inference or streaming starts.
 
-    XGrammar cache memory limits can be configured via the following environment variables (take effect on restart; invalid or out-of-range values log a warning and fall back to defaults):
+    XGrammar shared cache pool memory limits can be configured via the following environment variables (take effect on restart; invalid or out-of-range values log a warning and fall back to defaults):
 
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS``: Maximum number of entries in the HTTP serialized grammar cache (and the ``pd_master`` validation-only key LRU). Default ``512`` (positive integer).
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES``: Total byte limit for the HTTP serialized grammar cache. Default ``268435456`` (256 MiB, non-negative integer; ``0`` disables caching).
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: Maximum serialized byte size of a single entry cached on the HTTP side. Default ``33554432`` (32 MiB, non-negative integer; ``0`` caches nothing, capped by total byte limit). Oversized grammars are still compiled and reused once for the current request to avoid duplicate compilation.
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS``: Maximum number of entries in the node-wide shared XGrammar artifact pool (and the ``pd_master`` shared validation-only key LRU). Default ``512`` (positive integer).
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES``: Total byte limit for resident artifacts in the node-wide POSIX SHM pool. Default ``268435456`` (256 MiB, non-negative integer; ``0`` disables shared caching). All HTTP workers share one RPyC metadata LRU service; misses compile locally, write to SHM, and commit, while hits read into the request slot's ``shm_grammar_{index}`` (unlinked on slot release).
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: Maximum serialized byte size of a single entry stored in the shared pool. Default ``33554432`` (32 MiB, non-negative integer; ``0`` disables shared caching, capped by total byte limit). Oversized grammars bypass the shared pool and go straight to the request slot SHM, which is unlinked on slot release.
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES``: Hard ``/dev/shm`` ceiling for the shared pool (resident + in-flight writes). Defaults to ``max(512 MiB, LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES)`` (non-negative integer); when exceeded, shared caching is skipped while the current request still uses its compiled payload.
+    * ``LIGHTLLM_GRAMMAR_SHM_RESERVE_BYTES``: Minimum free space required in ``/dev/shm`` before creating a shared artifact. Default ``268435456`` (256 MiB, non-negative integer); if low, resident entries are evicted first, otherwise shared caching is skipped to avoid ``SIGBUS``.
+    * ``LIGHTLLM_GRAMMAR_CACHE_WRITE_TIMEOUT_S``: Timeout in seconds for a client to finish writing into a server-created SHM segment and commit it. Default ``60.0`` (positive finite float); timed-out writes are automatically reclaimed and unlinked.
     * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ITEMS``: Maximum number of entries in the inference-worker ``CompiledGrammar`` cache. Default ``512`` (positive integer).
-    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES``: Total byte limit (measured in serialized payload bytes) for the inference-worker grammar cache. Default ``268435456`` (256 MiB, non-negative integer; ``0`` disables caching).
-    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: Maximum serialized payload byte size of a single entry cached on the inference worker. Default ``33554432`` (32 MiB, non-negative integer; ``0`` caches nothing, capped by total byte limit).
+    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES``: Total byte limit (measured in ``CompiledGrammar.memory_size_bytes``) for the inference-worker grammar cache. Default ``268435456`` (256 MiB, non-negative integer; ``0`` disables caching).
+    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: Maximum serialized payload byte size allowed into the inference-worker cache. Default ``33554432`` (32 MiB, non-negative integer; ``0`` caches nothing, capped by total byte limit).
 
 Multimodal Parameters
 ---------------------

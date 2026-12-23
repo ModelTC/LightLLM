@@ -1,27 +1,92 @@
 import asyncio
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+import threading
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
 
+from lightllm.server.grammar_cache.client import GrammarMetadataClient
+from lightllm.server.grammar_cache.metadata_store import (
+    DEFAULT_MAX_CACHE_BYTES,
+    DEFAULT_MAX_ENTRY_BYTES,
+    DEFAULT_MAX_ITEMS,
+    DEFAULT_MAX_TOTAL_SHM_BYTES,
+    DEFAULT_SHM_RESERVE_BYTES,
+    DEFAULT_WRITE_TIMEOUT_S,
+    GrammarMetadataStore,
+    MetaKey,
+)
+from lightllm.server.grammar_cache.types import read_artifact_bytes, write_artifact_bytes
 from lightllm.utils.config_utils import get_eos_token_ids, get_vocab_size
 from lightllm.utils.envs_utils import (
     get_grammar_cache_max_bytes,
     get_grammar_cache_max_entry_bytes,
     get_grammar_cache_max_items,
+    get_grammar_cache_max_total_shm_bytes,
+    get_grammar_cache_write_timeout_s,
+    get_grammar_shm_reserve_bytes,
 )
+from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.grammar_utils import create_tokenizer_info, maybe_malloc_trim
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
+_ASYNC_SHM_IO_THRESHOLD_BYTES = 1024 * 1024
+_POLL_MIN_S = 0.005
+_POLL_MAX_S = 0.05
+_MAX_READ_RETRIES = 3
+
+
+class _LocalMetadataAdapter:
+    """Async adapter wrapping an in-process ``GrammarMetadataStore`` (single-worker PD master / tests)."""
+
+    def __init__(self, store: GrammarMetadataStore, worker_id: str = "local"):
+        self.store = store
+        self.worker_id = worker_id
+
+    async def lookup(self, key: MetaKey) -> Tuple[str, Optional[tuple]]:
+        return self.store.lookup(key)
+
+    async def register_write(self, key: MetaKey, payload_len: int) -> Tuple[str, Optional[tuple]]:
+        return self.store.register_write(self.worker_id, key, payload_len)
+
+    async def commit_write(self, entry_id: int, write_token: str) -> Tuple[str, Optional[tuple]]:
+        return self.store.commit_write(self.worker_id, entry_id, write_token)
+
+    async def abort_write(self, entry_id: int, write_token: str) -> bool:
+        return self.store.abort_write(self.worker_id, entry_id, write_token)
+
+    async def lookup_validated(self, key: MetaKey) -> bool:
+        return self.store.lookup_validated(key)
+
+    async def record_validated(self, key: MetaKey) -> None:
+        self.store.record_validated(key)
+
+    async def stats(self) -> Dict[str, int]:
+        return self.store.stats()
+
+    def close(self) -> None:
+        self.store.shutdown()
+
+
+@dataclass
+class _LocalJob:
+    is_validation: bool
+    loop: asyncio.AbstractEventLoop
+    future: asyncio.Future
+
 
 def create_output_grammar_compiler(args, tokenizer):
+    """Create a grammar compiler backed by the RPyC metadata LRU server (or local store for 1-worker pd_master)."""
     if args.output_constraint_mode != "xgrammar":
         return None
-    # PD master starts without loading a model, so it may not have resolved
-    # --eos_id yet. Use the same model-config fallback as inference startup.
     eos_ids = args.eos_id if args.eos_id is not None else get_eos_token_ids(args.model_dir)
-    validate_only = getattr(args, "run_mode", None) == "pd_master"
+    run_mode = getattr(args, "run_mode", None)
+    workers = getattr(args, "httpserver_workers", 1) or 1
+    validate_only = run_mode == "pd_master"
+    use_remote_metadata = run_mode in ("normal", "prefill", "decode") or (run_mode == "pd_master" and workers > 1)
+    metadata_backend = GrammarMetadataClient() if use_remote_metadata else None
     return OutputGrammarCompiler(
         tokenizer=tokenizer,
         vocab_size=get_vocab_size(args.model_dir),
@@ -30,12 +95,16 @@ def create_output_grammar_compiler(args, tokenizer):
         cache_size=get_grammar_cache_max_items(),
         max_cache_bytes=get_grammar_cache_max_bytes(),
         max_entry_bytes=get_grammar_cache_max_entry_bytes(),
+        max_total_shm_bytes=get_grammar_cache_max_total_shm_bytes(),
+        shm_reserve_bytes=get_grammar_shm_reserve_bytes(),
+        write_timeout_s=get_grammar_cache_write_timeout_s(),
         validate_only=validate_only,
+        metadata_backend=metadata_backend,
     )
 
 
 class OutputGrammarCompiler:
-    """Compile and serialize grammars before requests enter the inference pipeline."""
+    """Compiles grammars lazily on cache misses and copies cached bytes from shared POSIX SHM."""
 
     def __init__(
         self,
@@ -43,95 +112,219 @@ class OutputGrammarCompiler:
         vocab_size: int,
         eos_ids: Sequence[int],
         timeout: float = 30.0,
-        cache_size: int = 512,
-        max_cache_bytes: int = 256 * 1024 * 1024,
-        max_entry_bytes: int = 32 * 1024 * 1024,
+        cache_size: int = DEFAULT_MAX_ITEMS,
+        max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES,
+        max_entry_bytes: int = DEFAULT_MAX_ENTRY_BYTES,
+        max_total_shm_bytes: int = DEFAULT_MAX_TOTAL_SHM_BYTES,
+        shm_reserve_bytes: int = DEFAULT_SHM_RESERVE_BYTES,
+        write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
         validate_only: bool = False,
         malloc_trim_min_bytes: int = 16 * 1024 * 1024,
         validation_trim_min_bytes: int = 4 * 1024 * 1024,
+        malloc_trim_interval_s: float = 10.0,
+        metadata_backend=None,
     ):
         import xgrammar as xgr
 
-        self.timeout = timeout
+        self.timeout = float(timeout)
         self.vocab_size = vocab_size
         self.validate_only = bool(validate_only)
         self.tokenizer_info = create_tokenizer_info(tokenizer, vocab_size, list(eos_ids))
-        self._compiler = xgr.GrammarCompiler(self.tokenizer_info, max_threads=2, cache_enabled=False)
+        self._serialization_version = xgr.get_serialization_version()
+        self._compiler = None
+        self._compiler_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="grammar-compile")
-        # Only completed artifacts are cached; the HTTP event loop owns these caches.
-        self._cache: OrderedDict[Tuple[str, str], bytes] = OrderedDict()
-        self._cache_size = max(1, int(cache_size))
         self._max_cache_bytes = max(0, int(max_cache_bytes))
         self._max_entry_bytes = (
             min(max(0, int(max_entry_bytes)), self._max_cache_bytes) if self._max_cache_bytes > 0 else 0
         )
         self._malloc_trim_min_bytes = max(0, int(malloc_trim_min_bytes))
         self._validation_trim_min_bytes = max(0, int(validation_trim_min_bytes))
-        self._cache_bytes = 0
-        # Validation-only LRU (used by pd_master) stores keys without retaining serialized JSON blobs.
-        self._validated_keys: OrderedDict[Tuple[str, str], None] = OrderedDict()
+        self._malloc_trim_interval_s = float(malloc_trim_interval_s)
+        self._trim_pending = False
+
+        self._inflight_lock = threading.Lock()
+        self._inflight: Dict[MetaKey, _LocalJob] = {}
+        self._local_coalesced = 0
+
+        if metadata_backend is not None:
+            self._meta = metadata_backend
+            self.metadata_store = getattr(metadata_backend, "store", None)
+        else:
+            store = GrammarMetadataStore(
+                max_items=cache_size,
+                max_cache_bytes=max_cache_bytes,
+                max_entry_bytes=max_entry_bytes,
+                max_total_shm_bytes=max_total_shm_bytes,
+                shm_reserve_bytes=shm_reserve_bytes,
+                write_timeout_s=write_timeout_s,
+                validate_only=validate_only,
+            )
+            self.metadata_store = store
+            self._meta = _LocalMetadataAdapter(store)
 
     async def validate(self, kind: str, value: str) -> None:
-        """Validate a grammar without caching or retaining serialized JSON payloads (used by pd_master)."""
-        key = (kind, value)
-        if key in self._cache:
-            self._cache.move_to_end(key)
+        key = self._make_key(kind, value)
+        if await self._meta.lookup_validated(key):
             return
-        if key in self._validated_keys:
-            self._validated_keys.move_to_end(key)
-            return
-
-        try:
-            loop = asyncio.get_running_loop()
-            await asyncio.wait_for(
-                loop.run_in_executor(self._executor, self._compile_for_validation, kind, value), timeout=self.timeout
-            )
-        except asyncio.TimeoutError as exc:
-            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
-        except Exception as exc:
-            logger.exception("Failed to compile %s output grammar", kind)
-            raise ValueError(f"Failed to compile {kind} grammar: {exc}") from exc
-
-        self._validated_keys[key] = None
-        self._validated_keys.move_to_end(key)
-        while len(self._validated_keys) > self._cache_size:
-            self._validated_keys.popitem(last=False)
+        await self._await_local_singleflight(
+            key=key, kind=kind, value=value, is_validation=True, deadline=time.monotonic() + self.timeout
+        )
 
     async def compile(self, kind: str, value: str) -> bytes:
-        key = (kind, value)
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return self._cache[key]
+        if self.validate_only:
+            raise ValueError("Cannot compile serialized grammar in validate_only mode")
 
-        try:
-            loop = asyncio.get_running_loop()
-            # Each cache miss owns its job, so timeout/cancellation affects only this request.
-            payload = await asyncio.wait_for(
-                loop.run_in_executor(self._executor, self._compile, kind, value), timeout=self.timeout
+        key = self._make_key(kind, value)
+        deadline = time.monotonic() + self.timeout
+        read_retries = 0
+        while True:
+            status, data = await self._meta.lookup(key)
+            if status == "ready":
+                entry_id, payload_len = data
+                try:
+                    return await self._read_payload(entry_id, payload_len)
+                except FileNotFoundError:
+                    # Rare race: entry was LRU-evicted between lookup and shm_open.
+                    read_retries += 1
+                    if read_retries >= _MAX_READ_RETRIES:
+                        return await self._await_local_singleflight(
+                            key=key, kind=kind, value=value, is_validation=False, deadline=deadline
+                        )
+                    continue
+            if status == "writing":
+                await self._sleep_until_retry(kind, deadline, data[0] if data else _POLL_MAX_S)
+                continue
+            return await self._await_local_singleflight(
+                key=key, kind=kind, value=value, is_validation=False, deadline=deadline
             )
-        except asyncio.TimeoutError as exc:
-            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
-        except Exception as exc:
-            logger.exception("Failed to compile %s output grammar", kind)
-            raise ValueError(f"Failed to compile {kind} grammar: {exc}") from exc
 
-        if self._store_cache(key, payload):
-            # Offload glibc arena trimming so the asyncio event loop never stalls on arena locks.
-            loop.run_in_executor(self._executor, maybe_malloc_trim)
-        return payload
+    async def stats(self) -> Dict[str, int]:
+        stats = dict(await self._meta.stats())
+        with self._inflight_lock:
+            stats["local_singleflight_coalesced"] = self._local_coalesced
+        return stats
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=True, cancel_futures=True)
+        self._meta.close()
+
+    async def _await_local_singleflight(
+        self, *, key: MetaKey, kind: str, value: str, is_validation: bool, deadline: float
+    ):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
+
+        loop = asyncio.get_running_loop()
+        start_job = False
+        with self._inflight_lock:
+            job = self._inflight.get(key)
+            if job is not None and job.is_validation == is_validation and job.loop is loop:
+                self._local_coalesced += 1
+            else:
+                job = _LocalJob(is_validation=is_validation, loop=loop, future=loop.create_future())
+                self._inflight[key] = job
+                start_job = True
+
+        if start_job:
+            loop.create_task(self._run_local_job(key=key, kind=kind, value=value, job=job, deadline=deadline))
+
+        try:
+            return await asyncio.wait_for(asyncio.shield(job.future), timeout=remaining)
+        except asyncio.TimeoutError as exc:
+            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
+
+    async def _run_local_job(self, *, key: MetaKey, kind: str, value: str, job: _LocalJob, deadline: float) -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            if job.is_validation:
+                await loop.run_in_executor(self._executor, self._compile_for_validation, kind, value)
+                await self._meta.record_validated(key)
+                result = None
+            else:
+                payload = await loop.run_in_executor(self._executor, self._compile, kind, value)
+                if not payload:
+                    raise ValueError("Compiled grammar payload is empty")
+                if self._max_cache_bytes > 0 and len(payload) <= self._max_entry_bytes:
+                    await self._try_publish_payload(key=key, payload=payload)
+                result = payload
+            with self._inflight_lock:
+                if self._inflight.get(key) is job:
+                    del self._inflight[key]
+            if not job.future.done():
+                job.future.set_result(result)
+        except Exception as exc:
+            with self._inflight_lock:
+                if self._inflight.get(key) is job:
+                    del self._inflight[key]
+            err = exc if isinstance(exc, ValueError) else ValueError(f"Failed to compile {kind} grammar: {exc}")
+            if not isinstance(exc, ValueError):
+                logger.exception("Failed to compile %s output grammar", kind)
+            if not job.future.done():
+                job.future.set_exception(err)
+
+    async def _try_publish_payload(self, *, key: MetaKey, payload: bytes) -> None:
+        """Best-effort publish into the shared SHM LRU; caller still returns ``payload`` if skipped."""
+        loop = asyncio.get_running_loop()
+        payload_len = len(payload)
+        try:
+            status, data = await self._meta.register_write(key, payload_len)
+            if status != "write":
+                return
+            entry_id, write_token = data
+            try:
+                if payload_len >= _ASYNC_SHM_IO_THRESHOLD_BYTES:
+                    await loop.run_in_executor(self._executor, write_artifact_bytes, entry_id, payload)
+                else:
+                    write_artifact_bytes(entry_id, payload)
+            except BaseException:
+                try:
+                    await self._meta.abort_write(entry_id, write_token)
+                except Exception:
+                    logger.warning("Failed to abort grammar SHM write entry_id=%d", entry_id, exc_info=True)
+                raise
+            commit_status, _ = await self._meta.commit_write(entry_id, write_token)
+            if commit_status != "ready":
+                logger.warning("Grammar SHM write expired before commit for entry_id=%d", entry_id)
+        except (ServerBusyError, OSError) as exc:
+            logger.warning("Skipping shared grammar cache write: %s", exc)
+
+    async def _read_payload(self, entry_id: int, payload_len: int) -> bytes:
+        if payload_len >= _ASYNC_SHM_IO_THRESHOLD_BYTES:
+            return await asyncio.get_running_loop().run_in_executor(
+                self._executor, read_artifact_bytes, entry_id, payload_len
+            )
+        return read_artifact_bytes(entry_id, payload_len)
+
+    async def _sleep_until_retry(self, kind: str, deadline: float, hint_s: float) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
+        await asyncio.sleep(min(remaining, max(_POLL_MIN_S, min(_POLL_MAX_S, float(hint_s)))))
+
+    def _make_key(self, kind: str, value: str) -> MetaKey:
+        return (self._serialization_version, kind, value)
+
+    def _get_compiler(self):
+        if self._compiler is None:
+            with self._compiler_lock:
+                if self._compiler is None:
+                    import xgrammar as xgr
+
+                    self._compiler = xgr.GrammarCompiler(self.tokenizer_info, max_threads=2, cache_enabled=False)
+        return self._compiler
 
     def _compile_grammar(self, kind: str, value: str):
+        compiler = self._get_compiler()
         if kind == "json":
-            return self._compiler.compile_json_schema(value)
+            return compiler.compile_json_schema(value)
         if kind == "regex":
-            return self._compiler.compile_regex(value)
+            return compiler.compile_regex(value)
         if kind == "grammar":
             if value == "json":
-                return self._compiler.compile_json_schema('{"type":"object"}')
-            return self._compiler.compile_grammar(value)
+                return compiler.compile_json_schema('{"type":"object"}')
+            return compiler.compile_grammar(value)
         raise ValueError(f"Unsupported constraint kind: {kind}")
 
     def _compile(self, kind: str, value: str) -> bytes:
@@ -140,31 +333,13 @@ class OutputGrammarCompiler:
             payload = grammar.serialize_json().encode("utf-8")
         finally:
             del grammar
-        if len(payload) >= self._malloc_trim_min_bytes:
-            maybe_malloc_trim()
+        if len(payload) >= self._malloc_trim_min_bytes or self._trim_pending:
+            self._trim_pending = not maybe_malloc_trim(min_interval_s=self._malloc_trim_interval_s)
         return payload
 
     def _compile_for_validation(self, kind: str, value: str) -> None:
         grammar = self._compile_grammar(kind, value)
         memory_size_bytes = grammar.memory_size_bytes
         del grammar
-        if memory_size_bytes >= self._validation_trim_min_bytes:
-            maybe_malloc_trim()
-
-    def _store_cache(self, key: Tuple[str, str], payload: bytes) -> bool:
-        payload_len = len(payload)
-        if self._max_cache_bytes <= 0 or payload_len > self._max_entry_bytes:
-            return False
-        old = self._cache.pop(key, None)
-        if old is not None:
-            self._cache_bytes -= len(old)
-        self._cache[key] = payload
-        self._cache.move_to_end(key)
-        self._cache_bytes += payload_len
-        evicted_bytes = 0
-        while len(self._cache) > self._cache_size or self._cache_bytes > self._max_cache_bytes:
-            _, evicted = self._cache.popitem(last=False)
-            evicted_len = len(evicted)
-            self._cache_bytes -= evicted_len
-            evicted_bytes += evicted_len
-        return evicted_bytes >= self._malloc_trim_min_bytes
+        if memory_size_bytes >= self._validation_trim_min_bytes or self._trim_pending:
+            self._trim_pending = not maybe_malloc_trim(min_interval_s=self._malloc_trim_interval_s)

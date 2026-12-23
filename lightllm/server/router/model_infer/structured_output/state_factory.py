@@ -120,6 +120,7 @@ class _DigestGrammarCache:
             self._misses += 1
 
         grammar = self._loader(payload)
+        entry_bytes = int(getattr(grammar, "memory_size_bytes", payload_len))
         evicted = []
         evicted_bytes = 0
         with self._lock:
@@ -129,8 +130,8 @@ class _DigestGrammarCache:
                 evicted.append(grammar)
                 grammar = existing[0]
             else:
-                self._cache[key] = (grammar, payload_len)
-                self._cache_bytes += payload_len
+                self._cache[key] = (grammar, entry_bytes)
+                self._cache_bytes += entry_bytes
                 while len(self._cache) > self._maxsize or self._cache_bytes > self._max_cache_bytes:
                     _, (old, old_len) = self._cache.popitem(last=False)
                     self._cache_bytes -= old_len

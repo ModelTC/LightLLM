@@ -171,7 +171,7 @@ def test_unconstrained_batch_does_not_compile_or_allocate_mask(compiler):
     init_request(compiler, req)
     assert allowed([req]).all()
     assert req.output_constraint is None
-    assert not compiler._cache
+    assert compiler.metadata_store.stats()["resident_items"] == 0
 
 
 @pytest.mark.parametrize("current_dp_rank", [0, 1])
@@ -431,6 +431,11 @@ def test_json_object_does_not_accept_array_root(compiler):
 
 
 def test_wrapped_tokenizer_uses_underlying_hf_tokenizer(monkeypatch):
+    import uuid
+    from lightllm.utils.envs_utils import get_unique_server_name
+
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "test_wrap_tok_" + uuid.uuid4().hex)
+    get_unique_server_name.cache_clear()
     tokenizer = object()
     wrapper = SimpleNamespace(tokenizer=SimpleNamespace(tokenizer=tokenizer))
     received = []
@@ -441,6 +446,9 @@ def test_wrapped_tokenizer_uses_underlying_hf_tokenizer(monkeypatch):
 
     monkeypatch.setattr(xgr.TokenizerInfo, "from_huggingface", from_huggingface)
     compiler = OutputGrammarCompiler(wrapper, 257, [256])
-    asyncio.run(compiler.compile("regex", "ab"))
-    compiler.shutdown()
+    try:
+        asyncio.run(compiler.compile("regex", "ab"))
+    finally:
+        compiler.shutdown()
+        get_unique_server_name.cache_clear()
     assert received == [tokenizer]

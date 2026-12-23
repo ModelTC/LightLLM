@@ -72,12 +72,17 @@ def cpu_cache_factory(monkeypatch):
 
 
 @pytest.fixture
-def compiler():
+def compiler(monkeypatch):
+    import uuid
     from unittest.mock import patch
 
     import xgrammar as xgr
     from lightllm.server.httpserver.grammar import OutputGrammarCompiler
     from lightllm.server.router.model_infer.structured_output.state_factory import OutputConstraintStateFactory
+    from lightllm.utils.envs_utils import get_unique_server_name
+
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "test_grammar_" + uuid.uuid4().hex)
+    get_unique_server_name.cache_clear()
 
     # A complete byte vocabulary makes these tests independent of model files.
     vocab = [bytes([i]) for i in range(256)] + [b"<eos>"]
@@ -87,3 +92,4 @@ def compiler():
         compiler.output_constraint_state_factory = OutputConstraintStateFactory(object(), 257, [256])
     yield compiler
     compiler.shutdown()
+    get_unique_server_name.cache_clear()

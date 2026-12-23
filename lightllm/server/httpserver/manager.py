@@ -670,6 +670,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
         req_objs: List[Req],
     ) -> None:
         for obj in req_objs:
+            obj.unlink_compiled_grammar()
             await self.shm_req_manager.async_put_back_req_obj(obj)
         for req_index in alloced_req_indexes:
             await self.shm_req_manager.async_release_req_index(req_index)
@@ -1091,6 +1092,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 self.req_id_to_out_inf.pop(req_status.group_req_objs.group_req_id, None)
                 for req in req_status.group_req_objs.shm_req_objs:
                     logger.debug(f"httpserver release req_id {req.request_id}, index {req.index_in_shm_mem}")
+                    req.unlink_compiled_grammar()
                     await self.shm_req_manager.async_put_back_req_obj(req)
                     await self.shm_req_manager.async_release_req_index(req.index_in_shm_mem)
                 await self._release_multimodal_resources(req_status.group_req_objs.multimodal_params)

@@ -21,6 +21,11 @@ def get_pd_master_unix_socket_address(service_name: str) -> bytes:
     return get_abstract_unix_socket_address(service_name, unique_server_name)
 
 
+def get_grammar_cache_unix_socket_address() -> bytes:
+    """Build the node-wide GrammarMetadataServer abstract Unix socket address."""
+    return get_pd_master_unix_socket_address("grammar_cache")
+
+
 def get_pd_report_ipc_address() -> str:
     """Decode 推理进程把上报推给本机 pd_report。每次服务启动使用不同的路径。"""
     from lightllm.utils.envs_utils import get_unique_server_name

@@ -7,6 +7,7 @@ from lightllm.server.core.objs.req import ChunkedPrefillReq
 from lightllm.server.multimodal_params import ImageItem
 from lightllm.server.tokenizer import get_tokenizer
 from lightllm.utils.config_utils import get_hidden_size
+from lightllm.utils.envs_utils import get_grammar_cache_max_total_shm_bytes
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -95,8 +96,17 @@ def _get_recommended_shm_size_gb(args, max_image_resolution=(3940, 2160), dtype_
     req_class_size = ctypes.sizeof(ChunkedPrefillReq)
     req_shm_size_bytes = req_class_size * args.running_max_req_size
 
+    grammar_shm_size_bytes = (
+        get_grammar_cache_max_total_shm_bytes()
+        if getattr(args, "output_constraint_mode", None) == "xgrammar"
+        and getattr(args, "run_mode", None) in ("normal", "prefill", "decode")
+        else 0
+    )
+
     if not args.enable_multimodal:
-        total_recommended_shm_size_gb = (req_shm_size_bytes + input_token_logprob_size_bytes) / (1024 ** 3) + 2
+        total_recommended_shm_size_gb = (
+            req_shm_size_bytes + input_token_logprob_size_bytes + grammar_shm_size_bytes
+        ) / (1024 ** 3) + 2
     else:
         # 存储图片数据所需的shm大小
         num_channels = 3
@@ -132,6 +142,7 @@ def _get_recommended_shm_size_gb(args, max_image_resolution=(3940, 2160), dtype_
             args.cache_capacity * (image_size_bytes + image_token_size_bytes)
             + req_shm_size_bytes
             + input_token_logprob_size_bytes
+            + grammar_shm_size_bytes
         )
 
         total_recommended_shm_size_gb = total_recommended_shm_size_gb / (1024 ** 3) + 2
