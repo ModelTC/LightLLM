@@ -19,36 +19,11 @@ original behavior for clients and proxies that require response status and
 headers immediately.
 """
 
-from typing import Any, AsyncGenerator
-
 import anyio
 from fastapi.responses import StreamingResponse
 from starlette.types import Send
 
 from lightllm.utils.envs_utils import get_env_start_args
-
-
-async def aclose_if_possible(iterator: Any) -> None:
-    aclose = getattr(iterator, "aclose", None)
-    if callable(aclose):
-        await aclose()
-
-
-async def close_on_exit(outer: Any, *inners: Any) -> AsyncGenerator[Any, None]:
-    """Yield from ``outer`` and deterministically close ``outer`` and all owned ``inners`` on exit."""
-    try:
-        async for item in outer:
-            yield item
-    finally:
-        first_exc = None
-        for gen in (outer, *inners):
-            try:
-                await aclose_if_possible(gen)
-            except BaseException as exc:
-                if first_exc is None:
-                    first_exc = exc
-        if first_exc is not None:
-            raise first_exc
 
 
 class CustomStreamingResponse(StreamingResponse):
@@ -106,8 +81,10 @@ class CustomStreamingResponse(StreamingResponse):
 
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
-            # Starlette's StreamingResponse.__call__ cancels stream_response via
-            # a level-triggered anyio CancelScope on http.disconnect; shield the
-            # close path so awaiting cleanup inside downstream generators completes.
-            with anyio.CancelScope(shield=True):
-                await aclose_if_possible(self.body_iterator)
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if callable(aclose):
+                # Starlette's StreamingResponse.__call__ cancels stream_response via
+                # a level-triggered anyio CancelScope on http.disconnect; shield the
+                # close path so awaiting cleanup inside body_iterator completes.
+                with anyio.CancelScope(shield=True):
+                    await aclose()

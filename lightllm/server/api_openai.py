@@ -49,7 +49,7 @@ from lightllm.utils.envs_utils import get_unique_server_name
 from dataclasses import dataclass
 
 from .api_errors import create_error_response
-from .api_stream_obj import CustomStreamingResponse, aclose_if_possible, close_on_exit
+from .api_stream_obj import CustomStreamingResponse
 from .api_models import (
     ChatCompletionRequest,
     CompletionRequest,
@@ -130,8 +130,6 @@ async def _safe_stream_wrapper(stream_generator):
         logger.warning(str(e))
         # Client is gone — there's no point yielding more SSE chunks. Stop quietly.
         return
-    finally:
-        await aclose_if_possible(stream_generator)
 
 
 def _serialize_sse_chunk(chunk, choice_nulls=(), response_nulls=(), logprobs: Optional[Any] = None):
@@ -934,9 +932,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
 
     background_tasks = BackgroundTasks()
     return CustomStreamingResponse(
-        content=_safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
-        media_type="text/event-stream",
-        background=background_tasks,
+        _safe_stream_wrapper(stream_results()), media_type="text/event-stream", background=background_tasks
     )
 
 
@@ -1144,9 +1140,7 @@ async def _handle_streaming_completion(
 
     background_tasks = BackgroundTasks()
     return CustomStreamingResponse(
-        content=_safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
-        media_type="text/event-stream",
-        background=background_tasks,
+        _safe_stream_wrapper(stream_results()), media_type="text/event-stream", background=background_tasks
     )
 
 

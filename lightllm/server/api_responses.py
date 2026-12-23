@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from lightllm.utils.log_utils import init_logger
 
 from .api_errors import create_error_response, is_rate_limit_error
-from .api_stream_obj import CustomStreamingResponse, close_on_exit
+from .api_stream_obj import CustomStreamingResponse
 
 logger = init_logger(__name__)
 
@@ -542,6 +542,9 @@ async def _openai_sse_to_responses_events(
             break
 
     if failed_error is not None:
+        aclose = getattr(openai_body_iterator, "aclose", None)
+        if callable(aclose):
+            await aclose()
         response["status"] = "failed"
         error_code = "rate_limit_error" if is_rate_limit_error(failed_error) else "server_error"
         response["error"] = {"code": error_code, "message": failed_error.get("message", "generation failed")}
@@ -598,9 +601,8 @@ async def responses_impl(raw_request: Request) -> Response:
     if chat_request.stream:
         if not isinstance(downstream, CustomStreamingResponse):
             return downstream
-        source_iterator = downstream.body_iterator
         return CustomStreamingResponse(
-            close_on_exit(_openai_sse_to_responses_events(source_iterator, body), source_iterator),
+            _openai_sse_to_responses_events(downstream.body_iterator, body),
             media_type="text/event-stream",
         )
 
