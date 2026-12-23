@@ -35,7 +35,7 @@ def is_fused_flashinfer_softmax_enabled() -> bool:
         return False
     if raw in ("1", "true", "on", "yes"):
         return True
-    raise ValueError(f"LIGHTLLM_FUSED_FLASHINFER_SOFTMAX must be boolean (0/1/true/false), got {raw!r}")
+    raise ValueError(f"LIGHTLLM_FUSED_FLASHINFER_SOFTMAX must be boolean (0/1/true/false/on/off/yes/no), got {raw!r}")
 
 
 def sample(
@@ -121,6 +121,9 @@ def sample(
         and logits.dtype == torch.float32
         # FlashInfer softmax 要求 logits 内存连续，非连续视图回退旧路径。
         and logits.is_contiguous()
+        # FlashInfer OnlineSoftmax Path A（batch<=128 且 vocab>=24576）在两阶段乘减间存在 FMA 舍入残差，
+        # 低温（如 1e-5..0.05）会导致 probs 求和明显偏离 1 并产生正 logprob，低温请求回退旧路径。
+        and not any(req.sampling_param.shm_param.temperature < 0.1 for req in reqs)
     )
     if not use_fused_softmax:
         logits.div_(b_temperatures.view((-1, 1)))
@@ -142,7 +145,7 @@ def sample(
         if use_fused_softmax:
             from flashinfer.sampling import softmax as flashinfer_softmax
 
-            probs = flashinfer_softmax(logits, temperature=b_temperatures)
+            probs = flashinfer_softmax(logits=logits, temperature=b_temperatures)
         else:
             probs = torch.softmax(logits, dim=-1)
         if skip_top_k and skip_top_p:
