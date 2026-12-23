@@ -737,6 +737,11 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
     * ``fp4``，仅支持 SM100 GPU
     * ``None`` (默认)
 
+    另外，在 DeepSeek-V4/V4.1 稀疏注意力解码路径中，可通过环境变量 ``LIGHTLLM_DISABLE_FI_DECODE_TOPK``
+    关闭 FlashInfer 零拷贝 radix/cluster Top-K 加速并回退至 vLLM ``top_k_per_row_decode``
+    （遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1`` 关闭，大小写不敏感，
+    默认 ``False`` 即启用加速，修改后需重启服务生效）。
+
 .. option:: --vit_quant_type
 
     ViT 量化方法，可选值：

@@ -152,16 +152,24 @@ def indexer_topk(scores, valid_lengths, page_table, compressed_kv_indices, page_
             **get_pdl_launch_kwargs(scores.device),
         )
     elif scores.shape[1] > 2048 or topk != 512:
-        top_k_per_row_decode(
-            scores,
-            1,
-            valid_lengths,
-            logical_indices,
-            scores.shape[0],
-            scores.stride(0),
-            scores.stride(1),
-            topk,
-        )
+        from lightllm.models.deepseek_v41.triton_kernel.attention import run_flashinfer_decode_topk
+
+        if not run_flashinfer_decode_topk(
+            logits=scores,
+            lengths=valid_lengths,
+            out_indices=logical_indices,
+            topk=topk,
+        ):
+            top_k_per_row_decode(
+                scores,
+                1,
+                valid_lengths,
+                logical_indices,
+                scores.shape[0],
+                scores.stride(0),
+                scores.stride(1),
+                topk,
+            )
         _indexer_topk_to_kv_indices_kernel[(scores.shape[0],)](
             logical_indices,
             page_table,

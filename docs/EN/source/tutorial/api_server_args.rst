@@ -798,6 +798,12 @@ Quantization Parameters
     * ``fp4``: SM100 GPUs only
     * ``None`` (default)
 
+    Additionally, on DeepSeek-V4/V4.1 sparse-attention decode paths, ``LIGHTLLM_DISABLE_FI_DECODE_TOPK``
+    disables the FlashInfer zero-copy radix/cluster Top-K fast path and falls back to vLLM
+    ``top_k_per_row_decode`` (following ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1``,
+    case-insensitive, to disable; defaults to ``False``, meaning the fast path is enabled; requires a
+    service restart to take effect).
+
 .. option:: --vit_quant_type
 
     ViT quantization method, optional values:
