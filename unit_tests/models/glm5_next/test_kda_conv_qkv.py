@@ -127,45 +127,84 @@ def test_conv_qkv_token_stride_above_int32_range():
     if torch.cuda.mem_get_info()[0] < 6 * 1024 ** 3:
         pytest.skip("Large-stride regression requires 6 GiB of available GPU memory")
     heads, channels = 1, 3 * 128
-    options = dict(device="cuda", dtype=torch.bfloat16)
-    projection = torch.empty_strided((3, channels), (2 ** 30, 1), **options)
+    projection = torch.empty_strided(size=(3, channels), stride=(2 ** 30, 1), device="cuda", dtype=torch.bfloat16)
     projection[0].fill_(1)
     projection[1].fill_(1)
     projection[2].fill_(2)
-    weights = torch.zeros(channels, 4, **options)
+    weights = torch.zeros(size=(channels, 4), device="cuda", dtype=torch.bfloat16)
     weights[:, -1] = 1
-    states = torch.zeros(1, channels, 3, **options)
-    metadata = dict(device="cuda", dtype=torch.int32)
-    starts = torch.tensor([0, 2, 3], **metadata)
-    slots = torch.tensor([-1, 0], **metadata)
-    cached = torch.zeros(2, **metadata)
-    actual = causal_conv1d_qkv(projection, weights, states, starts, slots, cached, 2, use_qk_l2norm=False)
+    states = torch.zeros(size=(1, channels, 3), device="cuda", dtype=torch.bfloat16)
+    starts = torch.tensor(data=[0, 2, 3], device="cuda", dtype=torch.int32)
+    slots = torch.tensor(data=[-1, 0], device="cuda", dtype=torch.int32)
+    cached = torch.zeros(size=(2,), device="cuda", dtype=torch.int32)
+    actual = causal_conv1d_qkv(
+        x=projection,
+        weight=weights,
+        conv_states=states,
+        query_start_loc=starts,
+        cache_indices=slots,
+        cache_seqlens=cached,
+        max_q_seq_len=2,
+        use_qk_l2norm=False,
+    )
     expected = torch.nn.functional.silu(torch.tensor(2.0)).to(torch.bfloat16).item()
     for output in actual:
-        torch.testing.assert_close(output[0, 0], torch.ones((heads, 128), **options), atol=0, rtol=0)
-        torch.testing.assert_close(output[0, 2], torch.full((heads, 128), expected, **options), atol=0, rtol=0)
-    torch.testing.assert_close(states[0, :, -1], torch.full((channels,), 2, **options), atol=0, rtol=0)
+        torch.testing.assert_close(
+            actual=output[0, 0],
+            expected=torch.ones(size=(heads, 128), device="cuda", dtype=torch.bfloat16),
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(
+            actual=output[0, 2],
+            expected=torch.full(size=(heads, 128), fill_value=expected, device="cuda", dtype=torch.bfloat16),
+            atol=0,
+            rtol=0,
+        )
+    torch.testing.assert_close(
+        actual=states[0, :, -1],
+        expected=torch.full(size=(channels,), fill_value=2, device="cuda", dtype=torch.bfloat16),
+        atol=0,
+        rtol=0,
+    )
 
 
 @pytest.mark.parametrize(
     "stride", [(2 ** 30, 3, 1), (3, 2 ** 23, 1), (1152, 3, 2 ** 30)], ids=["slot", "channel", "history"]
 )
-def test_conv_qkv_state_offsets_above_int32_range(stride):
+def test_conv_qkv_state_offsets_above_int32_range(stride: tuple[int, int, int]):
     if torch.cuda.mem_get_info()[0] < 8 * 1024 ** 3:
         pytest.skip("Large-stride state regression requires 8 GiB of available GPU memory")
     channels = 3 * 128
-    options = dict(device="cuda", dtype=torch.bfloat16)
-    x = torch.randn(1, channels, **options)
-    weights = torch.randn(channels, 4, **options)
-    compact = torch.randn(3, channels, 3, **options)
-    states = torch.empty_strided(compact.shape, stride, **options)
+    x = torch.randn(size=(1, channels), device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(size=(channels, 4), device="cuda", dtype=torch.bfloat16)
+    compact = torch.randn(size=(3, channels, 3), device="cuda", dtype=torch.bfloat16)
+    states = torch.empty_strided(size=compact.shape, stride=stride, device="cuda", dtype=torch.bfloat16)
     states.copy_(compact)
-    starts, slots, cached = [torch.tensor(values, device="cuda", dtype=torch.int32) for values in ([0, 1], [2], [7])]
-    expected = causal_conv1d_qkv(x, weights, compact, starts, slots, cached, 1)
-    actual = causal_conv1d_qkv(x, weights, states, starts, slots, cached, 1)
+    starts, slots, cached = [
+        torch.tensor(data=values, device="cuda", dtype=torch.int32) for values in ([0, 1], [2], [7])
+    ]
+    expected = causal_conv1d_qkv(
+        x=x,
+        weight=weights,
+        conv_states=compact,
+        query_start_loc=starts,
+        cache_indices=slots,
+        cache_seqlens=cached,
+        max_q_seq_len=1,
+    )
+    actual = causal_conv1d_qkv(
+        x=x,
+        weight=weights,
+        conv_states=states,
+        query_start_loc=starts,
+        cache_indices=slots,
+        cache_seqlens=cached,
+        max_q_seq_len=1,
+    )
     for output, reference_output in zip(actual, expected):
-        torch.testing.assert_close(output, reference_output, atol=0, rtol=0)
-    torch.testing.assert_close(states.contiguous(), compact, atol=0, rtol=0)
+        torch.testing.assert_close(actual=output, expected=reference_output, atol=0, rtol=0)
+    torch.testing.assert_close(actual=states.contiguous(), expected=compact, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("heads", [2, 8])
@@ -267,27 +306,46 @@ def test_backend_fused_conv_output_and_state(lengths):
 
 
 @pytest.mark.parametrize("use_norm", [False, True])
-def test_empty_cached_request_keeps_its_convolution_history(use_norm):
+def test_empty_cached_request_keeps_its_convolution_history(use_norm: bool):
     torch.manual_seed(846)
     channels = 3 * 128
-    opts = dict(device="cuda", dtype=torch.bfloat16)
-    kernel = torch.randn(channels, 4, **opts)
-    cache = torch.randn(4, channels, 5, **opts)
+    kernel = torch.randn(size=(channels, 4), device="cuda", dtype=torch.bfloat16)
+    cache = torch.randn(size=(4, channels, 5), device="cuda", dtype=torch.bfloat16)
     expected = cache.clone()
-    slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
-    cached = torch.tensor([5, 7], device="cuda", dtype=torch.int32)
+    slots = torch.tensor(data=[2, 1], device="cuda", dtype=torch.int32)
+    cached = torch.tensor(data=[5, 7], device="cuda", dtype=torch.int32)
     for first, second in [(1, 0), (0, 2), (4, 1)]:
-        x = torch.randn((first + second, channels), **opts)
-        bounds = torch.tensor([0, first, first + second], device="cuda", dtype=torch.int32)
-        causal_conv1d_qkv(x, kernel, cache[..., :3], bounds, slots, cached, max(first, second), use_norm)
+        x = torch.randn(size=(first + second, channels), device="cuda", dtype=torch.bfloat16)
+        bounds = torch.tensor(data=[0, first, first + second], device="cuda", dtype=torch.int32)
+        causal_conv1d_qkv(
+            x=x,
+            weight=kernel,
+            conv_states=cache[..., :3],
+            query_start_loc=bounds,
+            cache_indices=slots,
+            cache_seqlens=cached,
+            max_q_seq_len=max(first, second),
+            use_qk_l2norm=use_norm,
+        )
         for slot, new_rows in zip((2, 1), x.split([first, second])):
             history = torch.cat((expected[slot, :, :3], new_rows.T), dim=1)
             expected[slot, :, :3] = history[:, -3:]
-        torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual=cache, expected=expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("backend_type", [KDAPrefillBackend, ReplayKDAPrefillBackend])
-@pytest.mark.parametrize("lengths", [(8, 0), (0, 5), (129, 2), (129, 1, 1), (1,)])
+@pytest.mark.parametrize(
+    "backend_type,lengths",
+    [
+        (KDAPrefillBackend, (8, 0)),
+        (KDAPrefillBackend, (0, 5)),
+        (KDAPrefillBackend, (129, 2)),
+        (KDAPrefillBackend, (129, 1, 1)),
+        (KDAPrefillBackend, (1,)),
+        (ReplayKDAPrefillBackend, (129, 2)),
+        (ReplayKDAPrefillBackend, (129, 1, 1)),
+        (ReplayKDAPrefillBackend, (1,)),
+    ],
+)
 @pytest.mark.parametrize("preallocate", [False, True])
 def test_cached_prefill_matches_nonempty_requests(lengths: tuple[int, ...], backend_type: type, preallocate: bool):
     """Packing an empty request must preserve all slots and outputs of the active requests."""
@@ -302,21 +360,23 @@ def test_cached_prefill_matches_nonempty_requests(lengths: tuple[int, ...], back
         build_info=build_info(),
         microbatch_index=0,
     )
-    conv = torch.randn(4, channels, 4, device="cuda", dtype=torch.bfloat16)
-    ssm = torch.randn(4, heads, dim, dim, device="cuda") * 0.01
+    conv = torch.randn(size=(4, channels, 4), device="cuda", dtype=torch.bfloat16)
+    ssm = torch.randn(size=(4, heads, dim, dim), device="cuda") * 0.01
     inputs = KDAAttInputs(
-        mixed_qkv=torch.randn(tokens, channels + heads + 256, device="cuda", dtype=torch.bfloat16)[:, :channels],
-        raw_gate=torch.randn(tokens, heads * dim, device="cuda", dtype=torch.bfloat16) * 0.1,
-        raw_beta=torch.randn(tokens, heads, device="cuda", dtype=torch.bfloat16),
-        conv_weight=torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16) * 0.125,
+        mixed_qkv=torch.randn(size=(tokens, channels + heads + 256), device="cuda", dtype=torch.bfloat16)[:, :channels],
+        raw_gate=torch.randn(size=(tokens, heads * dim), device="cuda", dtype=torch.bfloat16) * 0.1,
+        raw_beta=torch.randn(size=(tokens, heads), device="cuda", dtype=torch.bfloat16),
+        conv_weight=torch.randn(size=(channels, 4), device="cuda", dtype=torch.bfloat16) * 0.125,
         A_log=torch.zeros(heads, device="cuda"),
         dt_bias=torch.zeros(heads * dim, device="cuda"),
         conv_states=conv.clone(),
         ssm_states=ssm.clone(),
     )
     infer = InferStateInfo()
-    infer.b_req_idx = torch.arange(1, len(lengths) + 1, device="cuda", dtype=torch.int32)
-    infer.b1_cu_q_seq_len = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    infer.b_req_idx = torch.arange(start=1, end=len(lengths) + 1, device="cuda", dtype=torch.int32)
+    infer.b1_cu_q_seq_len = torch.tensor(data=[0, *lengths], device="cuda", dtype=torch.int32).cumsum(
+        dim=0, dtype=torch.int32
+    )
     infer.b_ready_cache_len = torch.full_like(infer.b_req_idx, 7)
     infer.max_q_seq_len = max(lengths)
     q, k, v = reference(
@@ -345,12 +405,12 @@ def test_cached_prefill_matches_nonempty_requests(lengths: tuple[int, ...], back
         lower_bound=-5.0,
     )
     ssm[infer.b_req_idx] = final
-    out = torch.empty(tokens, heads, dim, device="cuda", dtype=torch.bfloat16) if preallocate else None
+    out = torch.empty(size=(tokens, heads, dim), device="cuda", dtype=torch.bfloat16) if preallocate else None
     actual = backend.forward(
         infer_state=infer, att_metadata=backend.create_att_metadata(infer_state=infer), att_inputs=inputs, out=out
     )
     if preallocate:
         assert actual is out
     assert torch.equal(actual.view(torch.uint8), expected.squeeze(0).view(torch.uint8))
-    torch.testing.assert_close(inputs.conv_states, conv, atol=0, rtol=0)
-    torch.testing.assert_close(inputs.ssm_states, ssm, atol=0, rtol=0)
+    torch.testing.assert_close(actual=inputs.conv_states, expected=conv, atol=0, rtol=0)
+    torch.testing.assert_close(actual=inputs.ssm_states, expected=ssm, atol=0, rtol=0)

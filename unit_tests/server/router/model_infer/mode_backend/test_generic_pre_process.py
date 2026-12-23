@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.server.router.model_infer.mode_backend import generic_pre_process
@@ -67,6 +68,13 @@ def test_prepare_prefill_inputs_allows_empty_batch():
     assert model_input.b_prefill_has_output_cpu == []
     assert model_input.max_q_seq_len == 0
     assert model_input.max_kv_seq_len == 0
+
+
+def test_prepare_prefill_inputs_rejects_empty_query():
+    req = _make_prefill_req(req_idx=3, token_num=4)
+    req.cur_kv_len = 4
+    with pytest.raises(AssertionError, match="query_len > 0"):
+        generic_pre_process.prepare_prefill_inputs(req_objs=[req], is_chuncked_mode=True)
 
 
 def test_prepare_decode_inputs_allows_empty_batch():
