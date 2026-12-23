@@ -973,9 +973,6 @@ async def _openai_sse_to_anthropic_events(
 
             if "error" in chunk and "choices" not in chunk:
                 error = chunk["error"]
-                aclose = getattr(openai_body_iterator, "aclose", None)
-                if callable(aclose):
-                    await aclose()
                 yield _sse_event(
                     "error",
                     {

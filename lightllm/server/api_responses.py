@@ -542,9 +542,6 @@ async def _openai_sse_to_responses_events(
             break
 
     if failed_error is not None:
-        aclose = getattr(openai_body_iterator, "aclose", None)
-        if callable(aclose):
-            await aclose()
         response["status"] = "failed"
         error_code = "rate_limit_error" if is_rate_limit_error(failed_error) else "server_error"
         response["error"] = {"code": error_code, "message": failed_error.get("message", "generation failed")}
