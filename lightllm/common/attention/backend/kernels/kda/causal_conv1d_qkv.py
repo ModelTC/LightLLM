@@ -53,8 +53,12 @@ def _conv_qkv_kernel(
     channel_idx = head_idx * head_dim + dim_idx
     seq_len = tl.load(query_start_loc + seq_id + 1) - seq_start
     seq_start = seq_start.to(tl.int64)
-    cache_idx = tl.load(cache_indices + seq_id).to(tl.int64)
-    state_ptr = conv_states + cache_idx * stride_conv_state_seq + channel_idx.to(tl.int64) * stride_conv_state_dim
+    cache_idx = tl.load(cache_indices + seq_id)
+    state_ptr = (
+        conv_states
+        + cache_idx * tl.cast(stride_conv_state_seq, tl.int64)
+        + channel_idx * tl.cast(stride_conv_state_dim, tl.int64)
+    )
     state_stride = tl.cast(stride_conv_state_tok, tl.int64)
     has_history = tl.load(cache_seqlens + seq_id) > 0
     mask = token_idx[:, None] < seq_len
