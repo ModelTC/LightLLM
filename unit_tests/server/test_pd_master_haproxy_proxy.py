@@ -455,15 +455,18 @@ def test_real_haproxy_allows_slow_health_checks_and_rejects_a_timed_out_worker(h
 
 
 @pytest.fixture
-def short_haproxy_keep_alive(monkeypatch):
+def short_haproxy_keep_alive(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT", "1")
     monkeypatch.delenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT", raising=False)
 
 
-def test_real_haproxy_reuses_and_expires_keep_alive_connection(short_haproxy_keep_alive, haproxy_proxy):
+def test_real_haproxy_reuses_and_expires_keep_alive_connection(
+    short_haproxy_keep_alive: None,
+    haproxy_proxy: tuple[str, object, dict[str, object]],
+) -> None:
     base_url, _, _ = haproxy_proxy
     parsed = urlsplit(base_url)
-    conn = HTTPConnection(parsed.hostname, parsed.port, timeout=3)
+    conn = HTTPConnection(host=parsed.hostname, port=parsed.port, timeout=3)
     try:
         conn.request("GET", "/worker")
         first = conn.getresponse()

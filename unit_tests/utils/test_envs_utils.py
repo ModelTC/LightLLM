@@ -13,6 +13,7 @@ from lightllm.utils.envs_utils import (
     get_pd_cache_high_priority_min_prompt_tokens,
     get_pd_decode_token_batch_wait_ms,
     get_pd_long_prefix_affinity_max_age_seconds,
+    get_pd_master_haproxy_keep_alive_timeout_seconds,
     get_pd_master_tokenizer_threads,
     get_pd_node_busy_retry_timeout_seconds,
     get_pd_node_continuation_resource_wait_timeout_seconds,
@@ -204,6 +205,26 @@ def test_pd_master_tokenizer_threads_defaults_to_6_and_validates(monkeypatch):
             get_pd_master_tokenizer_threads()
     finally:
         get_pd_master_tokenizer_threads.cache_clear()
+
+
+def test_pd_master_haproxy_keep_alive_timeout_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary = "LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT"
+    fallback = "LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT"
+    monkeypatch.delenv(primary, raising=False)
+    monkeypatch.delenv(fallback, raising=False)
+    assert get_pd_master_haproxy_keep_alive_timeout_seconds() == 10
+
+    monkeypatch.setenv(primary, "   ")
+    monkeypatch.setenv(fallback, " 120 ")
+    assert get_pd_master_haproxy_keep_alive_timeout_seconds() == 120
+
+    monkeypatch.setenv(primary, "45")
+    assert get_pd_master_haproxy_keep_alive_timeout_seconds() == 45
+
+    for invalid_value in ("0", "-1", "abc", "1.5"):
+        monkeypatch.setenv(primary, invalid_value)
+        with pytest.raises(ValueError, match=primary):
+            get_pd_master_haproxy_keep_alive_timeout_seconds()
 
 
 def test_deepep_decode_buffer_capacity_covers_mtp_rows_and_safety_margin(monkeypatch):

@@ -130,6 +130,17 @@ Ordinary requests use ``leastconn`` and are not removed from routing by those ag
 Automatic retries are disabled for inference requests so a submitted non-idempotent request cannot
 be replayed. SSE responses are streamed directly.
 
+The client-side HAProxy HTTP keep-alive timeout (``timeout http-keep-alive``) defaults to ``10s``.
+When a client connection pool uses an idle timeout longer than 10 seconds, override it with
+``LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT`` (primary) or the fallback alias
+``LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT`` to avoid FIN/RST races caused by HAProxy closing
+idle sockets first. Values must be integers ``>= 1`` in seconds. Unset or whitespace-only values are
+skipped; non-integer or ``< 1`` values fail startup loudly with ``ValueError`` (an invalid primary
+value does not fall back to the alias). Values above HAProxy 2.8's single-timer limit (``2147483s``)
+are rejected during ``haproxy -c`` validation. Changes take effect after restarting PD Master.
+Because HAProxy sets ``option http-server-close``, this directive applies only to client-to-HAProxy
+connections; backend worker connections still close after each response.
+
 Deployment
 ----------
 

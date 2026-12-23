@@ -18,6 +18,7 @@ import psutil
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import (
     get_env_start_args,
+    get_pd_master_haproxy_keep_alive_timeout_seconds,
     get_unique_server_name,
 )
 from lightllm.utils.log_utils import init_logger
@@ -104,20 +105,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
     worker_count = len(worker_ports)
     listen_address = format_host_port(args.host, args.port)
     proxy_threads = min(args.httpserver_workers, MAX_PROXY_THREADS)
-    keep_alive_timeout_s = 10
-    # 默认保持 10s 兼容现有行为；允许调高以高于客户端连接池空闲超时，避免代理先发 FIN/RST 竞态。
-    for env_name in (
-        "LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT",
-        "LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT",
-    ):
-        raw = os.getenv(env_name)
-        if raw is None or raw.strip() == "":
-            continue
-        val = int(raw.strip())
-        if val < 1:
-            raise ValueError(f"{env_name} must be >= 1, got {raw!r}")
-        keep_alive_timeout_s = val
-        break
+    keep_alive_timeout_s = get_pd_master_haproxy_keep_alive_timeout_seconds()
 
     # 进程级配置和所有 HTTP frontend/backend 共用的连接策略。
     config = [

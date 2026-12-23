@@ -181,27 +181,52 @@ def test_haproxy_config_streams_without_request_replay(monkeypatch):
 
 
 @pytest.mark.parametrize("blank", ["", "   "])
-def test_haproxy_keep_alive_timeout_skips_blank_values(monkeypatch, blank):
+def test_haproxy_keep_alive_timeout_skips_blank_values(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
     state_path = Path("/tmp/lightllm-test-health.state")
     monkeypatch.setenv("LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT", blank)
     monkeypatch.setenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT", blank)
-    assert "timeout http-keep-alive 10s" in multiprocess._build_haproxy_config(_args(), _worker_ports(), state_path)
+    config = multiprocess._build_haproxy_config(
+        args=_args(),
+        worker_ports=_worker_ports(),
+        server_state_path=state_path,
+    )
+    assert "timeout http-keep-alive 10s" in config
 
     monkeypatch.setenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT", "120")
-    assert "timeout http-keep-alive 120s" in multiprocess._build_haproxy_config(_args(), _worker_ports(), state_path)
+    config = multiprocess._build_haproxy_config(
+        args=_args(),
+        worker_ports=_worker_ports(),
+        server_state_path=state_path,
+    )
+    assert "timeout http-keep-alive 120s" in config
 
 
-def test_haproxy_keep_alive_timeout_env_priority_and_override(monkeypatch):
+def test_haproxy_keep_alive_timeout_env_priority_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
     state_path = Path("/tmp/lightllm-test-health.state")
     monkeypatch.delenv("LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT", raising=False)
     monkeypatch.setenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT", "120")
-    assert "timeout http-keep-alive 120s" in multiprocess._build_haproxy_config(_args(), _worker_ports(), state_path)
+    config = multiprocess._build_haproxy_config(
+        args=_args(),
+        worker_ports=_worker_ports(),
+        server_state_path=state_path,
+    )
+    assert "timeout http-keep-alive 120s" in config
 
     monkeypatch.setenv("LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT", " 90 ")
-    assert "timeout http-keep-alive 90s" in multiprocess._build_haproxy_config(_args(), _worker_ports(), state_path)
+    config = multiprocess._build_haproxy_config(
+        args=_args(),
+        worker_ports=_worker_ports(),
+        server_state_path=state_path,
+    )
+    assert "timeout http-keep-alive 90s" in config
 
     monkeypatch.setenv("LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT", "5")
-    assert "timeout http-keep-alive 5s" in multiprocess._build_haproxy_config(_args(), _worker_ports(), state_path)
+    config = multiprocess._build_haproxy_config(
+        args=_args(),
+        worker_ports=_worker_ports(),
+        server_state_path=state_path,
+    )
+    assert "timeout http-keep-alive 5s" in config
 
 
 @pytest.mark.parametrize(
@@ -212,21 +237,33 @@ def test_haproxy_keep_alive_timeout_env_priority_and_override(monkeypatch):
     ],
 )
 @pytest.mark.parametrize("raw_value", ["0", "-5", "abc", "12.5"])
-def test_haproxy_keep_alive_timeout_rejects_invalid_values(monkeypatch, env_name, raw_value):
+def test_haproxy_keep_alive_timeout_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+    env_name: str,
+    raw_value: str,
+) -> None:
     state_path = Path("/tmp/lightllm-test-health.state")
     monkeypatch.delenv("LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT", raising=False)
     monkeypatch.delenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT", raising=False)
     monkeypatch.setenv(env_name, raw_value)
-    with pytest.raises(ValueError):
-        multiprocess._build_haproxy_config(_args(), _worker_ports(), state_path)
+    with pytest.raises(ValueError, match=env_name):
+        multiprocess._build_haproxy_config(
+            args=_args(),
+            worker_ports=_worker_ports(),
+            server_state_path=state_path,
+        )
 
 
-def test_haproxy_keep_alive_timeout_invalid_primary_does_not_fallback(monkeypatch):
+def test_haproxy_keep_alive_timeout_invalid_primary_does_not_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     state_path = Path("/tmp/lightllm-test-health.state")
     monkeypatch.setenv("LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT", "0")
     monkeypatch.setenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT", "120")
-    with pytest.raises(ValueError, match="must be >= 1"):
-        multiprocess._build_haproxy_config(_args(), _worker_ports(), state_path)
+    with pytest.raises(ValueError, match="LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT must be >= 1"):
+        multiprocess._build_haproxy_config(
+            args=_args(),
+            worker_ports=_worker_ports(),
+            server_state_path=state_path,
+        )
 
 
 @pytest.mark.parametrize(
