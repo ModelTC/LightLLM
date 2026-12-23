@@ -1765,6 +1765,9 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 return value
         elif param_type in ("number", "float", "double"):
             try:
+                # A JSON number can be an integer outside the exact range of a float.
+                if re.fullmatch(r"[+-]?\d+", value.strip()):
+                    return int(value)
                 fv = float(value)
                 return int(fv) if fv == int(fv) else fv
             except (ValueError, TypeError):
