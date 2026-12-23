@@ -470,7 +470,6 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
     if not request.stream:
         reasoning_parser = get_env_start_args().reasoning_parser
         request_enable_reasoning = _is_force_thinking_mode(request) if reasoning_parser else False
-        use_token_id_non_stream = reasoning_parser == "deepseek-v4"
         final_output_dict = collections.defaultdict(list)
         count_output_tokens_dict = collections.defaultdict(lambda: 0)
         finish_reason_dict = {}
@@ -478,8 +477,6 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         prompt_cache_len_dict = {}
         completion_tokens = 0
         reasoning_parser_dict: Dict[int, ReasoningParser] = {}
-        non_stream_reasoning_dict: Dict[int, List[str]] = collections.defaultdict(list)
-        non_stream_text_dict: Dict[int, List[str]] = collections.defaultdict(list)
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
             from .httpserver.req_id_generator_server import convert_sub_id_to_group_id
@@ -502,12 +499,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 parsed_token_id = int(token_id) if token_id is not None else None
                 if parsed_token_id is not None:
                     parser.update_reasoning_token_count(parsed_token_id, request_output)
-                if use_token_id_non_stream:
-                    r_chunk, n_chunk = parser.parse_stream_chunk(request_output, token_id=parsed_token_id)
-                    if r_chunk:
-                        non_stream_reasoning_dict[sub_req_id].append(r_chunk)
-                    if n_chunk:
-                        non_stream_text_dict[sub_req_id].append(n_chunk)
+                parser.record_non_stream_token(request_output, token_id=parsed_token_id)
             if finish_status.is_finished():
                 finish_reason_dict[sub_req_id] = finish_status.get_finish_reason()
                 prompt_tokens_dict[sub_req_id] = metadata["prompt_tokens"]
@@ -531,16 +523,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             if reasoning_parser:
                 try:
                     parser = reasoning_parser_dict[sub_req_id]
-                    if use_token_id_non_stream:
-                        r_chunk, n_chunk = parser.flush()
-                        if r_chunk:
-                            non_stream_reasoning_dict[sub_req_id].append(r_chunk)
-                        if n_chunk:
-                            non_stream_text_dict[sub_req_id].append(n_chunk)
-                        reasoning_text = "".join(non_stream_reasoning_dict[sub_req_id]).strip()
-                        text = "".join(non_stream_text_dict[sub_req_id]).strip()
-                    else:
-                        reasoning_text, text = parser.parse_non_stream(text)
+                    reasoning_text, text = parser.parse_non_stream(text)
                 except Exception as e:
                     logger.error(f"Reasoning parsing error: {e}")
                     return create_error_response(

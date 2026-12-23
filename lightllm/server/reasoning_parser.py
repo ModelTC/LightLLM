@@ -624,6 +624,10 @@ class BaseReasoningFormatDetector:
         else:
             self.reasoning_tokens += 1
 
+    def record_non_stream_token(self, text: str, token_id: Optional[int]) -> None:
+        """Record one token during non-streaming generation if the detector uses token IDs."""
+        return
+
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         """
         One-time parsing: Detects and parses reasoning sections in the provided text.
@@ -803,6 +807,9 @@ class DeepSeekV4ReasoningDetector(BaseReasoningFormatDetector):
         # Track recent token spans so multi-token implicit DSML openers stop counting at the opener start.
         self._tool_token_window: deque = deque()
         self._tool_window_line_start = True
+        self._has_non_stream_tokens = False
+        self._non_stream_reasoning: List[str] = []
+        self._non_stream_normal: List[str] = []
 
     def init_reasoning_token_count(self, requested_force_reasoning: Optional[bool]) -> None:
         self.reasoning_tokens = 0
@@ -859,7 +866,28 @@ class DeepSeekV4ReasoningDetector(BaseReasoningFormatDetector):
 
         self.reasoning_tokens += 1
 
+    def record_non_stream_token(self, text: str, token_id: Optional[int]) -> None:
+        self._has_non_stream_tokens = True
+        result = self.parse_streaming_increment(new_text=text, token_id=token_id)
+        if result.reasoning_text:
+            self._non_stream_reasoning.append(result.reasoning_text)
+        if result.normal_text:
+            self._non_stream_normal.append(result.normal_text)
+
     def detect_and_parse(self, text: str) -> StreamingParseResult:
+        if self._has_non_stream_tokens:
+            flushed = self.flush()
+            if flushed.reasoning_text:
+                self._non_stream_reasoning.append(flushed.reasoning_text)
+            if flushed.normal_text:
+                self._non_stream_normal.append(flushed.normal_text)
+            self._has_non_stream_tokens = False
+            reasoning_text = "".join(self._non_stream_reasoning).strip()
+            normal_text = "".join(self._non_stream_normal).strip()
+            self._non_stream_reasoning.clear()
+            self._non_stream_normal.clear()
+            return StreamingParseResult(reasoning_text=reasoning_text, normal_text=normal_text)
+
         if not self._in_reasoning and not text.lstrip().startswith(self.think_start_token):
             return StreamingParseResult(normal_text=text)
 
@@ -1231,6 +1259,10 @@ class ReasoningParser:
     def update_reasoning_token_count(self, token_id: int, token_text: str = "") -> None:
         """Count one generated token until the reasoning closing delimiter."""
         self.detector.update_reasoning_token_count(token_id, token_text)
+
+    def record_non_stream_token(self, chunk_text: str, token_id: Optional[int]) -> None:
+        """Record one generated token for token-ID-aware non-streaming parsing."""
+        self.detector.record_non_stream_token(chunk_text, token_id=token_id)
 
     def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
         """Non-streaming call: one-time parsing"""
