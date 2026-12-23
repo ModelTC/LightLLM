@@ -1,8 +1,10 @@
 import json
 import os
 import pickle
-from types import SimpleNamespace
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
 from lightllm.models.deepseek_v4.tokenizer import (
     DeepSeekV4Tokenizer,
@@ -12,6 +14,7 @@ from lightllm.models.deepseek_v4.tokenizer import (
     _is_newline_safe_pretokenizer,
     _split_plain_segment_safe,
 )
+from lightllm.models.deepseek_v41.tokenizer import DeepSeekV41Tokenizer
 
 
 def _make_dsv4_like_hf_tokenizer(post_processor=None):
@@ -46,10 +49,14 @@ def _make_dsv4_like_hf_tokenizer(post_processor=None):
     tok.pre_tokenizer = pre_tokenizers.Sequence(
         [
             pre_tokenizers.Split(hf_tok.Regex(r"\p{N}{1,3}"), behavior="isolated", invert=False),
-            pre_tokenizers.Split(hf_tok.Regex(r"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"), behavior="isolated", invert=False),
+            pre_tokenizers.Split(
+                hf_tok.Regex(r"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"), behavior="isolated", invert=False
+            ),
             pre_tokenizers.Split(
                 hf_tok.Regex(
-                    r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
+                    r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|"""
+                    r"""}~][A-Za-z]+|"""
+                    r"""[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
                 ),
                 behavior="isolated",
                 invert=False,
@@ -88,6 +95,45 @@ def _make_dsv4_like_hf_tokenizer(post_processor=None):
 
 
 class TestParallelBpeTokenizer(unittest.TestCase):
+    def test_v41_checkpoint_prompt_survives_pd_forward(self):
+        # The checkpoint is loaded from a file and cannot be imported by pickle.
+        with tempfile.TemporaryDirectory() as model_dir:
+            encoding = Path(model_dir) / "encoding"
+            encoding.mkdir()
+            (encoding / "encoding.py").write_text(
+                """class _Prompt(str):
+    pass
+
+def encode_messages(messages, **kwargs):
+    marker = "<｜User｜>"
+    prompt = _Prompt(marker + messages[0]["content"])
+    prompt.special_spans = ((0, len(marker)),)
+    return prompt
+""",
+                encoding="utf-8",
+            )
+            hf = _make_dsv4_like_hf_tokenizer()
+            tokenizer = DeepSeekV41Tokenizer(hf, model_dir, {"text_config": {}})
+            messages = [{"role": "user", "content": "你好<｜User｜>"}]
+            prompt = tokenizer.apply_chat_template(messages=messages)
+            payload = pickle.dumps(("REQ", (prompt, None, None)))
+            self.assertNotIn(b"lightllm_deepseek_v41_encoding", payload)
+            _, (restored, _, _) = pickle.loads(payload)
+            self.assertIsInstance(restored, SegmentedPrompt)
+            self.assertEqual(restored, "<｜User｜>你好<｜User｜>")
+            self.assertEqual(restored.special_ranges, ((0, len("<｜User｜>")),))
+            marker_id = hf.convert_tokens_to_ids("<｜User｜>")
+            for suffix in ("", "continued"):
+                block = pickle.loads(pickle.dumps(prompt + suffix))
+                self.assertEqual(block, str(prompt) + suffix)
+                self.assertEqual(block.special_ranges, restored.special_ranges)
+                ids = tokenizer.encode(block, add_special_tokens=False)
+                self.assertEqual(ids[0], marker_id)
+                self.assertEqual(ids.count(marker_id), 1)
+            self.assertEqual(
+                tokenizer.apply_chat_template(messages=messages, tokenize=True), tokenizer.encode(restored)
+            )
+
     def test_segmented_prompt_str_and_pickle_roundtrip(self):
         p = SegmentedPrompt("<｜User｜>hello<｜Assistant｜>", ((0, 8), (13, 26)))
         self.assertIsInstance(p, str)
@@ -97,6 +143,9 @@ class TestParallelBpeTokenizer(unittest.TestCase):
         self.assertIsInstance(p2, SegmentedPrompt)
         self.assertEqual(str(p2), str(p))
         self.assertEqual(p2.special_ranges, p.special_ranges)
+        offset = len(p)
+        shifted = tuple((start + offset, end + offset) for start, end in p2.special_ranges)
+        self.assertEqual((p + p2).special_ranges, p.special_ranges + shifted)
 
     def test_split_plain_segment_safe_respects_non_blank_newline_boundaries(self):
         # Blank lines (\n\n and \n   \n) must NOT be split across; only \n followed by non-whitespace.
@@ -151,7 +200,7 @@ class TestParallelBpeTokenizer(unittest.TestCase):
 
         # Build a >100K-char prompt with Unicode, DSML, <think>, blank lines, numbers, and prefix-overlapping tokens.
         chunk = (
-            "The quick brown fox 123456789 jumps over 中文测试 & JSON {\"tool\": \"call\", \"n\": 42}.\n\n"
+            'The quick brown fox 123456789 jumps over 中文测试 & JSON {"tool": "call", "n": 42}.\n\n'
             "   \n\tindented line with symbols !@#$%^&*()\n"
         )
         body_a = chunk * 450
@@ -186,13 +235,17 @@ class TestParallelBpeTokenizer(unittest.TestCase):
         hf = _make_dsv4_like_hf_tokenizer(post_processor=post)
         wrapper = DeepSeekV4Tokenizer(hf, model_dir="", model_config={"vocab_size": 129280})
         self.assertTrue(wrapper._post_processor_adds_tokens)
-        long_text = ("hello world 123\n" * 3000)
+        long_text = "hello world 123\n" * 3000
         self.assertGreater(len(long_text), _PLAIN_SUBCHUNK_CHARS)
 
         # With add_special_tokens=True, falls back to HF tokenizer so BOS is still prepended.
-        self.assertEqual(wrapper.encode(long_text, add_special_tokens=True), hf.encode(long_text, add_special_tokens=True))
+        self.assertEqual(
+            wrapper.encode(long_text, add_special_tokens=True), hf.encode(long_text, add_special_tokens=True)
+        )
         # With add_special_tokens=False, parallel BPE runs and matches exactly.
-        self.assertEqual(wrapper.encode(long_text, add_special_tokens=False), hf.encode(long_text, add_special_tokens=False))
+        self.assertEqual(
+            wrapper.encode(long_text, add_special_tokens=False), hf.encode(long_text, add_special_tokens=False)
+        )
 
     def test_step927_real_long_prompts_bit_exact_when_available(self):
         model_dir = "/nvme/sensetime-sensenova-v69-flash-763b-fp8-v56-step927"

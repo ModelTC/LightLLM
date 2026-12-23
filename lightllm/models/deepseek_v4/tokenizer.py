@@ -22,6 +22,18 @@ class SegmentedPrompt(str):
         obj.special_ranges = tuple(special_ranges)
         return obj
 
+    def __add__(self, other):
+        # PD master appends generated text even when the first segment has an empty suffix.
+        if not isinstance(other, str):
+            return NotImplemented
+        if not other:
+            return self
+        ranges = self.special_ranges
+        if isinstance(other, SegmentedPrompt):
+            offset = len(self)
+            ranges += tuple((start + offset, end + offset) for start, end in other.special_ranges)
+        return SegmentedPrompt(super().__add__(other), ranges)
+
     def __reduce__(self):
         return (_reconstruct_segmented_prompt, (str(self), self.special_ranges))
 
@@ -60,8 +72,7 @@ def _is_newline_safe_pretokenizer(tok_json: dict) -> bool:
     regex3 = (steps[2].get("pattern") or {}).get("Regex", "")
     # tokenizer.json may store \r/\n either as literal CR/LF or as regex escapes \\r/\\n.
     has_word_branch = (
-        r"[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+" in regex3
-        or "[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+" in regex3
+        r"[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+" in regex3 or "[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+" in regex3
     )
     has_newline_branch = r"\s*[\r\n]+" in regex3 or "\\s*[\r\n]+" in regex3
     return has_word_branch and has_newline_branch
@@ -187,9 +198,7 @@ class DeepSeekV4Tokenizer:
             if self._safe_newline_split:
                 self._added_tokens_regex = _build_added_tokens_regex(added_tokens)
             post_proc = tok_json.get("post_processor")
-            self._post_processor_adds_tokens = not (
-                post_proc is None or post_proc.get("type") == "ByteLevel"
-            )
+            self._post_processor_adds_tokens = not (post_proc is None or post_proc.get("type") == "ByteLevel")
             tok_json["added_tokens"] = []
             self._plain_tokenizer = hf_tokenizers.Tokenizer.from_str(json.dumps(tok_json))
         except Exception:
@@ -206,9 +215,7 @@ class DeepSeekV4Tokenizer:
             return (not kwargs["add_special_tokens"]) or (not self._post_processor_adds_tokens)
         return False
 
-    def _encode_ranges_parallel(
-        self, prompt: str, special_ranges: Iterable[Tuple[int, int]]
-    ) -> Optional[List[int]]:
+    def _encode_ranges_parallel(self, prompt: str, special_ranges: Iterable[Tuple[int, int]]) -> Optional[List[int]]:
         plain_tok = self._ensure_plain_tokenizer()
         if plain_tok is None:
             return None
@@ -310,9 +317,7 @@ class DeepSeekV4Tokenizer:
             if origin_ids is None:
                 origin_ids = self.tokenizer.encode(str(prompt), **kwargs)
         elif isinstance(prompt, str):
-            origin_ids = (
-                self._encode_plain_str_parallel(prompt) if self._can_use_parallel_str_encode(kwargs) else None
-            )
+            origin_ids = self._encode_plain_str_parallel(prompt) if self._can_use_parallel_str_encode(kwargs) else None
             if origin_ids is None:
                 origin_ids = self.tokenizer.encode(prompt, **kwargs)
         elif isinstance(prompt, list):
@@ -438,6 +443,13 @@ class DeepSeekV4Tokenizer:
             reasoning_effort=effort,
         )
 
+        # V4.1 checkpoints can return a dynamically loaded _Prompt. Preserve
+        # template token boundaries in a type importable by every PD worker.
+        spans = getattr(prompt, "special_spans", None)
+        if spans is not None:
+            prompt = SegmentedPrompt(prompt, spans)
+            if tokenize:
+                return self.encode(prompt, add_special_tokens=False)
         if tokenize:
             return self.tokenizer.encode(prompt, add_special_tokens=False)
         return prompt
