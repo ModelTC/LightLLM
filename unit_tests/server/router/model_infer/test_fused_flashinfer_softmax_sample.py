@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from lightllm.server.router.model_infer.mode_backend import generic_post_process as gpp
+from lightllm.utils.envs_utils import enable_env_vars
 
 
 class _FakeCudaTensor(torch.Tensor):
@@ -63,21 +64,27 @@ def _has_cuda_flashinfer() -> bool:
     return True
 
 
-def test_fused_flashinfer_softmax_env_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(autouse=True)
+def _clear_enable_env_vars_cache() -> object:
+    enable_env_vars.cache_clear()
+    yield
+    enable_env_vars.cache_clear()
+
+
+def test_fused_flashinfer_softmax_env_via_enable_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", raising=False)
-    assert gpp.is_fused_flashinfer_softmax_enabled() is False
+    enable_env_vars.cache_clear()
+    assert enable_env_vars("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX") is False
 
-    for falsy in ("0", "false", "OFF", "no", ""):
+    for falsy in ("0", "false", "False", "OFF", "no", "", "invalid"):
         monkeypatch.setenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", falsy)
-        assert gpp.is_fused_flashinfer_softmax_enabled() is False
+        enable_env_vars.cache_clear()
+        assert enable_env_vars("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX") is False
 
-    for truthy in ("1", "true", "ON", "yes"):
+    for truthy in ("1", "true", "TRUE", "on", "ON"):
         monkeypatch.setenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", truthy)
-        assert gpp.is_fused_flashinfer_softmax_enabled() is True
-
-    monkeypatch.setenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", "invalid")
-    with pytest.raises(ValueError, match="LIGHTLLM_FUSED_FLASHINFER_SOFTMAX"):
-        gpp.is_fused_flashinfer_softmax_enabled()
+        enable_env_vars.cache_clear()
+        assert enable_env_vars("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX") is True
 
 
 def test_sample_fused_flashinfer_softmax_dispatch_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -155,6 +162,7 @@ def test_sample_fused_flashinfer_softmax_dispatch_and_guards(monkeypatch: pytest
             monkeypatch.delenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", raising=False)
         else:
             monkeypatch.setenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", env_val)
+        enable_env_vars.cache_clear()
         monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
         monkeypatch.setitem(sys.modules, "flashinfer.sampling", fake_sampling)
 
@@ -246,6 +254,7 @@ def test_cuda_fused_flashinfer_softmax_matches_legacy_probs(
             return probs.argmax(dim=-1)
 
         monkeypatch.setenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", env_val)
+        enable_env_vars.cache_clear()
         with (
             patch.object(gpp, "g_infer_context", _make_fake_ctx(vocab_size)),
             patch.object(gpp, "g_pin_mem_manager", _make_fake_pin_mgr("cuda")),
@@ -318,6 +327,7 @@ def test_cuda_fused_flashinfer_softmax_sampling_seed_and_int64(
             )
 
         monkeypatch.setenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", env_val)
+        enable_env_vars.cache_clear()
         with (
             patch.object(gpp, "g_infer_context", _make_fake_ctx(vocab_size)),
             patch.object(gpp, "g_pin_mem_manager", _make_fake_pin_mgr("cuda")),
@@ -390,6 +400,7 @@ def test_cuda_fused_flashinfer_softmax_fallbacks(monkeypatch: pytest.MonkeyPatch
         )
 
     monkeypatch.setenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", "1")
+    enable_env_vars.cache_clear()
     with (
         patch.object(gpp, "g_infer_context", _make_fake_ctx(vocab_size, with_bitmask=case == "constraints")),
         patch.object(gpp, "g_pin_mem_manager", _make_fake_pin_mgr("cuda")),
@@ -445,6 +456,7 @@ def test_cuda_low_temp_falls_back_and_avoids_positive_logprobs(
         )
 
     monkeypatch.setenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", "1")
+    enable_env_vars.cache_clear()
     with (
         patch.object(gpp, "g_infer_context", _make_fake_ctx(vocab_size)),
         patch.object(gpp, "g_pin_mem_manager", _make_fake_pin_mgr("cuda")),
