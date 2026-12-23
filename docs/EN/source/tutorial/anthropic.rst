@@ -64,8 +64,20 @@ Known limitations
 - Prompt caching (``cache_control``) is accepted but ignored; ``cache_*``
   fields in ``usage`` are always zero.
 - Extended thinking (``thinking: {"type": "enabled"}``) is supported and
-  returned as Anthropic ``thinking`` content blocks. The requested thinking
-  budget is currently not enforced separately from ``max_tokens``.
+  returned as Anthropic ``thinking`` content blocks. When thinking is enabled,
+  ``thinking.budget_tokens`` (a strict integer in ``[0, 2147483647]``) is
+  forwarded to ``thinking_token_budget`` unless ``thinking_token_budget``
+  (top-level or in ``extra_body``) is explicitly set to a non-null value;
+  precedence is top-level ``thinking_token_budget`` >
+  ``extra_body.thinking_token_budget`` > ``thinking.budget_tokens``.
+  ``max_tokens`` still limits the total output. See
+  ``thinking_token_budget`` in :doc:`reasoning_parser` for server requirements
+  and constraints (for example, a reasoning parser is required, and finite
+  budgets are rejected when ``--disable_thinking_budget`` is set or with
+  ``gpt-oss``). When ``thinking.type`` is ``"disabled"``, ``budget_tokens`` is
+  validated if present and then ignored. Adaptive thinking
+  (``thinking: {"type": "adaptive"}``) is not supported and is ignored on
+  ``/v1/messages``.
 - The Batch API (``/v1/messages/batches``) and Files API are not implemented.
 - Model name is accepted but ignored; LightLLM always serves the model
   loaded via ``--model_dir`` and echoes the requested name back in the response.
