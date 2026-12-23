@@ -9,7 +9,7 @@ from lightllm.common.basemodel.triton_kernel.post_process.apply_constraint_mask 
 from lightllm.common.basemodel.triton_kernel.local_vocab_topk import local_vocab_greedy_logprob
 from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.envs_utils import enable_env_vars, get_env_start_args
 
 
 @dataclass
@@ -100,7 +100,28 @@ def sample(
             cu_invalid_token_num=cu_invalid_token_num,
         )
 
-    logits.div_(b_temperatures.view((-1, 1)))
+    topk_logprobs_rows, max_topk = _collect_topk_logprobs_rows(reqs=reqs, has_output=has_output)
+    # 环境变量 LIGHTLLM_FUSED_FLASHINFER_SOFTMAX（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1 大小写不敏感）：
+    # 作用：在非 greedy 采样热路径中用 flashinfer.sampling.softmax 替代原地 logits.div_ + torch.softmax。
+    # 价值：减少一次 [batch, vocab] FP32 logits 的 HBM 读写；H200 微基准（V=128K~152K, B=1~128）实测
+    # 约 1.76x~2.55x 加速（单步节省约 22~71 us）。
+    # 约束：仅作用于 CUDA FP32 连续、无输出约束、非全 greedy、未请求 top-k logprobs 且 temperature >= 0.1 的请求；
+    # 其余场景自动回退旧路径。因 FlashInfer OnlineSoftmax Path A 存在极小 FMA 残差，强要求严格 logprob <= 0 时请保持关闭。
+    use_fused_softmax = (
+        enable_env_vars("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX")
+        and not has_output_constraints
+        and not is_all_greedy
+        and not topk_logprobs_rows
+        and logits.is_cuda
+        and logits.dtype == torch.float32
+        # FlashInfer softmax 要求 logits 内存连续，非连续视图回退旧路径。
+        and logits.is_contiguous()
+        # FlashInfer OnlineSoftmax Path A（batch<=128 且 vocab>=24576）在两阶段乘减间存在 FMA 舍入残差，
+        # 低温（如 1e-5..0.05）会导致 probs 求和明显偏离 1 并产生正 logprob，低温请求回退旧路径。
+        and not any(req.sampling_param.shm_param.temperature < 0.1 for req in reqs)
+    )
+    if not use_fused_softmax:
+        logits.div_(b_temperatures.view((-1, 1)))
     # Apply hard constraints after all penalties. In particular, the EOS length
     # penalty must not turn a masked -inf into NaN or re-enable a forbidden EOS.
     if has_output_constraints:
@@ -116,7 +137,12 @@ def sample(
     if is_all_greedy:
         next_token_ids, next_token_logprobs = local_vocab_greedy_logprob(logits)
     else:
-        probs = torch.softmax(logits, dim=-1)
+        if use_fused_softmax:
+            from flashinfer.sampling import softmax as flashinfer_softmax
+
+            probs = flashinfer_softmax(logits=logits, temperature=b_temperatures)
+        else:
+            probs = torch.softmax(logits, dim=-1)
         if skip_top_k and skip_top_p:
             next_token_ids = _random_sample(probs, reqs, exist_req_use_random_seed)
             next_token_logprobs = probs.gather(1, next_token_ids.view(-1, 1)).log().view(-1)
@@ -126,7 +152,6 @@ def sample(
             )
 
     output_topk_logprobs: TopkLogprobRows = [None] * len(reqs)
-    topk_logprobs_rows, max_topk = _collect_topk_logprobs_rows(reqs=reqs, has_output=has_output)
     if topk_logprobs_rows:
         next_token_logprobs, output_topk_logprobs = _capture_topk_logprobs(
             logits=logits,

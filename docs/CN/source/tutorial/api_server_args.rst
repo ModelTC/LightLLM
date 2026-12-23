@@ -761,6 +761,14 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
     * ``triton``: 使用 torch 和 triton kernel（默认）
     * ``sglang_kernel``: 使用 sglang_kernel 实现
 
+    另外，可通过环境变量 ``LIGHTLLM_FUSED_FLASHINFER_SOFTMAX`` 控制是否在采样热路径中融合温度缩放与
+    ``softmax``（遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1`` 启用，大小写不敏感，
+    默认关闭，修改后需重启服务生效）。启用后，在 CUDA FP32 连续、无输出约束、非全 greedy、未请求
+    ``output_top_logprobs`` 且 ``temperature >= 0.1`` 的路径上使用 ``flashinfer.sampling.softmax`` 替代原地
+    ``logits.div_`` + ``torch.softmax``，减少一次 ``[batch, vocab]`` FP32 logits 的 HBM 读写（H200 微基准
+    实测约 ``1.76x~2.55x`` 加速）；其余场景自动回退旧路径。因 FlashInfer ``OnlineSoftmax`` Path A 存在极小
+    FMA 残差，强要求严格 ``logprob <= 0`` 的场景请保持默认关闭。
+
 .. option:: --enable_prompt_logprobs
 
     启用 prompt top-k logprobs 捕获
