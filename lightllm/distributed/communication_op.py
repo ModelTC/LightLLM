@@ -103,6 +103,7 @@ class DistributeGroupManager:
         self.groups = []
         self.ep_buffer = None
         self.ep_mega_moe_buffer = None
+        self.nvls_dp_sync_group = None
         self.ep_num_sms = None
         self.ep_non_overlap_num_sms = None
 
@@ -215,16 +216,32 @@ class DistributeGroupManager:
             if moe_intermediate_size is None:
                 raise ValueError("SM100 Mega MoE requires moe_intermediate_size or intermediate_size in model config")
 
-            import deep_gemm
-
-            self.ep_mega_moe_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
-                deepep_group,
-                self.ll_num_experts,
-                self.ll_num_tokens,
-                num_experts_per_tok,
-                self.ll_hidden,
-                moe_intermediate_size,
+            from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
+                get_or_create_nvls_trtllm_buffer,
             )
+            from lightllm.utils.envs_utils import enable_env_vars
+
+            # 环境变量 LIGHTLLM_TRTLLM_NVLS_MOE（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1）：
+            # 启用时在 EP4/EP8 上分配 NVLS multimem 对称缓冲区及 prefill token-count 同步组，替代 DeepGEMM MegaMoE 缓冲区。
+            if enable_env_vars("LIGHTLLM_TRTLLM_NVLS_MOE") and global_world_size in (4, 8):
+                if self.nvls_dp_sync_group is None:
+                    self.nvls_dp_sync_group = dist.new_group(ranks=list(range(global_world_size)), backend="gloo")
+                get_or_create_nvls_trtllm_buffer(
+                    max_tokens_per_rank=int(self.ll_num_tokens),
+                    hidden=int(self.ll_hidden),
+                    topk=int(num_experts_per_tok),
+                )
+            else:
+                import deep_gemm
+
+                self.ep_mega_moe_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
+                    deepep_group,
+                    self.ll_num_experts,
+                    self.ll_num_tokens,
+                    num_experts_per_tok,
+                    self.ll_hidden,
+                    moe_intermediate_size,
+                )
         logger.info(
             "Initialize DeepEP MoE buffers: elastic=True, mega_moe=%s, "
             "num_max_dispatch_tokens_per_rank=%s, ll_num_experts=%s, expert_quant_method_names=%s",

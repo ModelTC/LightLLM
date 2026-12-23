@@ -798,6 +798,23 @@ Quantization Parameters
     * ``fp4``: SM100 GPUs only
     * ``None`` (default)
 
+    On SM100/SM103 GPUs with EP4/EP8 FP4 MoE, the following environment variables enable and configure the
+    NVLS multimem P2P + FlashInfer TRTLLM-Gen FP4 MoE path (boolean flags follow ``envs_utils.enable_env_vars``:
+    ``ON``, ``TRUE``, or ``1``, case-insensitive; all settings require a service restart):
+
+    * ``LIGHTLLM_TRTLLM_NVLS_MOE`` (default ``False``): enables SM103 NVLS multimem P2P + FlashInfer TRTLLM-Gen FP4 MoE.
+    * ``LIGHTLLM_NVLS_SE_OVERLAP`` (default ``False``): runs the shared expert on a dedicated CUDA side stream
+      overlapped with routed MoE execution.
+    * ``LIGHTLLM_NVLS_SE_EARLY`` (default ``False``): launches the shared expert on the side stream before the
+      decode router to overlap with routing and NVLS AllGather.
+    * ``LIGHTLLM_KEEP_NVLS_MOE_RAW_WEIGHTS`` (default ``False``): retains raw FP4 weights after TRTLLM-Gen
+      shuffling; by default raw storage is freed to save GPU memory.
+    * ``LIGHTLLM_TRTLLM_MOE_AUTOTUNE_CACHE`` (default empty): colon-separated list of FlashInfer MoE AutoTuner JSON files.
+    * ``LIGHTLLM_PREFILL_TRTLLM_NVLS_MAX_TOKENS`` (positive integer; falls back to
+      ``NUM_MAX_DISPATCH_TOKENS_PER_RANK_PREFILL`` or ``16640``): per-rank symmetric buffer token capacity for prefill.
+    * ``LIGHTLLM_MEGA_MOE_MAX_TOKENS`` (positive integer; default ``640``): per-rank symmetric buffer token capacity
+      for decode.
+
 .. option:: --vit_quant_type
 
     ViT quantization method, optional values:
