@@ -578,6 +578,7 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
     ssm = torch.randn(15, heads, dim, dim, device="cuda", dtype=state_dtype) * 0.1
     conv_ref, ssm_ref = conv.clone(), ssm.clone()
     before = ssm.clone()
+    before_conv = conv.clone()
 
     def create_att(att_backend, conv_states, ssm_states):
         infer = InferStateInfo()
@@ -596,7 +597,9 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
     infer, att = create_att(backend, conv, ssm)
     infer_ref, att_ref = create_att(triton_backend, conv_ref, ssm_ref)
     assert backend.uses_flash_kda
-    for lengths in [(1, 0), (65, 3), (2049, 1), (1, 129)]:
+    # Scheduler guarantees query_len > 0 for prefill; replay's sgl_kernel clears empty conv slots.
+    first_lengths = (1, 0) if mode == "native" else (1, 2)
+    for lengths in [first_lengths, (65, 3), (2049, 1), (1, 129)]:
         inputs = make_inputs(lengths, state_dtype, "cuda")
         for current in (infer, infer_ref):
             current.b1_cu_q_seq_len = inputs["cu_seqlens"]
@@ -617,12 +620,10 @@ def test_flashkda_backend_continues_cached_prefill(cuda_flashkda, mode, state_dt
         actual = att.run(params)
         assert isinstance(actual, torch.Tensor)
         torch.testing.assert_close(actual.float(), expected.float(), atol=4e-3, rtol=3e-2)
-        # An empty request clears its conv history (the kernel window; speculative columns follow it).
-        # The replay Triton reference (sgl causal_conv1d_fn) reads before the request's first token
-        # there, so its result depends on adjacent memory.
-        empty_slots = infer.b_req_idx[torch.tensor(lengths, device="cuda") == 0].long()
-        assert torch.count_nonzero(conv[empty_slots, :, :3]) == 0
-        conv_ref[empty_slots, :, :3] = 0
+        if lengths[1] == 0:
+            slot = att.att_metadata.b_ssm_buffer_idx[1]
+            torch.testing.assert_close(actual=conv[1], expected=before_conv[1], rtol=0, atol=0)
+            torch.testing.assert_close(actual=ssm[slot], expected=before[slot], rtol=0, atol=0)
         torch.testing.assert_close(conv, conv_ref, atol=0, rtol=0)
         torch.testing.assert_close(ssm.float(), ssm_ref.float(), atol=8e-3, rtol=3e-2)
         for current in (infer, infer_ref):

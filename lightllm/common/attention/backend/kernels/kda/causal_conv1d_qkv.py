@@ -52,7 +52,14 @@ def _conv_qkv_kernel(
     dim_idx = tl.arange(0, head_dim)
     channel_idx = head_idx * head_dim + dim_idx
     seq_len = tl.load(query_start_loc + seq_id + 1) - seq_start
+    seq_start = seq_start.to(tl.int64)
     cache_idx = tl.load(cache_indices + seq_id)
+    state_ptr = (
+        conv_states
+        + cache_idx * tl.cast(stride_conv_state_seq, tl.int64)
+        + channel_idx * tl.cast(stride_conv_state_dim, tl.int64)
+    )
+    state_stride = tl.cast(stride_conv_state_tok, tl.int64)
     has_history = tl.load(cache_seqlens + seq_id) > 0
     mask = token_idx[:, None] < seq_len
     if tile_idx * BLOCK_T < seq_len:
@@ -63,10 +70,9 @@ def _conv_qkv_kernel(
             history1 = tl.full((head_dim,), 0, tl.float32)
             history2 = tl.full((head_dim,), 0, tl.float32)
             if has_history and tile_idx == 0:
-                state_ptr = conv_states + cache_idx * stride_conv_state_seq + channel_idx * stride_conv_state_dim
                 history0 = tl.load(state_ptr).to(tl.float32)
-                history1 = tl.load(state_ptr + stride_conv_state_tok).to(tl.float32)
-                history2 = tl.load(state_ptr + 2 * stride_conv_state_tok).to(tl.float32)
+                history1 = tl.load(state_ptr + state_stride).to(tl.float32)
+                history2 = tl.load(state_ptr + 2 * state_stride).to(tl.float32)
             acc = tl.full((BLOCK_T, head_dim), 0, tl.float32)
             for conv_idx in tl.static_range(4):
                 input_token = token_idx + conv_idx - 3
@@ -95,7 +101,9 @@ def _conv_qkv_kernel(
         out_idx = ((seq_start + token_idx[:, None]) * head_num + head_id) * head_dim + dim_idx[None, :]
         tl.store(output + out_idx, y, mask)
 
-    if tile_idx == 0 and cache_idx >= 0:
+    # A cached request can have zero query tokens in a packed batch. Its
+    # existing history is still needed on the next nonempty step.
+    if tile_idx == 0 and cache_idx >= 0 and seq_len > 0:
         # Only this program reads and updates these channels' initial history.
         tl.debug_barrier()
         state_pos = tl.arange(0, 4)
@@ -107,23 +115,14 @@ def _conv_qkv_kernel(
             0,
         )
         history = tl.load(
-            conv_states
-            + cache_idx * stride_conv_state_seq
-            + channel_idx[None, :] * stride_conv_state_dim
-            + (input_token[:, None] + 3) * stride_conv_state_tok,
-            # Match SGL: empty requests clear history, including warm requests.
-            state_mask & (input_token[:, None] < 0) & has_history & (seq_len > 0),
+            state_ptr[None, :] + (input_token[:, None] + 3) * state_stride,
+            state_mask & (input_token[:, None] < 0) & has_history,
             0,
         )
         # Finish all history reads before any lane overwrites a cached value.
         tl.debug_barrier()
-        state_ptr = (
-            conv_states
-            + cache_idx * stride_conv_state_seq
-            + channel_idx[None, :] * stride_conv_state_dim
-            + state_pos[:, None] * stride_conv_state_tok
-        )
-        tl.store(state_ptr, tl.where(input_token[:, None] >= 0, tail, history), state_mask)
+        tail_ptr = state_ptr[None, :] + state_pos[:, None] * state_stride
+        tl.store(tail_ptr, tl.where(input_token[:, None] >= 0, tail, history), state_mask)
 
 
 def causal_conv1d_qkv(
