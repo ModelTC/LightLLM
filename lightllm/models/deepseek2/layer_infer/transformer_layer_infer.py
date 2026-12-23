@@ -2,11 +2,13 @@ from lightllm.common.attention.state.full_att import FullAttentionState
 import torch
 import triton
 from lightllm.models.deepseek2.layer_weights.transformer_layer_weight import Deepseek2TransformerLayerWeight
+from lightllm.common.attention.backend.backends.mla.nvfp4 import NVFP4MLAAttConfig, NVFP4MLAPrefillInputs
 from lightllm.common.attention.backend.backends.mla import (
     MLADecodeAttConfig,
     MLADecodeAttInputs,
     MLAPrefillAttConfig,
     MLAPrefillAttInputs,
+    mla_prefill_uses_absorbed_query,
 )
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.models.deepseek2.triton_kernel.sample_kv import sample_kv
@@ -66,6 +68,15 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.rope = get_rope(rope_config, dtype=envs_utils.get_llm_data_type())
 
     def attention_config(self, model) -> LayerAttentionConfig:
+        if self._use_absorbed_prefill:
+            config = NVFP4MLAAttConfig(
+                kv_lora_rank=self.kv_lora_rank,
+                num_heads=self.tp_q_head_num_,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                softmax_scale=self.softmax_scale,
+                dtype=model.data_type,
+            )
+            return LayerAttentionConfig(prefill=config, decode=config)
         # Prefill attends over keys and values expanded from the latent cache; decode over the
         # latent cache with absorbed queries.
         common = dict(
@@ -82,6 +93,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
     def _bind_func(self):
         super()._bind_func()
         self._bind_ffn()
+        self._use_absorbed_prefill = mla_prefill_uses_absorbed_query(llm_kv_type=get_env_start_args().llm_kv_type)
         return
 
     def _bind_ffn(self):
@@ -94,6 +106,43 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         else:
             self._ffn = partial(LlamaTransformerLayerInfer._ffn, self)
 
+    def _context_attention_kernel_nvfp4(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        infer_state: Deepseek2InferStateInfo,
+        layer_weight: Deepseek2TransformerLayerWeight,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q_nope, q_rope = torch.split(
+            tensor=q, split_size_or_sections=[self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+        )
+        q_nope = layer_weight.k_b_proj_.bmm(input_tensor=q_nope.transpose(0, 1)).transpose(0, 1)
+        state = infer_state.att_state_manager.get_state(
+            model_role=infer_state.att_state_role,
+            state_type_filter="mla",
+            logical_layer_id=self.layer_num_,
+            state_class=FullAttentionState,
+        )
+        backend = infer_state.attention_backend_manager.get_backend(
+            model_role=infer_state.att_state_role,
+            phase="prefill",
+            logical_layer_id=self.layer_num_,
+            microbatch_index=infer_state.microbatch_index,
+        )
+        return backend.forward(
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=NVFP4MLAPrefillInputs(
+                q_nope=q_nope,
+                q_rope=q_rope,
+                kv_cache=state.get_layer_view(logical_layer_id=self.layer_num_),
+                current_kv=kv,
+            ),
+            out=self.alloc_tensor(shape=q_nope.shape, dtype=q_nope.dtype, device=q_nope.device) if out is None else out,
+            alloc_func=self.alloc_tensor,
+        )
+
     def _context_attention_kernel(
         self,
         q: torch.Tensor,
@@ -102,6 +151,10 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         layer_weight: Deepseek2TransformerLayerWeight,
         out=None,
     ) -> torch.Tensor:
+        if self._use_absorbed_prefill:
+            return self._context_attention_kernel_nvfp4(
+                q=q, kv=kv, infer_state=infer_state, layer_weight=layer_weight, out=out
+            )
         k_nope, k_rope, v = self._decompress_kv(
             infer_state=infer_state,
             layer_weight=layer_weight,

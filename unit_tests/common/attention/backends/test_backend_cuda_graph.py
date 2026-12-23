@@ -157,6 +157,19 @@ def triton_quant_gqa_diverse():
     return ready(TritonQuantGQADecodeBackend, config, diverse_decode=True)
 
 
+def nvfp4_mla():
+    from lightllm.common.attention.backend.backends.mla.nvfp4 import NVFP4MLAAttConfig, NVFP4MLADecodeBackend
+
+    if torch.cuda.get_device_capability() < (8, 9) or torch.version.hip:
+        pytest.skip("NVFP4 requires E4M3 conversion")
+    return ready(
+        backend_cls=NVFP4MLADecodeBackend,
+        att_config=NVFP4MLAAttConfig(
+            num_heads=16, kv_lora_rank=512, qk_rope_head_dim=64, softmax_scale=0.1, dtype=torch.bfloat16
+        ),
+    )
+
+
 def triton_mla():
     from lightllm.common.attention.backend.backends.mla.triton_decode import TritonMLADecodeBackend
 
@@ -252,6 +265,7 @@ CASES = {
         no_extra,
         {"max_kv_seq_len"},
     ),
+    "nvfp4_mla": (nvfp4_mla, list(LAYOUTS), no_extra, set()),
     "triton_mla": (triton_mla, ["one_row"], no_extra, set()),
     "flashinfer_mla": (flashinfer_mla, ["one_row"], no_extra, set()),
     "fa3_sparse_mla": (fa3_sparse_mla, ["one_row"], no_extra, set()),
