@@ -122,6 +122,7 @@ def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str
     # existing ``extra_body.chat_template_kwargs`` escape hatch.
     anthropic_body = dict(anthropic_body)
     thinking = anthropic_body.pop("thinking", None)
+    thinking_budget = None
     if isinstance(thinking, dict) and thinking.get("type") in {"enabled", "disabled"}:
         extra_body = dict(anthropic_body.get("extra_body") or {})
         chat_template_kwargs = dict(extra_body.get("chat_template_kwargs") or {})
@@ -132,9 +133,8 @@ def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str
         if raw_budget is not None:
             if type(raw_budget) is not int or not 0 <= raw_budget <= 2 ** 31 - 1:
                 raise ValueError("thinking.budget_tokens must be an integer in [0, 2147483647]")
-            # Explicit thinking_token_budget takes precedence over thinking.budget_tokens.
-            if thinking_enabled and extra_body.get("thinking_token_budget") is None:
-                extra_body["thinking_token_budget"] = raw_budget
+            if thinking_enabled:
+                thinking_budget = raw_budget
         # Anthropic has a separate thinking content block, so make sure the
         # downstream response keeps reasoning separate from normal text.
         extra_body["separate_reasoning"] = True
@@ -167,6 +167,13 @@ def _anthropic_to_chat_request(anthropic_body: Dict[str, Any]) -> Tuple[Dict[str
     if isinstance(extra_body, dict):
         for k, v in extra_body.items():
             openai_dict.setdefault(k, v)
+
+    # Precedence: top-level thinking_token_budget > extra_body.thinking_token_budget > thinking.budget_tokens.
+    if openai_dict.get("thinking_token_budget") is None:
+        extra_budget = extra_body.get("thinking_token_budget") if isinstance(extra_body, dict) else None
+        resolved_budget = extra_budget if extra_budget is not None else thinking_budget
+        if resolved_budget is not None:
+            openai_dict["thinking_token_budget"] = resolved_budget
 
     _UNKNOWN_FIELDS = {"extra_body", "metadata", "anthropic_version", "cache_control"}
     dropped = [k for k in anthropic_body if k in _UNKNOWN_FIELDS]

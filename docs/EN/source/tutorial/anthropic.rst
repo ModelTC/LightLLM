@@ -66,8 +66,11 @@ Known limitations
 - Extended thinking (``thinking: {"type": "enabled"}``) is supported and
   returned as Anthropic ``thinking`` content blocks. When thinking is enabled,
   ``thinking.budget_tokens`` (a strict integer in ``[0, 2147483647]``) is
-  forwarded to ``thinking_token_budget`` unless ``extra_body.thinking_token_budget``
-  is explicitly set; ``max_tokens`` still limits the total output. See
+  forwarded to ``thinking_token_budget`` unless ``thinking_token_budget``
+  (top-level or in ``extra_body``) is explicitly set to a non-null value;
+  precedence is top-level ``thinking_token_budget`` >
+  ``extra_body.thinking_token_budget`` > ``thinking.budget_tokens``.
+  ``max_tokens`` still limits the total output. See
   ``thinking_token_budget`` in :doc:`reasoning_parser` for server requirements
   and constraints (for example, a reasoning parser is required, and finite
   budgets are rejected when ``--disable_thinking_budget`` is set or with

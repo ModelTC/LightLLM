@@ -187,6 +187,71 @@ def test_anthropic_explicit_none_thinking_token_budget_uses_budget_tokens(fake_a
     assert chat_dict["thinking_token_budget"] == 8192
 
 
+@pytest.mark.parametrize(
+    "top_level_budget,extra_budget,thinking_budget,expected_budget",
+    [
+        (1024, 2048, 8192, 1024),
+        (0, 2048, 8192, 0),
+        (-1, 2048, 8192, -1),
+        (False, 2048, 8192, False),
+        (None, 2048, 8192, 2048),
+        (None, 0, 8192, 0),
+        (None, -1, 8192, -1),
+        (None, None, 8192, 8192),
+        (None, None, 0, 0),
+        (None, 2048, None, 2048),
+        (None, None, None, None),
+    ],
+)
+def test_anthropic_thinking_token_budget_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    top_level_budget: object,
+    extra_budget: object,
+    thinking_budget: Optional[int],
+    expected_budget: object,
+) -> None:
+    class _PassthroughAdapter:
+        def translate_anthropic_to_openai(self, body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+            translated = {
+                "model": body.get("model", "served-v41"),
+                "max_tokens": body.get("max_tokens", 1024),
+                "messages": body.get("messages", []),
+            }
+            if "thinking_token_budget" in body:
+                translated["thinking_token_budget"] = body["thinking_token_budget"]
+            return translated, {}
+
+    monkeypatch.setattr(
+        target=api_anthropic, name="get_anthropic_messages_adapter", value=lambda: _PassthroughAdapter()
+    )
+    body: dict[str, Any] = {
+        "model": "served-v41",
+        "max_tokens": 16384,
+        "messages": [{"role": "user", "content": "solve"}],
+        "thinking_token_budget": top_level_budget,
+        "extra_body": {"thinking_token_budget": extra_budget},
+    }
+    if thinking_budget is not None:
+        body["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
+    chat_dict, _ = api_anthropic._anthropic_to_chat_request(body)
+    assert chat_dict["thinking_token_budget"] == expected_budget
+    assert type(chat_dict["thinking_token_budget"]) is type(expected_budget)
+
+
+def test_anthropic_real_adapter_top_level_none_falls_back() -> None:
+    pytest.importorskip("litellm")
+    chat_dict, _ = api_anthropic._anthropic_to_chat_request(
+        {
+            "model": "served-v41",
+            "max_tokens": 16384,
+            "messages": [{"role": "user", "content": "solve"}],
+            "thinking": {"type": "enabled", "budget_tokens": 8192},
+            "thinking_token_budget": None,
+        }
+    )
+    assert chat_dict["thinking_token_budget"] == 8192
+
+
 @pytest.mark.parametrize("thinking_type", ["enabled", "disabled"])
 @pytest.mark.parametrize("bad_budget", [-1, -2, True, False, 1.5, "8192", 2 ** 31])
 def test_anthropic_invalid_thinking_budget_tokens_rejected(
