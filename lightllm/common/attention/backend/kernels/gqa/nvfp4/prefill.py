@@ -77,22 +77,31 @@ def context_attention_nvfp4(
         partial = alloc_func((*shape, dim), dtype=q.dtype, device=q.device)
         lse = alloc_func(shape, dtype=torch.float32, device=q.device)
     _prefill[(tiles * len(lengths), q.shape[1], splits)](
-        Q=q,
-        K=k,
-        V=v,
-        OUT=partial,
-        LSE=lse,
-        REQ=req,
-        START=starts,
-        LENGTH=lengths,
-        READY=ready,
-        TABLE=table,
+        q_ptr=q,
+        q_stride_t=q.stride(0),
+        q_stride_h=q.stride(1),
+        q_stride_d=q.stride(2),
+        k_ptr=k,
+        k_stride_t=k.stride(0),
+        k_stride_h=k.stride(1),
+        k_stride_d=k.stride(2),
+        v_ptr=v,
+        v_stride_t=v.stride(0),
+        v_stride_h=v.stride(1),
+        v_stride_d=v.stride(2),
+        out=partial,
+        out_stride_t=out.stride(0),
+        out_stride_h=out.stride(1),
+        out_stride_d=out.stride(2),
+        lse=lse,
+        req_ptr=req,
+        start_ptr=starts,
+        length_ptr=lengths,
+        ready_ptr=ready,
+        table=table,
+        table_stride_r=table.stride(0),
+        table_stride_t=table.stride(1),
         tiles=tiles,
-        QS=q.stride(),
-        KS=k.stride(),
-        VS=v.stride(),
-        OS=out.stride(),
-        TS=table.stride(),
         HEADS=q.shape[1],
         KV_HEADS=k.shape[1],
         DIM=dim,
@@ -113,22 +122,31 @@ def context_attention_nvfp4(
 
 @triton.jit(do_not_specialize=["tiles"])
 def _prefill(
-    Q: tl.tensor,
-    K: tl.tensor,
-    V: tl.tensor,
-    OUT: tl.tensor,
-    LSE: tl.tensor,
-    REQ: tl.tensor,
-    START: tl.tensor,
-    LENGTH: tl.tensor,
-    READY: tl.tensor,
-    TABLE: tl.tensor,
-    tiles: tl.tensor,
-    QS: tl.constexpr,
-    KS: tl.constexpr,
-    VS: tl.constexpr,
-    OS: tl.constexpr,
-    TS: tl.constexpr,
+    q_ptr: tl.tensor,
+    q_stride_t: int,
+    q_stride_h: int,
+    q_stride_d: int,
+    k_ptr: tl.tensor,
+    k_stride_t: tl.constexpr,
+    k_stride_h: tl.constexpr,
+    k_stride_d: tl.constexpr,
+    v_ptr: tl.tensor,
+    v_stride_t: tl.constexpr,
+    v_stride_h: tl.constexpr,
+    v_stride_d: tl.constexpr,
+    out: tl.tensor,
+    out_stride_t: int,
+    out_stride_h: int,
+    out_stride_d: int,
+    lse: tl.tensor,
+    req_ptr: tl.tensor,
+    start_ptr: tl.tensor,
+    length_ptr: tl.tensor,
+    ready_ptr: tl.tensor,
+    table: tl.tensor,
+    table_stride_r: tl.constexpr,
+    table_stride_t: tl.constexpr,
+    tiles: int,
     HEADS: tl.constexpr,
     KV_HEADS: tl.constexpr,
     DIM: tl.constexpr,
@@ -141,42 +159,48 @@ def _prefill(
     batch, tile = tl.program_id(0) // tiles, tl.program_id(0) % tiles
     head = tl.program_id(1)
     kv_head = head // (HEADS // KV_HEADS)
-    length = tl.load(LENGTH + batch)
-    ready = tl.load(READY + batch)
+    length = tl.load(length_ptr + batch)
+    ready = tl.load(ready_ptr + batch)
     q_length = length - ready
     if tile * BM >= q_length:
         return
-    start = tl.load(START + batch).to(tl.int64)
-    req = tl.load(REQ + batch).to(tl.int64)
+    start = tl.load(start_ptr + batch).to(tl.int64)
+    req = tl.load(req_ptr + batch).to(tl.int64)
     m = tile * BM + tl.arange(0, BM)
     d = tl.arange(0, DIM)
     n = tl.arange(0, BN)
     end = tl.minimum(length, ready + (tile + 1) * BM) if CAUSAL else length
     begin = tl.maximum(0, ready + tile * BM - LEFT) if LEFT >= 0 else 0
-    split = tl.program_id(2) if LSE is not None else 0
-    splits = tl.num_programs(2) if LSE is not None else 1
-    if LSE is not None:
+    split = tl.program_id(2) if lse is not None else 0
+    splits = tl.num_programs(2) if lse is not None else 1
+    if lse is not None:
         entry = ((start + m) * HEADS + head) * splits + split
         if begin + split * BN >= end:
-            tl.store(LSE + entry, -float("inf"), m < q_length)
+            tl.store(lse + entry, -float("inf"), m < q_length)
             return
-    q = tl.load(Q + (start + m[:, None]) * QS[0] + head * QS[1] + d[None, :] * QS[2], m[:, None] < q_length, other=0)
+    q = tl.load(
+        q_ptr + (start + m[:, None]) * q_stride_t + head * q_stride_h + d[None, :] * q_stride_d,
+        m[:, None] < q_length,
+        other=0,
+    )
     sm_scale = 1.4426950408889634 / tl.sqrt(float(DIM))
     maximum = tl.full((BM,), -float("inf"), tl.float32)
     denominator = tl.zeros((BM,), tl.float32)
     acc = tl.zeros((BM, DIM), tl.float32)
-    ks0 = tl.cast(KS[0], tl.int64)
-    vs0 = tl.cast(VS[0], tl.int64)
+    ks0 = tl.cast(k_stride_t, tl.int64)
+    vs0 = tl.cast(v_stride_t, tl.int64)
     for offset in range(begin + split * BN, end, splits * BN):
         positions = offset + n
         cache_valid = positions < end
-        slots = tl.load(TABLE + req * TS[0] + positions * TS[1], cache_valid, other=0)
+        slots = tl.load(table + req * table_stride_r + positions * table_stride_t, cache_valid, other=0)
         kp = tl.load(
-            K + slots[None, :] * ks0 + kv_head * KS[1] + (d[:, None] // 2) * KS[2], cache_valid[None, :], other=0
+            k_ptr + slots[None, :] * ks0 + kv_head * k_stride_h + (d[:, None] // 2) * k_stride_d,
+            cache_valid[None, :],
+            other=0,
         )
         k = decode_e2m1(packed=kp, feature_offsets=d[:, None]).to(tl.float32)
         sf = tl.load(
-            K + slots[None, :] * ks0 + kv_head * KS[1] + (DIM // 2 + d[:, None] // 16) * KS[2],
+            k_ptr + slots[None, :] * ks0 + kv_head * k_stride_h + (DIM // 2 + d[:, None] // 16) * k_stride_d,
             cache_valid[None, :],
             other=0,
         )
@@ -198,11 +222,13 @@ def _prefill(
         p = tl.exp2(logits - safe_max[:, None])
         denominator = denominator * alpha + tl.sum(p, 1)
         vp = tl.load(
-            V + slots[:, None] * vs0 + kv_head * VS[1] + (d[None, :] // 2) * VS[2], cache_valid[:, None], other=0
+            v_ptr + slots[:, None] * vs0 + kv_head * v_stride_h + (d[None, :] // 2) * v_stride_d,
+            cache_valid[:, None],
+            other=0,
         )
         v = decode_e2m1(packed=vp, feature_offsets=d[None, :]).to(tl.float32)
         sf = tl.load(
-            V + slots[:, None] * vs0 + kv_head * VS[1] + (DIM // 2 + d[None, :] // 16) * VS[2],
+            v_ptr + slots[:, None] * vs0 + kv_head * v_stride_h + (DIM // 2 + d[None, :] // 16) * v_stride_d,
             cache_valid[:, None],
             other=0,
         )
@@ -210,12 +236,16 @@ def _prefill(
         v = v.to(q.dtype)
         acc = tl.dot(p.to(q.dtype), v, acc * alpha[:, None])
         maximum = new_max
-    if LSE is not None:
+    if lse is not None:
         # An empty split contributes zero mass, including causal tail tiles.
         result = acc * (1.0 / tl.where(denominator > 0, denominator, 1.0)[:, None])
         logsum = tl.where(denominator > 0, maximum * 0.6931471805599453 + tl.log(denominator), -float("inf"))
-        tl.store(OUT + entry[:, None] * DIM + d[None, :], result, (m[:, None] < q_length) & (denominator[:, None] > 0))
-        tl.store(LSE + entry, logsum, m < q_length)
+        tl.store(out + entry[:, None] * DIM + d[None, :], result, (m[:, None] < q_length) & (denominator[:, None] > 0))
+        tl.store(lse + entry, logsum, m < q_length)
     else:
         result = acc * (1.0 / denominator[:, None])
-        tl.store(OUT + (start + m[:, None]) * OS[0] + head * OS[1] + d[None, :] * OS[2], result, m[:, None] < q_length)
+        tl.store(
+            out + (start + m[:, None]) * out_stride_t + head * out_stride_h + d[None, :] * out_stride_d,
+            result,
+            m[:, None] < q_length,
+        )

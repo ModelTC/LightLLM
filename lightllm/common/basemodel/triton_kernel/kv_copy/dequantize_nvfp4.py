@@ -47,20 +47,25 @@ def dequantize_nvfp4_kv(
             else (tile_requests.numel(), 1, heads)
         )
         _dequantize[grid](
-            Tiles=tile_requests,
-            Batch=requests.numel(),
-            K=k,
-            V=v,
-            KO=k_out,
-            VO=v_out,
-            TABLE=table,
-            REQ=requests,
-            LENGTH=lengths,
-            CU=cu_seqlens,
-            Capacity=k_out.shape[0],
-            KS=k.stride(),
-            VS=v.stride(),
-            TS=table.stride(),
+            tiles=tile_requests,
+            batch_size=requests.numel(),
+            k=k,
+            k_stride_t=k.stride(0),
+            k_stride_h=k.stride(1),
+            k_stride_d=k.stride(2),
+            v=v,
+            v_stride_t=v.stride(0),
+            v_stride_h=v.stride(1),
+            v_stride_d=v.stride(2),
+            ko=k_out,
+            vo=v_out,
+            table=table,
+            table_stride_r=table.stride(0),
+            table_stride_t=table.stride(1),
+            req=requests,
+            length_ptr=lengths,
+            cu=cu_seqlens,
+            capacity=k_out.shape[0],
             HEADS=heads,
             DIM=dim,
             BT=16,
@@ -68,62 +73,71 @@ def dequantize_nvfp4_kv(
         )
 
 
-@triton.jit(do_not_specialize=["Capacity", "Batch"])
+@triton.jit(do_not_specialize=["capacity", "batch_size"])
 def _dequantize(
-    Tiles: tl.tensor,
-    Batch: tl.tensor,
-    K: tl.tensor,
-    V: tl.tensor,
-    KO: tl.tensor,
-    VO: tl.tensor,
-    TABLE: tl.tensor,
-    REQ: tl.tensor,
-    LENGTH: tl.tensor,
-    CU: tl.tensor,
-    Capacity: tl.tensor,
-    KS: tl.constexpr,
-    VS: tl.constexpr,
-    TS: tl.constexpr,
+    tiles: tl.tensor,
+    batch_size: int,
+    k: tl.tensor,
+    k_stride_t: tl.constexpr,
+    k_stride_h: tl.constexpr,
+    k_stride_d: tl.constexpr,
+    v: tl.tensor,
+    v_stride_t: tl.constexpr,
+    v_stride_h: tl.constexpr,
+    v_stride_d: tl.constexpr,
+    ko: tl.tensor,
+    vo: tl.tensor,
+    table: tl.tensor,
+    table_stride_r: tl.constexpr,
+    table_stride_t: tl.constexpr,
+    req: tl.tensor,
+    length_ptr: tl.tensor,
+    cu: tl.tensor,
+    capacity: int,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     BT: tl.constexpr,
 ):
     tile, batch, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    if LENGTH is not None:
+    if length_ptr is not None:
         # Mixed prefixes may leave a tail in the host-sized staging buffer.
         # FA3 can load masked lanes in a final tile. Never let 0 * NaN reach V.
-        if Batch > 1:
-            used = tl.load(CU + Batch).to(tl.int64)
+        if batch_size > 1:
+            used = tl.load(cu + batch_size).to(tl.int64)
             tail = used + (batch.to(tl.int64) * tl.num_programs(0) + tile) * BT
-            if tail < Capacity:
+            if tail < capacity:
                 rows = tail + tl.arange(0, BT)
                 dst = (rows[:, None] * HEADS + head) * DIM + tl.arange(0, DIM)[None, :]
-                tl.store(KO + dst, 0, rows[:, None] < Capacity)
-                tl.store(VO + dst, 0, rows[:, None] < Capacity)
-    if Tiles is not None:
-        batch = tl.load(Tiles + tile)
-        if batch >= Batch:
+                tl.store(ko + dst, 0, rows[:, None] < capacity)
+                tl.store(vo + dst, 0, rows[:, None] < capacity)
+    if tiles is not None:
+        batch = tl.load(tiles + tile)
+        if batch >= batch_size:
             return
-    start = tl.load(CU + batch).to(tl.int64)
-    if Tiles is not None:
+    start = tl.load(cu + batch).to(tl.int64)
+    if tiles is not None:
         tile = tile - batch - start // BT
-    length = tl.load(CU + batch + 1) - start
-    prefix = tl.load(LENGTH + batch) - length if LENGTH is not None else 0
+    length = tl.load(cu + batch + 1) - start
+    prefix = tl.load(length_ptr + batch) - length if length_ptr is not None else 0
     if tile * BT >= length:
         return
     token = tile * BT + tl.arange(0, BT)
     dim = tl.arange(0, DIM)
-    request = tl.load(REQ + batch).to(tl.int64)
-    ks0 = tl.cast(KS[0], tl.int64)
-    vs0 = tl.cast(VS[0], tl.int64)
-    slot = tl.load(TABLE + request * TS[0] + (prefix + token) * TS[1], token < length, other=0)
-    km = slot[:, None] * ks0 + head * KS[1]
-    vm = slot[:, None] * vs0 + head * VS[1]
+    request = tl.load(req + batch).to(tl.int64)
+    ks0 = tl.cast(k_stride_t, tl.int64)
+    vs0 = tl.cast(v_stride_t, tl.int64)
+    slot = tl.load(table + request * table_stride_r + (prefix + token) * table_stride_t, token < length, other=0)
+    km = slot[:, None] * ks0 + head * k_stride_h
+    vm = slot[:, None] * vs0 + head * v_stride_h
     mask = token[:, None] < length
-    kd = decode_e2m1(packed=tl.load(K + km + (dim[None, :] // 2) * KS[2], mask, other=0), feature_offsets=dim[None, :])
-    vd = decode_e2m1(packed=tl.load(V + vm + (dim[None, :] // 2) * VS[2], mask, other=0), feature_offsets=dim[None, :])
-    ks = tl.load(K + km + (DIM // 2 + dim[None, :] // 16) * KS[2], mask, other=0)
-    vs = tl.load(V + vm + (DIM // 2 + dim[None, :] // 16) * VS[2], mask, other=0)
+    kd = decode_e2m1(
+        packed=tl.load(k + km + (dim[None, :] // 2) * k_stride_d, mask, other=0), feature_offsets=dim[None, :]
+    )
+    vd = decode_e2m1(
+        packed=tl.load(v + vm + (dim[None, :] // 2) * v_stride_d, mask, other=0), feature_offsets=dim[None, :]
+    )
+    ks = tl.load(k + km + (DIM // 2 + dim[None, :] // 16) * k_stride_d, mask, other=0)
+    vs = tl.load(v + vm + (DIM // 2 + dim[None, :] // 16) * v_stride_d, mask, other=0)
     dst = ((start + token[:, None]) * HEADS + head) * DIM + dim[None, :]
-    tl.store(KO + dst, kd.to(tl.float32) * ks.to(tl.float8e4nv, bitcast=True).to(tl.float32), mask)
-    tl.store(VO + dst, vd.to(tl.float32) * vs.to(tl.float8e4nv, bitcast=True).to(tl.float32), mask)
+    tl.store(ko + dst, kd.to(tl.float32) * ks.to(tl.float8e4nv, bitcast=True).to(tl.float32), mask)
+    tl.store(vo + dst, vd.to(tl.float32) * vs.to(tl.float8e4nv, bitcast=True).to(tl.float32), mask)

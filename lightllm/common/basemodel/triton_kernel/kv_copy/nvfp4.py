@@ -43,15 +43,21 @@ def quantize_nvfp4_kv(kv: torch.Tensor, token_indices: torch.Tensor, k_out: torc
     assert k_out.dtype == v_out.dtype == torch.uint8
     if count:
         _quantize[(count, heads)](
-            KV=kv,
-            INDICES=token_indices,
-            K=k_out,
-            V=v_out,
+            kv=kv,
+            kv_stride_t=kv.stride(0),
+            kv_stride_h=kv.stride(1),
+            kv_stride_d=kv.stride(2),
+            indices=token_indices,
+            indices_stride=token_indices.stride(0),
+            k=k_out,
+            k_stride_t=k_out.stride(0),
+            k_stride_h=k_out.stride(1),
+            k_stride_d=k_out.stride(2),
+            v=v_out,
+            v_stride_t=v_out.stride(0),
+            v_stride_h=v_out.stride(1),
+            v_stride_d=v_out.stride(2),
             count=count,
-            IS=token_indices.stride(0),
-            KS=k_out.stride(),
-            VS=v_out.stride(),
-            XS=kv.stride(),
             HEADS=heads,
             DIM=dim,
             GROUPS=triton.next_power_of_2(dim // 16),
@@ -61,15 +67,21 @@ def quantize_nvfp4_kv(kv: torch.Tensor, token_indices: torch.Tensor, k_out: torc
 
 @triton.jit(do_not_specialize=["count"])
 def _quantize(
-    KV: tl.tensor,
-    INDICES: tl.tensor,
-    K: tl.tensor,
-    V: tl.tensor,
-    count: tl.tensor,
-    IS: tl.constexpr,
-    KS: tl.constexpr,
-    VS: tl.constexpr,
-    XS: tl.constexpr,
+    kv: tl.tensor,
+    kv_stride_t: int,
+    kv_stride_h: int,
+    kv_stride_d: int,
+    indices: tl.tensor,
+    indices_stride: int,
+    k: tl.tensor,
+    k_stride_t: tl.constexpr,
+    k_stride_h: tl.constexpr,
+    k_stride_d: tl.constexpr,
+    v: tl.tensor,
+    v_stride_t: tl.constexpr,
+    v_stride_h: tl.constexpr,
+    v_stride_d: tl.constexpr,
+    count: int,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     GROUPS: tl.constexpr,
@@ -79,11 +91,11 @@ def _quantize(
     pair = tl.arange(0, 8)
     d = group[:, None] * 16 + pair[None, :] * 2
     valid = (token < count) & (d < DIM)
-    offset = token * XS[0] + head * XS[1] + d * XS[2]
-    k0 = tl.load(KV + offset, valid, other=0).to(tl.float32)
-    k1 = tl.load(KV + offset + XS[2], valid, other=0).to(tl.float32)
-    v0 = tl.load(KV + offset + HEADS * XS[1], valid, other=0).to(tl.float32)
-    v1 = tl.load(KV + offset + HEADS * XS[1] + XS[2], valid, other=0).to(tl.float32)
+    offset = token * kv_stride_t + head * kv_stride_h + d * kv_stride_d
+    k0 = tl.load(kv + offset, valid, other=0).to(tl.float32)
+    k1 = tl.load(kv + offset + kv_stride_d, valid, other=0).to(tl.float32)
+    v0 = tl.load(kv + offset + HEADS * kv_stride_h, valid, other=0).to(tl.float32)
+    v1 = tl.load(kv + offset + HEADS * kv_stride_h + kv_stride_d, valid, other=0).to(tl.float32)
     ka = tl.max(tl.maximum(tl.abs(k0), tl.abs(k1)), 1)
     va = tl.max(tl.maximum(tl.abs(v0), tl.abs(v1)), 1)
     # Saturate E4M3 block scales, then normalize using a finite FP32 reciprocal.
@@ -94,10 +106,10 @@ def _quantize(
     ks, vs = ksf.to(tl.uint8, bitcast=True), vsf.to(tl.uint8, bitcast=True)
     kp = encode_e2m1(value=k0 * ki[:, None]) | (encode_e2m1(value=k1 * ki[:, None]) << 4)
     vp = encode_e2m1(value=v0 * vi[:, None]) | (encode_e2m1(value=v1 * vi[:, None]) << 4)
-    slot = tl.load(INDICES + token * IS)
-    ks0 = tl.cast(KS[0], tl.int64)
-    vs0 = tl.cast(VS[0], tl.int64)
-    tl.store(K + slot * ks0 + head * KS[1] + (d // 2) * KS[2], kp, valid)
-    tl.store(V + slot * vs0 + head * VS[1] + (d // 2) * VS[2], vp, valid)
-    tl.store(K + slot * ks0 + head * KS[1] + (DIM // 2 + group) * KS[2], ks, group < DIM // 16)
-    tl.store(V + slot * vs0 + head * VS[1] + (DIM // 2 + group) * VS[2], vs, group < DIM // 16)
+    slot = tl.load(indices + token * indices_stride)
+    ks0 = tl.cast(k_stride_t, tl.int64)
+    vs0 = tl.cast(v_stride_t, tl.int64)
+    tl.store(k + slot * ks0 + head * k_stride_h + (d // 2) * k_stride_d, kp, valid)
+    tl.store(v + slot * vs0 + head * v_stride_h + (d // 2) * v_stride_d, vp, valid)
+    tl.store(k + slot * ks0 + head * k_stride_h + (DIM // 2 + group) * k_stride_d, ks, group < DIM // 16)
+    tl.store(v + slot * vs0 + head * v_stride_h + (DIM // 2 + group) * v_stride_d, vs, group < DIM // 16)
