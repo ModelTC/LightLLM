@@ -464,6 +464,46 @@ def get_pd_master_tokenizer_threads() -> int:
     return threads
 
 
+def get_pd_master_haproxy_keep_alive_timeout_seconds() -> int:
+    """返回单机多进程 PD Master 的 HAProxy `timeout http-keep-alive`（单位：秒，默认 10）。
+
+    作用与解决的问题：
+        控制多进程 PD Master 公共入口 HAProxy 在客户端侧复用 HTTP/1.1 长连接时的空闲超时。
+        当客户端连接池的空闲超时高于默认值 10s 时，可通过调高本值避免 HAProxy 抢先发送 FIN/RST
+        导致连接复用竞态。
+
+    环境变量优先级与兼容：
+        优先读取 ``LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT``，未设置或为空白时回退读取
+        ``LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT``；二者均未设置或为空白时返回默认值 ``10``。
+
+    取值、边界与生效方式：
+        需为 ``>= 1`` 的整数秒（HAProxy 2.8 单项 timer 上限为 ``2147483s``，即 2147483647ms；
+        超过该上限会在启动校验 ``haproxy -c`` 阶段报错退出）。非整数或 ``< 1`` 的取值会直接抛出
+        ``ValueError``；主环境变量存在非空非法值时不会回退到备用变量。该值仅在 launcher 生成
+        ``haproxy.cfg`` 时读取，修改后需重启 PD Master 生效。
+
+    关键约束：
+        HAProxy 默认启用 ``option http-server-close``，因此本配置仅作用于客户端到 HAProxy 的连接，
+        HAProxy 到后端 Hypercorn worker 的连接仍在每次响应后关闭，不受 ``hypercorn_config.py``
+        中 ``keep_alive_timeout = 10`` 的限制。
+    """
+    for env_name in (
+        "LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT",
+        "LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT",
+    ):
+        raw = os.getenv(env_name)
+        if raw is None or raw.strip() == "":
+            continue
+        try:
+            val = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"{env_name} must be an integer >= 1, got {raw!r}") from exc
+        if val < 1:
+            raise ValueError(f"{env_name} must be >= 1, got {raw!r}")
+        return val
+    return 10
+
+
 @lru_cache(maxsize=None)
 def get_lightllm_url_pool_maxsize() -> int:
     return int(os.getenv("LIGHTLLM_URL_POOL_MAXSIZE", 512))

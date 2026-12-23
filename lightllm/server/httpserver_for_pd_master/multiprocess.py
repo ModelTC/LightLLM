@@ -18,6 +18,7 @@ import psutil
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import (
     get_env_start_args,
+    get_pd_master_haproxy_keep_alive_timeout_seconds,
     get_unique_server_name,
 )
 from lightllm.utils.log_utils import init_logger
@@ -104,6 +105,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
     worker_count = len(worker_ports)
     listen_address = format_host_port(args.host, args.port)
     proxy_threads = min(args.httpserver_workers, MAX_PROXY_THREADS)
+    keep_alive_timeout_s = get_pd_master_haproxy_keep_alive_timeout_seconds()
 
     # 进程级配置和所有 HTTP frontend/backend 共用的连接策略。
     config = [
@@ -128,7 +130,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         "    timeout client 3600s",
         "    timeout server 3600s",
         "    timeout http-request 3600s",
-        "    timeout http-keep-alive 10s",
+        f"    timeout http-keep-alive {keep_alive_timeout_s}s",
         "",
         # 对外入口：拒绝内部 P/D 通道，健康接口进入聚合 backend。
         "frontend pd_master_public",
