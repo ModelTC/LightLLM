@@ -505,5 +505,91 @@ def get_pd_master_haproxy_keep_alive_timeout_seconds() -> int:
 
 
 @lru_cache(maxsize=None)
+def get_grammar_cache_max_items() -> int:
+    """HTTP 侧 XGrammar 编译结果缓存的最大条目数（默认 512，正整数，重启生效）。
+
+    作用：与字节上限共同限制 HTTP 进程内已序列化语法缓存的规模，并作为 pd_master 仅校验模式 key LRU 的条目上限。
+    价值：防止海量不同短语法无限累积导致进程常驻内存（RSS）膨胀。
+    约束：非法值或小于 1 的值会记录警告并回退到默认值 512；仅控制条目数，单条与总内存占用另受字节上限约束。
+    """
+    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS", default=512, min_value=1)
+
+
+@lru_cache(maxsize=None)
+def get_grammar_cache_max_bytes() -> int:
+    """HTTP 侧 XGrammar 序列化语法缓存的总字节上限（默认 256 MiB，非负整数，重启生效）。
+
+    作用：按序列化 JSON 的 UTF-8 字节数限制 HTTP 进程缓存总量，超过上限时按 LRU 淘汰旧条目。
+    价值：避免复杂 JSON Schema/EBNF 序列化后达数十至数百 MiB 时仅靠条目数限制引发 OOM。
+    约束：单位为字节；设为 0 表示关闭 HTTP 侧序列化缓存；负数或非法值会记录警告并回退默认值；
+    实际单条缓存上限不会超过本值。
+    """
+    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES", default=256 * 1024 * 1024, min_value=0)
+
+
+@lru_cache(maxsize=None)
+def get_grammar_cache_max_entry_bytes() -> int:
+    """HTTP 侧允许写入 XGrammar 缓存的单条序列化语法字节上限（默认 32 MiB，非负整数，重启生效）。
+
+    作用：超大语法仍会正常编译并供当前请求使用，但不会写入缓存挤占热语法空间或长期驻留内存。
+    价值：防止单条超大语法驱逐大量高频中小语法并推高 HTTP 进程稳态 RSS。
+    约束：单位为字节；设为 0 表示不缓存任何条目；负数或非法值会记录警告并回退默认值；
+    实际生效值为与 LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES 的较小值。
+    """
+    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=0)
+
+
+@lru_cache(maxsize=None)
+def get_model_grammar_cache_max_items(default: int = 512) -> int:
+    """推理进程侧 XGrammar 反序列化语法缓存的最大条目数（默认 512，正整数，重启生效）。
+
+    作用：与字节上限共同限制推理进程内已反序列化 CompiledGrammar 缓存的条目规模。
+    价值：防止大量不同语法长期驻留在模型推理进程内存中。
+    约束：未设置时使用调用方传入的 default（至少为 1）；非法值或小于 1 的值会记录警告并回退到该默认值。
+    """
+    effective_default = max(1, int(default))
+    return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ITEMS", default=effective_default, min_value=1)
+
+
+@lru_cache(maxsize=None)
+def get_model_grammar_cache_max_bytes() -> int:
+    """推理进程侧 XGrammar 语法缓存的总字节上限（默认 256 MiB，非负整数，重启生效）。
+
+    作用：按输入序列化 payload 的字节数限制推理进程 CompiledGrammar LRU 缓存总量，并以 SHA-256 摘要作为 key。
+    价值：消除旧 lru_cache 长期持有完整序列化 bytes key 与反序列化对象导致的推理进程内存膨胀。
+    约束：单位为字节（按序列化 payload 估算，实际 C++ CompiledGrammar 占用通常更小）；设为 0 表示关闭缓存；
+    负数或非法值会记录警告并回退默认值。
+    """
+    return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES", default=256 * 1024 * 1024, min_value=0)
+
+
+@lru_cache(maxsize=None)
+def get_model_grammar_cache_max_entry_bytes() -> int:
+    """推理进程侧允许缓存的单条 XGrammar 语法 payload 字节上限（默认 32 MiB，非负整数，重启生效）。
+
+    作用：超出上限的语法仍会按请求反序列化执行，但跳过摘要计算与缓存写入，避免驱逐高频语法或长期驻留内存。
+    价值：保护推理进程稳态 RSS 并避免超大语法对缓存命中率与 SHA-256 计算的冲击。
+    约束：单位为字节；设为 0 表示不缓存任何条目；负数或非法值会记录警告并回退默认值；
+    实际生效值为与 LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES 的较小值。
+    """
+    return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=0)
+
+
+@lru_cache(maxsize=None)
 def get_lightllm_url_pool_maxsize() -> int:
     return int(os.getenv("LIGHTLLM_URL_POOL_MAXSIZE", 512))
+
+
+def _parse_int_env(name: str, default: int, min_value: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid %s=%r; using default %d", name, raw, default)
+        return default
+    if value < min_value:
+        logger.warning("Ignoring %s=%d (< %d); using default %d", name, value, min_value, default)
+        return default
+    return value

@@ -386,18 +386,33 @@ def test_http_preserves_finish_status_and_inflight_token(status):
 
 
 def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler, monkeypatch):
+    from lightllm.server.httpserver import grammar as grammar_module
+
     compiler._max_cache_bytes = 20
     compiler._max_entry_bytes = 12
+    compiler._malloc_trim_min_bytes = 10
     payloads = {"a": b"1" * 10, "b": b"2" * 10, "c": b"3" * 10, "huge": b"4" * 15}
     calls = []
+    trim_threads = []
+    loop_thread_id = []
 
     def fake_compile(kind, value):
         calls.append(value)
         return payloads[value]
 
+    def fake_trim(force=False, min_interval_s=10.0):
+        import threading
+
+        trim_threads.append(threading.get_ident())
+        return True
+
     monkeypatch.setattr(compiler, "_compile", fake_compile)
+    monkeypatch.setattr(grammar_module, "maybe_malloc_trim", fake_trim)
 
     async def run():
+        import threading
+
+        loop_thread_id.append(threading.get_ident())
         assert await compiler.compile("regex", "a") == payloads["a"]
         assert await compiler.compile("regex", "b") == payloads["b"]
         assert compiler._cache_bytes == 20
@@ -411,13 +426,55 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
         # Calling huge again recompiles; calling b hits cache.
         assert await compiler.compile("regex", "huge") == payloads["huge"]
         assert await compiler.compile("regex", "b") == payloads["b"]
+        await asyncio.sleep(0)
 
     asyncio.run(run())
+    compiler.shutdown()
     assert calls == ["a", "b", "c", "huge", "huge"]
+    assert trim_threads and all(tid != loop_thread_id[0] for tid in trim_threads)
+
+
+def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(compiler, monkeypatch):
+    from lightllm.server.httpserver.manager import HttpServerManager
+
+    compiler._max_cache_bytes = 20
+    compiler._max_entry_bytes = 12
+    calls = []
+
+    def fake_compile(kind, value):
+        calls.append((kind, value))
+        return b"x" * 15
+
+    monkeypatch.setattr(compiler, "_compile", fake_compile)
+    sampling_params = SamplingParams()
+    sampling_params.init(None, regular_constraint="huge")
+
+    async def run():
+        compiled = await sampling_params.verify_cpu_async(compiler)
+        assert compiled == b"x" * 15
+        assert ("regex", "huge") not in compiler._cache
+
+        manager = HttpServerManager.__new__(HttpServerManager)
+        manager.output_grammar_compiler = compiler
+        manager.pd_mode = SimpleNamespace(is_P=lambda: False)
+        manager.alloc_req_id = lambda params: (_ for _ in ()).throw(RuntimeError("stop after grammar reuse"))
+        with pytest.raises(RuntimeError, match="stop after grammar reuse"):
+            async for _ in manager._generate(
+                prompt="hi",
+                sampling_params=sampling_params,
+                multimodal_params=None,
+                request=None,
+                compiled_grammar=compiled,
+            ):
+                pass
+
+    asyncio.run(run())
+    assert calls == [("regex", "huge")]
 
 
 def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkeypatch, tmp_path):
     from lightllm.server.core.objs import StartArgs
+    from lightllm.server.httpserver import grammar as grammar_module
     from lightllm.server.httpserver.grammar import create_output_grammar_compiler
 
     (tmp_path / "config.json").write_text('{"model_type":"llama","vocab_size":257,"eos_token_id":256}')
@@ -428,8 +485,12 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
     try:
         assert compiler.validate_only is True
         compile_calls = []
+        trim_calls = []
+        monkeypatch.setattr(grammar_module, "maybe_malloc_trim", lambda **kwargs: trim_calls.append(kwargs) or True)
 
         class FakeGrammar:
+            memory_size_bytes = 64
+
             def serialize_json(self):
                 raise AssertionError("pd_master validation must not serialize compiled grammar")
 
@@ -443,12 +504,13 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
 
         p_ok = SamplingParams()
         p_ok.init(None, regular_constraint="ab")
-        asyncio.run(p_ok.verify_cpu_async(compiler))
-        asyncio.run(p_ok.verify_cpu_async(compiler))
+        assert asyncio.run(p_ok.verify_cpu_async(compiler)) is None
+        assert asyncio.run(p_ok.verify_cpu_async(compiler)) is None
         assert compile_calls == [("regex", "ab")]
         assert compiler._cache_bytes == 0
         assert len(compiler._cache) == 0
         assert ("regex", "ab") in compiler._validated_keys
+        assert trim_calls == []
 
         p_bad = SamplingParams()
         p_bad.init(None, regular_constraint="[")
@@ -458,26 +520,38 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
         compiler.shutdown()
 
 
-def test_digest_grammar_cache_enforces_byte_budget_and_skips_oversized():
+def test_digest_grammar_cache_enforces_byte_budget_and_skips_oversized(monkeypatch):
+    import hashlib
+    from lightllm.server.router.model_infer.structured_output import state_factory
     from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
 
     loaded = []
+    trim_calls = []
+    monkeypatch.setattr(state_factory, "maybe_malloc_trim", lambda **kwargs: trim_calls.append(kwargs) or True)
 
     def fake_deser(payload):
         loaded.append(len(payload))
         return object()
 
-    cache = _DigestGrammarCache(fake_deser, maxsize=10, max_cache_bytes=20, max_entry_bytes=12)
+    cache = _DigestGrammarCache(
+        loader=fake_deser,
+        maxsize=10,
+        max_cache_bytes=20,
+        max_entry_bytes=12,
+        malloc_trim_min_bytes=10,
+    )
     p1, p2, p3, phuge = b"a" * 10, b"b" * 10, b"c" * 10, b"d" * 15
+    k1, k2, k3 = [(hashlib.sha256(p).digest(), len(p)) for p in (p1, p2, p3)]
     g1 = cache(p1)
     cache(p2)
     assert cache._cache_bytes == 20
     assert cache(p1) is g1  # hit
     g3 = cache(p3)
     assert cache._cache_bytes == 20
-    assert cache.get_cached(cache._make_key(p2)) is None  # p2 was LRU evicted
-    assert cache.get_cached(cache._make_key(p1)) is g1
-    assert cache.get_cached(cache._make_key(p3)) is g3
+    assert k2 not in cache._cache  # p2 was LRU evicted
+    assert cache._cache[k1][0] is g1
+    assert cache._cache[k3][0] is g3
+    assert len(trim_calls) == 1
     gh1 = cache(phuge)
     gh2 = cache(phuge)
     assert gh1 is not gh2  # oversized entry not cached

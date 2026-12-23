@@ -336,9 +336,23 @@ class HttpServerManager(HttpRlManagerHelper, object):
         request: Request,
         pd_upload_websocket: ClientConnection = None,
         pd_event: asyncio.Event = None,
+        compiled_grammar: Optional[bytes] = None,
     ) -> AsyncGenerator[Tuple[int, str, dict, FinishStatus], None]:
         """客户端输出统一包裹 stop；P/D 节点和 TP slave 转发原始流。"""
-        generator = self._generate(prompt, sampling_params, multimodal_params, request, pd_upload_websocket, pd_event)
+        if compiled_grammar is None:
+            generator = self._generate(
+                prompt, sampling_params, multimodal_params, request, pd_upload_websocket, pd_event
+            )
+        else:
+            generator = self._generate(
+                prompt,
+                sampling_params,
+                multimodal_params,
+                request,
+                pd_upload_websocket,
+                pd_event,
+                compiled_grammar=compiled_grammar,
+            )
         if self.pd_mode.is_normal() and not self.is_multinode_tp_slave:
             return wrap_stop_match_stream(self, generator, sampling_params, prompt)
         return generator
@@ -353,6 +367,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
         pd_upload_websocket: ClientConnection = None,
         # 用于等待 pd_master 下发的交换信息
         pd_event: asyncio.Event = None,
+        compiled_grammar: Optional[bytes] = None,
     ) -> AsyncGenerator[Tuple[int, str, dict, FinishStatus], None]:
 
         # 非 str / np.ndarray（预期为 list[int]）时直接原地强制转为 np.int64 数组，与 PD 等场景锁定一致
@@ -361,8 +376,9 @@ class HttpServerManager(HttpRlManagerHelper, object):
             prompt = np.asarray(prompt, dtype=np.int64)
 
         start_time = time.time()
-        # 在请求登记、编码和 PD 握手前获取语法；缓存未命中时先完成编译，避免后续流程等待或校验失败。
-        compiled_grammar = await sampling_params.get_compiled_grammar(self.output_grammar_compiler)
+        # 在请求登记、编码和 PD 握手前获取语法；调用方已通过 verify_cpu_async 编译时直接复用，避免超限语法重复编译。
+        if compiled_grammar is None:
+            compiled_grammar = await sampling_params.get_compiled_grammar(self.output_grammar_compiler)
         request_headers = request.headers if request is not None else {}
         group_request_id = self.alloc_req_id(sampling_params)
         audio_count = len(multimodal_params.audios) if multimodal_params is not None else 0

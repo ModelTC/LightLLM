@@ -542,28 +542,41 @@ class SamplingParams(ctypes.Structure):
                 raise ValueError("guided_grammar and guided_json can not be used in same time")
         return
 
-    async def verify_cpu_async(self, compiler) -> None:
+    async def verify_cpu_async(self, compiler) -> Optional[bytes]:
         """Run CPU-heavy validation before admission or HTTP streaming.
 
         Each validator must offload expensive work to keep the event loop responsive.
         Ordinary sampling parameters are already validated synchronously by init().
         """
-        await self.verify_output_constraint(compiler)
+        return await self.verify_output_constraint(compiler)
 
-    async def verify_output_constraint(self, compiler) -> None:
-        """在请求准入或发送流式响应头前完成编译校验；结果由编译器缓存，不保存在采样参数对象上。"""
-        if compiler is not None and getattr(compiler, "validate_only", False) and hasattr(compiler, "validate"):
-            self._verify_non_grammar_constraints(compiler)
-            for kind, constraint in (
-                ("grammar", self.constraint_out_params.guided_grammar),
-                ("regex", self.constraint_out_params.regular_constraint),
-                ("json", self.constraint_out_params.guided_json),
-            ):
-                if constraint.length:
+    async def verify_output_constraint(self, compiler) -> Optional[bytes]:
+        """在请求准入或发送流式响应头前完成编译校验；结果由编译器缓存，不保存在采样参数对象上。
+
+        在仅校验模式（如 pd_master）下跳过序列化并返回 None；否则返回编译产物供调用方直接复用，
+        避免超过单条缓存上限的语法在后续 _generate 中重复编译与序列化。
+        """
+        if getattr(compiler, "validate_only", False):
+            return await self.get_compiled_grammar(compiler, validate_only=True)
+        return await self.get_compiled_grammar(compiler)
+
+    async def get_compiled_grammar(self, compiler, validate_only: bool = False) -> Optional[bytes]:
+        """获取编译器缓存中的结果，未命中时执行异步编译；无输出约束或仅校验时返回 None。"""
+        # P/D node admission also uses this boundary for forwarded SamplingParams.
+        self._verify_non_grammar_constraints(compiler)
+        for kind, constraint in (
+            ("grammar", self.constraint_out_params.guided_grammar),
+            ("regex", self.constraint_out_params.regular_constraint),
+            ("json", self.constraint_out_params.guided_json),
+        ):
+            if constraint.length:
+                if compiler is None:
+                    raise ValueError("Output constraints require --output_constraint_mode xgrammar")
+                if validate_only:
                     await compiler.validate(kind, constraint.to_str())
-                    return
-            return
-        await self.get_compiled_grammar(compiler)
+                    return None
+                return await compiler.compile(kind, constraint.to_str())
+        return None
 
     def _check_thinking_budget_config(self) -> None:
         """Validate finite thinking budgets against this node's configuration."""
@@ -595,21 +608,6 @@ class SamplingParams(ctypes.Structure):
             for token_id in reasoning_end:
                 if not 0 <= token_id < vocab_size:
                     raise ValueError(f"guided_reasoning_end token ID {token_id} must be in [0, {vocab_size})")
-
-    async def get_compiled_grammar(self, compiler) -> Optional[bytes]:
-        """获取编译器缓存中的结果，未命中时执行异步编译；无输出约束时返回 None。"""
-        # P/D node admission also uses this boundary for forwarded SamplingParams.
-        self._verify_non_grammar_constraints(compiler)
-        for kind, constraint in (
-            ("grammar", self.constraint_out_params.guided_grammar),
-            ("regex", self.constraint_out_params.regular_constraint),
-            ("json", self.constraint_out_params.guided_json),
-        ):
-            if constraint.length:
-                if compiler is None:
-                    raise ValueError("Output constraints require --output_constraint_mode xgrammar")
-                return await compiler.compile(kind, constraint.to_str())
-        return None
 
     def to_dict(self):
         return {

@@ -23,19 +23,23 @@ from unit_tests.server.grammar_helpers import (
 from lightllm.server.router.model_infer import infer_batch
 
 
-def test_model_grammar_cache_enforces_byte_budget():
+def test_model_grammar_cache_enforces_byte_budget(monkeypatch):
+    from lightllm.server.router.model_infer.structured_output import state_factory
     from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
 
     calls = []
+    trim_calls = []
+    monkeypatch.setattr(state_factory, "maybe_malloc_trim", lambda **kwargs: trim_calls.append(kwargs) or True)
 
     def load(payload):
         calls.append(payload)
         return object()
 
-    cache = _DigestGrammarCache(load, maxsize=2, max_cache_bytes=5, max_entry_bytes=4)
+    cache = _DigestGrammarCache(loader=load, maxsize=2, max_cache_bytes=5, max_entry_bytes=4)
     first = cache(b"1234")
     assert cache(b"1234") is first
-    assert cache(b"12345") is not first
+    with patch.object(state_factory.hashlib, "sha256", side_effect=AssertionError("oversized must skip sha256")):
+        assert cache(b"12345") is not first
     assert cache.cache_info().hits == 1
     assert cache.cache_info().misses == 2
     assert cache.cache_info().currsize == 1
@@ -43,6 +47,8 @@ def test_model_grammar_cache_enforces_byte_budget():
     cache(b"abcd")
     assert cache.cache_info().currsize == 1
     assert len(calls) == 3
+    # Evicting 4 bytes (< default 16 MiB threshold) must not trigger malloc_trim.
+    assert trim_calls == []
 
 
 def test_sampling_preparation_without_constraint_buffers():

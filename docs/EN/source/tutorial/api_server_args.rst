@@ -475,6 +475,15 @@ Output Constraint Parameters
     HTTP grammar compilation wait timeout in seconds. Defaults to ``30.0`` and must be positive.
     Invalid grammars, compilation failures, or timeouts return HTTP 400 before inference or streaming starts.
 
+    XGrammar cache memory limits can be configured via the following environment variables (take effect on restart; invalid or out-of-range values log a warning and fall back to defaults):
+
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS``: Maximum number of entries in the HTTP serialized grammar cache (and the ``pd_master`` validation-only key LRU). Default ``512`` (positive integer).
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES``: Total byte limit for the HTTP serialized grammar cache. Default ``268435456`` (256 MiB, non-negative integer; ``0`` disables caching).
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: Maximum serialized byte size of a single entry cached on the HTTP side. Default ``33554432`` (32 MiB, non-negative integer; ``0`` caches nothing, capped by total byte limit). Oversized grammars are still compiled and reused once for the current request to avoid duplicate compilation.
+    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ITEMS``: Maximum number of entries in the inference-worker ``CompiledGrammar`` cache. Default ``512`` (positive integer).
+    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES``: Total byte limit (measured in serialized payload bytes) for the inference-worker grammar cache. Default ``268435456`` (256 MiB, non-negative integer; ``0`` disables caching).
+    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: Maximum serialized payload byte size of a single entry cached on the inference worker. Default ``33554432`` (32 MiB, non-negative integer; ``0`` caches nothing, capped by total byte limit).
+
 Multimodal Parameters
 ---------------------
 
