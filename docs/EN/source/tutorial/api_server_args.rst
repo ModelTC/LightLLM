@@ -833,6 +833,13 @@ Sampling and Generation Parameters
     Because FlashInfer ``OnlineSoftmax`` Path A has tiny FMA residuals, keep this flag disabled if
     strict ``logprob <= 0`` is required.
 
+    Additionally, the environment variable ``LIGHTLLM_DISABLE_FLASHINFER_SEEDED_SAMPLING`` controls whether
+    per-row ``seed`` and ``offset`` tensors are suppressed when calling the ``flashinfer`` sampling backend
+    (following ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1``, case-insensitive, to disable
+    per-row seeded sampling; defaults to ``False``, meaning seeded sampling is enabled; requires a service
+    restart to take effect). Keeping it enabled prevents seeded requests from falling back to slower paths
+    under ``--sampling_backend flashinfer``.
+
 .. option:: --enable_prompt_logprobs
 
     Enable prompt top-k logprobs capture
