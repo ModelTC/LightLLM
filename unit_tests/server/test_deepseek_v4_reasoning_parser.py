@@ -256,6 +256,26 @@ def test_streaming_utf8_replacement_prefix_before_special_think_end(monkeypatch:
     assert rp.reasoning_tokens == 2
 
 
+def test_parse_stream_chunk_allows_omitting_token_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_token_ids(monkeypatch, {})
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    r, n = rp.parse_stream_chunk("hello")
+    assert r == "hello"
+    assert n == ""
+
+
+def test_detect_and_parse_ignores_non_stream_token_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_token_ids(monkeypatch)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=False, force_reasoning=True)
+    rp.record_non_stream_token("recorded", token_id=10)
+    direct = rp.detector.detect_and_parse("other</think>answer")
+    assert direct.reasoning_text == "other"
+    assert direct.normal_text == "answer"
+    reasoning, normal = rp.parse_non_stream("ignored")
+    assert reasoning == "recorded"
+    assert normal == ""
+
+
 def test_chat_completions_non_stream_ignores_plain_markers_via_token_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_token_ids(monkeypatch)
     pieces = [

@@ -624,9 +624,13 @@ class BaseReasoningFormatDetector:
         else:
             self.reasoning_tokens += 1
 
-    def record_non_stream_token(self, text: str, token_id: Optional[int]) -> None:
+    def record_non_stream_token(self, text: str, token_id: Optional[int] = None) -> None:
         """Record one token during non-streaming generation if the detector uses token IDs."""
         return
+
+    def finalize_non_stream(self, fallback_text: str) -> StreamingParseResult:
+        """Return the final non-streaming parse result from recorded tokens or fallback text."""
+        return self.detect_and_parse(fallback_text)
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         """
@@ -668,7 +672,7 @@ class BaseReasoningFormatDetector:
         else:
             return StreamingParseResult(normal_text=remaining)
 
-    def parse_streaming_increment(self, new_text: str, token_id: Optional[int]) -> StreamingParseResult:
+    def parse_streaming_increment(self, new_text: str, token_id: Optional[int] = None) -> StreamingParseResult:
         """
         Streaming incremental parsing for reasoning content.
         Handles partial reasoning tags and content.
@@ -866,7 +870,7 @@ class DeepSeekV4ReasoningDetector(BaseReasoningFormatDetector):
 
         self.reasoning_tokens += 1
 
-    def record_non_stream_token(self, text: str, token_id: Optional[int]) -> None:
+    def record_non_stream_token(self, text: str, token_id: Optional[int] = None) -> None:
         self._has_non_stream_tokens = True
         result = self.parse_streaming_increment(new_text=text, token_id=token_id)
         if result.reasoning_text:
@@ -874,20 +878,22 @@ class DeepSeekV4ReasoningDetector(BaseReasoningFormatDetector):
         if result.normal_text:
             self._non_stream_normal.append(result.normal_text)
 
-    def detect_and_parse(self, text: str) -> StreamingParseResult:
-        if self._has_non_stream_tokens:
-            flushed = self.flush()
-            if flushed.reasoning_text:
-                self._non_stream_reasoning.append(flushed.reasoning_text)
-            if flushed.normal_text:
-                self._non_stream_normal.append(flushed.normal_text)
-            self._has_non_stream_tokens = False
-            reasoning_text = "".join(self._non_stream_reasoning).strip()
-            normal_text = "".join(self._non_stream_normal).strip()
-            self._non_stream_reasoning.clear()
-            self._non_stream_normal.clear()
-            return StreamingParseResult(reasoning_text=reasoning_text, normal_text=normal_text)
+    def finalize_non_stream(self, fallback_text: str) -> StreamingParseResult:
+        if not self._has_non_stream_tokens:
+            return self.detect_and_parse(fallback_text)
+        flushed = self.flush()
+        if flushed.reasoning_text:
+            self._non_stream_reasoning.append(flushed.reasoning_text)
+        if flushed.normal_text:
+            self._non_stream_normal.append(flushed.normal_text)
+        self._has_non_stream_tokens = False
+        reasoning_text = "".join(self._non_stream_reasoning).strip()
+        normal_text = "".join(self._non_stream_normal).strip()
+        self._non_stream_reasoning.clear()
+        self._non_stream_normal.clear()
+        return StreamingParseResult(reasoning_text=reasoning_text, normal_text=normal_text)
 
+    def detect_and_parse(self, text: str) -> StreamingParseResult:
         if not self._in_reasoning and not text.lstrip().startswith(self.think_start_token):
             return StreamingParseResult(normal_text=text)
 
@@ -909,7 +915,7 @@ class DeepSeekV4ReasoningDetector(BaseReasoningFormatDetector):
             normal_text=normal_text.strip(),
         )
 
-    def parse_streaming_increment(self, new_text: str, token_id: Optional[int]) -> StreamingParseResult:
+    def parse_streaming_increment(self, new_text: str, token_id: Optional[int] = None) -> StreamingParseResult:
         if token_id is not None and self._token_id_capable:
             self._using_token_ids = True
             buf_offset = len(self._buffer)
@@ -1098,7 +1104,7 @@ class GptOssDetector(BaseReasoningFormatDetector):
             reasoning_text=reasoning_text,
         )
 
-    def parse_streaming_increment(self, new_text: str, token_id: Optional[int]) -> StreamingParseResult:
+    def parse_streaming_increment(self, new_text: str, token_id: Optional[int] = None) -> StreamingParseResult:
         events = self.parser.parse(new_text)
 
         reasoning_text = "".join([e.content for e in events if e.event_type == "reasoning"])
@@ -1137,7 +1143,7 @@ class MiniMaxAppendThinkDetector(BaseReasoningFormatDetector):
         self._counting_reasoning = False
         self._think_end_token_id = get_token_id(self.think_end_token)
 
-    def parse_streaming_increment(self, new_text: str, token_id: Optional[int]) -> StreamingParseResult:
+    def parse_streaming_increment(self, new_text: str, token_id: Optional[int] = None) -> StreamingParseResult:
         if not self.is_first_chunk:
             self.is_first_chunk = True
             new_text = self.think_start_token + new_text
@@ -1260,16 +1266,18 @@ class ReasoningParser:
         """Count one generated token until the reasoning closing delimiter."""
         self.detector.update_reasoning_token_count(token_id, token_text)
 
-    def record_non_stream_token(self, chunk_text: str, token_id: Optional[int]) -> None:
+    def record_non_stream_token(self, chunk_text: str, token_id: Optional[int] = None) -> None:
         """Record one generated token for token-ID-aware non-streaming parsing."""
         self.detector.record_non_stream_token(chunk_text, token_id=token_id)
 
     def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
-        """Non-streaming call: one-time parsing"""
-        ret = self.detector.detect_and_parse(full_text)
+        """Non-streaming call: finalize recorded tokens when available, else parse full_text."""
+        ret = self.detector.finalize_non_stream(full_text)
         return ret.reasoning_text, ret.normal_text
 
-    def parse_stream_chunk(self, chunk_text: str, token_id: Optional[int]) -> Tuple[Optional[str], Optional[str]]:
+    def parse_stream_chunk(
+        self, chunk_text: str, token_id: Optional[int] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Streaming call: incremental parsing"""
         ret = self.detector.parse_streaming_increment(chunk_text, token_id=token_id)
         return ret.reasoning_text, ret.normal_text
