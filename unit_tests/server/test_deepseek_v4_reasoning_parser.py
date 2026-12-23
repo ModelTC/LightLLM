@@ -3,6 +3,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from typing import Any, Dict, Iterable, Optional, Tuple, Union
+
 import pytest
 
 from lightllm.server import api_http, api_openai, build_prompt
@@ -20,12 +22,12 @@ THINK_END_ID = 128822
 DSML_ID = 128825
 
 
-def _patch_token_ids(monkeypatch, token_map=None):
+def _patch_token_ids(monkeypatch: pytest.MonkeyPatch, token_map: Optional[Dict[str, Any]] = None) -> None:
     mapping = {"</think>": THINK_END_ID, DSML: DSML_ID} if token_map is None else token_map
     monkeypatch.setattr("lightllm.server.reasoning_parser.get_token_id", lambda token: mapping.get(token))
 
 
-def _stream_parse(parser: ReasoningParser, stream):
+def _stream_parse(parser: ReasoningParser, stream: Iterable[Union[str, Tuple[int, str]]]) -> Tuple[str, str]:
     reasoning_out = ""
     normal_out = ""
     for item in stream:
@@ -34,7 +36,7 @@ def _stream_parse(parser: ReasoningParser, stream):
             parser.update_reasoning_token_count(tid, piece)
             r, n = parser.parse_stream_chunk(piece, token_id=tid)
         else:
-            r, n = parser.parse_stream_chunk(item)
+            r, n = parser.parse_stream_chunk(item, token_id=None)
         reasoning_out += r or ""
         normal_out += n or ""
     fr, fn = parser.flush()
@@ -44,7 +46,7 @@ def _stream_parse(parser: ReasoningParser, stream):
 @pytest.mark.parametrize("opener", [V4_OPEN, V41_OPEN])
 def test_non_stream_implicit_dsml_exit_without_think_end(monkeypatch, opener):
     _patch_token_ids(monkeypatch)
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=False, force_reasoning=True)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=False, force_reasoning=True)
     text = f'plan step 1\n{opener}<{DSML} invoke name="lookup"></{DSML} invoke>'
     reasoning, normal = rp.parse_non_stream(text)
     assert reasoning == "plan step 1"
@@ -54,7 +56,7 @@ def test_non_stream_implicit_dsml_exit_without_think_end(monkeypatch, opener):
 @pytest.mark.parametrize("opener,closer", [(V4_OPEN, V4_CLOSE), (V41_OPEN, V41_CLOSE)])
 def test_non_stream_preserves_think_tags_inside_dsml_parameter(monkeypatch, opener, closer):
     _patch_token_ids(monkeypatch)
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=False, force_reasoning=True)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=False, force_reasoning=True)
     payload = (
         f'{opener}<{DSML} invoke name="Write">'
         f'<{DSML} parameter name="content" string="true"><think>literal</think></{DSML} parameter>'
@@ -64,7 +66,7 @@ def test_non_stream_preserves_think_tags_inside_dsml_parameter(monkeypatch, open
     assert reasoning == "analyze"
     assert normal == payload
 
-    rp_no_force = ReasoningParser("deepseek-v4", stream_reasoning=False, force_reasoning=False)
+    rp_no_force = ReasoningParser(model_type="deepseek-v4", stream_reasoning=False, force_reasoning=False)
     reasoning_nf, normal_nf = rp_no_force.parse_non_stream(payload)
     assert reasoning_nf == ""
     assert normal_nf == payload
@@ -72,7 +74,7 @@ def test_non_stream_preserves_think_tags_inside_dsml_parameter(monkeypatch, open
 
 def test_non_stream_midline_dsml_stays_in_reasoning(monkeypatch):
     _patch_token_ids(monkeypatch)
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=False, force_reasoning=True)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=False, force_reasoning=True)
     text = f"note that {V41_OPEN} is a marker\n</think>answer"
     reasoning, normal = rp.parse_non_stream(text)
     assert reasoning == f"note that {V41_OPEN} is a marker"
@@ -82,7 +84,7 @@ def test_non_stream_midline_dsml_stays_in_reasoning(monkeypatch):
 @pytest.mark.parametrize("opener", [V4_OPEN, V41_OPEN])
 def test_streaming_implicit_exit_text_only_and_split_opener(monkeypatch, opener):
     _patch_token_ids(monkeypatch, {})
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
     full = f'think step 1\n{opener}<{DSML} invoke name="lookup"></{DSML} invoke>'
     chunks = [full[i : i + 3] for i in range(0, len(full), 3)]
     reasoning, normal = _stream_parse(rp, chunks)
@@ -92,7 +94,7 @@ def test_streaming_implicit_exit_text_only_and_split_opener(monkeypatch, opener)
 
 def test_streaming_token_id_plain_markers_stay_literal_and_counting_stops(monkeypatch):
     _patch_token_ids(monkeypatch)
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
     stream = [
         (10, "Let me quote "),
         (11, "</"),
@@ -114,7 +116,7 @@ def test_streaming_token_id_plain_markers_stay_literal_and_counting_stops(monkey
 
 def test_streaming_token_id_implicit_exit_after_plain_dsml_line(monkeypatch):
     _patch_token_ids(monkeypatch)
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
     stream = [
         (10, "draft\n"),
         (11, "<"),
@@ -133,7 +135,7 @@ def test_streaming_token_id_implicit_exit_after_plain_dsml_line(monkeypatch):
 
 def test_streaming_implicit_exit_at_start_counts_zero_reasoning_tokens(monkeypatch):
     _patch_token_ids(monkeypatch)
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
     stream = [
         (1, "<"),
         (DSML_ID, DSML),
@@ -148,7 +150,7 @@ def test_streaming_implicit_exit_at_start_counts_zero_reasoning_tokens(monkeypat
 
 def test_streaming_midline_special_dsml_does_not_exit_reasoning(monkeypatch):
     _patch_token_ids(monkeypatch)
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
     stream = [
         (10, "example "),
         (11, "<"),
@@ -166,7 +168,7 @@ def test_streaming_midline_special_dsml_does_not_exit_reasoning(monkeypatch):
 
 def test_streaming_think_tag_inside_dsml_arg_when_reasoning_disabled(monkeypatch):
     _patch_token_ids(monkeypatch)
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=True, force_reasoning=False)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=False)
     stream = [
         (1, "<"),
         (DSML_ID, DSML),
@@ -197,11 +199,111 @@ def test_detector_initializes_without_tokenizer(monkeypatch):
     assert res.normal_text == f"{V41_OPEN}body"
 
 
-def test_bool_token_id_rejected_from_token_id_mode(monkeypatch):
+def test_bool_token_id_rejected_from_token_id_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_token_ids(monkeypatch, {"</think>": True, DSML: DSML_ID})
-    rp = ReasoningParser("deepseek-v4", stream_reasoning=True, force_reasoning=True)
-    assert rp._token_id_dsml_capable is False
-    assert rp._think_end_token_id is None
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    assert rp.detector._token_id_capable is False
+    assert rp.detector._think_end_token_id is None
+
+
+def test_unk_token_id_rejected_from_token_id_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_token_ids(monkeypatch, {"</think>": 0, DSML: DSML_ID})
+    monkeypatch.setattr(build_prompt, "tokenizer", SimpleNamespace(unk_token_id=0))
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    assert rp.detector._token_id_capable is False
+    assert rp.detector._think_end_token_id is None
+
+
+def test_non_stream_midline_think_tag_stays_normal_when_reasoning_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_token_ids(monkeypatch)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=False, force_reasoning=False)
+    text = "prefix <think>literal</think> suffix"
+    reasoning, normal = rp.parse_non_stream(text)
+    assert reasoning == ""
+    assert normal == text
+
+
+def test_streaming_mid_reasoning_think_tag_kept_literal(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_token_ids(monkeypatch)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    stream = [
+        (10, "Let's check "),
+        (11, "<think>"),
+        (12, "<"),
+        (DSML_ID, DSML),
+        (13, " calls>"),
+        (THINK_END_ID, "</think>"),
+        (14, "done"),
+    ]
+    reasoning, normal = _stream_parse(rp, stream)
+    assert reasoning == f"Let's check <think>{V41_OPEN}"
+    assert normal == "done"
+    assert rp.reasoning_tokens == 5
+
+
+def test_streaming_utf8_replacement_prefix_before_special_think_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_token_ids(monkeypatch)
+    rp = ReasoningParser(model_type="deepseek-v4", stream_reasoning=True, force_reasoning=True)
+    stream = [
+        (10, "thinking"),
+        (11, ""),
+        (THINK_END_ID, "\ufffd</think>"),
+        (12, "Final answer."),
+    ]
+    reasoning, normal = _stream_parse(rp, stream)
+    assert reasoning == "thinking\ufffd"
+    assert normal == "Final answer."
+    assert rp.reasoning_tokens == 2
+
+
+def test_chat_completions_non_stream_ignores_plain_markers_via_token_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_token_ids(monkeypatch)
+    pieces = [
+        (10, "quote "),
+        (11, "</think>"),
+        (12, " and\n"),
+        (13, "<"),
+        (16, DSML),
+        (14, " calls><"),
+        (16, DSML),
+        (15, ' invoke name="lookup"></'),
+        (16, DSML),
+        (17, " invoke></"),
+        (16, DSML),
+        (18, " calls>\n"),
+        (THINK_END_ID, "</think>"),
+        (19, "Real answer."),
+    ]
+
+    async def generate(*args, **kwargs):
+        for idx, (tid, text) in enumerate(pieces):
+            fin = FinishStatus(FinishStatus.FINISHED_STOP if idx == len(pieces) - 1 else FinishStatus.NO_FINISH)
+            yield 0, text, {"id": tid, "prompt_tokens": 5}, fin
+
+    args = StartArgs(reasoning_parser="deepseek-v4", tool_call_parser="deepseekv41")
+    manager = SimpleNamespace(tokenizer=None, output_grammar_compiler=None, generate=generate)
+    monkeypatch.setattr(api_openai, "get_env_start_args", lambda: args)
+    monkeypatch.setattr(api_openai, "build_prompt", AsyncMock(return_value="prompt"))
+    monkeypatch.setattr(build_prompt, "tokenizer_supports_force_thinking", lambda: True)
+    monkeypatch.setattr(api_http, "g_objs", SimpleNamespace(args=args, httpserver_manager=manager))
+
+    req = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "explain format"}],
+        tools=[Tool.model_validate({"type": "function", "function": {"name": "lookup", "parameters": {}}})],
+        tool_choice="auto",
+        stream=False,
+    )
+    resp = asyncio.run(api_openai.chat_completions_impl(req, None))
+    choice = resp.choices[0]
+    assert (
+        choice.message.reasoning
+        == f'quote </think> and\n{V41_OPEN}<{DSML} invoke name="lookup"></{DSML} invoke></{DSML} calls>'
+    )
+    assert choice.message.content == "Real answer."
+    assert choice.message.tool_calls is None
+    assert choice.finish_reason == "stop"
+    assert resp.usage.completion_tokens_details.reasoning_tokens == 12
 
 
 @pytest.mark.parametrize("stream_mode", [False, True])
