@@ -934,7 +934,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
 
     background_tasks = BackgroundTasks()
     return CustomStreamingResponse(
-        _safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
+        content=_safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
         media_type="text/event-stream",
         background=background_tasks,
     )
@@ -1144,7 +1144,7 @@ async def _handle_streaming_completion(
 
     background_tasks = BackgroundTasks()
     return CustomStreamingResponse(
-        _safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
+        content=_safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
         media_type="text/event-stream",
         background=background_tasks,
     )

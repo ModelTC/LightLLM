@@ -1302,7 +1302,9 @@ async def anthropic_messages_impl(raw_request: Request) -> Response:
         message_id = f"msg_{uuid.uuid4().hex[:24]}"
         source_iterator = downstream.body_iterator
         anthropic_stream = _openai_sse_to_anthropic_events(
-            source_iterator, requested_model=requested_model, message_id=message_id
+            openai_body_iterator=source_iterator,
+            requested_model=requested_model,
+            message_id=message_id,
         )
         return CustomStreamingResponse(close_on_exit(anthropic_stream, source_iterator), media_type="text/event-stream")
 

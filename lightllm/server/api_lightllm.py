@@ -165,7 +165,7 @@ async def lightllm_generate_stream(request: Request, httpserver_manager: HttpSer
 
     background_tasks = BackgroundTasks()
     return CustomStreamingResponse(
-        _safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
+        content=_safe_stream_wrapper(close_on_exit(stream_results(), results_generator)),
         media_type="text/event-stream",
         background=background_tasks,
     )
