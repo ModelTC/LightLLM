@@ -91,14 +91,22 @@ class GrammarMetadataService(rpyc.Service):
             return entry is not None and entry.alloc_mark_id == expected_id
 
     @rpyc.exposed
-    def alloc_pages(self, total_bytes: int) -> Tuple[str, bytes, int]:
-        """按 ``total_bytes`` 申请所需 4 KiB 页，返回 ``("ok", packed_pages, alloc_mark_id)`` 或 ``("fail", b"", 0)``。"""
-        total_bytes = int(obtain(total_bytes))
+    def alloc_pages(self, kind: str, value_sha256: str, total_bytes: int) -> Tuple[str, bytes, int]:
+        """按 ``(kind, value_sha256)`` 与 ``total_bytes`` 申请 4 KiB 页。
+
+        返回 ``("ok", packed_pages, alloc_mark_id)`` 或 ``("fail", b"", 0)``（已驻留/超限/空间不足时返回 ``fail``）。
+        """
+        kind, value_sha256, total_bytes = obtain((kind, value_sha256, total_bytes))
+        total_bytes = int(total_bytes)
         if total_bytes <= 0 or total_bytes > self._max_entry_bytes:
             return ("fail", b"", 0)
         page_count = (total_bytes + self.page_size - 1) // self.page_size
+        key = (kind, value_sha256)
 
         with self._lock:
+            if key in self._resident:
+                self._resident.move_to_end(key)
+                return ("fail", b"", 0)
             if self._page_manager.free_count + self._resident_pages < page_count:
                 return ("fail", b"", 0)
             while self._resident and self._page_manager.free_count < page_count:

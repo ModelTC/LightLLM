@@ -90,7 +90,7 @@ class GrammarMetadataClient:
             return False
         kind, value_sha256 = key
         try:
-            status, packed_pages, alloc_mark_id = self._call("alloc_pages", total_bytes)
+            status, packed_pages, alloc_mark_id = self._call("alloc_pages", kind, value_sha256, total_bytes)
             if status != "ok":
                 return False
             self._pool.write(pickle.loads(packed_pages), payload)
