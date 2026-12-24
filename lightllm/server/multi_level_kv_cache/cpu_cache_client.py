@@ -2,7 +2,7 @@ import ctypes
 import torch
 from lightllm.utils.envs_utils import get_env_start_args, get_disk_cache_prompt_limit_length
 from typing import List, Optional, Tuple
-from lightllm.utils.log_utils import init_logger
+from lightllm.utils.log_utils import init_logger, log_time_ready
 from lightllm.common.cpu_cache import CpuCacheCreator, CpuCacheTensorSpec
 from .shm_objs import ShmDict, ShmLinkedList, _LinkedListItem, IntList
 from lightllm.server.core.objs import AtomicShmLock
@@ -150,6 +150,11 @@ class CpuKvCacheClient(object):
         limit_length = get_disk_cache_prompt_limit_length()
 
         if disk_offload_enable and offload_candidates and token_num_in_page_list >= limit_length:
+            # offload_page_indexes 放不下这一组时跳过本次落盘，避免写越界后引用计数无法回收
+            if self.offload_page_indexes.size() + 1 + len(offload_candidates) > self.offload_page_indexes.capacity:
+                if log_time_ready(mark_name="cpu_cache_offload_page_indexes_full", time_count=30):
+                    logger.warning("cpu cache offload page indexes is full, skip disk offload")
+                return
             # 加引用计数，落盘成功后再减掉
             for offload_page_index in offload_candidates:
                 offload_page_item: _CpuPageStatus = page_items[offload_page_index]
