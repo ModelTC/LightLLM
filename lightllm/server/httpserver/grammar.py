@@ -8,7 +8,7 @@ from typing import Any, Optional, Sequence
 from lightllm.server.grammar_cache import (
     GrammarCache,
     GrammarMetadataClient,
-    GrammarMetadataStore,
+    GrammarMetadataService,
     LocalGrammarCacheClient,
 )
 from lightllm.server.grammar_cache.server import MetaKey
@@ -94,7 +94,7 @@ class OutputGrammarCompiler:
             self._cache = None
         else:
             if metadata_backend is None:
-                store = GrammarMetadataStore(
+                store = GrammarMetadataService(
                     max_total_shm_bytes=self._max_total_shm_bytes,
                     max_entry_bytes=self._max_entry_bytes,
                 )

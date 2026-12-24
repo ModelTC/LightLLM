@@ -1,11 +1,11 @@
-"""托管 4 KiB 分页语法 SHM 池的 RPyC 元数据 LRU 服务端与内存元数据存储。"""
+"""托管 4 KiB 分页语法 SHM 池的单例 RPyC 元数据 LRU 服务端。"""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
 import threading
-from typing import Any, Optional, Set, Tuple
+from typing import Any, Optional, Tuple
 
 import rpyc
 from rpyc.utils.classic import obtain
@@ -22,8 +22,9 @@ logger = init_logger(__name__)
 MetaKey = Tuple[str, str]  # (kind, value_md5)
 
 
-class GrammarMetadataStore:
-    """基于 4 KiB 分页 SHM 池的内存 LRU 元数据存储（仅受总池容量与单条上限约束）。"""
+@rpyc.service
+class GrammarMetadataService(rpyc.Service):
+    """基于 4 KiB 分页 SHM 池的单例 RPyC 元数据 LRU 服务（内部信任域，不处理断连回收）。"""
 
     def __init__(
         self,
@@ -57,12 +58,15 @@ class GrammarMetadataStore:
     def pool(self) -> GrammarShmPool:
         return self._pool
 
+    @rpyc.exposed
     def pool_info(self) -> Tuple[str, int]:
         """返回 ``(pool_shm_name, page_size)``，供客户端启动时挂载一次。"""
         return (self.pool_shm_name, self.page_size)
 
-    def query(self, key: MetaKey) -> Tuple[bool, Tuple[int, ...], int, int]:
-        """查询 LRU 中的 ``key``，返回 ``(exists, page_indexes, total_bytes, alloc_mark_id)``。"""
+    @rpyc.exposed
+    def query(self, kind: str, value_md5: str) -> Tuple[bool, Tuple[int, ...], int, int]:
+        """查询 LRU 中的 ``(kind, value_md5)``，返回 ``(exists, page_indexes, total_bytes, alloc_mark_id)``。"""
+        key = obtain((kind, value_md5))
         with self._lock:
             entry = self._resident.get(key)
             if entry is None:
@@ -70,16 +74,19 @@ class GrammarMetadataStore:
             self._resident.move_to_end(key)
             return (True, entry.page_indexes, entry.total_bytes, entry.alloc_mark_id)
 
-    def verify_alloc_mark_id(self, key: MetaKey, alloc_mark_id: int) -> bool:
-        """在本地 SHM 读取完成后确认 ``key`` 仍驻留且单调递增 ``alloc_mark_id`` 未变。"""
+    @rpyc.exposed
+    def verify_alloc_mark_id(self, kind: str, value_md5: str, alloc_mark_id: int) -> bool:
+        """在本地 SHM 读取完成后确认 ``(kind, value_md5)`` 仍驻留且单调递增 ``alloc_mark_id`` 未变。"""
+        kind, value_md5, alloc_mark_id = obtain((kind, value_md5, alloc_mark_id))
         expected_id = int(alloc_mark_id)
         with self._lock:
-            entry = self._resident.get(key)
+            entry = self._resident.get((kind, value_md5))
             return entry is not None and entry.alloc_mark_id == expected_id
 
+    @rpyc.exposed
     def alloc_pages(self, page_count: int) -> Tuple[str, Tuple[int, ...], int]:
         """申请 ``page_count`` 个 4 KiB 页，返回 ``("ok", page_indexes, alloc_mark_id)`` 或 ``("fail", (), 0)``。"""
-        page_count = int(page_count)
+        page_count = int(obtain(page_count))
         assert page_count > 0, f"page_count must be positive, got {page_count}"
         max_entry_pages = (self._max_entry_bytes + self.page_size - 1) // self.page_size
         if page_count > max_entry_pages:
@@ -94,15 +101,19 @@ class GrammarMetadataStore:
                 return ("fail", (), 0)
             return ("ok", page_indexes, alloc_mark_id)
 
+    @rpyc.exposed
     def publish(
         self,
-        *,
-        key: MetaKey,
+        kind: str,
+        value_md5: str,
         page_indexes: Tuple[int, ...],
         total_bytes: int,
         alloc_mark_id: int,
     ) -> bool:
         """将已写入的 ``page_indexes`` 及 ``alloc_pages`` 返回的 ``alloc_mark_id`` 发布进常驻 LRU。"""
+        kind, value_md5, page_indexes, total_bytes, alloc_mark_id = obtain(
+            (kind, value_md5, page_indexes, total_bytes, alloc_mark_id)
+        )
         pages = tuple(int(p) for p in page_indexes)
         total_bytes = int(total_bytes)
         mark_id = int(alloc_mark_id)
@@ -112,6 +123,7 @@ class GrammarMetadataStore:
                 self._page_manager.release(pages)
                 return False
 
+            key = (kind, value_md5)
             old = self._resident.pop(key, None)
             if old is not None:
                 self._page_manager.release(old.page_indexes)
@@ -123,102 +135,24 @@ class GrammarMetadataStore:
             self._resident.move_to_end(key)
             return True
 
+    @rpyc.exposed
     def release_pages(self, page_indexes: Tuple[int, ...]) -> None:
-        """将未发布的页面归还到空闲页栈（写失败或客户端断连清理）。"""
-        with self._lock:
-            self._page_manager.release(page_indexes)
-
-
-@rpyc.service
-class GrammarMetadataService(rpyc.Service):
-    """暴露元数据查询、页申请、发布与断连回收的 RPyC RPC 门面。"""
-
-    def __init__(self, store: GrammarMetadataStore):
-        self.store = store
-        self._pages_lock = threading.Lock()
-        self._uncommitted_pages: Set[int] = set()
-        self._disconnected = False
-
-    def on_disconnect(self, conn: Any) -> None:
-        """连接断开时立即归还该连接尚未发布的页面。"""
-        with self._pages_lock:
-            self._disconnected = True
-            pending = tuple(self._uncommitted_pages)
-            self._uncommitted_pages.clear()
-        if pending:
-            self.store.release_pages(pending)
-
-    @rpyc.exposed
-    def pool_info(self) -> Tuple[str, int]:
-        return self.store.pool_info()
-
-    @rpyc.exposed
-    def query(self, kind: str, value_md5: str):
-        kind, value_md5 = obtain((kind, value_md5))
-        return self.store.query((kind, value_md5))
-
-    @rpyc.exposed
-    def verify_alloc_mark_id(self, kind: str, value_md5: str, alloc_mark_id: int) -> bool:
-        kind, value_md5, alloc_mark_id = obtain((kind, value_md5, alloc_mark_id))
-        return self.store.verify_alloc_mark_id((kind, value_md5), int(alloc_mark_id))
-
-    @rpyc.exposed
-    def alloc_pages(self, page_count: int) -> Tuple[str, Tuple[int, ...], int]:
-        page_count = int(obtain(page_count))
-        status, page_indexes, alloc_mark_id = self.store.alloc_pages(page_count)
-        if status != "ok":
-            return ("fail", (), 0)
-        with self._pages_lock:
-            disconnected = self._disconnected
-            if not disconnected:
-                self._uncommitted_pages.update(page_indexes)
-        if disconnected:
-            self.store.release_pages(page_indexes)
-            return ("fail", (), 0)
-        return ("ok", page_indexes, alloc_mark_id)
-
-    @rpyc.exposed
-    def publish(self, kind: str, value_md5: str, page_indexes, total_bytes: int, alloc_mark_id: int) -> bool:
-        kind, value_md5, page_indexes, total_bytes, alloc_mark_id = obtain(
-            (kind, value_md5, page_indexes, total_bytes, alloc_mark_id)
-        )
-        pages = tuple(int(p) for p in page_indexes)
-        with self._pages_lock:
-            self._uncommitted_pages.difference_update(pages)
-        return self.store.publish(
-            key=(kind, value_md5),
-            page_indexes=pages,
-            total_bytes=int(total_bytes),
-            alloc_mark_id=int(alloc_mark_id),
-        )
-
-    @rpyc.exposed
-    def release_pages(self, page_indexes) -> None:
+        """将未发布的页面归还到空闲页栈（写失败时由客户端调用）。"""
         pages = tuple(int(p) for p in obtain(page_indexes))
-        with self._pages_lock:
-            owned = tuple(p for p in pages if p in self._uncommitted_pages)
-            self._uncommitted_pages.difference_update(owned)
-        if owned:
-            self.store.release_pages(owned)
+        with self._lock:
+            self._page_manager.release(pages)
 
-    @classmethod
-    def create_server(cls, store: GrammarMetadataStore, socket_address: Optional[bytes] = None) -> ThreadedServer:
-        """创建并开始监听绑定 ``store`` 的抽象 Unix socket RPyC 服务端。"""
+    def create_server(self, socket_address: Optional[bytes] = None) -> ThreadedServer:
+        """创建并开始监听绑定当前单例服务的抽象 Unix socket RPyC 服务端。"""
         addr = socket_address if socket_address is not None else get_grammar_cache_unix_socket_address()
-
-        # 每个连接实例化独立服务对象，确保 on_disconnect 只回收该客户端自己的未发布页面
-        class _ConnectionService(cls):
-            def __init__(self) -> None:
-                super().__init__(store=store)
-
         server = ThreadedServer(
-            _ConnectionService,
+            self,
             socket_path=addr,
             protocol_config={"allow_pickle": False},
         )
         # 在回报就绪前先调用 listen()，避免启动阶段客户端连接与 accept 初始化发生竞态
         server._listen()
-        logger.info("GrammarMetadataService listening (pool=%s)", store.pool_shm_name)
+        logger.info("GrammarMetadataService listening (pool=%s)", self.pool_shm_name)
         return server
 
 
@@ -241,11 +175,11 @@ def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
 
     # 纯元数据服务不导入 xgrammar，也不加载 tokenizer；
     # 生命周期由启动器（graceful_registry）统一管理，不在信号处理器中直接关闭 RPyC
-    store = GrammarMetadataStore(
+    service = GrammarMetadataService(
         max_total_shm_bytes=get_grammar_cache_max_total_shm_bytes(),
         max_entry_bytes=get_grammar_cache_max_entry_bytes(),
     )
-    server = GrammarMetadataService.create_server(store=store)
+    server = service.create_server()
     pipe_writer.send("init ok")
     try:
         server.start()

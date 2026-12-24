@@ -16,7 +16,7 @@ from rpyc.utils.factory import unix_connect
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
 
-from .server import GrammarMetadataStore, MetaKey
+from .server import GrammarMetadataService, MetaKey
 from .shm_pool import GrammarShmPool
 
 logger = init_logger(__name__)
@@ -137,13 +137,13 @@ class GrammarMetadataClient:
 
 
 class LocalGrammarCacheClient:
-    """在进程内直接适配 ``GrammarMetadataStore``，暴露与远程客户端一致的 ``query`` / ``read`` / ``write`` 接口。"""
+    """在进程内直接适配 ``GrammarMetadataService``，暴露与远程客户端一致的 ``query`` / ``read`` / ``write`` 接口。"""
 
-    def __init__(self, store: GrammarMetadataStore):
+    def __init__(self, store: GrammarMetadataService):
         self.store = store
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        exists, page_indexes, total_bytes, alloc_mark_id = self.store.query(key)
+        exists, page_indexes, total_bytes, alloc_mark_id = self.store.query(*key)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
@@ -161,7 +161,7 @@ class LocalGrammarCacheClient:
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bytes:
         async def _verify(key: MetaKey, alloc_mark_id: int) -> bool:
-            return self.store.verify_alloc_mark_id(key, alloc_mark_id)
+            return self.store.verify_alloc_mark_id(*key, alloc_mark_id)
 
         return await _read_entry_pages(
             pool=self.store.pool,
@@ -185,9 +185,7 @@ class LocalGrammarCacheClient:
             self.store.release_pages(page_indexes)
 
         async def _publish(page_indexes: Tuple[int, ...], total: int, alloc_mark_id: int) -> bool:
-            return self.store.publish(
-                key=key, page_indexes=page_indexes, total_bytes=total, alloc_mark_id=alloc_mark_id
-            )
+            return self.store.publish(*key, page_indexes, total, alloc_mark_id)
 
         return await _write_entry_pages(
             pool=self.store.pool,

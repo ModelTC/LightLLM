@@ -12,7 +12,6 @@ from lightllm.server.grammar_cache import (
     GrammarCacheEntry,
     GrammarMetadataClient,
     GrammarMetadataService,
-    GrammarMetadataStore,
     ShmPageManager,
 )
 from lightllm.server.httpserver.grammar import OutputGrammarCompiler
@@ -49,11 +48,11 @@ def test_single_paged_arena_shares_entries_with_alloc_mark_id_across_workers(met
     service_name = meta_env
     sock_addr = get_abstract_unix_socket_address("grammar_cache", service_name)
     info = _byte_tokenizer_info()
-    store = GrammarMetadataStore(
+    store = GrammarMetadataService(
         max_entry_bytes=512 * 1024,
         max_total_shm_bytes=1024 * 1024,
     )
-    server = GrammarMetadataService.create_server(store=store, socket_address=sock_addr)
+    server = store.create_server(socket_address=sock_addr)
     _start_server_in_background(server)
     clients = [GrammarMetadataClient(socket_address=sock_addr) for _ in range(3)]
     compilers = [_make_compiler(info, client) for client in clients]
@@ -93,7 +92,7 @@ def test_single_paged_arena_shares_entries_with_alloc_mark_id_across_workers(met
 
 def test_fragmented_multi_page_round_trip(meta_env):
     page = 4096
-    store = GrammarMetadataStore(
+    store = GrammarMetadataService(
         max_entry_bytes=2 * page,
         max_total_shm_bytes=4 * page,
     )
@@ -102,16 +101,11 @@ def test_fragmented_multi_page_round_trip(meta_env):
         assert status == "ok"
         payload = bytes([65 + i]) * page
         store.pool.write(page_indexes, payload)
-        assert store.publish(
-            key=("regex", f"p{i}"),
-            page_indexes=page_indexes,
-            total_bytes=page,
-            alloc_mark_id=alloc_mark_id,
-        )
+        assert store.publish("regex", f"p{i}", page_indexes, page, alloc_mark_id)
 
     # Touch p1 and p3 so LRU order becomes [p0, p2, p1, p3].
     for i in (1, 3):
-        assert store.query(("regex", f"p{i}"))[0] is True
+        assert store.query("regex", f"p{i}")[0] is True
 
     # 2-page non-full payload spans evicted non-contiguous pages (0, 2).
     big_payload = bytes(range(256)) * 25  # 6400 bytes -> 2 pages (4096 + 2304)
@@ -120,18 +114,13 @@ def test_fragmented_multi_page_round_trip(meta_env):
     assert set(page_indexes) == {0, 2}
     assert alloc_mark_id == 5
     store.pool.write(page_indexes, big_payload)
-    assert store.publish(
-        key=("regex", "big"),
-        page_indexes=page_indexes,
-        total_bytes=len(big_payload),
-        alloc_mark_id=alloc_mark_id,
-    )
+    assert store.publish("regex", "big", page_indexes, len(big_payload), alloc_mark_id)
 
-    exists, queried_pages, total_bytes, queried_id = store.query(("regex", "big"))
+    exists, queried_pages, total_bytes, queried_id = store.query("regex", "big")
     assert exists is True
     assert set(queried_pages) == {0, 2}
     assert queried_id == alloc_mark_id
-    assert store.verify_alloc_mark_id(("regex", "big"), queried_id) is True
+    assert store.verify_alloc_mark_id("regex", "big", queried_id) is True
     assert store.pool.read(queried_pages, total_bytes) == big_payload
 
 
@@ -186,7 +175,7 @@ def test_alloc_mark_id_mismatch_raises_on_read_and_compiler_recompiles_softly(me
             # Evicting the entry completely also fails post-read alloc_mark_id verification and triggers recompilation.
             for i in range(4):
                 assert await compiler._meta.write(("regex", f"evict_{i}"), b"E" * page) is True
-            assert compiler.metadata_store.verify_alloc_mark_id(key, newer_entry.alloc_mark_id) is False
+            assert compiler.metadata_store.verify_alloc_mark_id(*key, newer_entry.alloc_mark_id) is False
             with pytest.raises(ValueError, match="alloc_mark_id changed"):
                 await compiler._meta.read(newer_entry)
 
@@ -222,48 +211,9 @@ def test_alloc_mark_id_mismatch_raises_on_read_and_compiler_recompiles_softly(me
         compiler.shutdown()
 
 
-def test_disconnect_reclaims_uncommitted_pages_immediately(meta_env):
-    service_name = meta_env
-    sock_addr = get_abstract_unix_socket_address("grammar_cache", service_name)
-    page = 4096
-    store = GrammarMetadataStore(
-        max_entry_bytes=2 * page,
-        max_total_shm_bytes=2 * page,
-    )
-    server = GrammarMetadataService.create_server(store=store, socket_address=sock_addr)
-    _start_server_in_background(server)
-    crashed_client = GrammarMetadataClient(socket_address=sock_addr)
-    healthy_client = GrammarMetadataClient(socket_address=sock_addr)
-    try:
-
-        async def run():
-            status, page_indexes, _ = await asyncio.to_thread(crashed_client._call, "alloc_pages", 2)
-            assert status == "ok"
-            assert len(page_indexes) == 2
-            assert store._page_manager.free_count == 0
-
-            crashed_client.close()
-            for _ in range(50):
-                if store._page_manager.free_count == 2:
-                    break
-                await asyncio.sleep(0.02)
-            assert store._page_manager.free_count == 2
-
-            assert await healthy_client.write(("regex", "ok"), b"X" * page) is True
-            entry = await healthy_client.query(("regex", "ok"))
-            assert entry.exists is True
-            assert await healthy_client.read(entry) == b"X" * page
-
-        asyncio.run(run())
-    finally:
-        crashed_client.close()
-        healthy_client.close()
-        server.close()
-
-
 def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
     page = 4096
-    store = GrammarMetadataStore(
+    store = GrammarMetadataService(
         max_entry_bytes=page,
         max_total_shm_bytes=page,
     )
@@ -306,8 +256,8 @@ def test_client_exits_on_rpc_base_exception(meta_env, monkeypatch):
 
     assert client_module.RPC_TIMEOUT_SECONDS >= 150
     sock_addr = get_abstract_unix_socket_address("grammar_cache", meta_env)
-    store = GrammarMetadataStore(max_entry_bytes=4096, max_total_shm_bytes=4096)
-    server = GrammarMetadataService.create_server(store=store, socket_address=sock_addr)
+    store = GrammarMetadataService(max_entry_bytes=4096, max_total_shm_bytes=4096)
+    server = store.create_server(socket_address=sock_addr)
     _start_server_in_background(server)
     client = GrammarMetadataClient(socket_address=sock_addr)
     exit_codes = []
@@ -416,7 +366,7 @@ def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monke
 )
 def test_store_and_compiler_reject_invalid_cache_limits(meta_env, cache_kwargs):
     with pytest.raises(AssertionError):
-        GrammarMetadataStore(**cache_kwargs)
+        GrammarMetadataService(**cache_kwargs)
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
         with pytest.raises(AssertionError):
