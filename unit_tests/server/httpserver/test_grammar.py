@@ -11,8 +11,7 @@ import xgrammar as xgr
 
 from lightllm.server.core.objs import FinishStatus
 from lightllm.server.core.objs.sampling_params import SamplingParams
-from lightllm.server.httpserver.grammar import OutputGrammarCompiler
-from unit_tests.server.grammar_helpers import configure, reset_args_cache
+from unit_tests.server.grammar_helpers import configure, remote_grammar_compiler, reset_args_cache
 
 
 @pytest.fixture(autouse=True)
@@ -186,9 +185,14 @@ def test_completed_artifact_is_returned_without_executor_work(compiler, monkeypa
 
 
 def test_completed_artifact_cache_evicts_least_recently_used(compiler, monkeypatch):
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=compiler.tokenizer_info):
-        small_compiler = OutputGrammarCompiler(object(), 257, [256], max_total_shm_bytes=2 * 4096, max_entry_bytes=4096)
-    try:
+    with remote_grammar_compiler(
+        object(),
+        257,
+        [256],
+        tokenizer_info=compiler.tokenizer_info,
+        max_total_shm_bytes=2 * 4096,
+        max_entry_bytes=4096,
+    ) as (small_compiler, _, _):
         compile_grammar = MagicMock(wraps=small_compiler._compile)
         monkeypatch.setattr(small_compiler, "_compile", compile_grammar)
 
@@ -198,8 +202,6 @@ def test_completed_artifact_cache_evicts_least_recently_used(compiler, monkeypat
 
         asyncio.run(run())
         assert [call.args[1] for call in compile_grammar.call_args_list] == ["a", "b", "c", "b"]
-    finally:
-        small_compiler.shutdown()
 
 
 def test_failed_compilation_is_retried_before_caching_success(compiler, monkeypatch):
@@ -240,56 +242,11 @@ def test_getter_uses_current_constraints_after_reinitialization(compiler):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stop_waiter", ["cancel", "timeout"])
-def test_singleflight_isolates_waiter_cancel_and_timeout(compiler, monkeypatch, stop_waiter):
-    release = Event()
-    compile_calls = []
-
-    async def run():
-        loop = asyncio.get_running_loop()
-        started, finished = asyncio.Event(), asyncio.Event()
-
-        def slow_compile(*args):
-            compile_calls.append(args)
-            loop.call_soon_threadsafe(started.set)
-            try:
-                assert release.wait(5)
-                return b"shared artifact"
-            finally:
-                loop.call_soon_threadsafe(finished.set)
-
-        monkeypatch.setattr(compiler, "_compile", slow_compile)
-        compiler.timeout = 0.05 if stop_waiter == "timeout" else 5
-        first = asyncio.create_task(compiler.compile("regex", "ab"))
-        await asyncio.wait_for(started.wait(), timeout=5)
-        compiler.timeout = 5
-        second = asyncio.create_task(compiler.compile("regex", "ab"))
-        await asyncio.sleep(0.01)
-
-        if stop_waiter == "cancel":
-            first.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await first
-        else:
-            with pytest.raises(ValueError, match="timed out"):
-                await first
-
-        release.set()
-        await asyncio.wait_for(finished.wait(), timeout=5)
-        assert await second == b"shared artifact"
-        assert compile_calls == [("regex", "ab")]
-
-    try:
-        asyncio.run(run())
-    finally:
-        release.set()
-
-
 @pytest.mark.parametrize("explicit_eos", [None, [255]])
 def test_pd_master_compiler_resolves_eos_before_model_loading(monkeypatch, tmp_path, explicit_eos):
     import uuid
     from lightllm.server.core.objs import StartArgs
-    from lightllm.server.httpserver.grammar import OutputGrammarCompiler, create_output_grammar_compiler
+    from lightllm.server.httpserver.grammar import create_output_grammar_compiler
     from lightllm.utils.envs_utils import get_unique_server_name
 
     monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "test_pd_eos_" + uuid.uuid4().hex)
@@ -307,16 +264,12 @@ def test_pd_master_compiler_resolves_eos_before_model_loading(monkeypatch, tmp_p
         asyncio.run(compiler.validate("regex", "a"))
     finally:
         compiler.shutdown()
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        local_compiler = OutputGrammarCompiler(tokenizer, 257, stop_ids)
-    try:
+    with remote_grammar_compiler(tokenizer, 257, stop_ids, tokenizer_info=info) as (local_compiler, _, _):
         payload = asyncio.run(local_compiler.compile("regex", "a"))
         matcher = xgr.GrammarMatcher(xgr.CompiledGrammar.deserialize_json(payload.decode(), info))
         assert matcher.accept_token(ord("a"))
         assert matcher.accept_token(stop_ids[0]) and matcher.is_terminated()
-    finally:
-        local_compiler.shutdown()
-        get_unique_server_name.cache_clear()
+    get_unique_server_name.cache_clear()
 
 
 def test_dictionary_schema_is_serialized_during_initialization():
@@ -401,40 +354,37 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
     from lightllm.server.httpserver import grammar as grammar_module
 
     page = 4096
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=compiler.tokenizer_info):
-        small_compiler = OutputGrammarCompiler(
-            object(),
-            257,
-            [256],
-            max_total_shm_bytes=2 * page,
-            max_entry_bytes=page,
-            malloc_trim_min_bytes=page,
-        )
-    store = small_compiler.metadata_store
-    payloads = {"a": b"1" * page, "b": b"2" * page, "c": b"3" * page, "huge": b"4" * (page + 1)}
-    calls = []
-    trim_threads = []
-    loop_thread_id = []
+    with remote_grammar_compiler(
+        object(),
+        257,
+        [256],
+        tokenizer_info=compiler.tokenizer_info,
+        max_total_shm_bytes=2 * page,
+        max_entry_bytes=page,
+        malloc_trim_min_bytes=page,
+    ) as (small_compiler, store, _):
+        payloads = {"a": b"1" * page, "b": b"2" * page, "c": b"3" * page, "huge": b"4" * (page + 1)}
+        calls = []
+        trim_threads = []
+        loop_thread_id = []
 
-    def fake_compile_grammar(kind, value):
-        calls.append(value)
+        def fake_compile_grammar(kind, value):
+            calls.append(value)
 
-        class FakeCompiled:
-            def serialize_json(self):
-                return payloads[value].decode("utf-8")
+            class FakeCompiled:
+                def serialize_json(self):
+                    return payloads[value].decode("utf-8")
 
-        return FakeCompiled()
+            return FakeCompiled()
 
-    def fake_trim(force=False, min_interval_s=10.0):
-        import threading
+        def fake_trim(force=False, min_interval_s=10.0):
+            import threading
 
-        trim_threads.append(threading.get_ident())
-        return True
+            trim_threads.append(threading.get_ident())
+            return True
 
-    monkeypatch.setattr(small_compiler, "_compile_grammar", fake_compile_grammar)
-    monkeypatch.setattr(grammar_module, "maybe_malloc_trim", fake_trim)
-
-    try:
+        monkeypatch.setattr(small_compiler, "_compile_grammar", fake_compile_grammar)
+        monkeypatch.setattr(grammar_module, "maybe_malloc_trim", fake_trim)
 
         async def run():
             import threading
@@ -455,8 +405,6 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
             assert await small_compiler.compile("regex", "b") == payloads["b"]
 
         asyncio.run(run())
-    finally:
-        small_compiler.shutdown()
     assert calls == ["a", "b", "c", "huge", "huge"]
     assert trim_threads and all(tid != loop_thread_id[0] for tid in trim_threads)
 
@@ -465,7 +413,6 @@ def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(comp
     from lightllm.server.httpserver.manager import HttpServerManager
 
     compiler._max_entry_bytes = 12
-    compiler.metadata_store._max_entry_bytes = 12
     calls = []
 
     def fake_compile(kind, value):
@@ -479,7 +426,7 @@ def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(comp
     async def run():
         compiled = await sampling_params.verify_cpu_async(compiler)
         assert compiled == b"x" * 15
-        assert len(compiler.metadata_store._resident) == 0
+        assert compiler._cache_client.query(compiler._make_key("regex", "huge")).exists is False
 
         manager = HttpServerManager.__new__(HttpServerManager)
         manager.output_grammar_compiler = compiler
@@ -534,7 +481,7 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
         assert asyncio.run(p_ok.verify_cpu_async(compiler)) is None
         assert asyncio.run(p_ok.verify_cpu_async(compiler)) is None
         assert compile_calls == [("regex", "ab")]
-        assert compiler.metadata_store is None
+        assert compiler._cache_client is None
         assert len(compiler._validated_keys) == 1
         assert trim_calls == []
 

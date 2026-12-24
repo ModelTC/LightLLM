@@ -18,6 +18,7 @@ from lightllm.server.grammar_cache import (
 from lightllm.server.httpserver.grammar import OutputGrammarCompiler
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.net_utils import get_abstract_unix_socket_address
+from unit_tests.server.grammar_helpers import remote_grammar_compiler
 
 
 def _byte_tokenizer_info():
@@ -64,7 +65,7 @@ def test_single_paged_arena_shares_entries_with_alloc_mark_id_across_workers(met
         async def run():
             p0 = await compilers[0].compile("regex", "ab")
             key = compilers[1]._make_key("regex", "ab")
-            entry = await clients[1].query(key)
+            entry = clients[1].query(key)
             assert isinstance(entry, GrammarCacheEntry)
             assert entry.exists is True
             assert entry.key == key == ("regex", hashlib.md5(b"ab").hexdigest())
@@ -145,36 +146,35 @@ def test_page_manager_alloc_and_release_semantics():
 def test_alloc_mark_id_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_env, monkeypatch):
     page = 4096
     info = _byte_tokenizer_info()
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        compiler = OutputGrammarCompiler(
-            object(),
-            257,
-            [256],
-            max_entry_bytes=2 * page,
-            max_total_shm_bytes=4 * page,
-        )
-    try:
+    with remote_grammar_compiler(
+        object(),
+        257,
+        [256],
+        tokenizer_info=info,
+        max_entry_bytes=2 * page,
+        max_total_shm_bytes=4 * page,
+    ) as (compiler, store, client):
 
         async def run():
             key = compiler._make_key("regex", "ab")
             payload = await compiler.compile("regex", "ab")
-            stale_entry = await compiler._meta.query(key)
+            stale_entry = client.query(key)
             assert stale_entry.exists is True
 
             # Republish same key to simulate concurrent eviction + reinsertion with a new monotonic alloc_mark_id.
-            assert await compiler._meta.write(key, payload) is True
-            newer_entry = await compiler._meta.query(key)
+            assert client.write(key, payload) is True
+            newer_entry = client.query(key)
             assert newer_entry.alloc_mark_id > stale_entry.alloc_mark_id
 
             with pytest.raises(ValueError, match="alloc_mark_id changed"):
-                await compiler._meta.read(stale_entry)
+                client.read(stale_entry)
 
             # Evicting the entry completely also fails post-read alloc_mark_id verification and triggers recompilation.
             for i in range(4):
-                assert await compiler._meta.write(("regex", f"evict_{i}"), b"E" * page) is True
-            assert compiler.metadata_store.verify_alloc_mark_id(*key, newer_entry.alloc_mark_id) is False
+                assert client.write(("regex", f"evict_{i}"), b"E" * page) is True
+            assert store.verify_alloc_mark_id(*key, newer_entry.alloc_mark_id) is False
             with pytest.raises(ValueError, match="alloc_mark_id changed"):
-                await compiler._meta.read(newer_entry)
+                client.read(newer_entry)
 
             compile_calls = []
             orig_compile = compiler._compile
@@ -184,28 +184,26 @@ def test_alloc_mark_id_mismatch_raises_on_read_and_compiler_recompiles_softly(me
                 return orig_compile(kind, value)
 
             monkeypatch.setattr(compiler, "_compile", tracking_compile)
-            orig_query = compiler._meta.query
+            orig_query = client.query
             query_once = {"done": False}
 
-            async def stale_first_query(query_key):
+            def stale_first_query(query_key):
                 if query_key == key and not query_once["done"]:
                     query_once["done"] = True
                     return stale_entry
-                return await orig_query(query_key)
+                return orig_query(query_key)
 
-            monkeypatch.setattr(compiler._meta, "query", stale_first_query)
+            monkeypatch.setattr(client, "query", stale_first_query)
             recovered = await compiler.compile("regex", "ab")
             assert recovered == payload
             assert compile_calls == [("regex", "ab")]
 
             # Re-compiled entry was republished and passes alloc_mark_id verification again.
-            entry2 = await compiler._meta.query(key)
+            entry2 = client.query(key)
             assert entry2.alloc_mark_id > newer_entry.alloc_mark_id
-            assert await compiler._meta.read(entry2) == payload
+            assert client.read(entry2) == payload
 
         asyncio.run(run())
-    finally:
-        compiler.shutdown()
 
 
 def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
@@ -225,29 +223,26 @@ def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
     assert store.alloc_pages(2) == ("fail", b"", 0)
 
     info = _byte_tokenizer_info()
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        compiler = OutputGrammarCompiler(
-            object(),
-            257,
-            [256],
-            max_entry_bytes=page,
-            max_total_shm_bytes=page,
-        )
-    try:
+    with remote_grammar_compiler(
+        object(),
+        257,
+        [256],
+        tokenizer_info=info,
+        max_entry_bytes=page,
+        max_total_shm_bytes=page,
+    ) as (compiler, compiler_store, _):
 
         async def run():
-            status, held_packed, _ = compiler.metadata_store.alloc_pages(1)
+            status, held_packed, _ = compiler_store.alloc_pages(1)
             assert status == "ok"
             held = pickle.loads(held_packed)
             assert len(held) == 1
             payload = await compiler.compile("regex", "ab")
             assert payload
-            assert len(compiler.metadata_store._resident) == 0
-            compiler.metadata_store._page_manager.release(held)
+            assert len(compiler_store._resident) == 0
+            compiler_store._page_manager.release(held)
 
         asyncio.run(run())
-    finally:
-        compiler.shutdown()
 
 
 def test_client_exits_on_rpc_base_exception(meta_env, monkeypatch):
@@ -269,20 +264,16 @@ def test_client_exits_on_rpc_base_exception(meta_env, monkeypatch):
         raise _ExitCalled()
 
     try:
+        assert client.query(("regex", "x")).exists is False
 
-        async def run():
-            assert (await client.query(("regex", "x"))).exists is False
+        def fail_obtain(*args, **kwargs):
+            raise EOFError("connection closed by peer")
 
-            def fail_obtain(*args, **kwargs):
-                raise EOFError("connection closed by peer")
-
-            monkeypatch.setattr(client_module, "obtain", fail_obtain)
-            monkeypatch.setattr(client_module.os, "_exit", fake_exit)
-            with pytest.raises(_ExitCalled):
-                await client.query(("regex", "x"))
-            assert exit_codes == [1]
-
-        asyncio.run(run())
+        monkeypatch.setattr(client_module, "obtain", fail_obtain)
+        monkeypatch.setattr(client_module.os, "_exit", fake_exit)
+        with pytest.raises(_ExitCalled):
+            client.query(("regex", "x"))
+        assert exit_codes == [1]
     finally:
         client.close()
         server.close()
@@ -293,9 +284,7 @@ def test_pd_master_uses_local_key_lru_without_shm_or_cache_server(meta_env, monk
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
         compiler = OutputGrammarCompiler(object(), 257, [256], cache_size=2, validate_only=True)
     try:
-        assert compiler.metadata_store is None
-        assert compiler._meta is None
-        assert compiler._cache is None
+        assert compiler._cache_client is None
         assert not [e for e in Path("/dev/shm").iterdir() if e.name.startswith(f"{meta_env}_")]
 
         calls = []
@@ -318,41 +307,35 @@ def test_pd_master_uses_local_key_lru_without_shm_or_cache_server(meta_env, monk
 
 def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monkeypatch):
     info = _byte_tokenizer_info()
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        compiler = OutputGrammarCompiler(
-            object(),
-            257,
-            [256],
-            max_entry_bytes=4 * 1024 * 1024,
-            max_total_shm_bytes=4 * 1024 * 1024,
-        )
     release = Event()
-    large_payload = b"z" * (compiler._cache._async_shm_io_threshold_bytes + 16)
-    try:
+    with remote_grammar_compiler(
+        object(),
+        257,
+        [256],
+        tokenizer_info=info,
+        max_entry_bytes=4 * 1024 * 1024,
+        max_total_shm_bytes=4 * 1024 * 1024,
+    ) as (compiler, _, client):
+        large_payload = b"z" * (1024 * 1024 + 16)
+        try:
 
-        def block_compile(kind, value):
-            assert release.wait(5)
-            return b"small"
+            def block_compile(kind, value):
+                assert release.wait(5)
+                return b"small"
 
-        async def run():
-            assert await compiler._meta.write(
-                compiler._make_key("regex", "cached_big"),
-                large_payload,
-                shm_executor=compiler._cache._shm_executor,
-                async_threshold_bytes=compiler._cache._async_shm_io_threshold_bytes,
-            )
-            monkeypatch.setattr(compiler, "_compile", block_compile)
-            blockers = [asyncio.create_task(compiler.compile("regex", f"cold_{i}")) for i in range(4)]
-            await asyncio.sleep(0.05)
-            got = await asyncio.wait_for(compiler.compile("regex", "cached_big"), timeout=1.0)
-            assert got == large_payload
+            async def run():
+                assert client.write(compiler._make_key("regex", "cached_big"), large_payload)
+                monkeypatch.setattr(compiler, "_compile", block_compile)
+                blockers = [asyncio.create_task(compiler.compile("regex", f"cold_{i}")) for i in range(4)]
+                await asyncio.sleep(0.05)
+                got = await asyncio.wait_for(compiler.compile("regex", "cached_big"), timeout=1.0)
+                assert got == large_payload
+                release.set()
+                await asyncio.gather(*blockers)
+
+            asyncio.run(run())
+        finally:
             release.set()
-            await asyncio.gather(*blockers)
-
-        asyncio.run(run())
-    finally:
-        release.set()
-        compiler.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -370,62 +353,3 @@ def test_store_and_compiler_reject_invalid_cache_limits(meta_env, cache_kwargs):
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
         with pytest.raises(AssertionError):
             OutputGrammarCompiler(object(), 257, [256], **cache_kwargs)
-
-
-def test_local_singleflight_and_cancel_cleanup(meta_env, monkeypatch):
-    info = _byte_tokenizer_info()
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        compiler = OutputGrammarCompiler(object(), 257, [256], max_total_shm_bytes=64 * 1024)
-    release = Event()
-    calls = []
-    orig_compile = compiler._compile
-
-    def slow_compile(kind, value):
-        calls.append((kind, value))
-        assert release.wait(5)
-        return orig_compile(kind, value)
-
-    monkeypatch.setattr(compiler, "_compile", slow_compile)
-    try:
-
-        async def run():
-            t1 = asyncio.create_task(compiler.compile("regex", "ab"))
-            t2 = asyncio.create_task(compiler.compile("regex", "ab"))
-            await asyncio.sleep(0.03)
-            release.set()
-            p1, p2 = await asyncio.gather(t1, t2)
-            assert p1 == p2
-            assert calls == [("regex", "ab")]
-
-            started = Event()
-            block = Event()
-            loop = asyncio.get_running_loop()
-            key = compiler._make_key("regex", "cancel_me")
-            fut = loop.create_future()
-            from lightllm.server.grammar_cache.client import _LocalJob
-
-            job = _LocalJob(loop=loop, future=fut)
-            compiler._cache._inflight[key] = job
-            task = loop.create_task(
-                compiler._cache._run_local_job(
-                    key=key,
-                    kind="regex",
-                    value="cancel_me",
-                    job=job,
-                    compile_fn=lambda k, v: (started.set(), block.wait(5), b"ok")[2],
-                    max_entry_bytes=0,
-                )
-            )
-            while not started.is_set():
-                await asyncio.sleep(0.005)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            block.set()
-            assert key not in compiler._cache._inflight
-            assert fut.cancelled()
-
-        asyncio.run(run())
-    finally:
-        release.set()
-        compiler.shutdown()

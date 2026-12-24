@@ -73,13 +73,13 @@ def cpu_cache_factory(monkeypatch):
 
 @pytest.fixture
 def compiler(monkeypatch):
-    import uuid
     from unittest.mock import patch
+    import uuid
 
     import xgrammar as xgr
-    from lightllm.server.httpserver.grammar import OutputGrammarCompiler
     from lightllm.server.router.model_infer.structured_output.state_factory import OutputConstraintStateFactory
     from lightllm.utils.envs_utils import get_unique_server_name
+    from unit_tests.server.grammar_helpers import remote_grammar_compiler
 
     monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "test_grammar_" + uuid.uuid4().hex)
     get_unique_server_name.cache_clear()
@@ -87,9 +87,12 @@ def compiler(monkeypatch):
     # A complete byte vocabulary makes these tests independent of model files.
     vocab = [bytes([i]) for i in range(256)] + [b"<eos>"]
     tokenizer_info = xgr.TokenizerInfo(vocab, stop_token_ids=[256])
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=tokenizer_info):
-        compiler = OutputGrammarCompiler(object(), 257, [256], max_total_shm_bytes=16 * 1024 * 1024)
+    with (
+        patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=tokenizer_info),
+        remote_grammar_compiler(object(), 257, [256], max_total_shm_bytes=16 * 1024 * 1024) as (compiler, store, _),
+    ):
         compiler.output_constraint_state_factory = OutputConstraintStateFactory(object(), 257, [256])
-    yield compiler
-    compiler.shutdown()
+        # 仅在测试 fixture 上挂载服务端 store，便于用例断言未触发缓存写入
+        compiler.metadata_store = store
+        yield compiler
     get_unique_server_name.cache_clear()

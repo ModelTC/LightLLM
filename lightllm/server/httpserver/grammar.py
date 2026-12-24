@@ -5,12 +5,7 @@ import hashlib
 import threading
 from typing import Any, Optional, Sequence
 
-from lightllm.server.grammar_cache import (
-    GrammarCache,
-    GrammarMetadataClient,
-    GrammarMetadataService,
-    LocalGrammarCacheClient,
-)
+from lightllm.server.grammar_cache import GrammarMetadataClient
 from lightllm.server.grammar_cache.server import MetaKey
 from lightllm.utils.config_utils import get_eos_token_ids, get_vocab_size
 from lightllm.utils.envs_utils import (
@@ -18,6 +13,9 @@ from lightllm.utils.envs_utils import (
     get_grammar_cache_max_total_shm_bytes,
 )
 from lightllm.utils.grammar_utils import create_tokenizer_info, maybe_malloc_trim
+from lightllm.utils.log_utils import init_logger
+
+logger = init_logger(__name__)
 
 
 def create_output_grammar_compiler(args: Any, tokenizer: Any) -> Optional["OutputGrammarCompiler"]:
@@ -59,7 +57,7 @@ class OutputGrammarCompiler:
         malloc_trim_min_bytes: int = 16 * 1024 * 1024,
         validation_trim_min_bytes: int = 4 * 1024 * 1024,
         malloc_trim_interval_s: float = 10.0,
-        metadata_backend: Any = None,
+        metadata_backend: Optional[GrammarMetadataClient] = None,
     ):
         self.timeout = float(timeout)
         self.vocab_size = vocab_size
@@ -89,19 +87,10 @@ class OutputGrammarCompiler:
         self._validated_keys: OrderedDict[MetaKey, None] = OrderedDict()
 
         if self.validate_only:
-            self._meta = None
-            self.metadata_store = None
-            self._cache = None
+            self._cache_client = None
         else:
-            if metadata_backend is None:
-                store = GrammarMetadataService(
-                    max_total_shm_bytes=self._max_total_shm_bytes,
-                    max_entry_bytes=self._max_entry_bytes,
-                )
-                metadata_backend = LocalGrammarCacheClient(store)
-            self._meta = metadata_backend
-            self.metadata_store = getattr(metadata_backend, "store", None)
-            self._cache = GrammarCache(backend=metadata_backend, compile_executor=self._executor, timeout=self.timeout)
+            assert metadata_backend is not None, "metadata_backend is required when validate_only is False"
+            self._cache_client = metadata_backend
 
     async def validate(self, kind: str, value: str) -> None:
         key = self._make_key(kind, value)
@@ -126,21 +115,41 @@ class OutputGrammarCompiler:
             self._validated_keys.popitem(last=False)
 
     async def compile(self, kind: str, value: str) -> bytes:
-        if self.validate_only or self._cache is None:
+        if self.validate_only or self._cache_client is None:
             raise ValueError("Cannot compile serialized grammar in validate_only mode")
-        return await self._cache.get_or_compile(
-            key=self._make_key(kind, value),
-            kind=kind,
-            value=value,
-            compile_fn=self._compile,
-            max_entry_bytes=self._max_entry_bytes,
-            timeout=self.timeout,
-        )
+        key = self._make_key(kind, value)
+        entry = await asyncio.to_thread(self._cache_client.query, key)
+        if entry.exists:
+            try:
+                return await asyncio.to_thread(self._cache_client.read, entry)
+            except ValueError as exc:
+                logger.warning("Grammar cache read verification failed; recompiling locally: %s", exc)
+
+        try:
+            loop = asyncio.get_running_loop()
+            # 与原编译流程一致：每次未命中独立提交任务，避免单个请求超时或取消影响其他请求
+            payload = await asyncio.wait_for(
+                loop.run_in_executor(self._executor, self._compile, kind, value),
+                timeout=self.timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to compile %s output grammar", kind)
+            raise ValueError(f"Failed to compile {kind} grammar: {exc}") from exc
+
+        if not payload:
+            raise ValueError("Compiled grammar payload is empty")
+        if len(payload) <= self._max_entry_bytes:
+            await asyncio.to_thread(self._cache_client.write, key, payload)
+        return payload
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=True, cancel_futures=True)
-        if self._cache is not None:
-            self._cache.close()
+        if self._cache_client is not None:
+            self._cache_client.close()
 
     def _make_key(self, kind: str, value: str) -> MetaKey:
         return (kind, hashlib.md5(value.encode("utf-8")).hexdigest())

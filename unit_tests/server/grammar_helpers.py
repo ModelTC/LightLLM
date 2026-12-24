@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+from contextlib import contextmanager
 from itertools import count
+from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
+import uuid
 
 import pytest
 import torch
@@ -14,7 +18,8 @@ from lightllm.server.router.model_infer.mode_backend.generic_post_process import
     _get_post_sample_tensors,
     g_pin_mem_manager,
 )
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.envs_utils import get_env_start_args, get_unique_server_name
+from lightllm.utils.net_utils import get_abstract_unix_socket_address
 
 
 @pytest.fixture(autouse=True)
@@ -153,3 +158,53 @@ def commit_token(req, token):
     req.cur_output_len += 1
     req.output_constraint.commit(token)
     return req.output_constraint.is_terminated()
+
+
+@contextmanager
+def remote_grammar_compiler(
+    tokenizer,
+    vocab_size,
+    eos_ids,
+    *,
+    tokenizer_info=None,
+    max_total_shm_bytes=16 * 1024 * 1024,
+    max_entry_bytes=32 * 1024 * 1024,
+    **compiler_kwargs,
+):
+    """启动测试用抽象 Unix socket RPyC 元数据服务并返回 ``(compiler, store, client)``。"""
+    from lightllm.server.grammar_cache import GrammarMetadataClient, GrammarMetadataService
+    from lightllm.server.httpserver.grammar import OutputGrammarCompiler
+
+    service_name = get_unique_server_name()
+    suffix = uuid.uuid4().hex
+    sock_addr = get_abstract_unix_socket_address("grammar_cache", f"{service_name}_{suffix}")
+    store = GrammarMetadataService(
+        max_total_shm_bytes=max_total_shm_bytes,
+        max_entry_bytes=max_entry_bytes,
+        pool_shm_name=f"grammar_cache_pool_{suffix}",
+    )
+    server = store.create_server(socket_address=sock_addr)
+    Thread(target=server.start, name="test-grammar-meta-rpyc", daemon=True).start()
+    client = GrammarMetadataClient(socket_address=sock_addr)
+    try:
+        kwargs = dict(
+            max_total_shm_bytes=max_total_shm_bytes,
+            max_entry_bytes=max_entry_bytes,
+            metadata_backend=client,
+            **compiler_kwargs,
+        )
+        if tokenizer_info is not None:
+            import xgrammar as xgr
+
+            with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=tokenizer_info):
+                compiler = OutputGrammarCompiler(tokenizer, vocab_size, eos_ids, **kwargs)
+        else:
+            compiler = OutputGrammarCompiler(tokenizer, vocab_size, eos_ids, **kwargs)
+        try:
+            yield compiler, store, client
+        finally:
+            compiler.shutdown()
+    finally:
+        client.close()
+        server.close()
+        (Path("/dev/shm") / store.pool_shm_name).unlink(missing_ok=True)

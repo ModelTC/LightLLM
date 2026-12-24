@@ -9,7 +9,6 @@ import torch
 import xgrammar as xgr
 
 from lightllm.server.core.objs import FinishStatus, SamplingParams
-from lightllm.server.httpserver.grammar import OutputGrammarCompiler
 from unit_tests.server.grammar_helpers import (
     make_req,
     init_request,
@@ -19,6 +18,7 @@ from unit_tests.server.grammar_helpers import (
     apply_masks,
     allowed,
     commit_token,
+    remote_grammar_compiler,
 )
 from lightllm.server.router.model_infer import infer_batch
 
@@ -462,10 +462,7 @@ def test_wrapped_tokenizer_uses_underlying_hf_tokenizer(monkeypatch):
         return xgr.TokenizerInfo([bytes([i]) for i in range(256)] + [b"<eos>"], stop_token_ids=[256])
 
     monkeypatch.setattr(xgr.TokenizerInfo, "from_huggingface", from_huggingface)
-    compiler = OutputGrammarCompiler(wrapper, 257, [256])
-    try:
+    with remote_grammar_compiler(wrapper, 257, [256]) as (compiler, _, _):
         asyncio.run(compiler.compile("regex", "ab"))
-    finally:
-        compiler.shutdown()
-        get_unique_server_name.cache_clear()
+    get_unique_server_name.cache_clear()
     assert received == [tokenizer]

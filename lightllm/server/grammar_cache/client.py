@@ -1,15 +1,12 @@
-"""4 KiB 分页语法 SHM 池的 ``query`` / ``read`` / ``write`` 客户端与本地单飞协调器。"""
+"""基于远端 RPyC 服务与 4 KiB 分页 POSIX SHM 池的同步语法缓存客户端。"""
 
 from __future__ import annotations
 
-import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 import pickle
 import threading
-import time
-from typing import Any, Callable, Dict, Optional, Set, Tuple
+from typing import Any, Optional, Tuple
 
 from rpyc.utils.classic import obtain
 from rpyc.utils.factory import unix_connect
@@ -17,7 +14,7 @@ from rpyc.utils.factory import unix_connect
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
 
-from .server import GrammarMetadataService, MetaKey
+from .server import MetaKey
 from .shm_pool import GrammarShmPool
 
 logger = init_logger(__name__)
@@ -41,7 +38,7 @@ class GrammarCacheEntry:
 
 
 class GrammarMetadataClient:
-    """基于单条 RPyC 长连接与预映射 SHM 池封装 ``query`` / ``read`` / ``write`` 接口。"""
+    """连接远端 RPyC 元数据服务并挂载共享 SHM 池，仅提供同步 ``query`` / ``read`` / ``write`` 接口。"""
 
     def __init__(
         self,
@@ -59,9 +56,10 @@ class GrammarMetadataClient:
         self.pool_shm_name, self.page_size = self._call("pool_info")
         self._pool = GrammarShmPool.link(self.pool_shm_name, page_size=self.page_size)
 
-    async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        """查询元数据 LRU，返回页号元组及单调递增分配标记 ID ``alloc_mark_id``。"""
-        exists, packed_pages, total_bytes, alloc_mark_id = await asyncio.to_thread(self._call, "query", *key)
+    def query(self, key: MetaKey) -> GrammarCacheEntry:
+        """查询远端元数据 LRU，返回页号元组及单调递增分配标记 ID。"""
+        kind, value_md5 = key
+        exists, packed_pages, total_bytes, alloc_mark_id = self._call("query", kind, value_md5)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
@@ -72,41 +70,35 @@ class GrammarMetadataClient:
             alloc_mark_id=int(alloc_mark_id),
         )
 
-    async def read(
-        self,
-        entry: GrammarCacheEntry,
-        shm_executor: Optional[ThreadPoolExecutor] = None,
-        async_threshold_bytes: int = 1024 * 1024,
-    ) -> bytes:
-        """从本地 SHM 读取 ``entry`` 并复核 ``alloc_mark_id`` 未变；若被驱逐或覆盖则抛出 ``ValueError``。"""
-        return await _read_entry_pages(
-            pool=self._pool,
-            entry=entry,
-            verify_fn=lambda key, alloc_mark_id: asyncio.to_thread(
-                self._call, "verify_alloc_mark_id", *key, alloc_mark_id
-            ),
-            shm_executor=shm_executor,
-            async_threshold_bytes=async_threshold_bytes,
-        )
+    def read(self, entry: GrammarCacheEntry) -> bytes:
+        """从本地 SHM 读取 ``entry`` 并向远端复核 ``alloc_mark_id`` 未变；不一致时抛出 ``ValueError``。"""
+        if not entry.exists or entry.key is None:
+            raise ValueError("Cannot read non-existent grammar cache entry")
+        kind, value_md5 = entry.key
+        payload = self._pool.read(entry.page_indexes, entry.total_bytes)
+        if not self._call("verify_alloc_mark_id", kind, value_md5, entry.alloc_mark_id):
+            raise ValueError(
+                f"Grammar cache entry alloc_mark_id changed during read "
+                f"(kind={kind}, alloc_mark_id={entry.alloc_mark_id})"
+            )
+        return payload
 
-    async def write(
-        self,
-        key: MetaKey,
-        payload: bytes,
-        shm_executor: Optional[ThreadPoolExecutor] = None,
-        async_threshold_bytes: int = 1024 * 1024,
-    ) -> bool:
-        """申请页面、在本地写入 SHM 并发布进服务端 LRU（尽力而为，池满时跳过写入）。"""
-        return await _write_entry_pages(
-            pool=self._pool,
-            payload=payload,
-            alloc_fn=lambda page_count: asyncio.to_thread(self._call, "alloc_pages", page_count),
-            publish_fn=lambda packed_pages, total, alloc_mark_id: asyncio.to_thread(
-                self._call, "publish", *key, packed_pages, total, alloc_mark_id
-            ),
-            shm_executor=shm_executor,
-            async_threshold_bytes=async_threshold_bytes,
-        )
+    def write(self, key: MetaKey, payload: bytes) -> bool:
+        """向远端申请页面、本地写入 SHM 并发布进 LRU（尽力而为，池满或超限时跳过写入）。"""
+        total_bytes = len(payload)
+        if total_bytes <= 0:
+            return False
+        page_count = (total_bytes + self._pool.page_size - 1) // self._pool.page_size
+        kind, value_md5 = key
+        try:
+            status, packed_pages, alloc_mark_id = self._call("alloc_pages", page_count)
+            if status != "ok":
+                return False
+            self._pool.write(pickle.loads(packed_pages), payload)
+            return bool(self._call("publish", kind, value_md5, packed_pages, total_bytes, alloc_mark_id))
+        except (ValueError, RuntimeError) as exc:
+            logger.warning("Skipping shared grammar cache write: %s", exc)
+            return False
 
     def close(self) -> None:
         with self._lock:
@@ -129,262 +121,3 @@ class GrammarMetadataClient:
                     exc,
                 )
                 os._exit(1)
-
-
-class LocalGrammarCacheClient:
-    """在进程内直接适配 ``GrammarMetadataService``，暴露与远程客户端一致的 ``query`` / ``read`` / ``write`` 接口。"""
-
-    def __init__(self, store: GrammarMetadataService):
-        self.store = store
-
-    async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        exists, packed_pages, total_bytes, alloc_mark_id = self.store.query(*key)
-        if not exists:
-            return GrammarCacheEntry(exists=False)
-        return GrammarCacheEntry(
-            exists=True,
-            key=key,
-            page_indexes=pickle.loads(packed_pages),
-            total_bytes=total_bytes,
-            alloc_mark_id=alloc_mark_id,
-        )
-
-    async def read(
-        self,
-        entry: GrammarCacheEntry,
-        shm_executor: Optional[ThreadPoolExecutor] = None,
-        async_threshold_bytes: int = 1024 * 1024,
-    ) -> bytes:
-        async def _verify(key: MetaKey, alloc_mark_id: int) -> bool:
-            return self.store.verify_alloc_mark_id(*key, alloc_mark_id)
-
-        return await _read_entry_pages(
-            pool=self.store.pool,
-            entry=entry,
-            verify_fn=_verify,
-            shm_executor=shm_executor,
-            async_threshold_bytes=async_threshold_bytes,
-        )
-
-    async def write(
-        self,
-        key: MetaKey,
-        payload: bytes,
-        shm_executor: Optional[ThreadPoolExecutor] = None,
-        async_threshold_bytes: int = 1024 * 1024,
-    ) -> bool:
-        async def _alloc(page_count: int) -> Tuple[str, bytes, int]:
-            return self.store.alloc_pages(page_count)
-
-        async def _publish(packed_pages: bytes, total: int, alloc_mark_id: int) -> bool:
-            return self.store.publish(*key, packed_pages, total, alloc_mark_id)
-
-        return await _write_entry_pages(
-            pool=self.store.pool,
-            payload=payload,
-            alloc_fn=_alloc,
-            publish_fn=_publish,
-            shm_executor=shm_executor,
-            async_threshold_bytes=async_threshold_bytes,
-        )
-
-    def close(self) -> None:
-        pass
-
-
-class GrammarCache:
-    """协调缓存查询读取（版本号复核失败时软回退重编）、SHM I/O 线程池卸载与本地单飞去重。"""
-
-    _async_shm_io_threshold_bytes = 1024 * 1024
-
-    def __init__(self, backend: Any, compile_executor: ThreadPoolExecutor, timeout: float = 30.0):
-        self.backend = backend
-        self.timeout = float(timeout)
-        self._compile_executor = compile_executor
-        self._shm_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="grammar-shm-io")
-        self._bg_tasks: Set[asyncio.Task] = set()
-        self._inflight_lock = threading.Lock()
-        self._inflight: Dict[MetaKey, _LocalJob] = {}
-
-    async def get_or_compile(
-        self,
-        *,
-        key: MetaKey,
-        kind: str,
-        value: str,
-        compile_fn: Callable[[str, str], bytes],
-        max_entry_bytes: int,
-        timeout: Optional[float] = None,
-    ) -> bytes:
-        effective_timeout = self.timeout if timeout is None else float(timeout)
-        deadline = time.monotonic() + effective_timeout
-        entry = await self.backend.query(key)
-        if entry.exists:
-            try:
-                return await self.backend.read(
-                    entry,
-                    shm_executor=self._shm_executor,
-                    async_threshold_bytes=self._async_shm_io_threshold_bytes,
-                )
-            except ValueError as exc:
-                logger.warning("Grammar cache read verification failed; recompiling locally: %s", exc)
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ValueError(f"{kind} grammar compilation timed out after {effective_timeout:g}s")
-
-        loop = asyncio.get_running_loop()
-        start_job = False
-        with self._inflight_lock:
-            job = self._inflight.get(key)
-            if job is None or job.loop is not loop:
-                job = _LocalJob(loop=loop, future=loop.create_future())
-                self._inflight[key] = job
-                start_job = True
-
-        if start_job:
-            task = loop.create_task(
-                self._run_local_job(
-                    key=key,
-                    kind=kind,
-                    value=value,
-                    job=job,
-                    compile_fn=compile_fn,
-                    max_entry_bytes=max_entry_bytes,
-                )
-            )
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
-
-        try:
-            return await asyncio.wait_for(asyncio.shield(job.future), timeout=remaining)
-        except asyncio.TimeoutError as exc:
-            raise ValueError(f"{kind} grammar compilation timed out after {effective_timeout:g}s") from exc
-
-    def close(self) -> None:
-        self._shm_executor.shutdown(wait=True, cancel_futures=True)
-        self.backend.close()
-
-    async def _run_local_job(
-        self,
-        *,
-        key: MetaKey,
-        kind: str,
-        value: str,
-        job: _LocalJob,
-        compile_fn: Callable[[str, str], bytes],
-        max_entry_bytes: int,
-    ) -> None:
-        loop = asyncio.get_running_loop()
-        try:
-            payload = await loop.run_in_executor(self._compile_executor, compile_fn, kind, value)
-            if not payload:
-                raise ValueError("Compiled grammar payload is empty")
-            if len(payload) <= max_entry_bytes:
-                await self.backend.write(
-                    key,
-                    payload,
-                    shm_executor=self._shm_executor,
-                    async_threshold_bytes=self._async_shm_io_threshold_bytes,
-                )
-            with self._inflight_lock:
-                if self._inflight.get(key) is job:
-                    del self._inflight[key]
-            if not job.future.done():
-                job.future.set_result(payload)
-        except Exception as exc:
-            err = exc if isinstance(exc, ValueError) else ValueError(f"Failed to compile {kind} grammar: {exc}")
-            if not isinstance(exc, ValueError):
-                logger.exception("Failed to compile %s output grammar", kind)
-            if not job.future.done():
-                job.future.set_exception(err)
-        finally:
-            with self._inflight_lock:
-                if self._inflight.get(key) is job:
-                    del self._inflight[key]
-            if not job.future.done():
-                job.future.cancel()
-
-
-# --- 私有辅助函数与任务结构 ---
-async def _read_entry_pages(
-    *,
-    pool: GrammarShmPool,
-    entry: GrammarCacheEntry,
-    verify_fn: Callable[[MetaKey, int], Any],
-    shm_executor: Optional[ThreadPoolExecutor],
-    async_threshold_bytes: int,
-) -> bytes:
-    if not entry.exists or entry.key is None:
-        raise ValueError("Cannot read non-existent grammar cache entry")
-    payload = await _run_shm_io(
-        func=pool.read,
-        kwargs={
-            "page_indexes": entry.page_indexes,
-            "total_bytes": entry.total_bytes,
-        },
-        payload_len=entry.total_bytes,
-        shm_executor=shm_executor,
-        async_threshold_bytes=async_threshold_bytes,
-    )
-    if not await verify_fn(entry.key, entry.alloc_mark_id):
-        raise ValueError(
-            f"Grammar cache entry alloc_mark_id changed during read "
-            f"(kind={entry.key[0]}, alloc_mark_id={entry.alloc_mark_id})"
-        )
-    return payload
-
-
-async def _write_entry_pages(
-    *,
-    pool: GrammarShmPool,
-    payload: bytes,
-    alloc_fn: Callable[[int], Any],
-    publish_fn: Callable[[bytes, int, int], Any],
-    shm_executor: Optional[ThreadPoolExecutor],
-    async_threshold_bytes: int,
-) -> bool:
-    total_bytes = len(payload)
-    if total_bytes <= 0:
-        return False
-    page_count = (total_bytes + pool.page_size - 1) // pool.page_size
-    try:
-        status, packed_pages, alloc_mark_id = await alloc_fn(page_count)
-        if status != "ok":
-            return False
-        page_indexes = pickle.loads(packed_pages)
-        await _run_shm_io(
-            func=pool.write,
-            kwargs={
-                "page_indexes": page_indexes,
-                "payload": payload,
-            },
-            payload_len=total_bytes,
-            shm_executor=shm_executor,
-            async_threshold_bytes=async_threshold_bytes,
-        )
-        return bool(await publish_fn(packed_pages, total_bytes, alloc_mark_id))
-    except (ValueError, RuntimeError) as exc:
-        logger.warning("Skipping shared grammar cache write: %s", exc)
-        return False
-
-
-async def _run_shm_io(
-    *,
-    func: Callable[..., Any],
-    kwargs: Dict[str, Any],
-    payload_len: int,
-    shm_executor: Optional[ThreadPoolExecutor],
-    async_threshold_bytes: int,
-) -> Any:
-    if shm_executor is not None and payload_len >= async_threshold_bytes:
-        return await asyncio.get_running_loop().run_in_executor(shm_executor, lambda: func(**kwargs))
-    return func(**kwargs)
-
-
-@dataclass
-class _LocalJob:
-    # 创建该单飞任务的 asyncio 事件循环，确保仅在同事件循环内合并等待者
-    loop: asyncio.AbstractEventLoop
-    # 承载编译结果或异常的 Future，等待者通过 asyncio.shield 共享结果并隔离取消
-    future: asyncio.Future
