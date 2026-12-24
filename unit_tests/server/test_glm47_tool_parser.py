@@ -79,6 +79,57 @@ def test_string_arguments_preserve_type_and_whitespace(value):
     assert json.loads(calls[0]["arguments"])["content"] == value
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": ["string", "null"]},
+        {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        {"type": "string", "nullable": True},
+        {"$ref": "#/$defs/Text"},
+    ],
+    ids=["type-list", "anyOf", "nullable", "ref"],
+)
+@pytest.mark.parametrize("value", ['{"count": 1}', "123", "false", "[1, 2]", '"quoted"'])
+def test_nullable_string_arguments_stay_strings(schema, value):
+    tools = [
+        Tool.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "Write",
+                    "parameters": {
+                        "type": "object",
+                        "$defs": {"Text": {"type": "string"}},
+                        "properties": {"content": schema},
+                    },
+                },
+            }
+        )
+    ]
+    text = f"<tool_call>Write<arg_key>content</arg_key><arg_value>{value}</arg_value></tool_call>"
+    _, calls = collect_chunks((text[i : i + 1] for i in range(len(text))), tools)
+    assert json.loads(calls[0]["arguments"])["content"] == value
+    _, nonstream = FunctionCallParser(tools, "glm47").parse_non_stream(text)
+    assert json.loads(nonstream[0].parameters)["content"] == value
+
+
+def test_nullable_string_null_literal_is_null():
+    tools = [
+        Tool.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "Write",
+                    "parameters": {"type": "object", "properties": {"content": {"type": ["string", "null"]}}},
+                },
+            }
+        )
+    ]
+    text = "<tool_call>Write<arg_key>content</arg_key><arg_value>null</arg_value></tool_call>"
+    _, nonstream = FunctionCallParser(tools, "glm47").parse_non_stream(text)
+    assert json.loads(nonstream[0].parameters)["content"] is None
+
+
 @pytest.mark.parametrize("chunk_size", [1, 7, 4096])
 def test_text_around_tool_calls_survives_chunk_boundaries(chunk_size):
     text = (

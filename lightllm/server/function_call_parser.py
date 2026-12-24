@@ -1272,14 +1272,18 @@ class Glm47Detector(BaseFormatDetector):
             return {}
 
         args = {}
-        properties = (tool.function.parameters or {}).get("properties", {})
+        schema_root = tool.function.parameters or {}
+        properties = schema_root.get("properties", {})
         matches = self.func_arg_regex.findall(arg_text)
         for key, value in matches:
             key = key.strip()
             # XML string values are literal: file content and edit targets may
             # contain meaningful whitespace or text that happens to be JSON.
-            if properties.get(key, {}).get("type") == "string":
-                args[key] = value
+            # Nullable strings (``["string", "null"]``, ``anyOf`` with null,
+            # ``$ref``) are strings too; only their null literal means null.
+            schema_types = _qwen3_parameter_schema_types(schema=properties.get(key), schema_root=schema_root)
+            if schema_types is not None and schema_types - {"null"} == {"string"}:
+                args[key] = None if "null" in schema_types and value.strip() == "null" else value
                 continue
             # Try to parse value as JSON for complex types (arrays, objects, numbers, booleans)
             try:
