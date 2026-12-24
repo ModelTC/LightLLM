@@ -98,8 +98,7 @@ def _get_recommended_shm_size_gb(args, max_image_resolution=(3940, 2160), dtype_
 
     grammar_shm_size_bytes = (
         get_grammar_cache_max_total_shm_bytes()
-        if getattr(args, "output_constraint_mode", None) == "xgrammar"
-        and getattr(args, "run_mode", None) in ("normal", "prefill", "decode")
+        if args.output_constraint_mode == "xgrammar" and args.run_mode in ("normal", "prefill", "decode")
         else 0
     )
 

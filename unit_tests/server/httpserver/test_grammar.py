@@ -468,7 +468,7 @@ def test_digest_grammar_cache_enforces_byte_budget_and_skips_oversized():
 
     def fake_deser(payload):
         loaded.append(len(payload))
-        return object()
+        return SimpleNamespace(memory_size_bytes=len(payload))
 
     cache = _DigestGrammarCache(
         loader=fake_deser,

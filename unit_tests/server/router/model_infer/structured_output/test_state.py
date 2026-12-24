@@ -31,7 +31,7 @@ def test_model_grammar_cache_enforces_byte_budget(monkeypatch):
 
     def load(payload):
         calls.append(payload)
-        return object()
+        return SimpleNamespace(memory_size_bytes=len(payload))
 
     cache = _DigestGrammarCache(loader=load, max_cache_bytes=5000, max_entry_bytes=4500)
     p_ok = b"1" * 4096

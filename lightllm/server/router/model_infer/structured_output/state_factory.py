@@ -113,7 +113,7 @@ class _DigestGrammarCache:
                 return cached[0]
 
         grammar = self._loader(payload)
-        entry_bytes = int(getattr(grammar, "memory_size_bytes", payload_len))
+        entry_bytes = int(grammar.memory_size_bytes)
         if entry_bytes > self._max_cache_bytes:
             return grammar
         evicted = []

@@ -143,7 +143,6 @@ class GrammarMetadataService(rpyc.Service):
                 total_bytes=total_bytes,
                 alloc_mark_id=mark_id,
             )
-            self._resident.move_to_end(key)
             return True
 
     def create_server(self, socket_address: Optional[bytes] = None) -> ThreadedServer:
