@@ -173,3 +173,55 @@ class ReasoningParser:
 - **Exceptions.** References to concrete types are allowed only at **creation boundaries**, such as a factory registry or `DetectorMap` selecting and constructing a subclass from configuration. Execution and parsing paths must remain independent of concrete subclass types.
 
 <!-- Add further cases using the format “### S-07. …” -->
+
+### S-07. Treat intra-node RPyC calls as trusted: keep a long-lived connection with a generous timeout and fail fast
+
+- **Signals.** An intra-node RPyC client or caller between processes on the same node (such as a local metadata/state service over an abstract Unix socket) shows any of the following patterns:
+  - Setting a short `sync_request_timeout` (such as 30s) or wrapping the internal RPC in an outer per-request timeout (such as `asyncio.wait_for(..., timeout=...)`);
+  - Repeatedly probing, reconnecting or retrying the long-lived connection, or swallowing exceptions in callers with local fallback branches.
+- **Problem.** Like intra-node ZMQ (see `D-06` in [code-detail-rules.md](./code-detail-rules.md) / [Internal communication rule D-06](../../contribute-code/references/service-internal-ipc.md)), intra-node RPyC operates inside a **controlled trust domain**. The connection is established at module startup, so complex reconnect logic and layered timeouts are unnecessary; callers only need each RPC call to succeed.
+- **Recommendation**
+  1. **Keep a long-lived connection with a generous timeout.** Reuse the connection established at startup with a generous `sync_request_timeout` (such as `RPC_TIMEOUT_SECONDS = 150`), and do not wrap internal RPCs in `asyncio.wait_for`.
+  2. **Fail fast on error.** Catch `BaseException` at the RPC boundary (so non-`Exception` failures are not missed), log the exception and immediately call `os._exit(1)` so the launcher/process manager handles recovery.
+  3. **Simplify callers.** Remove reconnect loops, retries and exception-swallowing fallback logic for internal RPyC calls.
+
+```python
+# Avoid: short timeout, clearing/reconnecting on failure and catching only Exception.
+RPC_TIMEOUT_SECONDS = 30
+
+def _call(self, method: str, *args):
+    with self._lock:
+        if self._connection is None or self._connection.closed:
+            self._connection = unix_connect(
+                self.socket_address,
+                config={"allow_pickle": False, "sync_request_timeout": self.rpc_timeout_s},
+            )
+        try:
+            return obtain(getattr(self._connection.root, method)(*args))
+        except Exception:
+            self._connection.close()
+            self._connection = None
+            raise
+
+
+# Prefer: reuse the startup connection, use a generous timeout, and log + os._exit(1) on BaseException.
+RPC_TIMEOUT_SECONDS = 150
+
+def _call(self, method: str, *args):
+    with self._lock:
+        try:
+            return obtain(getattr(self._connection.root, method)(*args))
+        except BaseException as exc:
+            logger.exception(
+                "service rpyc call failed, method=%s, address=%r: %s",
+                method,
+                self.socket_address,
+                exc,
+            )
+            os._exit(1)
+```
+
+- **Trade-offs.** Terminating the current process on an intra-node RPyC failure trades local self-healing for a simple call path free of hidden corrupted state.
+- **Exceptions.** (1) Cross-node RPCs or untrusted external network boundaries; (2) Normal business return values or capacity-protection signals (such as `("busy", (503, msg))` / `ServerBusyError` when `/dev/shm` is full, cache misses or expired write leases), which are still handled per their business contract.
+
+<!-- Add further cases using the format “### S-08. …” -->

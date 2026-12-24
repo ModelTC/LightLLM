@@ -179,7 +179,7 @@ class ReasoningParser:
 - **识别信号**：同一节点内部进程间的 RPyC 客户端或调用方（如基于抽象 Unix socket 的本地元数据/状态服务客户端）出现以下任一模式：
   - 将 `sync_request_timeout` 设得较短（如 30s），或在外层调用处再包一层按请求超时（如 `asyncio.wait_for(..., timeout=...)`）截断内部 RPC；
   - 围绕长连接反复做状态探测/重建/重试，或在调用方吞异常并编写降级兜底分支。
-- **常见过度设计 / 问题**：节点内 RPyC 与节点内 ZMQ（参见 `code-detail-rules.md` 的 `D-06` / `.cursor/rules/service-internal-ipc.mdc`）一样属于**受控信任域**；连接在模块启动后就已建立，无需维护复杂的重连与多层超时逻辑，只需关注每次 RPC 调用是否成功。
+- **常见过度设计 / 问题**：节点内 RPyC 与节点内 ZMQ（参见 [code-detail-rules_zh.md](./code-detail-rules_zh.md) 的 `D-06` / [节点内通信 D-06](../../contribute-code/references/service-internal-ipc_zh.md)）一样属于**受控信任域**；连接在模块启动后就已建立，无需维护复杂的重连与多层超时逻辑，只需关注每次 RPC 调用是否成功。
 - **推荐处置方案**：
   1. **维护长连接并配置较长超时**：连接建立后复用长连接，配置较长 `sync_request_timeout`（如 `RPC_TIMEOUT_SECONDS = 150`），不要在外层套 `asyncio.wait_for` 截断内部 RPC。
   2. **调用失败直接退出（fail-fast）**：调用处捕获 `BaseException`（防止遗漏非 `Exception` 异常），记录日志后直接调用 `os._exit(1)`，交由 launcher/进程管理器处理。

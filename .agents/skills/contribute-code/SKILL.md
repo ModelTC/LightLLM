@@ -18,12 +18,15 @@ Apply these conventions to new and changed code. Follow nearby modules for names
 - **D-05 Declaration order.** Put public interfaces before private implementations in files, classes, and cohesive groups of code.
 - **D-07 Function boundaries.** Keep short, single-use steps inline. Extract functions for stable reuse, distinct complex responsibilities, or separate algorithms.
 - **D-12 Environment variables.** Read them through [envs_utils.py](../../../lightllm/utils/envs_utils.py). Reuse `enable_env_vars` for booleans and typed helpers for other values. Document the purpose, benefit, default, range, units, error and fallback behavior, activation time, and side effects in Chinese. Update both English and Chinese documentation for settings exposed to users or operators.
+- **D-13 Initialization bounds.** Do not silently clamp parameters with `max`/`min` in `__init__`; assert valid bounds explicitly and assign directly unless saturation is part of the documented contract.
+- **D-14 RPyC value boundary.** Pass immutable brine value types (`str`, `int`, `float`, `bool`, `bytes`, `None`, `tuple`) across RPyC and materialize inputs/outputs with `obtain(...)` at the boundary; never run business logic on remote `netref` proxies or pass mutable `list`/`dict` under `allow_pickle=False`.
+- **D-15 Direct attribute access.** Access known fields on `args`, `config`, and parameter objects directly (`args.foo`) rather than masking missing fields or typos with `getattr(args, "foo", default)`.
 
 ## Specialized rules
 
 - For ZMQ channels between processes in one service, follow [D-06 on internal communication](references/service-internal-ipc.md).
 - For Triton kernels, parameters, or call sites, check [D-08 through D-11 on addressing and specialization](references/triton.md).
-- For optimized paths, attention backends, protocols, and polymorphic interfaces, consult [design rules S-01 through S-06](references/design.md).
+- For optimized paths, attention backends, protocols, polymorphic interfaces, and intra-node RPyC calls, consult [design rules S-01 through S-07](references/design.md).
 
 ## Verification
 

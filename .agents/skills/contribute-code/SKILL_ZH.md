@@ -18,12 +18,15 @@ description: 编写或修改 LightLLM 的 Python 代码、推理后端、Triton 
 - **D-05 声明顺序**　文件、类及内聚的代码块中，公开接口在前，私有实现靠后。
 - **D-07 函数拆分**　简短且只用一次的步骤留在主流程。遇到稳定复用、复杂独立职责或不同算法路径时再拆分。
 - **D-12 环境变量**　统一经 [envs_utils.py](../../../lightllm/utils/envs_utils.py) 读取。布尔开关复用 `enable_env_vars`，其他类型用带类型标注的专用函数。用中文说明用途、收益、默认值、合法范围与单位、异常和回退行为、生效时机及副作用。面向用户或运维的配置同步更新中英文文档。
+- **D-13 初始化边界**　类初始化时不用 `max`/`min` 默默钳制参数范围，有范围约束直接用 `assert` 显式暴露，再直接赋值（明确约定的饱和截断除外）。
+- **D-14 RPyC 按值边界**　RPyC 契约优先传不可变值类型（`str`/`int`/`float`/`bool`/`bytes`/`None`/`tuple`）并在边界用 `obtain(...)` 转为本地值；不在远程 `netref` 上做业务操作，也不在 `allow_pickle=False` 下传 `list`/`dict`。
+- **D-15 直接属性访问**　读取 `args`、`config` 等参数对象的已知属性直接写 `args.foo`，非必要不用 `getattr(args, "foo", default)` 掩盖拼写错误或缺失字段。
 
 ## 专项规则
 
 - 同一服务内进程间的 ZMQ 通道遵循 [D-06 内部通信](references/service-internal-ipc_zh.md)。
 - 修改 Triton kernel、参数或调用时检查 [D-08 至 D-11 寻址与特化](references/triton_zh.md)。
-- 设计优化路径、attention backend、协议或多态接口时参考 [S-01 至 S-06 设计规则](references/design_zh.md)。
+- 设计优化路径、attention backend、协议、多态接口或节点内 RPyC 调用时参考 [S-01 至 S-07 设计规则](references/design_zh.md)。
 
 ## 验证
 

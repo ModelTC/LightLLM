@@ -422,3 +422,74 @@ def get_pd_master_tokenizer_threads() -> int:
         raise ValueError("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS must be a positive integer")
     return threads
 ```
+
+## D-13. Do not silently clamp parameters with `max`/`min` during initialization
+
+- **Source.** Review-specific rule.
+- **Scope.** Added or modified `__init__` or member initialization logic in this change (leave untouched legacy code alone).
+- **Checks**
+  - During class member initialization, do not silently clamp arguments into a seemingly valid range using `max(0, int(x))`, `max(1, x)`, `min(limit, x)`, etc., as that hides caller bugs.
+  - Assign fields directly; when a parameter has range constraints, assert them explicitly with `assert` to fail fast.
+  - Exceptions apply only when requirements or an external contract explicitly mandate saturation/clamping (and this is documented in comments or docs).
+
+```python
+# Avoid: silently clamping bounds during init hides invalid caller inputs.
+class ShmPageManager:
+    def __init__(self, num_pages: int):
+        self.num_pages = max(0, int(num_pages))
+
+
+# Prefer: assert valid bounds explicitly, then assign directly.
+class ShmPageManager:
+    def __init__(self, num_pages: int):
+        assert num_pages >= 0, f"num_pages must be non-negative, got {num_pages}"
+        self.num_pages = int(num_pages)
+```
+
+## D-14. Pass RPyC inputs and outputs by value; never run business logic on remote `netref` proxies
+
+- **Source.** Review-specific rule.
+- **Scope.** Added or modified `@rpyc.exposed` server methods and client RPC calls in this change (leave untouched legacy code alone).
+- **Checks**
+  - Before entering core business logic, ensure RPyC **inputs and return values** are local value objects. Never retain remote `netref` proxies or iterate, mutate or compare them directly, which causes hidden cross-process round trips and concurrency hazards.
+  - Prefer immutable types that RPyC brine serializes by value (`str`, `int`, `float`, `bool`, `bytes`, `None`, and `tuple`s thereof), and call `obtain(...)` explicitly at the RPC boundary when `pickle` is enabled or proxy risk exists.
+  - **Mind the `allow_pickle=False` boundary.** `rpyc.utils.classic.obtain` relies on `pickle.loads(pickle.dumps(proxy))`. When `allow_pickle=False` is set, never pass mutable objects such as `list` or `dict` (they become `netref`s and raise `ValueError: pickling is disabled` under `obtain(...)`); use immutable value types such as `tuple` instead.
+
+```python
+# Avoid: passing mutable lists under allow_pickle=False or operating directly on potential netrefs.
+@rpyc.exposed
+def release_pages(self, page_indexes):
+    for p in page_indexes:  # If netref, each iteration triggers a remote RPC.
+        ...
+
+
+# Prefer: use immutable value types (tuple/int/str, etc.) and obtain at the RPC boundary.
+@rpyc.exposed
+def release_pages(self, page_indexes) -> None:
+    pages = tuple(int(p) for p in obtain(page_indexes))
+    ...
+```
+
+## D-15. Avoid unnecessary `getattr` on `args` and parameter objects
+
+- **Source.** Review-specific rule.
+- **Scope.** Added or modified code in this change (leave untouched legacy code alone).
+- **Checks**
+  - Unless necessary, do not read known attributes of `args`, `config`, parameter objects or internal objects via `getattr(args, "foo", default)`; access `args.foo` directly.
+  - Direct attribute access exposes typos, broken contracts and uninitialized fields early instead of masking them with fallback defaults.
+  - Use `getattr` only when the attribute name is genuinely dynamic at runtime or the object contract is explicitly optional/polymorphic with no shared interface.
+
+```python
+# Avoid: masking typos or missing fields on known parameter objects with getattr defaults.
+if getattr(args, "output_constraint_mode", None) == "xgrammar" and getattr(args, "run_mode", None) in (
+    "normal",
+    "prefill",
+    "decode",
+):
+    ...
+
+
+# Prefer: direct attribute access.
+if args.output_constraint_mode == "xgrammar" and args.run_mode in ("normal", "prefill", "decode"):
+    ...
+```

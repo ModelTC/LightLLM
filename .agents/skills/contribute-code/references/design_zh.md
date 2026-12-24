@@ -12,3 +12,4 @@
 | S-04 增量接入 | 新场景尽量并列接入，不顺手改动现有阈值、条件和路径。确需调整时说明行为差异并验证新旧分支。 |
 | S-05 Attention backend | [具体后端](../../../../lightllm/common/attention/backend/backends/) 分为 `<impl>_prefill.py` 与 `<impl>_decode.py`，分别直接继承 `PrefillAttentionBackend` 和 `DecodeAttentionBackend`。`__init__.py` 放配置和输入结构。各自维护 metadata、构造、可用性检查和 forward。共享逻辑用无状态函数，回退直接调用 kernel，避免中间基类、mixin 或继承其他具体后端。 |
 | S-06 多态边界 | 基类和通用包装器只调用统一接口，专属状态及行为留给子类。工厂和注册表可选择具体类型，执行路径不按子类类型分支或读取其私有字段。 |
+| S-07 节点内 RPyC | 同节点 RPyC 与 D-06 ZMQ 一样属于信任域：复用启动建立的长连接并配置较长 `sync_request_timeout`（如 150s），不套 `asyncio.wait_for`；出错捕获 `BaseException` 记日志后直接 `os._exit(1)`，不做重连重试或吞异常降级。 |
