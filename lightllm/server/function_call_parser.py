@@ -1754,7 +1754,16 @@ class Qwen3CoderDetector(BaseFormatDetector):
         if param_name not in param_config:
             return value
 
-        param_type = str(prop.get("type", "string")).strip().lower() if isinstance(prop, dict) else "string"
+        # Resolve the type the same way as the null check above, so nullable
+        # unions (``["integer", "null"]``, ``anyOf``) and ``$ref``/``enum``
+        # schemas convert like a plain ``"type"``. More than one non-null type
+        # is ambiguous and keeps the declared ``"type"`` handling.
+        schema_types = _qwen3_parameter_schema_types(schema=prop, schema_root=schema_root)
+        value_types = (schema_types or set()) - {"null"}
+        if len(value_types) == 1:
+            param_type = next(iter(value_types))
+        else:
+            param_type = str(prop.get("type", "string")).strip().lower() if isinstance(prop, dict) else "string"
 
         if param_type in ("string", "str", "enum"):
             return value
