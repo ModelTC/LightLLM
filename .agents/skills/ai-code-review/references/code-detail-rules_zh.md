@@ -469,3 +469,27 @@ def release_pages(self, page_indexes) -> None:
     pages = tuple(int(p) for p in obtain(page_indexes))
     ...
 ```
+
+## D-15：如非必要，禁止使用 `getattr` 读取 `args` 等参数对象的属性
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的代码（不对未改动的老代码执行检查或修改）。
+- **检查要点**：
+  - 如非必要，不要使用 `getattr(args, "foo", default)` 读取 `args`、`config`、参数对象或内部对象的已知属性；优先直接用 `args.foo` 访问。
+  - 直接访问能尽早暴露字段拼写错误、契约缺失或未初始化问题，避免被默认值静默掩盖。
+  - 仅在属性名确实是运行时动态字符串，或对象契约明确为可选/多态（且无统一接口）时才允许使用 `getattr`。
+
+```python
+# 避免：对已知参数对象使用 getattr 加默认值兜底，掩盖拼写错误或缺失字段
+if getattr(args, "output_constraint_mode", None) == "xgrammar" and getattr(args, "run_mode", None) in (
+    "normal",
+    "prefill",
+    "decode",
+):
+    ...
+
+
+# 推荐：直接通过属性访问
+if args.output_constraint_mode == "xgrammar" and args.run_mode in ("normal", "prefill", "decode"):
+    ...
+```
