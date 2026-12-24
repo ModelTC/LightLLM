@@ -118,7 +118,7 @@ class ShmPageManager:
         return tuple(self._free_pages.pop() for _ in range(page_count))
 
     def release(self, page_indexes: Iterable[int]) -> None:
-        """将 ``page_indexes`` 归还到空闲页栈（用于写失败或 LRU 淘汰）。"""
+        """将 ``page_indexes`` 归还到空闲页栈（用于 LRU 淘汰）。"""
         pages = [int(p) for p in page_indexes]
         if not pages:
             return

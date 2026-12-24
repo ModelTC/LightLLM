@@ -1,8 +1,4 @@
-import ctypes
 from functools import lru_cache
-import threading
-import time
-from typing import Optional
 
 
 def create_tokenizer_info(tokenizer, vocab_size, eos_ids):
@@ -29,37 +25,3 @@ def validate_grammar(kind: str, value: str) -> None:
         xgr.Grammar.from_regex(value)
     elif kind == "grammar" and value != "json":
         xgr.Grammar.from_ebnf(value)
-
-
-def maybe_malloc_trim(force: bool = False, min_interval_s: float = 10.0) -> bool:
-    """在大块 XGrammar 分配释放后尝试将 glibc arena 空闲页归还操作系统。"""
-    global _last_malloc_trim_ts
-    with _malloc_trim_lock:
-        now = time.monotonic()
-        if not force and _last_malloc_trim_ts is not None and (now - _last_malloc_trim_ts) < min_interval_s:
-            return False
-        fn = _load_malloc_trim()
-        if fn is None:
-            return False
-        _last_malloc_trim_ts = now
-    try:
-        return bool(fn(0))
-    except Exception:
-        return False
-
-
-# 进程级 glibc arena 回收限频锁与上次触发时间戳
-_malloc_trim_lock = threading.Lock()
-_last_malloc_trim_ts: Optional[float] = None
-
-
-@lru_cache(maxsize=1)
-def _load_malloc_trim():
-    try:
-        libc = ctypes.CDLL("libc.so.6")
-        fn = libc.malloc_trim
-        fn.argtypes = [ctypes.c_size_t]
-        fn.restype = ctypes.c_int
-        return fn
-    except Exception:
-        return None

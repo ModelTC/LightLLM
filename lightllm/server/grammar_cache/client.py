@@ -27,7 +27,7 @@ RPC_TIMEOUT_SECONDS = 150
 class GrammarCacheEntry:
     # 是否命中缓存条目（False 时其余字段为空或 0）
     exists: bool
-    # 缓存逻辑键 (kind, value_md5)，读后复核 alloc_mark_id 时使用
+    # 缓存逻辑键 (kind, value_sha256)，读后复核 alloc_mark_id 时使用
     key: Optional[MetaKey] = None
     # 该条目在 4 KiB 预分配 SHM 池中占用的页号元组，按数据顺序排列
     page_indexes: Tuple[int, ...] = ()
@@ -58,8 +58,8 @@ class GrammarMetadataClient:
 
     def query(self, key: MetaKey) -> GrammarCacheEntry:
         """查询远端元数据 LRU，返回页号元组及单调递增分配标记 ID。"""
-        kind, value_md5 = key
-        exists, packed_pages, total_bytes, alloc_mark_id = self._call("query", kind, value_md5)
+        kind, value_sha256 = key
+        exists, packed_pages, total_bytes, alloc_mark_id = self._call("query", kind, value_sha256)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
@@ -74,9 +74,9 @@ class GrammarMetadataClient:
         """从本地 SHM 读取 ``entry`` 并向远端复核 ``alloc_mark_id`` 未变；不一致时抛出 ``ValueError``。"""
         if not entry.exists or entry.key is None:
             raise ValueError("Cannot read non-existent grammar cache entry")
-        kind, value_md5 = entry.key
+        kind, value_sha256 = entry.key
         payload = self._pool.read(entry.page_indexes, entry.total_bytes)
-        if not self._call("verify_alloc_mark_id", kind, value_md5, entry.alloc_mark_id):
+        if not self._call("verify_alloc_mark_id", kind, value_sha256, entry.alloc_mark_id):
             raise ValueError(
                 f"Grammar cache entry alloc_mark_id changed during read "
                 f"(kind={kind}, alloc_mark_id={entry.alloc_mark_id})"
@@ -89,13 +89,13 @@ class GrammarMetadataClient:
         if total_bytes <= 0:
             return False
         page_count = (total_bytes + self._pool.page_size - 1) // self._pool.page_size
-        kind, value_md5 = key
+        kind, value_sha256 = key
         try:
             status, packed_pages, alloc_mark_id = self._call("alloc_pages", page_count)
             if status != "ok":
                 return False
             self._pool.write(pickle.loads(packed_pages), payload)
-            return bool(self._call("publish", kind, value_md5, packed_pages, total_bytes, alloc_mark_id))
+            return bool(self._call("publish", kind, value_sha256, packed_pages, total_bytes, alloc_mark_id))
         except (ValueError, RuntimeError) as exc:
             logger.warning("Skipping shared grammar cache write: %s", exc)
             return False

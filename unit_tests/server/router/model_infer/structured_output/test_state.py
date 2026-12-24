@@ -28,44 +28,47 @@ def test_model_grammar_cache_enforces_byte_budget(monkeypatch):
     from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
 
     calls = []
-    trim_calls = []
-    monkeypatch.setattr(state_factory, "maybe_malloc_trim", lambda **kwargs: trim_calls.append(kwargs) or True)
 
     def load(payload):
         calls.append(payload)
         return object()
 
-    cache = _DigestGrammarCache(loader=load, maxsize=2, max_cache_bytes=5, max_entry_bytes=4)
-    first = cache(b"1234")
-    assert cache(b"1234") is first
-    with patch.object(state_factory.hashlib, "sha256", side_effect=AssertionError("oversized must skip sha256")):
-        assert cache(b"12345") is not first
-    assert cache.cache_info().hits == 1
-    assert cache.cache_info().misses == 2
-    assert cache.cache_info().currsize == 1
-
-    cache(b"abcd")
-    assert cache.cache_info().currsize == 1
+    cache = _DigestGrammarCache(loader=load, max_cache_bytes=5000, max_entry_bytes=4500)
+    p_ok = b"1" * 4096
+    p_tiny = b"1" * 4095
+    p_big = b"1" * 4501
+    p_other = b"2" * 4096
+    first = cache(p_ok)
+    assert cache(p_ok) is first
+    with patch.object(state_factory.hashlib, "sha256", side_effect=AssertionError("bypassed must skip sha256")):
+        assert cache(p_tiny) is not first
+        assert cache(p_big) is not first
+    assert len(cache._cache) == 1
     assert len(calls) == 3
-    # Evicting 4 bytes (< default 16 MiB threshold) must not trigger malloc_trim.
-    assert trim_calls == []
+
+    cache(p_other)
+    assert len(cache._cache) == 1
+    assert len(calls) == 4
 
 
 def test_model_grammar_cache_skips_oversized_cpp_object_without_evicting_hot_entries():
     from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
 
-    def load(payload):
-        if payload == b"huge":
-            return SimpleNamespace(memory_size_bytes=100)
-        return SimpleNamespace(memory_size_bytes=4)
+    p_ok = b"a" * 4096
+    p_huge = b"h" * 4096
 
-    cache = _DigestGrammarCache(loader=load, maxsize=4, max_cache_bytes=10, max_entry_bytes=10)
-    hot = cache(b"ok")
-    assert cache(b"ok") is hot
-    huge = cache(b"huge")
-    assert huge.memory_size_bytes == 100
-    assert cache.cache_info().currsize == 1
-    assert cache(b"ok") is hot
+    def load(payload):
+        if payload == p_huge:
+            return SimpleNamespace(memory_size_bytes=10000)
+        return SimpleNamespace(memory_size_bytes=4096)
+
+    cache = _DigestGrammarCache(loader=load, max_cache_bytes=8192, max_entry_bytes=4096)
+    hot = cache(p_ok)
+    assert cache(p_ok) is hot
+    huge = cache(p_huge)
+    assert huge.memory_size_bytes == 10000
+    assert len(cache._cache) == 1
+    assert cache(p_ok) is hot
 
 
 def test_sampling_preparation_without_constraint_buffers():
@@ -153,12 +156,14 @@ def test_thinking_does_not_advance_matcher_or_enable_mask(compiler):
 
 
 @pytest.mark.parametrize("marker", [b"]", b"aba"])
-def test_reasoning_boundary_mixed_batch_and_shared_schema(compiler, marker):
+def test_reasoning_boundary_mixed_batch_and_shared_schema(compiler, monkeypatch, marker):
+    # 257 词表下的极小测试语法小于 4 KiB，临时调低门槛以验证缓存复用逻辑
+    monkeypatch.setattr(compiler.output_constraint_state_factory.get_grammar, "_min_cache_entry_bytes", 0)
     thinking = make_req(guided_json='{"const":{"ok":true}}', guided_reasoning_end=tuple(marker))
     direct = make_req(guided_json='{"const":{"ok":true}}')
     for req in (thinking, direct):
         init_request(compiler, req)
-    assert compiler.output_constraint_state_factory.get_grammar.cache_info().currsize == 1
+    assert len(compiler.output_constraint_state_factory.get_grammar._cache) == 1
     mask = allowed([thinking, direct])
     assert mask[0].all() and not mask[1, ord("?")]
     assert thinking.output_constraint.matcher is not direct.output_constraint.matcher
@@ -196,6 +201,12 @@ def test_unconstrained_batch_does_not_compile_or_allocate_mask(compiler):
 def test_request_admission_loads_shared_artifacts_without_compilation(
     compiler, monkeypatch, current_dp_rank, constraints_enabled
 ):
+    # 257 词表下的极小测试语法小于 4 KiB，临时调低门槛以验证缓存复用逻辑
+    grammar_cache = compiler.output_constraint_state_factory.get_grammar
+    monkeypatch.setattr(grammar_cache, "_min_cache_entry_bytes", 0)
+    load_calls = []
+    orig_loader = grammar_cache._loader
+    monkeypatch.setattr(grammar_cache, "_loader", lambda p: (load_calls.append(len(p)), orig_loader(p))[1])
     payload = asyncio.run(compiler.compile("regex", "ab"))
     shared_reqs = {}
     requests = []
@@ -253,7 +264,7 @@ def test_request_admission_loads_shared_artifacts_without_compilation(
         assert all(req.output_constraint is None for req in reqs.values())
         return
     assert reqs[3].output_constraint is None and reqs[4].output_constraint is None
-    assert compiler.output_constraint_state_factory.get_grammar.cache_info().misses == 1
+    assert len(load_calls) == 1
     assert reqs[1].output_constraint.matcher is not reqs[2].output_constraint.matcher
     mask = allowed([reqs[1], reqs[2], reqs[3]])
     assert mask[:2, ord("a")].all() and mask[2].all()
@@ -294,7 +305,9 @@ def test_artifact_load_failure_finishes_only_its_request(compiler, monkeypatch, 
     assert allowed([good])[0].nonzero().flatten().tolist() == [ord("c")]
 
 
-def test_constraint_state_lifetime_follows_request_cleanup(compiler):
+def test_constraint_state_lifetime_follows_request_cleanup(compiler, monkeypatch):
+    # 257 词表下的极小测试语法小于 4 KiB，临时调低门槛以验证缓存对象生命周期
+    monkeypatch.setattr(compiler.output_constraint_state_factory.get_grammar, "_min_cache_entry_bytes", 0)
     req = make_req(regular_constraint="ab")
     req.req_idx = 7
     init_request(compiler, req)

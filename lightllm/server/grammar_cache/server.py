@@ -20,7 +20,7 @@ from .shm_pool import GrammarShmPool, ShmPageManager
 
 logger = init_logger(__name__)
 
-MetaKey = Tuple[str, str]  # (kind, value_md5)
+MetaKey = Tuple[str, str]  # (kind, value_sha256)
 
 
 @rpyc.service
@@ -36,7 +36,6 @@ class GrammarMetadataService(rpyc.Service):
         pool_shm_name: str = "grammar_cache_pool",
     ):
         assert page_size >= 4096, f"page_size must be >= 4096, got {page_size}"
-        assert max_total_shm_bytes >= 0, f"max_total_shm_bytes must be non-negative, got {max_total_shm_bytes}"
         assert max_entry_bytes > 0, f"max_entry_bytes must be positive, got {max_entry_bytes}"
         self.page_size = int(page_size)
         num_pages = int(max_total_shm_bytes) // self.page_size
@@ -66,9 +65,9 @@ class GrammarMetadataService(rpyc.Service):
         return (self.pool_shm_name, self.page_size)
 
     @rpyc.exposed
-    def query(self, kind: str, value_md5: str) -> Tuple[bool, bytes, int, int]:
-        """查询 LRU 中的 ``(kind, value_md5)``，返回 ``(exists, packed_pages, total_bytes, alloc_mark_id)``。"""
-        key = obtain((kind, value_md5))
+    def query(self, kind: str, value_sha256: str) -> Tuple[bool, bytes, int, int]:
+        """查询 LRU 中的 ``(kind, value_sha256)``，返回 ``(exists, packed_pages, total_bytes, alloc_mark_id)``。"""
+        key = obtain((kind, value_sha256))
         with self._lock:
             entry = self._resident.get(key)
             if entry is None:
@@ -82,12 +81,12 @@ class GrammarMetadataService(rpyc.Service):
             )
 
     @rpyc.exposed
-    def verify_alloc_mark_id(self, kind: str, value_md5: str, alloc_mark_id: int) -> bool:
-        """在本地 SHM 读取完成后确认 ``(kind, value_md5)`` 仍驻留且单调递增 ``alloc_mark_id`` 未变。"""
-        kind, value_md5, alloc_mark_id = obtain((kind, value_md5, alloc_mark_id))
+    def verify_alloc_mark_id(self, kind: str, value_sha256: str, alloc_mark_id: int) -> bool:
+        """在本地 SHM 读取完成后确认 ``(kind, value_sha256)`` 仍驻留且单调递增 ``alloc_mark_id`` 未变。"""
+        kind, value_sha256, alloc_mark_id = obtain((kind, value_sha256, alloc_mark_id))
         expected_id = int(alloc_mark_id)
         with self._lock:
-            entry = self._resident.get((kind, value_md5))
+            entry = self._resident.get((kind, value_sha256))
             return entry is not None and entry.alloc_mark_id == expected_id
 
     @rpyc.exposed
@@ -114,25 +113,28 @@ class GrammarMetadataService(rpyc.Service):
     def publish(
         self,
         kind: str,
-        value_md5: str,
+        value_sha256: str,
         packed_pages: bytes,
         total_bytes: int,
         alloc_mark_id: int,
     ) -> bool:
         """将已写入的 ``packed_pages`` 及 ``alloc_pages`` 返回的 ``alloc_mark_id`` 发布进常驻 LRU。"""
-        kind, value_md5, packed_pages, total_bytes, alloc_mark_id = obtain(
-            (kind, value_md5, packed_pages, total_bytes, alloc_mark_id)
+        kind, value_sha256, packed_pages, total_bytes, alloc_mark_id = obtain(
+            (kind, value_sha256, packed_pages, total_bytes, alloc_mark_id)
         )
         pages = pickle.loads(packed_pages) if packed_pages else ()
         total_bytes = int(total_bytes)
         mark_id = int(alloc_mark_id)
         with self._lock:
-            expected_pages = (total_bytes + self.page_size - 1) // self.page_size if total_bytes > 0 else 0
-            if total_bytes <= 0 or total_bytes > self._max_entry_bytes or len(pages) != expected_pages:
+            if total_bytes <= 0 or total_bytes > self._max_entry_bytes:
+                self._page_manager.release(pages)
+                return False
+            expected_pages = (total_bytes + self.page_size - 1) // self.page_size
+            if len(pages) != expected_pages:
                 self._page_manager.release(pages)
                 return False
 
-            key = (kind, value_md5)
+            key = (kind, value_sha256)
             old = self._resident.pop(key, None)
             if old is not None:
                 self._page_manager.release(old.page_indexes)

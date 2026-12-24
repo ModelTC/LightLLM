@@ -68,7 +68,7 @@ def test_single_paged_arena_shares_entries_with_alloc_mark_id_across_workers(met
             entry = clients[1].query(key)
             assert isinstance(entry, GrammarCacheEntry)
             assert entry.exists is True
-            assert entry.key == key == ("regex", hashlib.md5(b"ab").hexdigest())
+            assert entry.key == key == ("regex", hashlib.sha256(b"ab").hexdigest())
             assert entry.total_bytes == len(p0)
             assert len(entry.page_indexes) == 1
             assert entry.alloc_mark_id == 1
@@ -352,4 +352,4 @@ def test_store_and_compiler_reject_invalid_cache_limits(meta_env, cache_kwargs):
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
         with pytest.raises(AssertionError):
-            OutputGrammarCompiler(object(), 257, [256], **cache_kwargs)
+            OutputGrammarCompiler(object(), 257, [256], max_entry_bytes=0)

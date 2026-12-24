@@ -351,8 +351,6 @@ def test_http_preserves_finish_status_and_inflight_token(status):
 
 
 def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler, monkeypatch):
-    from lightllm.server.httpserver import grammar as grammar_module
-
     page = 4096
     with remote_grammar_compiler(
         object(),
@@ -361,12 +359,9 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
         tokenizer_info=compiler.tokenizer_info,
         max_total_shm_bytes=2 * page,
         max_entry_bytes=page,
-        malloc_trim_min_bytes=page,
     ) as (small_compiler, store, _):
         payloads = {"a": b"1" * page, "b": b"2" * page, "c": b"3" * page, "huge": b"4" * (page + 1)}
         calls = []
-        trim_threads = []
-        loop_thread_id = []
 
         def fake_compile_grammar(kind, value):
             calls.append(value)
@@ -377,19 +372,9 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
 
             return FakeCompiled()
 
-        def fake_trim(force=False, min_interval_s=10.0):
-            import threading
-
-            trim_threads.append(threading.get_ident())
-            return True
-
         monkeypatch.setattr(small_compiler, "_compile_grammar", fake_compile_grammar)
-        monkeypatch.setattr(grammar_module, "maybe_malloc_trim", fake_trim)
 
         async def run():
-            import threading
-
-            loop_thread_id.append(threading.get_ident())
             assert await small_compiler.compile("regex", "a") == payloads["a"]
             assert await small_compiler.compile("regex", "b") == payloads["b"]
             assert sum(entry.total_bytes for entry in store._resident.values()) == 2 * page
@@ -406,7 +391,6 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
 
         asyncio.run(run())
     assert calls == ["a", "b", "c", "huge", "huge"]
-    assert trim_threads and all(tid != loop_thread_id[0] for tid in trim_threads)
 
 
 def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(compiler, monkeypatch):
@@ -448,7 +432,6 @@ def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(comp
 
 def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkeypatch, tmp_path):
     from lightllm.server.core.objs import StartArgs
-    from lightllm.server.httpserver import grammar as grammar_module
     from lightllm.server.httpserver.grammar import create_output_grammar_compiler
 
     (tmp_path / "config.json").write_text('{"model_type":"llama","vocab_size":257,"eos_token_id":256}')
@@ -459,8 +442,6 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
     try:
         assert compiler.validate_only is True
         compile_calls = []
-        trim_calls = []
-        monkeypatch.setattr(grammar_module, "maybe_malloc_trim", lambda **kwargs: trim_calls.append(kwargs) or True)
 
         class FakeGrammar:
             memory_size_bytes = 64
@@ -483,7 +464,6 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
         assert compile_calls == [("regex", "ab")]
         assert compiler._cache_client is None
         assert len(compiler._validated_keys) == 1
-        assert trim_calls == []
 
         p_bad = SamplingParams()
         p_bad.init(None, regular_constraint="[")
@@ -493,14 +473,11 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
         compiler.shutdown()
 
 
-def test_digest_grammar_cache_enforces_byte_budget_and_skips_oversized(monkeypatch):
+def test_digest_grammar_cache_enforces_byte_budget_and_skips_oversized():
     import hashlib
-    from lightllm.server.router.model_infer.structured_output import state_factory
     from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
 
     loaded = []
-    trim_calls = []
-    monkeypatch.setattr(state_factory, "maybe_malloc_trim", lambda **kwargs: trim_calls.append(kwargs) or True)
 
     def fake_deser(payload):
         loaded.append(len(payload))
@@ -508,25 +485,25 @@ def test_digest_grammar_cache_enforces_byte_budget_and_skips_oversized(monkeypat
 
     cache = _DigestGrammarCache(
         loader=fake_deser,
-        maxsize=10,
-        max_cache_bytes=20,
-        max_entry_bytes=12,
-        malloc_trim_min_bytes=10,
+        max_cache_bytes=2 * 4096,
+        max_entry_bytes=5000,
     )
-    p1, p2, p3, phuge = b"a" * 10, b"b" * 10, b"c" * 10, b"d" * 15
+    p1, p2, p3, phuge, ptiny = b"a" * 4096, b"b" * 4096, b"c" * 4096, b"d" * 6000, b"e" * 4095
     k1, k2, k3 = [(hashlib.sha256(p).digest(), len(p)) for p in (p1, p2, p3)]
     g1 = cache(p1)
     cache(p2)
-    assert cache._cache_bytes == 20
+    assert cache._cache_bytes == 2 * 4096
     assert cache(p1) is g1  # hit
     g3 = cache(p3)
-    assert cache._cache_bytes == 20
+    assert cache._cache_bytes == 2 * 4096
     assert k2 not in cache._cache  # p2 was LRU evicted
     assert cache._cache[k1][0] is g1
     assert cache._cache[k3][0] is g3
-    assert len(trim_calls) == 1
     gh1 = cache(phuge)
     gh2 = cache(phuge)
     assert gh1 is not gh2  # oversized entry not cached
-    assert cache._cache_bytes == 20
-    assert loaded == [10, 10, 10, 15, 15]
+    gt1 = cache(ptiny)
+    gt2 = cache(ptiny)
+    assert gt1 is not gt2  # < 4 KiB entry bypasses cache
+    assert cache._cache_bytes == 2 * 4096
+    assert loaded == [4096, 4096, 4096, 6000, 6000, 4095, 4095]

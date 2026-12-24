@@ -529,18 +529,6 @@ def get_grammar_cache_max_entry_bytes() -> int:
 
 
 @lru_cache(maxsize=None)
-def get_model_grammar_cache_max_items(default: int = 512) -> int:
-    """推理进程侧 XGrammar 反序列化语法缓存的最大条目数（默认 512，正整数，重启生效）。
-
-    作用：与字节上限共同限制推理进程内已反序列化 CompiledGrammar 缓存的条目规模。
-    价值：防止大量不同语法长期驻留在模型推理进程内存中。
-    约束：未设置时使用调用方传入的 default（至少为 1）；非法值或小于 1 的值会记录警告并回退到该默认值。
-    """
-    effective_default = max(1, int(default))
-    return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ITEMS", default=effective_default, min_value=1)
-
-
-@lru_cache(maxsize=None)
 def get_model_grammar_cache_max_bytes() -> int:
     """推理进程侧 XGrammar 语法缓存的总字节上限（默认 256 MiB，非负整数，重启生效）。
 
