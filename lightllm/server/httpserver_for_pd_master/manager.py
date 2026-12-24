@@ -209,11 +209,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
-        compiled_grammar: Optional[bytes] = None,
     ):
         """统一包裹各 choice 的 stop 匹配，状态覆盖所有 P/D 分段。"""
-        # pd_master 仅执行语法校验，不会转发序列化语法产物
-        _ = compiled_grammar
         generator = self._generate(prompt, sampling_params, multimodal_params, request)
         return wrap_stop_match_stream(self, generator, sampling_params, prompt)
 

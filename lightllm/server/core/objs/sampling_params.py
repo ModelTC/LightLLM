@@ -542,21 +542,17 @@ class SamplingParams(ctypes.Structure):
                 raise ValueError("guided_grammar and guided_json can not be used in same time")
         return
 
-    async def verify_cpu_async(self, compiler) -> Optional[bytes]:
-        """在请求准入或发送 HTTP 流式响应前执行高 CPU 开销校验。
+    async def verify_cpu_async(self, compiler) -> None:
+        """Run CPU-heavy validation before admission or HTTP streaming.
 
-        各校验器须将耗时操作卸载到后台线程以保持事件循环响应；
-        普通采样参数已在 ``init()`` 中同步完成校验。
+        Each validator must offload expensive work to keep the event loop responsive.
+        Ordinary sampling parameters are already validated synchronously by init().
         """
-        return await self.verify_output_constraint(compiler)
+        await self.verify_output_constraint(compiler)
 
-    async def verify_output_constraint(self, compiler) -> Optional[bytes]:
-        """在请求准入或发送流式响应头前完成编译校验；结果由编译器缓存，不保存在采样参数对象上。
-
-        在仅校验模式（如 pd_master）下跳过序列化并返回 None；否则返回编译产物供调用方直接复用，
-        避免超过单条缓存上限的语法在后续 _generate 中重复编译与序列化。
-        """
-        return await self.get_compiled_grammar(compiler, validate_only=bool(getattr(compiler, "validate_only", False)))
+    async def verify_output_constraint(self, compiler) -> None:
+        """在请求准入或发送流式响应头前完成编译校验；结果由编译器缓存，不保存在采样参数对象上。"""
+        await self.get_compiled_grammar(compiler, validate_only=bool(getattr(compiler, "validate_only", False)))
 
     def _check_thinking_budget_config(self) -> None:
         """Validate finite thinking budgets against this node's configuration."""

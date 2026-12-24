@@ -592,9 +592,6 @@ async def profiler_stop() -> Response:
 @app.on_event("shutdown")
 async def shutdown():
     logger.info("Received signal to shutdown. Performing graceful shutdown...")
-    compiler = getattr(g_objs.httpserver_manager, "output_grammar_compiler", None)
-    if compiler is not None:
-        compiler.shutdown()
     await asyncio.sleep(3)
 
     # 杀掉所有子进程

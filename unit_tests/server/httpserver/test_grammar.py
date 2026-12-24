@@ -393,43 +393,6 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
     assert calls == ["a", "b", "c", "huge", "huge"]
 
 
-def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(compiler, monkeypatch):
-    from lightllm.server.httpserver.manager import HttpServerManager
-
-    compiler._max_entry_bytes = 12
-    calls = []
-
-    def fake_compile(kind, value):
-        calls.append((kind, value))
-        return b"x" * 15
-
-    monkeypatch.setattr(compiler, "_compile", fake_compile)
-    sampling_params = SamplingParams()
-    sampling_params.init(None, regular_constraint="huge")
-
-    async def run():
-        compiled = await sampling_params.verify_cpu_async(compiler)
-        assert compiled == b"x" * 15
-        assert compiler._cache_client.query(compiler._make_key("regex", "huge")).exists is False
-
-        manager = HttpServerManager.__new__(HttpServerManager)
-        manager.output_grammar_compiler = compiler
-        manager.pd_mode = SimpleNamespace(is_P=lambda: False)
-        manager.alloc_req_id = lambda params: (_ for _ in ()).throw(RuntimeError("stop after grammar reuse"))
-        with pytest.raises(RuntimeError, match="stop after grammar reuse"):
-            async for _ in manager._generate(
-                prompt="hi",
-                sampling_params=sampling_params,
-                multimodal_params=None,
-                request=None,
-                compiled_grammar=compiled,
-            ):
-                pass
-
-    asyncio.run(run())
-    assert calls == [("regex", "huge")]
-
-
 def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkeypatch, tmp_path):
     from lightllm.server.core.objs import StartArgs
     from lightllm.server.httpserver.grammar import create_output_grammar_compiler

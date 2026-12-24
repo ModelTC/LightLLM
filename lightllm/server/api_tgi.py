@@ -65,14 +65,11 @@ async def tgi_generate_impl(request: Request, httpserver_manager: HttpServerMana
     return_details = sample_params_dict.pop("return_details", False)
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=httpserver_manager.tokenizer, **sample_params_dict)
-    compiled_grammar = await sampling_params.verify_cpu_async(httpserver_manager.output_grammar_compiler)
+    await sampling_params.verify_cpu_async(httpserver_manager.output_grammar_compiler)
     multimodal_params_dict = request_dict.get("multimodal_params", {})
     multimodal_params = MultimodalParams(**multimodal_params_dict)
 
-    results_generator = httpserver_manager.generate(
-        prompt, sampling_params, multimodal_params, request=request, compiled_grammar=compiled_grammar
-    )
-    compiled_grammar = None
+    results_generator = httpserver_manager.generate(prompt, sampling_params, multimodal_params, request=request)
 
     # Non-streaming case
     final_output_dict = collections.defaultdict(list)
@@ -148,16 +145,13 @@ async def tgi_generate_stream_impl(request: Request, httpserver_manager: HttpSer
     return_details = sample_params_dict.pop("return_details", False)
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=httpserver_manager.tokenizer, **sample_params_dict)
-    compiled_grammar = await sampling_params.verify_cpu_async(httpserver_manager.output_grammar_compiler)
+    await sampling_params.verify_cpu_async(httpserver_manager.output_grammar_compiler)
     if sampling_params.best_of != 1:
         raise Exception("stream api only support best_of == 1")
     multimodal_params_dict = request_dict.get("multimodal_params", {})
     multimodal_params = MultimodalParams(**multimodal_params_dict)
 
-    results_generator = httpserver_manager.generate(
-        prompt, sampling_params, multimodal_params, request=request, compiled_grammar=compiled_grammar
-    )
-    compiled_grammar = None
+    results_generator = httpserver_manager.generate(prompt, sampling_params, multimodal_params, request=request)
 
     # Streaming case
     async def stream_results() -> AsyncGenerator[bytes, None]:
