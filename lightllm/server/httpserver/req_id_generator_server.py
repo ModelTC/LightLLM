@@ -1,5 +1,6 @@
 """Process-owned request ID generator and its RPyC service."""
 
+import secrets
 import threading
 import time
 
@@ -32,9 +33,15 @@ def get_req_id_generator_socket_address() -> bytes:
 class StandaloneReqIDGeneratorState(rpyc.Service):
     """Allocate request IDs from this server's independent ID space."""
 
-    def __init__(self):
-        self.next_id = MAX_BEST_OF
+    def __init__(self, initial_next_id: int = MAX_BEST_OF):
         self.range_end = 1 << 63
+        if type(initial_next_id) is not int:
+            raise ValueError(f"initial_next_id must be an int, got {type(initial_next_id).__name__}")
+        if initial_next_id < MAX_BEST_OF or initial_next_id >= self.range_end:
+            raise ValueError(f"initial_next_id must be in [{MAX_BEST_OF}, {self.range_end}), got {initial_next_id}")
+        if initial_next_id % MAX_BEST_OF != 0:
+            raise ValueError(f"initial_next_id must be aligned to {MAX_BEST_OF}, got {initial_next_id}")
+        self.next_id = initial_next_id
         self.lock = threading.Lock()
 
     @rpyc.exposed
@@ -130,4 +137,10 @@ def start_req_id_generator_server(args, pipe_writer) -> None:
 def _create_req_id_generator_state(args):
     if args.config_server_host is not None and args.config_server_port is not None:
         return ConfigServerReqIDGeneratorState(args.config_server_host, args.config_server_port)
+    if args.run_mode == "pd_master":
+        # 重启后若仍从 8 起算易撞上存活 P/D 请求；随机非零前缀可降低冲突概率，但不保证唯一。
+        epoch_prefix = secrets.randbelow((1 << 21) - 1) + 1
+        initial_next_id = epoch_prefix << 31
+        logger.info("Initialized standalone pd_master req_id generator at initial_next_id=%d", initial_next_id)
+        return StandaloneReqIDGeneratorState(initial_next_id=initial_next_id)
     return StandaloneReqIDGeneratorState()
