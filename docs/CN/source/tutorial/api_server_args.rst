@@ -446,12 +446,11 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
 
     XGrammar 共享缓存池内存限制可通过以下环境变量配置（均为重启生效，非法值或越界值会记录警告并回退默认值）：
 
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS``: 节点级共享 XGrammar 产物缓存池（及 ``pd_master`` 共享校验模式 key LRU）最大条目数，默认 ``512``（正整数）。
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES``: 节点级共享 POSIX SHM 常驻产物池总字节上限，默认 ``268435456``（256 MiB，非负整数；设为 ``0`` 关闭共享缓存）。多个 HTTP worker 共享同一个 RPyC 元数据 LRU 服务与 SHM 产物池：未命中时本地编译并写入 SHM 后提交，命中时读出并写入当前请求槽 ``shm_grammar_{index}``，槽位释放时自动 ``unlink``。
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: 节点级共享池单条可缓存序列化语法字节上限，默认 ``33554432``（32 MiB，非负整数；设为 ``0`` 不写入共享缓存，实际生效值不超过总字节上限）。超限语法跳过共享池直接返回给当前请求写入请求槽 SHM，释放槽位后立即 ``unlink`` 归还 ``/dev/shm``。
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES``: 节点级共享池 ``/dev/shm`` 硬上限（常驻 + 写入中预留），默认取 ``max(512 MiB, LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES)``（非负整数）；超限时跳过写入共享缓存，当前请求仍可继续使用本地编译结果。
-    * ``LIGHTLLM_GRAMMAR_SHM_RESERVE_BYTES``: 创建共享 SHM 产物前要求 ``/dev/shm`` 保留的最低空闲字节数，默认 ``268435456``（256 MiB，非负整数）；不足时先淘汰常驻条目，仍不足则跳过写入共享缓存避免 ``SIGBUS``。
-    * ``LIGHTLLM_GRAMMAR_CACHE_WRITE_TIMEOUT_S``: 元数据 LRU 服务等待客户端完成 SHM 写入并 commit 的超时时间（秒），默认 ``60.0``（正有限浮点数）；客户端写入中途崩溃或超时未提交时自动回收预留空间并 ``unlink`` 该 SHM 段。
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS``: 节点级共享 XGrammar 产物缓存池（及 ``pd_master`` 进程内校验 key LRU）最大条目数，默认 ``512``（正整数）。
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES``: 节点级共享 POSIX SHM 常驻产物池总字节上限，默认 ``268435456``（256 MiB，非负整数；设为 ``0`` 关闭共享缓存）。服务端启动时预分配单块按 4 KiB 分页管理的 SHM 池，客户端提供 ``query`` / ``read`` / ``write`` 接口直接读写并按每页有效数据校验 MD5；校验不通过时回退本地编译。命中后写入当前请求槽 ``shm_grammar_{index}``，槽位释放时自动 ``unlink``。
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: 节点级共享池单条可缓存序列化语法字节上限，默认 ``33554432``（32 MiB，非负整数；设为 ``0`` 不写入共享缓存，实际生效值不超过总字节上限与池容量）。超限语法跳过共享池直接返回给当前请求写入请求槽 SHM，释放槽位后立即 ``unlink`` 归还 ``/dev/shm``。
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES``: 节点级共享预分配 SHM 池容量上限（向下按 4 KiB 页对齐），默认取 ``max(512 MiB, LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES)``（非负整数）；空闲页不足时先淘汰常驻条目，仍不足则跳过写入共享缓存，当前请求仍可继续使用本地编译结果。
+    * ``LIGHTLLM_GRAMMAR_SHM_RESERVE_BYTES``: 服务端启动时预分配共享 SHM 池前要求 ``/dev/shm`` 保留的最低空闲字节数，默认 ``268435456``（256 MiB，非负整数）；启动阶段会执行 ``fstatvfs`` 检查与 ``posix_fallocate`` 实体分配，避免运行期写入触发 ``SIGBUS``。
     * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ITEMS``: 推理进程侧 ``CompiledGrammar`` 缓存最大条目数，默认 ``512``（正整数）。
     * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES``: 推理进程侧按 ``CompiledGrammar.memory_size_bytes`` 计量的语法缓存总字节上限，默认 ``268435456``（256 MiB，非负整数；设为 ``0`` 关闭缓存）。
     * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: 推理进程侧允许缓存的单条语法 payload 字节上限，默认 ``33554432``（32 MiB，非负整数；设为 ``0`` 不缓存任何条目，实际生效值不超过总字节上限）。

@@ -1,28 +1,22 @@
-"""Minimal thread-safe metadata LRU managing POSIX SHM creation, write timeouts, and eviction."""
+"""Thread-safe metadata LRU managing a single pre-allocated 4 KiB-paged POSIX SHM arena."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-import errno
 import threading
-import time
-from typing import Any, Dict, List, Optional, Tuple
-import uuid
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from lightllm.utils.error_utils import ServerBusyError
-from lightllm.utils.log_utils import init_logger
 from lightllm.utils.shm_utils import ServiceSharedMemory, get_service_shm_name
 
-from .shm_io import check_shm_capacity, shm_name_for_artifact
-
-logger = init_logger(__name__)
+from .shm_io import create_pool_shm
 
 MetaKey = Tuple[str, str, str]  # (serialization_version, kind, value)
 
 
 class GrammarMetadataStore:
-    """In-memory LRU metadata store that creates/evicts POSIX SHM while clients copy payloads locally."""
+    """In-memory LRU metadata store over one pre-allocated 4 KiB-paged SHM arena."""
 
     def __init__(
         self,
@@ -32,311 +26,188 @@ class GrammarMetadataStore:
         max_entry_bytes: int = 32 * 1024 * 1024,
         max_total_shm_bytes: int = 512 * 1024 * 1024,
         shm_reserve_bytes: int = 256 * 1024 * 1024,
-        write_timeout_s: float = 60.0,
-        validate_only: bool = False,
+        page_size: int = 4096,
+        pool_shm_name: str = "grammar_cache_pool",
     ):
-        self.validate_only = bool(validate_only)
+        self.page_size = max(4096, int(page_size))
         self._max_items = max(1, int(max_items))
         self._max_cache_bytes = max(0, int(max_cache_bytes))
         self._max_total_shm_bytes = max(0, int(max_total_shm_bytes))
-        self._max_entry_bytes = (
-            min(max(0, int(max_entry_bytes)), self._max_cache_bytes, self._max_total_shm_bytes)
-            if self._max_cache_bytes > 0
-            else 0
-        )
         self._shm_reserve_bytes = max(0, int(shm_reserve_bytes))
-        self.write_timeout_s = max(0.001, float(write_timeout_s))
 
         self._lock = threading.RLock()
-        self._entries: Dict[int, _Entry] = {}
-        self._resident: OrderedDict[MetaKey, int] = OrderedDict()
-        self._writing: Dict[MetaKey, int] = {}
-        self._validated_keys: OrderedDict[MetaKey, None] = OrderedDict()
-        self._next_entry_id = 0
-
+        self._resident: OrderedDict[MetaKey, _Entry] = OrderedDict()
         self._resident_bytes = 0
-        self._writing_bytes = 0
         self._hits = 0
         self._misses = 0
-        self._write_timeouts = 0
-        self._write_aborts = 0
         self._shm_rejects = 0
 
-    def lookup(self, key: MetaKey) -> Tuple[str, Optional[tuple]]:
-        """Return ``("ready", (entry_id, payload_len))``, ``("writing", (remaining_s,))``, or ``("miss", None)``."""
+        self._num_pages = 0
+        self._pool_bytes = 0
+        self.pool_shm_name = ""
+        self._pool_shm: Optional[ServiceSharedMemory] = None
+        self._free_pages: List[int] = []
+        self._uncommitted: Set[int] = set()
+
+        if self._max_cache_bytes > 0:
+            self._num_pages = self._max_total_shm_bytes // self.page_size
+            self._pool_bytes = self._num_pages * self.page_size
+            if self._pool_bytes > 0:
+                self.pool_shm_name = get_service_shm_name(pool_shm_name)
+                self._pool_shm = create_pool_shm(
+                    pool_name=self.pool_shm_name,
+                    pool_bytes=self._pool_bytes,
+                    reserve_bytes=self._shm_reserve_bytes,
+                )
+                # Store free page IDs descending so pop() allocates ascending pages in O(1).
+                self._free_pages = list(range(self._num_pages - 1, -1, -1))
+
+        self._max_entry_bytes = (
+            min(max(0, int(max_entry_bytes)), self._max_cache_bytes, self._pool_bytes)
+            if self._max_cache_bytes > 0 and self._pool_bytes > 0
+            else 0
+        )
+
+    @property
+    def pool_buf(self) -> Optional[memoryview]:
+        return self._pool_shm.buf if self._pool_shm is not None else None
+
+    def pool_info(self) -> Tuple[str, int]:
+        """Return ``(pool_shm_name, page_size)`` so clients attach once at startup."""
+        return (self.pool_shm_name, self.page_size)
+
+    def query(self, key: MetaKey) -> Tuple[bool, Tuple[int, ...], int, Tuple[bytes, ...]]:
+        """Look up ``key`` in the LRU and return ``(exists, page_indexes, total_bytes, page_digests)``."""
         with self._lock:
-            expired = self._sweep_expired_writes_locked()
-            entry_id = self._resident.get(key)
-            if entry_id is not None:
-                self._resident.move_to_end(key)
-                self._hits += 1
-                result: Tuple[str, Optional[tuple]] = ("ready", (entry_id, self._entries[entry_id].payload_len))
-            elif key in self._writing:
-                remaining = max(0.0, self._entries[self._writing[key]].write_deadline - time.monotonic())
-                result = ("writing", (remaining,))
-            else:
+            entry = self._resident.get(key)
+            if entry is None:
                 self._misses += 1
-                result = ("miss", None)
-        self._unlink_entries(expired)
-        return result
+                return (False, (), 0, ())
+            self._resident.move_to_end(key)
+            self._hits += 1
+            return (True, entry.page_indexes, entry.total_bytes, entry.page_digests)
 
-    def register_write(self, worker_id: str, key: MetaKey, payload_len: int) -> Tuple[str, Optional[tuple]]:
-        """Create a POSIX SHM segment for ``key`` and grant a timed write lease token."""
-        if self.validate_only:
-            raise ValueError("Cannot register serialized grammar write in validate_only mode")
-        payload_len = int(payload_len)
-        if payload_len <= 0:
-            raise ValueError(f"Grammar payload_len must be positive, got {payload_len}")
-        if self._max_cache_bytes <= 0 or payload_len > self._max_entry_bytes:
-            return ("skip", None)
+    def alloc_pages(self, page_count: int) -> Tuple[int, ...]:
+        """Reserve ``page_count`` 4 KiB pages for a local write; returns ``()`` if caching is skipped."""
+        page_count = int(page_count)
+        if page_count <= 0:
+            raise ValueError(f"page_count must be positive, got {page_count}")
+        max_entry_pages = (self._max_entry_bytes + self.page_size - 1) // self.page_size
+        if self._max_cache_bytes <= 0 or self._pool_bytes <= 0 or page_count > max_entry_pages:
+            return ()
 
         with self._lock:
-            to_unlink = self._sweep_expired_writes_locked()
-            existing_id = self._resident.get(key)
-            if existing_id is not None:
-                self._resident.move_to_end(key)
-                self._unlink_entries(to_unlink)
-                return ("ready", (existing_id, self._entries[existing_id].payload_len))
-            if key in self._writing:
-                remaining = max(0.0, self._entries[self._writing[key]].write_deadline - time.monotonic())
-                self._unlink_entries(to_unlink)
-                return ("writing", (remaining,))
-
-            if self._writing_bytes + payload_len > self._max_total_shm_bytes:
+            while self._resident and len(self._free_pages) < page_count:
+                _, evicted = self._resident.popitem(last=False)
+                self._resident_bytes -= evicted.total_bytes
+                self._return_pages_locked(evicted.page_indexes)
+            if len(self._free_pages) < page_count:
                 self._shm_rejects += 1
-                self._unlink_entries(to_unlink)
                 raise ServerBusyError(
-                    f"Grammar SHM cache pool full: need {payload_len} bytes, "
-                    f"used {self._resident_bytes + self._writing_bytes}/{self._max_total_shm_bytes}",
+                    f"Grammar SHM pool full: need {page_count} pages, {len(self._free_pages)}/{self._num_pages} free",
                     status_code=503,
                 )
+            pages = tuple(self._free_pages.pop() for _ in range(page_count))
+            self._uncommitted.update(pages)
+            return pages
 
-            to_unlink.extend(self._evict_for_resident_locked(payload_len))
-            if self._resident_bytes + self._writing_bytes + payload_len > self._max_total_shm_bytes:
-                to_unlink.extend(self._evict_resident_until_locked(self._max_total_shm_bytes - payload_len))
-            self._unlink_entries(to_unlink)
+    def publish(
+        self,
+        *,
+        key: MetaKey,
+        page_indexes: Tuple[int, ...],
+        total_bytes: int,
+        page_digests: Tuple[bytes, ...],
+    ) -> bool:
+        """Publish already-written ``page_indexes`` and their per-page MD5 digests into the resident LRU."""
+        pages = tuple(int(p) for p in page_indexes)
+        total_bytes = int(total_bytes)
+        digests = tuple(bytes(d) for d in page_digests)
+        with self._lock:
+            self._uncommitted.difference_update(pages)
+            if (
+                self._max_cache_bytes <= 0
+                or total_bytes <= 0
+                or total_bytes > self._max_entry_bytes
+                or len(pages) != len(digests)
+            ):
+                self._return_pages_locked(pages)
+                return False
 
-            self._next_entry_id += 1
-            entry_id = self._next_entry_id
-            shm_name = get_service_shm_name(shm_name_for_artifact(entry_id))
-            self._create_shm_with_retry_locked(shm_name=shm_name, size=payload_len)
+            old = self._resident.pop(key, None)
+            if old is not None:
+                self._resident_bytes -= old.total_bytes
+                self._return_pages_locked(old.page_indexes)
+            while self._resident and (
+                len(self._resident) + 1 > self._max_items or self._resident_bytes + total_bytes > self._max_cache_bytes
+            ):
+                _, evicted = self._resident.popitem(last=False)
+                self._resident_bytes -= evicted.total_bytes
+                self._return_pages_locked(evicted.page_indexes)
 
-            write_token = uuid.uuid4().hex
-            entry = _Entry(
-                entry_id=entry_id,
+            self._resident[key] = _Entry(
                 key=key,
-                payload_len=payload_len,
-                shm_name=shm_name,
-                state="writing",
-                write_owner=worker_id,
-                write_token=write_token,
-                write_deadline=time.monotonic() + self.write_timeout_s,
+                page_indexes=pages,
+                total_bytes=total_bytes,
+                page_digests=digests,
             )
-            self._entries[entry_id] = entry
-            self._writing[key] = entry_id
-            self._writing_bytes += payload_len
-            return ("write", (entry_id, write_token))
+            self._resident.move_to_end(key)
+            self._resident_bytes += total_bytes
+            return True
 
-    def commit_write(self, worker_id: str, entry_id: int, write_token: str) -> Tuple[str, Optional[tuple]]:
-        """Mark an SHM write ready and insert it into the LRU."""
-        entry_id = int(entry_id)
+    def release_pages(self, page_indexes: Tuple[int, ...]) -> None:
+        """Return unpublished pages back to the free list (error path or client disconnect)."""
         with self._lock:
-            to_unlink = self._sweep_expired_writes_locked()
-            entry = self._entries.get(entry_id)
-            if (
-                entry is None
-                or entry.state != "writing"
-                or entry.write_token != write_token
-                or entry.write_owner != worker_id
-            ):
-                result: Tuple[str, Optional[tuple]] = ("expired", None)
-            else:
-                if self._writing.get(entry.key) == entry_id:
-                    del self._writing[entry.key]
-                self._writing_bytes -= entry.payload_len
-                entry.state = "ready"
-                entry.write_owner = None
-                entry.write_token = None
-                entry.write_deadline = 0.0
-
-                old_id = self._resident.pop(entry.key, None)
-                if old_id is not None:
-                    old = self._entries.pop(old_id, None)
-                    if old is not None:
-                        self._resident_bytes -= old.payload_len
-                        to_unlink.append(old)
-                to_unlink.extend(self._evict_for_resident_locked(entry.payload_len))
-                self._resident[entry.key] = entry_id
-                self._resident.move_to_end(entry.key)
-                self._resident_bytes += entry.payload_len
-                result = ("ready", (entry_id, entry.payload_len))
-        self._unlink_entries(to_unlink)
-        return result
-
-    def abort_write(self, worker_id: str, entry_id: int, write_token: str) -> bool:
-        """Cancel an in-progress SHM write and immediately unlink its segment."""
-        entry_id = int(entry_id)
-        aborted = False
-        with self._lock:
-            to_unlink = self._sweep_expired_writes_locked()
-            entry = self._entries.get(entry_id)
-            if (
-                entry is not None
-                and entry.state == "writing"
-                and entry.write_token == write_token
-                and entry.write_owner == worker_id
-            ):
-                del self._entries[entry_id]
-                if self._writing.get(entry.key) == entry_id:
-                    del self._writing[entry.key]
-                self._writing_bytes -= entry.payload_len
-                self._write_aborts += 1
-                to_unlink.append(entry)
-                aborted = True
-        self._unlink_entries(to_unlink)
-        return aborted
-
-    def lookup_validated(self, key: MetaKey) -> bool:
-        with self._lock:
-            if key in self._resident:
-                self._resident.move_to_end(key)
-                self._hits += 1
-                return True
-            if key in self._validated_keys:
-                self._validated_keys.move_to_end(key)
-                self._hits += 1
-                return True
-            self._misses += 1
-            return False
-
-    def record_validated(self, key: MetaKey) -> None:
-        with self._lock:
-            self._validated_keys[key] = None
-            self._validated_keys.move_to_end(key)
-            while len(self._validated_keys) > self._max_items:
-                self._validated_keys.popitem(last=False)
-
-    def sweep_expired_writes(self) -> int:
-        with self._lock:
-            expired = self._sweep_expired_writes_locked()
-        self._unlink_entries(expired)
-        return len(expired)
+            reclaimable = [int(p) for p in page_indexes if int(p) in self._uncommitted]
+            self._uncommitted.difference_update(reclaimable)
+            self._return_pages_locked(reclaimable)
 
     def stats(self) -> Dict[str, int]:
         with self._lock:
-            expired = self._sweep_expired_writes_locked()
-            snapshot = {
+            return {
                 "hits": self._hits,
                 "misses": self._misses,
                 "resident_items": len(self._resident),
                 "resident_bytes": self._resident_bytes,
-                "writing_items": len(self._writing),
-                "writing_bytes": self._writing_bytes,
-                "write_timeouts": self._write_timeouts,
-                "write_aborts": self._write_aborts,
+                "uncommitted_pages": len(self._uncommitted),
                 "shm_rejects": self._shm_rejects,
-                "validated_keys": len(self._validated_keys),
+                "free_pages": len(self._free_pages),
+                "total_pages": self._num_pages,
+                "page_size": self.page_size,
             }
-        self._unlink_entries(expired)
-        return snapshot
 
     def shutdown(self) -> None:
         with self._lock:
-            entries = list(self._entries.values())
-            self._entries.clear()
             self._resident.clear()
-            self._writing.clear()
-            self._validated_keys.clear()
+            self._free_pages.clear()
+            self._uncommitted.clear()
             self._resident_bytes = 0
-            self._writing_bytes = 0
-        self._unlink_entries(entries)
-
-    def _sweep_expired_writes_locked(self) -> List[_Entry]:
-        if not self._writing:
-            return []
-        now = time.monotonic()
-        expired: List[_Entry] = []
-        for key, entry_id in list(self._writing.items()):
-            entry = self._entries.get(entry_id)
-            if entry is not None and now >= entry.write_deadline:
-                del self._writing[key]
-                del self._entries[entry_id]
-                self._writing_bytes -= entry.payload_len
-                self._write_timeouts += 1
-                expired.append(entry)
-                logger.warning(
-                    "Grammar SHM write timed out after %.1fs; reclaiming entry_id=%d bytes=%d owner=%s",
-                    self.write_timeout_s,
-                    entry_id,
-                    entry.payload_len,
-                    entry.write_owner,
-                )
-        return expired
-
-    def _create_shm_with_retry_locked(self, *, shm_name: str, size: int) -> None:
-        for attempt in range(2):
+            pool_shm = self._pool_shm
+            self._pool_shm = None
+            self.pool_shm_name = ""
+            self._pool_bytes = 0
+            self._num_pages = 0
+        if pool_shm is not None:
             try:
-                shm = ServiceSharedMemory(name=shm_name, create=True, size=size)
-                check_shm_capacity(shm, reserve_bytes=self._shm_reserve_bytes)
-            except OSError as exc:
-                if exc.errno == errno.ENOSPC and attempt == 0:
-                    evicted = self._evict_resident_until_locked(0)
-                    self._unlink_entries(evicted)
-                    if evicted:
-                        continue
-                self._shm_rejects += 1
-                raise ServerBusyError(str(exc), status_code=503) from exc
-            shm.close()
-            return
-
-    def _evict_for_resident_locked(self, incoming_bytes: int) -> List[_Entry]:
-        evicted: List[_Entry] = []
-        while self._resident and (
-            len(self._resident) + 1 > self._max_items or self._resident_bytes + incoming_bytes > self._max_cache_bytes
-        ):
-            _, entry_id = self._resident.popitem(last=False)
-            entry = self._entries.pop(entry_id, None)
-            if entry is not None:
-                self._resident_bytes -= entry.payload_len
-                evicted.append(entry)
-        return evicted
-
-    def _evict_resident_until_locked(self, target_total_bytes: int) -> List[_Entry]:
-        evicted: List[_Entry] = []
-        while self._resident and self._resident_bytes + self._writing_bytes > target_total_bytes:
-            _, entry_id = self._resident.popitem(last=False)
-            entry = self._entries.pop(entry_id, None)
-            if entry is not None:
-                self._resident_bytes -= entry.payload_len
-                evicted.append(entry)
-        return evicted
-
-    @staticmethod
-    def _unlink_entries(entries: List[_Entry]) -> None:
-        for entry in entries:
-            if entry.unlinked:
-                continue
-            entry.unlinked = True
-            try:
-                shm = ServiceSharedMemory(name=entry.shm_name, create=False)
-                try:
-                    shm.unlink()
-                finally:
-                    shm.close()
+                pool_shm.unlink()
             except FileNotFoundError:
                 pass
-            except Exception:
-                logger.exception("Failed to unlink grammar artifact SHM %s", entry.shm_name)
+            finally:
+                pool_shm.close()
+
+    def _return_pages_locked(self, page_indexes: Any) -> None:
+        pages = list(page_indexes)
+        for page in reversed(pages):
+            self._free_pages.append(int(page))
 
 
-def create_grammar_metadata_store(args: Any) -> GrammarMetadataStore:
-    """Construct the node-wide ``GrammarMetadataStore`` from startup args and env limits."""
+def create_grammar_metadata_store() -> GrammarMetadataStore:
+    """Construct the node-wide ``GrammarMetadataStore`` from environment limits."""
     from lightllm.utils.envs_utils import (
         get_grammar_cache_max_bytes,
         get_grammar_cache_max_entry_bytes,
         get_grammar_cache_max_items,
         get_grammar_cache_max_total_shm_bytes,
-        get_grammar_cache_write_timeout_s,
         get_grammar_shm_reserve_bytes,
     )
 
@@ -346,28 +217,16 @@ def create_grammar_metadata_store(args: Any) -> GrammarMetadataStore:
         max_entry_bytes=get_grammar_cache_max_entry_bytes(),
         max_total_shm_bytes=get_grammar_cache_max_total_shm_bytes(),
         shm_reserve_bytes=get_grammar_shm_reserve_bytes(),
-        write_timeout_s=get_grammar_cache_write_timeout_s(),
-        validate_only=getattr(args, "run_mode", None) == "pd_master",
     )
 
 
 @dataclass
 class _Entry:
-    # 单调递增的缓存条目 ID，同时用于派生唯一的 POSIX SHM 逻辑名，由 GrammarMetadataStore 维护
-    entry_id: int
-    # 缓存逻辑键 (serialization_version, kind, value)，用于在 resident/writing 索引间映射
+    # 缓存逻辑键 (serialization_version, kind, value)，用于在 resident LRU 中索引
     key: MetaKey
-    # 序列化 JSON UTF-8 字节长度，单位为字节，用于容量预算记账与读取长度校验
-    payload_len: int
-    # 带服务前缀的完整 POSIX SHM 名称，用于 create/unlink 对应共享内存段
-    shm_name: str
-    # 条目生命周期状态："writing"（写入租约中）或 "ready"（已提交可读取）
-    state: str
-    # 当前持有写入租约的 worker 标识；commit/abort 时用于归属校验，ready 后置为 None
-    write_owner: Optional[str] = None
-    # 写入租约一次性令牌；防止超时回收后的迟到 commit/abort 误操作新条目，ready 后置为 None
-    write_token: Optional[str] = None
-    # 写入超时截止 monotonic 时间戳（秒）；超过后由惰性扫描或后台 reaper 回收并 unlink
-    write_deadline: float = 0.0
-    # 幂等标记：该条目对应的 POSIX SHM 是否已执行 unlink，防止重复删除
-    unlinked: bool = False
+    # 该条目在 4 KiB 预分配 SHM 池中占用的页面索引元组，按数据顺序排列
+    page_indexes: Tuple[int, ...]
+    # 序列化 JSON UTF-8 实际总字节数（单位：字节），用于字节上限记账与尾页裁剪
+    total_bytes: int
+    # 与 page_indexes 一一对应的每页有效数据 MD5 摘要元组（16B bytes），用于读取软校验
+    page_digests: Tuple[bytes, ...]

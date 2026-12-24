@@ -506,11 +506,11 @@ def get_pd_master_haproxy_keep_alive_timeout_seconds() -> int:
 
 @lru_cache(maxsize=None)
 def get_grammar_cache_max_items() -> int:
-    """节点级共享 XGrammar 产物缓存池（及 ``pd_master`` 共享校验 key LRU）的最大条目数（默认 512，正整数，重启生效）。
+    """节点级共享 XGrammar 产物缓存池（及 ``pd_master`` 进程内校验 key LRU）的最大条目数（默认 512，正整数，重启生效）。
 
     作用：限制单节点 ``GrammarMetadataServer`` 共享常驻产物数（不再按 HTTP worker 数量重复乘算）。
     价值：防止海量不同短语法无限累积导致 ``/dev/shm`` 或进程常驻内存膨胀。
-    约束：非法值或小于 1 的值会记录警告并回退到默认值 512；总字节另受字节上限与 SHM 硬上限约束。
+    约束：非法值或小于 1 的值会记录警告并回退到默认值 512；总字节另受字节上限与 SHM 池容量约束。
     """
     return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS", default=512, min_value=1)
 
@@ -541,10 +541,11 @@ def get_grammar_cache_max_entry_bytes() -> int:
 
 @lru_cache(maxsize=None)
 def get_grammar_cache_max_total_shm_bytes() -> int:
-    """节点级共享 XGrammar 缓存池的 ``/dev/shm`` 硬上限（resident + writing，重启生效）。
+    """节点级共享 XGrammar 预分配 SHM 池容量上限（向下按 4 KiB 页对齐，重启生效）。
 
-    作用：限制共享缓存池常驻与写入中预留字节总量；超限时跳过写入共享缓存，当前请求仍可继续使用本地编译结果。
-    价值：防止并发写入预留叠加打爆 ``/dev/shm``。
+    作用：控制服务端启动时预分配的单块 4 KiB 分页 POSIX SHM 池大小；空闲页不足时先淘汰常驻条目，
+    仍不足则跳过写入共享缓存，当前请求仍可继续使用本地编译结果。
+    价值：消除运行期频繁创建/删除小段 SHM 文件的开销与碎片问题，并限制 ``/dev/shm`` 占用上限。
     约束：单位为字节，非负整数；未设置时取 ``max(512 MiB, LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES)``；
     非法值或负数会记录警告并回退该默认值。
     """
@@ -554,40 +555,13 @@ def get_grammar_cache_max_total_shm_bytes() -> int:
 
 @lru_cache(maxsize=None)
 def get_grammar_shm_reserve_bytes() -> int:
-    """写入共享 XGrammar SHM 产物前要求 ``/dev/shm`` 保留的最低空闲字节数（默认 256 MiB，非负整数，重启生效）。
+    """启动时预分配共享 XGrammar SHM 池前要求 ``/dev/shm`` 保留的最低空闲字节数（默认 256 MiB，非负整数，重启生效）。
 
-    作用：写入前通过 ``fstatvfs`` 检查可用空间，空间不足时先尝试淘汰常驻条目，仍不足则跳过写入共享缓存（服务端返回 503 由客户端捕获降级）。
-    价值：避免 Linux POSIX SHM 延迟分配触发 ``SIGBUS`` 导致服务进程崩溃。
+    作用：启动阶段通过 ``fstatvfs`` 检查可用空间并执行 ``posix_fallocate`` 提前分配底层页。
+    价值：避免 Linux POSIX SHM 延迟分配在运行期写入时触发 ``SIGBUS`` 导致服务进程崩溃。
     约束：单位为字节，非负整数；负数或非法值会记录警告并回退默认值 256 MiB。
     """
     return _parse_int_env(name="LIGHTLLM_GRAMMAR_SHM_RESERVE_BYTES", default=256 * 1024 * 1024, min_value=0)
-
-
-@lru_cache(maxsize=None)
-def get_grammar_cache_write_timeout_s() -> float:
-    """元数据 LRU 服务等待客户端完成 POSIX SHM 写入的超时时间（默认 60.0 秒，正数，重启生效）。
-
-    作用：客户端向元数据服务申请创建 SHM 后，若写入中途崩溃/卡死未及时 commit 或 abort，
-    超过该时间后后台回收线程与惰性扫描会自动回收预留字节并 ``unlink`` 该 SHM 段。
-    价值：防止异常写入长期占用 ``/dev/shm`` 或阻塞同 key 后续请求。
-    约束：单位为秒，必须大于 0（且为有限浮点数）；非法值或非正数会记录警告并回退默认值 60.0。
-    """
-    import math
-
-    name = "LIGHTLLM_GRAMMAR_CACHE_WRITE_TIMEOUT_S"
-    default = 60.0
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning("Ignoring invalid %s=%r; using default %g", name, raw, default)
-        return default
-    if not math.isfinite(value) or value <= 0:
-        logger.warning("Ignoring %s=%r (must be finite and > 0); using default %g", name, raw, default)
-        return default
-    return value
 
 
 @lru_cache(maxsize=None)

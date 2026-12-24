@@ -525,8 +525,8 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
         assert asyncio.run(p_ok.verify_cpu_async(compiler)) is None
         assert asyncio.run(p_ok.verify_cpu_async(compiler)) is None
         assert compile_calls == [("regex", "ab")]
-        assert compiler.metadata_store.stats()["resident_bytes"] == 0
-        assert compiler.metadata_store.stats()["validated_keys"] == 1
+        assert compiler.metadata_store is None
+        assert asyncio.run(compiler.stats()) == {"validated_keys": 1}
         assert trim_calls == []
 
         p_bad = SamplingParams()
