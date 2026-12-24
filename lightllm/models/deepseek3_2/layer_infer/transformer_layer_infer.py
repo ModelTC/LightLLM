@@ -5,6 +5,7 @@ from typing import Any
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
 from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepseek2TransformerLayerInfer
 from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import Deepseek3_2TransformerLayerWeight
+from lightllm.common.basemodel.prefill_cuda_graph import eager_on_prefill_graph
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
 from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.common.attention.backend.backends.sparse_mla.rope import (
@@ -92,16 +93,39 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         q_nope, q_rope = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         q_nope = layer_weight.k_b_proj_.bmm(q_nope.transpose(0, 1)).transpose(0, 1)
         q_all = torch.cat([q_nope, q_rope], dim=-1)
+        topk_params = infer_state.get_topk_indices_params
+        del infer_state.get_topk_indices_params
+        if out is None:
+            out = self.alloc_tensor((q.shape[0], q.shape[1], self.kv_lora_rank), dtype=q.dtype, device=q.device)
+        self._sparse_mla_prefill(
+            q_all=q_all,
+            kv=kv,
+            hidden_states=topk_params["hidden_states"],
+            q_lora=topk_params["q_lora"],
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+            out=out,
+        )
+        return out
 
+    @eager_on_prefill_graph
+    def _sparse_mla_prefill(
+        self,
+        q_all: torch.Tensor,
+        kv: torch.Tensor,
+        hidden_states: torch.Tensor,
+        q_lora: torch.Tensor,
+        infer_state: Deepseek2InferStateInfo,
+        layer_weight: Deepseek3_2TransformerLayerWeight,
+        out: torch.Tensor,
+    ) -> None:
         # 计算 topk indices
         topk_cache_indices, topk_ragged_indices = self.indexer._get_indices(
-            hidden_states=infer_state.get_topk_indices_params["hidden_states"],
-            q_lora=infer_state.get_topk_indices_params["q_lora"],
+            hidden_states=hidden_states,
+            q_lora=q_lora,
             infer_state=infer_state,
             layer_weight=layer_weight,
         )
-        del infer_state.get_topk_indices_params
-
         state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role,
             state_type_filter="mla",
@@ -118,7 +142,7 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
-        return backend.forward(
+        backend.forward(
             infer_state,
             infer_state.att_metadata[backend.att_config],
             inputs,

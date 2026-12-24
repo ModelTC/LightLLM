@@ -30,7 +30,7 @@ from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTrans
 from lightllm.models.mixtral.layer_infer.transformer_layer_infer import MixtralTransformerLayerInfer
 from lightllm.models.qwen3_moe.layer_infer import transformer_layer_infer as qwen3
 from lightllm.models.qwen3_moe_mtp.layer_infer.transformer_layer_infer import Qwen3MOEMTPTransformerLayerInfer
-from lightllm.models.qwen3_vl_moe.layer_infer.transformer_layer_infer import Qwen3VLMOETransformerLayerInfer
+from lightllm.models.qwen3_vl_moe.layer_infer import transformer_layer_infer as qwen3_vl_moe
 from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import Qwen3NextTransformerLayerInfer
 
 
@@ -497,8 +497,8 @@ def test_first_runner_error_before_peer_starts_skips_unstarted_peer():
 
 
 @pytest.mark.parametrize("draft", [False, True])
-def test_qwen_moe_subclass_finishes_its_own_forward_after_combine(draft):
-    cls = Qwen3MOEMTPTransformerLayerInfer if draft else Qwen3VLMOETransformerLayerInfer
+def test_qwen_moe_subclass_finishes_its_own_forward_after_combine(draft, monkeypatch):
+    cls = Qwen3MOEMTPTransformerLayerInfer if draft else qwen3_vl_moe.Qwen3VLMOETransformerLayerInfer
     layer = cls.__new__(cls)
     layer.embed_dim_ = 4
     layer._ffn_norm = lambda x, *_: x
@@ -512,10 +512,15 @@ def test_qwen_moe_subclass_finishes_its_own_forward_after_combine(draft):
         layer._att_norm = lambda x, *_: x
         layer._get_qkv = lambda x, *_: (x, None)
         layer._post_cache_kv = lambda *_: None
-        layer._context_attention_wrapper_run = layer._get_o = lambda x, *_: x
+        layer._context_attention_kernel = lambda q, **_: q
+        layer._get_o = lambda x, *_: x
         layer.layer_num_ = 0
         layer._tpsp_allgather = layer._tpsp_sp_split = lambda input, infer_state: input
-        layer._apply_deepstack_features_wrapper_run = lambda input_embeddings, **_: input_embeddings.add_(1)
+        monkeypatch.setattr(
+            qwen3_vl_moe,
+            "apply_deepstack_features",
+            lambda input_embeddings, **_: input_embeddings.add_(1),
+        )
     states = [_state(i, True) for i in range(2)]
     outputs = _model([layer], [None])._prefill_forward(tuple(states))
     for output, state in zip(outputs, states):
