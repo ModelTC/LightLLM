@@ -1,4 +1,5 @@
 import asyncio
+import multiprocessing
 import pickle
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,6 +10,7 @@ import pytest
 from lightllm.server.core.objs import StopStrMatchMode, FinishStatus, SamplingParams
 from lightllm.server.httpserver.manager import HttpServerManager, ReqStatus
 from lightllm.server.pd_io_struct import NodeRole, ObjType
+from lightllm.server.router.dynamic_prompt.shared_arr import SharedInt
 from lightllm.utils.error_utils import ClientDisconnected, PDPrefillNodeStopGenToken, ServerBusyError
 
 
@@ -39,6 +41,14 @@ class _ValueMark:
         self.value = value
 
 
+def _shared_counter(buffer=None):
+    mark = SharedInt.__new__(SharedInt)
+    mark.arr = np.ndarray((1,), dtype=np.int64, buffer=buffer)
+    if buffer is None:
+        mark.set_value(0)
+    return mark
+
+
 def _make_manager(mode: NodeRole):
     manager = HttpServerManager.__new__(HttpServerManager)
     manager.args = SimpleNamespace(
@@ -64,8 +74,7 @@ def _make_manager(mode: NodeRole):
     manager._register_running_request = AsyncMock()
     manager._unregister_running_request = AsyncMock()
     manager.metric_client = MagicMock()
-    manager._run_reqs_count_lock = asyncio.Lock()
-    manager.run_reqs_count_mark = _ValueMark()
+    manager.run_reqs_count_mark = _shared_counter()
     manager.shm_req_manager = SimpleNamespace(
         async_alloc_req_indexes=AsyncMock(side_effect=RuntimeError("alloc failed"))
     )
@@ -652,8 +661,7 @@ def test_cancelled_batch_allocation_does_not_hold_slots():
 def test_running_request_helpers_are_atomic_and_refresh_timestamp_only_on_idle_to_running_transition():
     async def run():
         manager = HttpServerManager.__new__(HttpServerManager)
-        manager._run_reqs_count_lock = asyncio.Lock()
-        manager.run_reqs_count_mark = _ValueMark()
+        manager.run_reqs_count_mark = _shared_counter()
         manager.latest_success_infer_time_mark = _ValueMark(7)
 
         with patch("lightllm.server.httpserver.manager.time.time", side_effect=[1000, 2000]):
@@ -751,3 +759,61 @@ def test_decode_capacity_failure_before_first_token_uses_busy_channel(mode, coun
             await output.aclose()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_running_count_released_on_interrupted_admission_cleanup(cancel):
+    async def run():
+        manager = _make_manager(NodeRole.P)
+        del manager._register_running_request, manager._unregister_running_request
+        manager.latest_success_infer_time_mark = _ValueMark()
+        cleaning_up = asyncio.Event()
+
+        async def unregister_admission(group_request_id):
+            assert manager.run_reqs_count_mark.get_value() == 1
+            cleaning_up.set()
+            if cancel:
+                await asyncio.Event().wait()
+            raise RuntimeError("cleanup failed")
+
+        manager.rl_controller = SimpleNamespace(
+            wait_if_generation_paused=AsyncMock(return_value=False),
+            unregister_generation_admission=unregister_admission,
+        )
+        task = asyncio.create_task(_drain_generate(manager, _sampling_params(), _multimodal_params()))
+        if cancel:
+            await asyncio.wait_for(cleaning_up.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(RuntimeError, match="cleanup failed"):
+                await task
+        assert manager.run_reqs_count_mark.get_value() == 0
+
+    asyncio.run(run())
+
+
+def _increment_shared_count(buffer, barrier):
+    mark = _shared_counter(buffer)
+    barrier.wait(timeout=60)
+    for _ in range(1000):
+        mark.fetch_add(1)
+
+
+def test_running_count_shared_across_processes():
+    ctx = multiprocessing.get_context("spawn")
+    buffer = ctx.RawValue("q", 0)
+    barrier = ctx.Barrier(2)
+    worker = ctx.Process(target=_increment_shared_count, args=(buffer, barrier))
+    worker.start()
+    try:
+        _increment_shared_count(buffer, barrier)
+        worker.join(timeout=60)
+        assert worker.exitcode == 0
+        assert _shared_counter(buffer).fetch_add(-2000) == 2000
+        assert buffer.value == 0
+    finally:
+        if worker.is_alive():
+            worker.terminate()
+            worker.join()
