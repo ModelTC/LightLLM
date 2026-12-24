@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import atomics
 from multiprocessing import shared_memory
 from lightllm.utils.log_utils import init_logger
@@ -31,6 +32,7 @@ class AtomicLockItem:
         self.context = context
         self.index = index
         self._buf = context.shm.buf[index * 4 : (index + 1) * 4]
+        self._thread_local = threading.local()
 
     def try_acquire(self) -> bool:
         with atomics.atomicview(self._buf, atype=atomics.INT) as a:
@@ -41,14 +43,31 @@ class AtomicLockItem:
             a.store(0)
 
     def __enter__(self):
-        with atomics.atomicview(buffer=self._buf, atype=atomics.INT) as a:
-            while not a.cmpxchg_weak(0, 1):
+        context = atomics.atomicview(buffer=self._buf, atype=atomics.INT)
+        atomic = context.__enter__()
+        self._thread_local.context = context
+        self._thread_local.atomic = atomic
+        try:
+            while not atomic.cmpxchg_weak(0, 1):
                 pass
+        except Exception:
+            self._thread_local.atomic = None
+            self._thread_local.context = None
+            atomic = None
+            context.__exit__(None, None, None)
+            raise
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        with atomics.atomicview(buffer=self._buf, atype=atomics.INT) as a:
-            while not a.cmpxchg_weak(1, 0):
+        context = self._thread_local.context
+        atomic = self._thread_local.atomic
+        try:
+            while not atomic.cmpxchg_weak(1, 0):
                 pass
+        finally:
+            self._thread_local.atomic = None
+            self._thread_local.context = None
+            atomic = None
+            context.__exit__(None, None, None)
         return False
 
 
