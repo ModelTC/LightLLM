@@ -9,7 +9,7 @@
 
 ## D-01：Config、Metadata 与 Inputs 成员必须有中文注释
 
-- **来源**：[开发约定 D-01](../../contribute-code/SKILL_ZH.md)（`alwaysApply: true`）
+- **来源**：[开发约定 D-01](../../contribute-code/SKILL_ZH.md)
 - **适用范围**：新增或修改的 `*Config`、`*Metadata`、`*Inputs` 以及同类的 `*BuildInfo`、状态配置类、`dataclass` 等结构定义对象。
 - **检查要点**：
   - 每个属性成员必须单独配备清晰的中文注释，不要把多个字段合并写在一条模糊注释下。
@@ -27,7 +27,7 @@ class VerifyInputs:
 
 ## D-02：新代码的命名参数与类型标注
 
-- **来源**：合并自 [开发约定 D-02](../../contribute-code/SKILL_ZH.md)（`alwaysApply: true`）与 Review 自定义阈值（`>= 3` 参必命名；**本条审查口径覆盖开发约定对普通 `< 3` 参调用的全量命名要求**）
+- **来源**：合并自 [开发约定 D-02](../../contribute-code/SKILL_ZH.md)与 Review 自定义阈值（`>= 3` 参必命名；**本条审查口径覆盖开发约定对普通 `< 3` 参调用的全量命名要求**）
 - **适用范围**：本次改动中新写的函数调用、Triton kernel 调用和新写的函数签名（旧代码既有调用和签名保持不动）。
 - **检查要点**：
   - **普通新函数调用**：实参数量 `>= 3` 时，**必须**显式写成 `param_name=value` 形式；实参数量 `< 3` 时不强制命名。
@@ -64,7 +64,7 @@ def run_pack(src: torch.Tensor, dst: torch.Tensor, num_tokens: int) -> None:
 
 ## D-03：测试代码不进正式实现
 
-- **来源**：[开发约定 D-03](../../contribute-code/SKILL_ZH.md)（`alwaysApply: true`）
+- **来源**：[开发约定 D-03](../../contribute-code/SKILL_ZH.md)
 - **适用范围**：正式路径代码（非测试/benchmark 目录）。
 - **检查要点**：
   - 正式路径不保留只为测试、benchmark 或对照方便而存在的函数、参数和分支。
@@ -84,7 +84,7 @@ def build_batch(req_ids: list[int]) -> Batch:
 
 ## D-04：不随意定义全局变量和全局常数
 
-- **来源**：[开发约定 D-04](../../contribute-code/SKILL_ZH.md)（`alwaysApply: true`）
+- **来源**：[开发约定 D-04](../../contribute-code/SKILL_ZH.md)
 - **适用范围**：模块顶层（除非用户明确要求）。
 - **检查要点**：
   - 不要随意在模块顶层定义全局变量（如模块级可变状态、全局字典/列表/缓存单例）或全局常数（如顶层配置常量、魔法数字别名）。
@@ -105,7 +105,7 @@ def process_items(items: list[int], block_size: int = 128) -> None:
 
 ## D-05：公开在前，私有在后
 
-- **来源**：[开发约定 D-05](../../contribute-code/SKILL_ZH.md)（`alwaysApply: true`）
+- **来源**：[开发约定 D-05](../../contribute-code/SKILL_ZH.md)
 - **适用范围**：新写的文件、类和代码块。
 - **检查要点**：
   - 文件中对外的函数、类、常量放在前面，只给本文件用的函数和常量放在后面。
@@ -129,7 +129,7 @@ def _output_logprobs_finish(...) -> None:
 
 ## D-06：节点内 ZMQ 必须成功（fail-fast）
 
-- **来源**：[节点内通信 D-06](../../contribute-code/references/service-internal-ipc_zh.md)（`globs: lightllm/server/**/*.py`，`alwaysApply: false`）
+- **来源**：[节点内通信 D-06](../../contribute-code/references/service-internal-ipc_zh.md)
 - **适用范围**：`lightllm/server/**/*.py` 中同一服务进程之间的内部 ZMQ 通道。
 - **检查要点**：
   - 节点内 ZMQ 是受信任的内部通道，接口只负责收发对象。

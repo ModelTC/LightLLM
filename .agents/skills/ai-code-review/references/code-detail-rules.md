@@ -9,7 +9,7 @@ These rules bring the [coding conventions](../../contribute-code/SKILL.md) into 
 
 ## D-01. Write a Chinese comment for every Config, Metadata and Inputs field
 
-- **Source.** [Coding convention D-01](../../contribute-code/SKILL.md) (`alwaysApply: true`).
+- **Source.** [Coding convention D-01](../../contribute-code/SKILL.md).
 - **Scope.** New or modified `*Config`, `*Metadata`, `*Inputs`, `*BuildInfo`, state configuration classes, `dataclass` definitions and comparable structures.
 - **Checks**
   - Give each attribute its own clear Chinese comment. Avoid vague comments that group several fields together.
@@ -27,7 +27,7 @@ class VerifyInputs:
 
 ## D-02. Named arguments and type annotations for new code
 
-- **Source.** [Coding convention D-02](../../contribute-code/SKILL.md) (`alwaysApply: true`) with a review threshold of `>= 3` arguments. **For ordinary calls with `< 3` arguments, this review threshold overrides the general requirement to name all arguments.**
+- **Source.** [Coding convention D-02](../../contribute-code/SKILL.md) with a review threshold of `>= 3` arguments. **For ordinary calls with `< 3` arguments, this review threshold overrides the general requirement to name all arguments.**
 - **Scope.** New function calls, Triton launches and function signatures. Keep existing calls and signatures outside the change intact.
 - **Checks**
   - **Ordinary calls.** With `>= 3` arguments, **require** explicit `param_name=value` syntax. With `< 3` arguments, naming is optional.
@@ -64,7 +64,7 @@ def run_pack(src: torch.Tensor, dst: torch.Tensor, num_tokens: int) -> None:
 
 ## D-03. Keep test-only code out of production paths
 
-- **Source.** [Coding convention D-03](../../contribute-code/SKILL.md) (`alwaysApply: true`).
+- **Source.** [Coding convention D-03](../../contribute-code/SKILL.md).
 - **Scope.** Production code outside test and benchmark directories.
 - **Checks**
   - Remove functions, parameters and branches that exist solely for tests, benchmarks or comparisons.
@@ -84,7 +84,7 @@ def build_batch(req_ids: list[int]) -> Batch:
 
 ## D-04. Avoid unrequested global variables and constants
 
-- **Source.** [Coding convention D-04](../../contribute-code/SKILL.md) (`alwaysApply: true`).
+- **Source.** [Coding convention D-04](../../contribute-code/SKILL.md).
 - **Scope.** Module-level definitions unless explicitly requested by the user.
 - **Checks**
   - Avoid mutable module state, global dictionaries, lists and singleton caches, along with global configuration constants and aliases for magic numbers.
@@ -105,7 +105,7 @@ def process_items(items: list[int], block_size: int = 128) -> None:
 
 ## D-05. Order public declarations before private ones
 
-- **Source.** [Coding convention D-05](../../contribute-code/SKILL.md) (`alwaysApply: true`).
+- **Source.** [Coding convention D-05](../../contribute-code/SKILL.md).
 - **Scope.** Newly written files, classes and code blocks.
 - **Checks**
   - Place public functions, classes and constants before functions and constants used only within the file.
@@ -129,7 +129,7 @@ def _output_logprobs_finish(...) -> None:
 
 ## D-06. Fail fast on intra-node ZMQ errors
 
-- **Source.** [Internal communication rule D-06](../../contribute-code/references/service-internal-ipc.md) (`globs: lightllm/server/**/*.py`, `alwaysApply: false`).
+- **Source.** [Internal communication rule D-06](../../contribute-code/references/service-internal-ipc.md).
 - **Scope.** Internal ZMQ channels between processes of one service in `lightllm/server/**/*.py`.
 - **Checks**
   - The intra-node ZMQ channel is trusted. Its interface sends and receives objects.
