@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import patch
@@ -13,8 +12,8 @@ from lightllm.server.grammar_cache import (
     GrammarMetadataClient,
     GrammarMetadataServer,
     GrammarMetadataStore,
-    read_pages_with_md5,
-    write_pages_with_md5,
+    ShmPageManager,
+    iter_pages,
 )
 from lightllm.server.httpserver.grammar import OutputGrammarCompiler
 from lightllm.utils.envs_utils import get_unique_server_name
@@ -48,7 +47,7 @@ def _start_server_in_background(server: GrammarMetadataServer) -> None:
     Thread(target=server._server.start, name="test-grammar-meta-rpyc", daemon=True).start()
 
 
-def test_single_paged_arena_shares_entries_with_per_page_md5_across_workers(meta_env):
+def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_env):
     service_name = meta_env
     sock_addr = get_abstract_unix_socket_address("grammar_cache", service_name)
     info = _byte_tokenizer_info()
@@ -69,12 +68,14 @@ def test_single_paged_arena_shares_entries_with_per_page_md5_across_workers(meta
 
         async def run():
             p0 = await compilers[0].compile("regex", "ab")
-            entry = await clients[1].query(compilers[1]._make_key("regex", "ab"))
+            key = compilers[1]._make_key("regex", "ab")
+            entry = await clients[1].query(key)
             assert isinstance(entry, GrammarCacheEntry)
             assert entry.exists is True
+            assert entry.key == key
             assert entry.total_bytes == len(p0)
-            assert len(entry.page_indexes) == len(entry.page_digests) == 1
-            assert entry.page_digests[0] == hashlib.md5(p0).digest()
+            assert sum(count for _, count in entry.page_runs) == 1
+            assert entry.generation == 1
 
             with (
                 patch.object(compilers[1], "_compile", side_effect=AssertionError("worker 1 must hit cache")),
@@ -98,7 +99,7 @@ def test_single_paged_arena_shares_entries_with_per_page_md5_across_workers(meta
     assert not [e for e in Path("/dev/shm").iterdir() if e.name.startswith(f"{service_name}_")]
 
 
-def test_fragmented_multi_page_md5_round_trip(meta_env):
+def test_fragmented_multi_page_runs_round_trip(meta_env):
     page = 4096
     store = GrammarMetadataStore(
         max_items=8,
@@ -109,50 +110,90 @@ def test_fragmented_multi_page_md5_round_trip(meta_env):
     )
     try:
         for i in range(4):
-            pages = store.alloc_pages(1)
+            page_runs, generation = store.alloc_pages(1)
             payload = bytes([65 + i]) * page
-            digests = write_pages_with_md5(shm_buf=store.pool_buf, page_indexes=pages, payload=payload, page_size=page)
+            store.pool.write(page_runs, payload)
             assert store.publish(
                 key=("v14", "regex", f"p{i}"),
-                page_indexes=pages,
+                page_runs=page_runs,
                 total_bytes=page,
-                page_digests=digests,
+                generation=generation,
             )
 
         # Touch p1 and p3 so LRU order becomes [p0, p2, p1, p3].
         for i in (1, 3):
             assert store.query(("v14", "regex", f"p{i}"))[0] is True
 
-        # 2-page non-full payload spans evicted non-contiguous pages (0, 2); last page MD5 covers valid bytes only.
+        # 2-page non-full payload spans evicted non-contiguous pages (0, 2) -> ((0, 1), (2, 1)).
         big_payload = bytes(range(256)) * 25  # 6400 bytes -> 2 pages (4096 + 2304)
-        pages = store.alloc_pages(2)
-        assert set(pages) == {0, 2}
-        digests = write_pages_with_md5(shm_buf=store.pool_buf, page_indexes=pages, payload=big_payload, page_size=page)
-        assert len(digests) == 2
-        assert digests[0] == hashlib.md5(big_payload[:page]).digest()
-        assert digests[1] == hashlib.md5(big_payload[page:]).digest()
+        page_runs, generation = store.alloc_pages(2)
+        assert page_runs == ((0, 1), (2, 1))
+        assert set(iter_pages(page_runs)) == {0, 2}
+        assert generation == 5
+        store.pool.write(page_runs, big_payload)
+        # Wrong generation must be rejected without touching the uncommitted allocation.
+        assert (
+            store.publish(
+                key=("v14", "regex", "big"),
+                page_runs=page_runs,
+                total_bytes=len(big_payload),
+                generation=generation + 1,
+            )
+            is False
+        )
         assert store.publish(
             key=("v14", "regex", "big"),
-            page_indexes=pages,
+            page_runs=page_runs,
             total_bytes=len(big_payload),
-            page_digests=digests,
+            generation=generation,
         )
 
-        exists, page_indexes, total_bytes, page_digests = store.query(("v14", "regex", "big"))
+        exists, queried_runs, total_bytes, queried_gen = store.query(("v14", "regex", "big"))
         assert exists is True
-        got = read_pages_with_md5(
-            shm_buf=store.pool_buf,
-            page_indexes=page_indexes,
-            total_bytes=total_bytes,
-            page_digests=page_digests,
-            page_size=page,
-        )
-        assert got == big_payload
+        assert queried_runs == ((0, 1), (2, 1))
+        assert queried_gen == generation
+        assert store.verify_generation(("v14", "regex", "big"), queried_gen) is True
+        assert store.pool.read(queried_runs, total_bytes) == big_payload
     finally:
         store.shutdown()
 
 
-def test_md5_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_env, monkeypatch):
+def test_page_manager_alloc_publish_and_release_semantics():
+    mgr = ShmPageManager(4)
+    runs1, gen1 = mgr.alloc(2)
+    runs2, gen2 = mgr.alloc(2)
+    assert runs1 == ((0, 2),) and gen1 == 1
+    assert runs2 == ((2, 2),) and gen2 == 2
+    assert mgr.free_count == 0
+    assert mgr.uncommitted_count == 4
+    assert mgr.alloc(1) == ((), 0)
+
+    # publish rejects mismatched generation or page runs without losing uncommitted tracking.
+    assert mgr.publish(runs1, gen2) is False
+    assert mgr.publish(((0, 1),), gen1) is False
+    assert mgr.uncommitted_count == 4
+    assert mgr.publish(runs1, gen1) is True
+    assert mgr.publish(runs1, gen1) is False
+    assert mgr.uncommitted_count == 2
+
+    # release takes only page_runs and returns both uncommitted and committed pages cleanly.
+    mgr.release(runs2)
+    assert mgr.uncommitted_count == 0
+    assert mgr.free_count == 2
+    mgr.release(runs1)
+    assert mgr.free_count == 4
+
+    # Partial release invalidates the original allocation's publish generation.
+    runs3, gen3 = mgr.alloc(2)
+    mgr.release(((runs3[0][0], 1),))
+    assert mgr.publish(runs3, gen3) is False
+    assert mgr.uncommitted_count == 1
+    mgr.release(((runs3[0][0] + 1, 1),))
+    assert mgr.uncommitted_count == 0
+    assert mgr.free_count == 4
+
+
+def test_generation_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_env, monkeypatch):
     page = 4096
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
@@ -170,15 +211,23 @@ def test_md5_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_env, mo
         async def run():
             key = compiler._make_key("regex", "ab")
             payload = await compiler.compile("regex", "ab")
-            entry = await compiler._meta.query(key)
-            assert entry.exists is True
+            stale_entry = await compiler._meta.query(key)
+            assert stale_entry.exists is True
 
-            # Corrupt a byte in the mapped SHM page to simulate concurrent eviction + overwrite.
-            offset = entry.page_indexes[0] * compiler.metadata_store.page_size
-            compiler.metadata_store.pool_buf[offset] ^= 0xFF
+            # Republish same key to simulate concurrent eviction + reinsertion with a new monotonic generation.
+            assert await compiler._meta.write(key, payload) is True
+            newer_entry = await compiler._meta.query(key)
+            assert newer_entry.generation > stale_entry.generation
 
-            with pytest.raises(ValueError, match="MD5 mismatch"):
-                await compiler._meta.read(entry)
+            with pytest.raises(ValueError, match="generation changed"):
+                await compiler._meta.read(stale_entry)
+
+            # Evicting the entry completely also fails post-read generation verification and triggers recompilation.
+            for i in range(4):
+                assert await compiler._meta.write(("v14", "regex", f"evict_{i}"), b"E" * page) is True
+            assert compiler.metadata_store.verify_generation(key, newer_entry.generation) is False
+            with pytest.raises(ValueError, match="generation changed"):
+                await compiler._meta.read(newer_entry)
 
             compile_calls = []
             orig_compile = compiler._compile
@@ -188,12 +237,23 @@ def test_md5_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_env, mo
                 return orig_compile(kind, value)
 
             monkeypatch.setattr(compiler, "_compile", tracking_compile)
+            orig_query = compiler._meta.query
+            query_once = {"done": False}
+
+            async def stale_first_query(query_key):
+                if query_key == key and not query_once["done"]:
+                    query_once["done"] = True
+                    return stale_entry
+                return await orig_query(query_key)
+
+            monkeypatch.setattr(compiler._meta, "query", stale_first_query)
             recovered = await compiler.compile("regex", "ab")
             assert recovered == payload
             assert compile_calls == [("regex", "ab")]
 
-            # Re-compiled entry was republished and passes MD5 verification again.
+            # Re-compiled entry was republished and passes generation verification again.
             entry2 = await compiler._meta.query(key)
+            assert entry2.generation > newer_entry.generation
             assert await compiler._meta.read(entry2) == payload
 
         asyncio.run(run())
@@ -219,8 +279,10 @@ def test_disconnect_reclaims_uncommitted_pages_immediately(meta_env):
     try:
 
         async def run():
-            status, pages = await asyncio.to_thread(crashed_client._call, "alloc_pages", 2)
-            assert status == "ok" and len(pages) == 2
+            status, result = await asyncio.to_thread(crashed_client._call, "alloc_pages", 2)
+            assert status == "ok"
+            page_runs, _ = result
+            assert sum(count for _, count in page_runs) == 2
             assert store.stats()["free_pages"] == 0
             assert store.stats()["uncommitted_pages"] == 2
 
@@ -255,15 +317,16 @@ def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
         shm_reserve_bytes=0,
     )
     try:
-        pages = store.alloc_pages(1)
-        assert len(pages) == 1
+        page_runs, generation = store.alloc_pages(1)
+        assert sum(count for _, count in page_runs) == 1
+        assert generation == 1
         with pytest.raises(ServerBusyError) as exc_info:
             store.alloc_pages(1)
         assert exc_info.value.status_code == 503
         assert store.stats()["shm_rejects"] == 1
-        store.release_pages(pages)
+        store.release_pages(page_runs)
         assert store.stats()["free_pages"] == 1
-        assert store.alloc_pages(2) == ()
+        assert store.alloc_pages(2) == ((), 0)
     finally:
         store.shutdown()
 
@@ -281,8 +344,8 @@ def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
     try:
 
         async def run():
-            held = compiler.metadata_store.alloc_pages(1)
-            assert len(held) == 1
+            held, _ = compiler.metadata_store.alloc_pages(1)
+            assert sum(count for _, count in held) == 1
             payload = await compiler.compile("regex", "ab")
             assert payload
             assert compiler.metadata_store.stats()["resident_items"] == 0

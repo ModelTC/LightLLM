@@ -12,6 +12,7 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
 
 from .metadata_store import GrammarMetadataStore
+from .page_manager import compress_page_runs, iter_pages
 
 logger = init_logger(__name__)
 
@@ -33,7 +34,7 @@ class GrammarMetadataService(rpyc.Service):
             pending = tuple(self._uncommitted_pages)
             self._uncommitted_pages.clear()
         if pending:
-            self.store.release_pages(pending)
+            self.store.release_pages(compress_page_runs(pending))
 
     @rpyc.exposed
     def pool_info(self) -> Tuple[str, int]:
@@ -45,44 +46,51 @@ class GrammarMetadataService(rpyc.Service):
         return self.store.query((version, kind, value))
 
     @rpyc.exposed
+    def verify_generation(self, version: str, kind: str, value: str, generation: int) -> bool:
+        version, kind, value, generation = obtain((version, kind, value, generation))
+        return self.store.verify_generation((version, kind, value), int(generation))
+
+    @rpyc.exposed
     def alloc_pages(self, page_count: int):
         page_count = int(obtain(page_count))
         try:
-            pages = self.store.alloc_pages(page_count)
+            page_runs, generation = self.store.alloc_pages(page_count)
         except ServerBusyError as exc:
             return ("busy", (int(exc.status_code), exc.message))
-        if pages:
+        if page_runs:
+            pages = list(iter_pages(page_runs))
             with self._pages_lock:
                 disconnected = self._disconnected
                 if not disconnected:
                     self._uncommitted_pages.update(pages)
             if disconnected:
-                self.store.release_pages(pages)
-                return ("ok", ())
-        return ("ok", pages)
+                self.store.release_pages(page_runs)
+                return ("ok", ((), 0))
+        return ("ok", (page_runs, generation))
 
     @rpyc.exposed
-    def publish(self, version: str, kind: str, value: str, page_indexes, total_bytes: int, page_digests) -> bool:
-        version, kind, value, page_indexes, total_bytes, page_digests = obtain(
-            (version, kind, value, page_indexes, total_bytes, page_digests)
+    def publish(self, version: str, kind: str, value: str, page_runs, total_bytes: int, generation: int) -> bool:
+        version, kind, value, page_runs, total_bytes, generation = obtain(
+            (version, kind, value, page_runs, total_bytes, generation)
         )
-        pages = tuple(int(p) for p in page_indexes)
+        runs = tuple((int(start), int(count)) for start, count in page_runs)
         with self._pages_lock:
-            self._uncommitted_pages.difference_update(pages)
+            self._uncommitted_pages.difference_update(iter_pages(runs))
         return self.store.publish(
             key=(version, kind, value),
-            page_indexes=pages,
+            page_runs=runs,
             total_bytes=int(total_bytes),
-            page_digests=tuple(bytes(d) for d in page_digests),
+            generation=int(generation),
         )
 
     @rpyc.exposed
-    def release_pages(self, page_indexes) -> None:
-        pages = tuple(int(p) for p in obtain(page_indexes))
+    def release_pages(self, page_runs) -> None:
+        runs = tuple((int(start), int(count)) for start, count in obtain(page_runs))
         with self._pages_lock:
-            self._uncommitted_pages.difference_update(pages)
-        if pages:
-            self.store.release_pages(pages)
+            owned = [p for p in iter_pages(runs) if p in self._uncommitted_pages]
+            self._uncommitted_pages.difference_update(owned)
+        if owned:
+            self.store.release_pages(compress_page_runs(owned))
 
     @rpyc.exposed
     def stats(self):

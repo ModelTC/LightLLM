@@ -16,10 +16,10 @@ from rpyc.utils.factory import unix_connect
 from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
-from lightllm.utils.shm_utils import create_or_link_shm
 
 from .metadata_store import GrammarMetadataStore, MetaKey
-from .shm_io import read_pages_with_md5, write_pages_with_md5
+from .page_manager import PageRuns
+from .shm_pool import GrammarShmPool
 
 logger = init_logger(__name__)
 
@@ -31,12 +31,14 @@ RPC_TIMEOUT_SECONDS = 150
 class GrammarCacheEntry:
     # 是否命中缓存条目（False 时其余字段为空或 0）
     exists: bool
-    # 该条目在 4 KiB 预分配 SHM 池中占用的页面索引元组，按数据顺序排列
-    page_indexes: Tuple[int, ...] = ()
+    # 缓存逻辑键 (serialization_version, kind, value)，读后复核 generation 时使用
+    key: Optional[MetaKey] = None
+    # 该条目在 4 KiB 预分配 SHM 池中占用的连续页段元组 ((start_page, count), ...)
+    page_runs: PageRuns = ()
     # 序列化语法数据的实际总字节数（单位：字节）
     total_bytes: int = 0
-    # 与 page_indexes 一一对应的每页有效数据 MD5 摘要元组（16B bytes）
-    page_digests: Tuple[bytes, ...] = ()
+    # 条目单调递增版本号（永不复用），读完后向 server 复核以防止并发驱逐覆写
+    generation: int = 0
 
 
 class GrammarMetadataClient:
@@ -56,22 +58,21 @@ class GrammarMetadataClient:
             config={"allow_pickle": False, "sync_request_timeout": self.rpc_timeout_s},
         )
         self.pool_shm_name, self.page_size = self._call("pool_info")
-        self._pool_shm = (
-            create_or_link_shm(name=self.pool_shm_name, expected_size=-1, force_mode="link")
-            if self.pool_shm_name
-            else None
+        self._pool: Optional[GrammarShmPool] = (
+            GrammarShmPool.link(self.pool_shm_name, page_size=self.page_size) if self.pool_shm_name else None
         )
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        """Query metadata LRU and return page layout plus per-page MD5 digests."""
-        exists, page_indexes, total_bytes, page_digests = await asyncio.to_thread(self._call, "query", *key)
+        """Query metadata LRU and return page runs plus monotonic generation."""
+        exists, page_runs, total_bytes, generation = await asyncio.to_thread(self._call, "query", *key)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
             exists=True,
-            page_indexes=tuple(page_indexes),
+            key=key,
+            page_runs=tuple((int(start), int(count)) for start, count in page_runs),
             total_bytes=int(total_bytes),
-            page_digests=tuple(page_digests),
+            generation=int(generation),
         )
 
     async def read(
@@ -80,11 +81,11 @@ class GrammarMetadataClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bytes:
-        """Read ``entry`` from local SHM and verify per-page MD5 digests; raises ``ValueError`` on mismatch."""
+        """Read ``entry`` from local SHM and confirm its generation did not change; raises ``ValueError`` otherwise."""
         return await _read_entry_pages(
-            shm_buf=self._pool_shm.buf if self._pool_shm is not None else None,
+            pool=self._pool,
             entry=entry,
-            page_size=self.page_size,
+            verify_fn=lambda key, generation: asyncio.to_thread(self._call, "verify_generation", *key, generation),
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
         )
@@ -96,23 +97,23 @@ class GrammarMetadataClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
-        """Allocate pages, write locally with per-page MD5, and publish into the server LRU (best-effort)."""
+        """Allocate page runs, write locally into SHM, and publish into the server LRU (best-effort)."""
 
-        def _alloc(page_count: int) -> Tuple[int, ...]:
-            status, pages = self._call("alloc_pages", page_count)
+        def _alloc(page_count: int) -> Tuple[PageRuns, int]:
+            status, result = self._call("alloc_pages", page_count)
             if status == "busy":
-                code, msg = pages
+                code, msg = result
                 raise ServerBusyError(msg, status_code=int(code))
-            return tuple(pages)
+            page_runs, generation = result
+            return (tuple((int(start), int(count)) for start, count in page_runs), int(generation))
 
         return await _write_entry_pages(
-            shm_buf=self._pool_shm.buf if self._pool_shm is not None else None,
-            page_size=self.page_size,
+            pool=self._pool,
             payload=payload,
             alloc_fn=lambda page_count: asyncio.to_thread(_alloc, page_count),
-            release_fn=lambda pages: asyncio.to_thread(self._call, "release_pages", pages),
-            publish_fn=lambda pages, total, digests: asyncio.to_thread(
-                self._call, "publish", *key, pages, total, digests
+            release_fn=lambda page_runs: asyncio.to_thread(self._call, "release_pages", page_runs),
+            publish_fn=lambda page_runs, total, generation: asyncio.to_thread(
+                self._call, "publish", *key, page_runs, total, generation
             ),
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
@@ -123,12 +124,12 @@ class GrammarMetadataClient:
 
     def close(self) -> None:
         with self._lock:
-            if self._pool_shm is not None:
+            if self._pool is not None:
                 try:
-                    self._pool_shm.close()
+                    self._pool.close(unlink=False)
                 except Exception:
                     pass
-                self._pool_shm = None
+                self._pool = None
             if self._connection is not None:
                 try:
                     self._connection.close()
@@ -157,14 +158,15 @@ class LocalGrammarCacheClient:
         self.store = store
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        exists, page_indexes, total_bytes, page_digests = self.store.query(key)
+        exists, page_runs, total_bytes, generation = self.store.query(key)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
             exists=True,
-            page_indexes=page_indexes,
+            key=key,
+            page_runs=page_runs,
             total_bytes=total_bytes,
-            page_digests=page_digests,
+            generation=generation,
         )
 
     async def read(
@@ -173,10 +175,13 @@ class LocalGrammarCacheClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bytes:
+        async def _verify(key: MetaKey, generation: int) -> bool:
+            return self.store.verify_generation(key, generation)
+
         return await _read_entry_pages(
-            shm_buf=self.store.pool_buf,
+            pool=self.store.pool,
             entry=entry,
-            page_size=self.store.page_size,
+            verify_fn=_verify,
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
         )
@@ -188,18 +193,17 @@ class LocalGrammarCacheClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
-        async def _alloc(page_count: int) -> Tuple[int, ...]:
+        async def _alloc(page_count: int) -> Tuple[PageRuns, int]:
             return self.store.alloc_pages(page_count)
 
-        async def _release(pages: Tuple[int, ...]) -> None:
-            self.store.release_pages(pages)
+        async def _release(page_runs: PageRuns) -> None:
+            self.store.release_pages(page_runs)
 
-        async def _publish(pages: Tuple[int, ...], total: int, digests: Tuple[bytes, ...]) -> bool:
-            return self.store.publish(key=key, page_indexes=pages, total_bytes=total, page_digests=digests)
+        async def _publish(page_runs: PageRuns, total: int, generation: int) -> bool:
+            return self.store.publish(key=key, page_runs=page_runs, total_bytes=total, generation=generation)
 
         return await _write_entry_pages(
-            shm_buf=self.store.pool_buf,
-            page_size=self.store.page_size,
+            pool=self.store.pool,
             payload=payload,
             alloc_fn=_alloc,
             release_fn=_release,
@@ -216,7 +220,7 @@ class LocalGrammarCacheClient:
 
 
 class GrammarCache:
-    """Coordinates query/read (soft MD5 fallback), SHM I/O offloading, and local singleflight compilation."""
+    """Coordinates query/read (generation-verified soft fallback), SHM I/O offloading, and local singleflight."""
 
     _async_shm_io_threshold_bytes = 1024 * 1024
 
@@ -345,65 +349,64 @@ class GrammarCache:
 # --- 私有辅助函数与任务结构 ---
 async def _read_entry_pages(
     *,
-    shm_buf: Optional[memoryview],
+    pool: Optional[GrammarShmPool],
     entry: GrammarCacheEntry,
-    page_size: int,
+    verify_fn: Callable[[MetaKey, int], Any],
     shm_executor: Optional[ThreadPoolExecutor],
     async_threshold_bytes: int,
 ) -> bytes:
-    if not entry.exists or shm_buf is None:
+    if not entry.exists or entry.key is None or pool is None:
         raise ValueError("Cannot read non-existent grammar cache entry")
-    return await _run_shm_io(
-        func=read_pages_with_md5,
+    payload = await _run_shm_io(
+        func=pool.read,
         kwargs={
-            "shm_buf": shm_buf,
-            "page_indexes": entry.page_indexes,
+            "page_runs": entry.page_runs,
             "total_bytes": entry.total_bytes,
-            "page_digests": entry.page_digests,
-            "page_size": page_size,
         },
         payload_len=entry.total_bytes,
         shm_executor=shm_executor,
         async_threshold_bytes=async_threshold_bytes,
     )
+    if not await verify_fn(entry.key, entry.generation):
+        raise ValueError(
+            f"Grammar cache entry generation changed during read (key={entry.key[:2]}, gen={entry.generation})"
+        )
+    return payload
 
 
 async def _write_entry_pages(
     *,
-    shm_buf: Optional[memoryview],
-    page_size: int,
+    pool: Optional[GrammarShmPool],
     payload: bytes,
     alloc_fn: Callable[[int], Any],
-    release_fn: Callable[[Tuple[int, ...]], Any],
-    publish_fn: Callable[[Tuple[int, ...], int, Tuple[bytes, ...]], Any],
+    release_fn: Callable[[PageRuns], Any],
+    publish_fn: Callable[[PageRuns, int, int], Any],
     shm_executor: Optional[ThreadPoolExecutor],
     async_threshold_bytes: int,
 ) -> bool:
     total_bytes = len(payload)
-    if total_bytes <= 0 or shm_buf is None:
+    if total_bytes <= 0 or pool is None:
         return False
-    page_count = (total_bytes + page_size - 1) // page_size
+    page_count = (total_bytes + pool.page_size - 1) // pool.page_size
     try:
-        page_indexes = await alloc_fn(page_count)
-        if not page_indexes:
+        page_runs, generation = await alloc_fn(page_count)
+        if not page_runs:
             return False
         try:
-            page_digests = await _run_shm_io(
-                func=write_pages_with_md5,
+            await _run_shm_io(
+                func=pool.write,
                 kwargs={
-                    "shm_buf": shm_buf,
-                    "page_indexes": page_indexes,
+                    "page_runs": page_runs,
                     "payload": payload,
-                    "page_size": page_size,
                 },
                 payload_len=total_bytes,
                 shm_executor=shm_executor,
                 async_threshold_bytes=async_threshold_bytes,
             )
         except BaseException:
-            await release_fn(page_indexes)
+            await release_fn(page_runs)
             raise
-        return bool(await publish_fn(page_indexes, total_bytes, page_digests))
+        return bool(await publish_fn(page_runs, total_bytes, generation))
     except (ServerBusyError, ValueError, RuntimeError) as exc:
         logger.warning("Skipping shared grammar cache write: %s", exc)
         return False

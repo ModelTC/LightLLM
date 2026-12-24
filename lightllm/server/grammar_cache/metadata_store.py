@@ -1,22 +1,23 @@
-"""Thread-safe metadata LRU managing a single pre-allocated 4 KiB-paged POSIX SHM arena."""
+"""Thread-safe metadata LRU coordinating ``ShmPageManager`` and ``GrammarShmPool``."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
 import threading
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Dict, Optional, Tuple
 
 from lightllm.utils.error_utils import ServerBusyError
-from lightllm.utils.shm_utils import ServiceSharedMemory, get_service_shm_name
+from lightllm.utils.shm_utils import get_service_shm_name
 
-from .shm_io import create_pool_shm
+from .page_manager import PageRuns, ShmPageManager
+from .shm_pool import GrammarShmPool
 
 MetaKey = Tuple[str, str, str]  # (serialization_version, kind, value)
 
 
 class GrammarMetadataStore:
-    """In-memory LRU metadata store over one pre-allocated 4 KiB-paged SHM arena."""
+    """In-memory LRU metadata store over a 4 KiB-paged SHM pool and page allocator."""
 
     def __init__(
         self,
@@ -42,26 +43,24 @@ class GrammarMetadataStore:
         self._misses = 0
         self._shm_rejects = 0
 
-        self._num_pages = 0
         self._pool_bytes = 0
         self.pool_shm_name = ""
-        self._pool_shm: Optional[ServiceSharedMemory] = None
-        self._free_pages: List[int] = []
-        self._uncommitted: Set[int] = set()
+        self._pool: Optional[GrammarShmPool] = None
+        num_pages = 0
 
         if self._max_cache_bytes > 0:
-            self._num_pages = self._max_total_shm_bytes // self.page_size
-            self._pool_bytes = self._num_pages * self.page_size
+            num_pages = self._max_total_shm_bytes // self.page_size
+            self._pool_bytes = num_pages * self.page_size
             if self._pool_bytes > 0:
                 self.pool_shm_name = get_service_shm_name(pool_shm_name)
-                self._pool_shm = create_pool_shm(
+                self._pool = GrammarShmPool.create(
                     pool_name=self.pool_shm_name,
                     pool_bytes=self._pool_bytes,
+                    page_size=self.page_size,
                     reserve_bytes=self._shm_reserve_bytes,
                 )
-                # Store free page IDs descending so pop() allocates ascending pages in O(1).
-                self._free_pages = list(range(self._num_pages - 1, -1, -1))
 
+        self._page_manager = ShmPageManager(num_pages)
         self._max_entry_bytes = (
             min(max(0, int(max_entry_bytes)), self._max_cache_bytes, self._pool_bytes)
             if self._max_cache_bytes > 0 and self._pool_bytes > 0
@@ -69,98 +68,105 @@ class GrammarMetadataStore:
         )
 
     @property
-    def pool_buf(self) -> Optional[memoryview]:
-        return self._pool_shm.buf if self._pool_shm is not None else None
+    def pool(self) -> Optional[GrammarShmPool]:
+        return self._pool
 
     def pool_info(self) -> Tuple[str, int]:
         """Return ``(pool_shm_name, page_size)`` so clients attach once at startup."""
         return (self.pool_shm_name, self.page_size)
 
-    def query(self, key: MetaKey) -> Tuple[bool, Tuple[int, ...], int, Tuple[bytes, ...]]:
-        """Look up ``key`` in the LRU and return ``(exists, page_indexes, total_bytes, page_digests)``."""
+    def query(self, key: MetaKey) -> Tuple[bool, PageRuns, int, int]:
+        """Look up ``key`` in the LRU and return ``(exists, page_runs, total_bytes, generation)``."""
         with self._lock:
             entry = self._resident.get(key)
             if entry is None:
                 self._misses += 1
-                return (False, (), 0, ())
+                return (False, (), 0, 0)
             self._resident.move_to_end(key)
             self._hits += 1
-            return (True, entry.page_indexes, entry.total_bytes, entry.page_digests)
+            return (True, entry.page_runs, entry.total_bytes, entry.generation)
 
-    def alloc_pages(self, page_count: int) -> Tuple[int, ...]:
-        """Reserve ``page_count`` 4 KiB pages for a local write; returns ``()`` if caching is skipped."""
+    def verify_generation(self, key: MetaKey, generation: int) -> bool:
+        """Confirm ``key`` is still resident with the exact monotonic ``generation`` after a local SHM read."""
+        expected_generation = int(generation)
+        with self._lock:
+            entry = self._resident.get(key)
+            return entry is not None and entry.generation == expected_generation
+
+    def alloc_pages(self, page_count: int) -> Tuple[PageRuns, int]:
+        """Reserve ``page_count`` 4 KiB pages and return ``(page_runs, generation)``; ``((), 0)`` skips caching."""
         page_count = int(page_count)
         if page_count <= 0:
             raise ValueError(f"page_count must be positive, got {page_count}")
         max_entry_pages = (self._max_entry_bytes + self.page_size - 1) // self.page_size
         if self._max_cache_bytes <= 0 or self._pool_bytes <= 0 or page_count > max_entry_pages:
-            return ()
+            return ((), 0)
 
         with self._lock:
-            while self._resident and len(self._free_pages) < page_count:
+            while self._resident and self._page_manager.free_count < page_count:
                 _, evicted = self._resident.popitem(last=False)
                 self._resident_bytes -= evicted.total_bytes
-                self._return_pages_locked(evicted.page_indexes)
-            if len(self._free_pages) < page_count:
+                self._page_manager.release(evicted.page_runs)
+            page_runs, generation = self._page_manager.alloc(page_count)
+            if not page_runs:
                 self._shm_rejects += 1
                 raise ServerBusyError(
-                    f"Grammar SHM pool full: need {page_count} pages, {len(self._free_pages)}/{self._num_pages} free",
+                    f"Grammar SHM pool full: need {page_count} pages, "
+                    f"{self._page_manager.free_count}/{self._page_manager.num_pages} free",
                     status_code=503,
                 )
-            pages = tuple(self._free_pages.pop() for _ in range(page_count))
-            self._uncommitted.update(pages)
-            return pages
+            return (page_runs, generation)
 
     def publish(
         self,
         *,
         key: MetaKey,
-        page_indexes: Tuple[int, ...],
+        page_runs: PageRuns,
         total_bytes: int,
-        page_digests: Tuple[bytes, ...],
+        generation: int,
     ) -> bool:
-        """Publish already-written ``page_indexes`` and their per-page MD5 digests into the resident LRU."""
-        pages = tuple(int(p) for p in page_indexes)
+        """Commit already-written ``page_runs`` with the ``generation`` returned by ``alloc_pages``."""
+        runs = tuple((int(start), int(count)) for start, count in page_runs)
         total_bytes = int(total_bytes)
-        digests = tuple(bytes(d) for d in page_digests)
+        gen = int(generation)
         with self._lock:
-            self._uncommitted.difference_update(pages)
+            if not self._page_manager.publish(runs, gen):
+                return False
+            expected_pages = (total_bytes + self.page_size - 1) // self.page_size if total_bytes > 0 else 0
             if (
                 self._max_cache_bytes <= 0
                 or total_bytes <= 0
                 or total_bytes > self._max_entry_bytes
-                or len(pages) != len(digests)
+                or sum(count for _, count in runs) != expected_pages
             ):
-                self._return_pages_locked(pages)
+                self._page_manager.release(runs)
                 return False
 
             old = self._resident.pop(key, None)
             if old is not None:
                 self._resident_bytes -= old.total_bytes
-                self._return_pages_locked(old.page_indexes)
+                self._page_manager.release(old.page_runs)
             while self._resident and (
                 len(self._resident) + 1 > self._max_items or self._resident_bytes + total_bytes > self._max_cache_bytes
             ):
                 _, evicted = self._resident.popitem(last=False)
                 self._resident_bytes -= evicted.total_bytes
-                self._return_pages_locked(evicted.page_indexes)
+                self._page_manager.release(evicted.page_runs)
 
             self._resident[key] = _Entry(
                 key=key,
-                page_indexes=pages,
+                page_runs=runs,
                 total_bytes=total_bytes,
-                page_digests=digests,
+                generation=gen,
             )
             self._resident.move_to_end(key)
             self._resident_bytes += total_bytes
             return True
 
-    def release_pages(self, page_indexes: Tuple[int, ...]) -> None:
-        """Return unpublished pages back to the free list (error path or client disconnect)."""
+    def release_pages(self, page_runs: PageRuns) -> None:
+        """Return unpublished page runs back to the free list (write failure or client disconnect)."""
         with self._lock:
-            reclaimable = [int(p) for p in page_indexes if int(p) in self._uncommitted]
-            self._uncommitted.difference_update(reclaimable)
-            self._return_pages_locked(reclaimable)
+            self._page_manager.release(page_runs)
 
     def stats(self) -> Dict[str, int]:
         with self._lock:
@@ -169,45 +175,33 @@ class GrammarMetadataStore:
                 "misses": self._misses,
                 "resident_items": len(self._resident),
                 "resident_bytes": self._resident_bytes,
-                "uncommitted_pages": len(self._uncommitted),
+                "uncommitted_pages": self._page_manager.uncommitted_count,
                 "shm_rejects": self._shm_rejects,
-                "free_pages": len(self._free_pages),
-                "total_pages": self._num_pages,
+                "free_pages": self._page_manager.free_count,
+                "total_pages": self._page_manager.num_pages,
                 "page_size": self.page_size,
             }
 
     def shutdown(self) -> None:
         with self._lock:
             self._resident.clear()
-            self._free_pages.clear()
-            self._uncommitted.clear()
+            self._page_manager.clear()
             self._resident_bytes = 0
-            pool_shm = self._pool_shm
-            self._pool_shm = None
+            pool = self._pool
+            self._pool = None
             self.pool_shm_name = ""
             self._pool_bytes = 0
-            self._num_pages = 0
-        if pool_shm is not None:
-            try:
-                pool_shm.unlink()
-            except FileNotFoundError:
-                pass
-            finally:
-                pool_shm.close()
-
-    def _return_pages_locked(self, page_indexes: Any) -> None:
-        pages = list(page_indexes)
-        for page in reversed(pages):
-            self._free_pages.append(int(page))
+        if pool is not None:
+            pool.close(unlink=True)
 
 
 @dataclass
 class _Entry:
     # 缓存逻辑键 (serialization_version, kind, value)，用于在 resident LRU 中索引
     key: MetaKey
-    # 该条目在 4 KiB 预分配 SHM 池中占用的页面索引元组，按数据顺序排列
-    page_indexes: Tuple[int, ...]
+    # 该条目在 4 KiB 预分配 SHM 池中占用的连续页段元组 ((start_page, count), ...)
+    page_runs: PageRuns
     # 序列化 JSON UTF-8 实际总字节数（单位：字节），用于字节上限记账与尾页裁剪
     total_bytes: int
-    # 与 page_indexes 一一对应的每页有效数据 MD5 摘要元组（16B bytes），用于读取软校验
-    page_digests: Tuple[bytes, ...]
+    # alloc_pages 分配的单调递增版本号（永不复用），用于读后复核防止并发驱逐覆写撕裂
+    generation: int

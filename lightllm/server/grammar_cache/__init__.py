@@ -1,9 +1,10 @@
-"""Shared RPyC metadata LRU over a pre-allocated 4 KiB-paged POSIX SHM arena with MD5 verification."""
+"""Shared RPyC metadata LRU over a 4 KiB-paged POSIX SHM pool with generation verification."""
 
 from .client import GrammarCache, GrammarCacheEntry, GrammarMetadataClient, LocalGrammarCacheClient
 from .metadata_store import GrammarMetadataStore
+from .page_manager import PageRuns, ShmPageManager, compress_page_runs, iter_pages
 from .server import GrammarMetadataServer, GrammarMetadataService, start_grammar_cache_server
-from .shm_io import check_shm_capacity, create_pool_shm, read_pages_with_md5, write_pages_with_md5
+from .shm_pool import GrammarShmPool, check_shm_capacity
 
 __all__ = [
     "GrammarCache",
@@ -12,10 +13,12 @@ __all__ = [
     "GrammarMetadataServer",
     "GrammarMetadataService",
     "GrammarMetadataStore",
+    "GrammarShmPool",
     "LocalGrammarCacheClient",
+    "PageRuns",
+    "ShmPageManager",
     "check_shm_capacity",
-    "create_pool_shm",
-    "read_pages_with_md5",
+    "compress_page_runs",
+    "iter_pages",
     "start_grammar_cache_server",
-    "write_pages_with_md5",
 ]
