@@ -610,12 +610,14 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         has_emitted_tool_calls: Dict[int, bool] = collections.defaultdict(bool)
         has_emitted_first_chunk: Dict[int, bool] = collections.defaultdict(bool)
         stream_tool_call_ids: Dict[Tuple[int, int], str] = {}
+        calls_with_arguments = set()
         from .httpserver.req_id_generator_server import convert_sub_id_to_group_id
 
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
+            aborted = finish_status.status == FinishStatus.FINISHED_ABORTED
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
             prompt_tokens = metadata["prompt_tokens"]
             cached_tokens = metadata.get("prompt_cache_len", 0)
@@ -677,6 +679,11 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 normal_text, calls = _process_tools_stream(
                     index=choice_index, delta=delta, parser_dict=parser_dict, request=request
                 )
+                normal_stop = current_finish_reason == "stop" and not aborted
+                trailing_text = ""
+                if normal_stop:
+                    trailing_text, pending_calls = parser_dict[choice_index].flush()
+                    calls.extend(pending_calls)
 
                 # 1) if there's normal_text, output it as normal content
                 if normal_text and (normal_text.strip() or not has_emitted_tool_calls[sub_req_id]):
@@ -733,6 +740,8 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                         function_name = None
 
                     is_tool_head = call_item.name is not None
+                    if call_item.parameters:
+                        calls_with_arguments.add((choice_index, stream_index))
 
                     if is_tool_head and call_item.parameters:
                         head_tool_call = ToolCall(
@@ -798,6 +807,28 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                             created=created_time,
                             choices=[choice_data],
                             model=request.model,
+                        )
+                        yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls)}\n\n"
+                if normal_stop:
+                    # A name-only head is invalid when the stream closes. Emit an empty
+                    # JSON object so clients always receive parseable tool arguments.
+                    for call_choice, call_index in stream_tool_call_ids:
+                        if call_choice != choice_index or (call_choice, call_index) in calls_with_arguments:
+                            continue
+                        fallback = ToolCall(index=call_index, function=FunctionResponse(arguments="{}"))
+                        choice = ChatCompletionStreamResponseChoice(
+                            index=choice_index, delta=DeltaMessage(tool_calls=[fallback]), finish_reason=None
+                        )
+                        chunk = ChatCompletionStreamResponse(
+                            id=chat_completion_id, created=created_time, choices=[choice], model=request.model
+                        )
+                        yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls)}\n\n"
+                    if trailing_text and (trailing_text.strip() or not has_emitted_tool_calls[sub_req_id]):
+                        choice = ChatCompletionStreamResponseChoice(
+                            index=choice_index, delta=DeltaMessage(content=trailing_text), finish_reason=None
+                        )
+                        chunk = ChatCompletionStreamResponse(
+                            id=chat_completion_id, created=created_time, choices=[choice], model=request.model
                         )
                         yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls)}\n\n"
             else:

@@ -187,6 +187,10 @@ class BaseFormatDetector(ABC):
         action = orjson.loads(text)
         return StreamingParseResult(calls=self.parse_base_json(action, tools))
 
+    def flush(self, tools: List[Tool]) -> StreamingParseResult:
+        """Flush buffered parser state when generation ends normally."""
+        return StreamingParseResult()
+
     def _ends_with_partial_token(self, buffer: str, bot_token: str) -> int:
         """
         Check if buffer ends with a partial bot_token.
@@ -2007,6 +2011,141 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         self.bot_token = f"<{self.dsml_token}calls>"
         self.eot_token = f"</{self.dsml_token}calls>"
         self.current_tool_id = 0
+        self._in_function_calls = False
+
+        _de = re.escape(self.dsml_token)
+        self._invoke_open_regex = re.compile(rf'<{_de}invoke\s+name="([^"]+)"\s*>')
+        self._param_open_regex = re.compile(rf'<{_de}parameter\s+name="([^"]+)"\s+string="(true|false)"\s*>')
+        _raw_de = re.escape("｜DSML｜")
+        self._fallback_invoke_end_regex = re.compile(rf"</(?:{_raw_de}\s*)?invoke\s*>")
+        self._fallback_param_end_regex = re.compile(rf"</(?:{_raw_de}\s*)?parameter\s*>")
+        self._fallback_calls_end_regex = re.compile(rf"</(?:{_raw_de}\s*)?calls\s*>")
+
+    def _find_valid_invoke_open(self, text: str, start_pos: int = 0, end_pos: Optional[int] = None):
+        cursor = start_pos
+        while True:
+            match = self._invoke_open_regex.search(text, cursor, end_pos)
+            if match is None:
+                return None
+            # A DSML-looking string can occur inside a string parameter. It is
+            # content until that parameter's closing tag, so it cannot delimit
+            # another invocation.
+            if not self._is_inside_parameter(text, match.start(), start_pos):
+                return match
+            cursor = match.end()
+
+    def _is_inside_parameter(self, text: str, position: int, start_pos: int = 0) -> bool:
+        for param in self._param_open_regex.finditer(text, start_pos, position):
+            if text.find(self.param_end_token, param.end(), position) == -1:
+                return True
+        return False
+
+    def _find_last_fallback_invoke_end(self, text: str, start_pos: int, end_pos: int):
+        last = None
+        for m in self._fallback_invoke_end_regex.finditer(text, start_pos, end_pos):
+            if not self._is_inside_parameter(text, m.start(), start_pos):
+                last = m
+        return last
+
+    def _extract_valid_params(
+        self, buf: str, body_start: int, body_end: int, *, allow_fallback_tags: bool = False
+    ) -> List[tuple]:
+        """Extract DSML parameters from a complete or truncated invoke body."""
+        params: List[tuple] = []
+        pos = body_start
+        while pos < body_end:
+            m = self._param_open_regex.search(buf, pos, body_end)
+            if m is None:
+                break
+            val_start = m.end()
+            end = buf.find(self.param_end_token, val_start, body_end)
+            if end != -1:
+                params.append((m.group(1), m.group(2), buf[val_start:end]))
+                pos = end + len(self.param_end_token)
+                continue
+            if not allow_fallback_tags:
+                break
+            # Fallback recovery when finalizing an invoke whose closing parameter tag used
+            # plain BPE tokens, minor typos, or was omitted before the next parameter / end.
+            next_param = self._param_open_regex.search(buf, val_start, body_end)
+            param_limit = next_param.start() if next_param is not None else body_end
+            last_close = None
+            for close_m in self._fallback_param_end_regex.finditer(buf, val_start, param_limit):
+                last_close = close_m
+            if last_close is not None:
+                params.append((m.group(1), m.group(2), buf[val_start : last_close.start()]))
+                pos = last_close.end()
+            else:
+                raw_val = buf[val_start:param_limit]
+                if m.group(2) == "false":
+                    stripped = raw_val.strip()
+                    if stripped:
+                        try:
+                            self._parse_strict_json_value(stripped)
+                            params.append((m.group(1), m.group(2), stripped))
+                        except (json.JSONDecodeError, ValueError):
+                            pass
+                elif raw_val:
+                    params.append((m.group(1), m.group(2), raw_val))
+                pos = param_limit
+        return params
+
+    def _emit_invoke(
+        self,
+        func_name: str,
+        body_start: int,
+        body_end: int,
+        tool_indices: Dict[str, int],
+        calls: List[ToolCallItem],
+        *,
+        allow_fallback_tags: bool = False,
+    ) -> None:
+        if func_name in tool_indices:
+            params = self._extract_valid_params(
+                self._buffer, body_start, body_end, allow_fallback_tags=allow_fallback_tags
+            )
+            calls.append(
+                ToolCallItem(
+                    tool_index=self.current_tool_id,
+                    name=None if self.current_tool_name_sent else func_name,
+                    parameters=self._dsml_params_to_json(params),
+                )
+            )
+            self.current_tool_id += 1
+        else:
+            logger.warning(f"Model attempted to call undefined function: {func_name}")
+        self.current_tool_name_sent = False
+
+    @staticmethod
+    def _parse_strict_json_value(value: str) -> Any:
+        def reject_constant(token: str):
+            raise ValueError(f"Non-standard JSON constant: {token}")
+
+        parsed = json.loads(value, parse_constant=reject_constant)
+        json.dumps(parsed, allow_nan=False)
+        return parsed
+
+    def _dsml_params_to_json(self, params: List[tuple]) -> str:
+        """Convert V4.1 DSML parameter tuples to JSON using last-key-wins on duplicate keys."""
+        args = {}
+        for name, is_str, value in params:
+            if name in args:
+                logger.warning(f"Duplicate DSML tool parameter: {name}; keeping last value")
+            if is_str == "true":
+                args[name] = value
+            else:
+                try:
+                    args[name] = self._parse_strict_json_value(value)
+                except (json.JSONDecodeError, ValueError):
+                    # Preserve ordinary malformed values as strings, while rejecting
+                    # values that are valid Python JSON extensions such as NaN/Infinity.
+                    try:
+                        json.loads(value)
+                    except (json.JSONDecodeError, ValueError):
+                        args[name] = value
+                    else:
+                        continue
+        return json.dumps(args, ensure_ascii=False, allow_nan=False)
 
     def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
         # Buffer each invoke until its arguments can be emitted as complete JSON.
@@ -2014,52 +2153,146 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         normal_parts, calls = [], []
         while self._buffer:
             if not self._in_function_calls:
+                if "<" not in self._buffer:
+                    normal_parts.append(self._buffer)
+                    self._buffer = ""
+                    break
                 start = self._buffer.find(self.bot_token)
                 if start == -1:
                     partial = self._ends_with_partial_token(self._buffer, self.bot_token)
-                    normal_parts.append(self._buffer[:-partial] if partial else self._buffer)
-                    self._buffer = self._buffer[-partial:] if partial else ""
+                    emit_len = len(self._buffer) - partial
+                    if emit_len:
+                        normal_parts.append(self._buffer[:emit_len])
+                    self._buffer = self._buffer[emit_len:]
                     break
                 normal_parts.append(self._buffer[:start])
                 self._buffer = self._buffer[start + len(self.bot_token) :]
                 self._in_function_calls = True
 
+            tool_indices = self._get_tool_indices(tools)
             block_end = self._buffer.find(self.eot_token)
             body_end = len(self._buffer) if block_end == -1 else block_end
-            invoke = None
-            if self._buffer.find(self.invoke_end_token, 0, body_end) != -1:
-                invoke = self.invoke_regex.search(self._buffer, 0, body_end)
-            if invoke is not None:
-                name, body = invoke.groups()
-                if name in self._get_tool_indices(tools):
-                    calls.append(
-                        ToolCallItem(
-                            tool_index=self.current_tool_id,
-                            name=None if self.current_tool_name_sent else name,
-                            parameters=self._dsml_params_to_json(self.param_regex.findall(body)),
-                        )
-                    )
-                    self.current_tool_id += 1
-                else:
-                    logger.warning(f"Model attempted to call undefined function: {name}")
-                self.current_tool_name_sent = False
-                self._buffer = self._buffer[invoke.end() :]
-                continue
+            open_match = self._find_valid_invoke_open(self._buffer, 0, body_end)
+            if open_match is not None:
+                func_name = open_match.group(1)
+                body_start = open_match.end()
+                close_pos = self._buffer.find(self.invoke_end_token, body_start, body_end)
+                search_limit = close_pos if close_pos != -1 else body_end
+                next_open = self._find_valid_invoke_open(self._buffer, body_start, search_limit)
+
+                if next_open is not None:
+                    inv_end = next_open.start()
+                    fb_close = self._find_last_fallback_invoke_end(self._buffer, body_start, inv_end)
+                    if fb_close is not None:
+                        inv_end = fb_close.start()
+                    self._emit_invoke(func_name, body_start, inv_end, tool_indices, calls, allow_fallback_tags=True)
+                    self._buffer = self._buffer[next_open.start() :]
+                    continue
+
+                if close_pos != -1:
+                    self._emit_invoke(func_name, body_start, close_pos, tool_indices, calls, allow_fallback_tags=True)
+                    self._buffer = self._buffer[close_pos + len(self.invoke_end_token) :]
+                    continue
+
+                if block_end != -1:
+                    # </｜DSML｜ calls> arrived without a valid </｜DSML｜ invoke>: finalize
+                    # the open invoke with any recovered parameters (or "{}") so an already-
+                    # emitted tool head never ends with empty arguments.
+                    inv_end = block_end
+                    fb_close = self._find_last_fallback_invoke_end(self._buffer, body_start, block_end)
+                    if fb_close is not None:
+                        inv_end = fb_close.start()
+                    self._emit_invoke(func_name, body_start, inv_end, tool_indices, calls, allow_fallback_tags=True)
+                    self._in_function_calls = False
+                    self._buffer = self._buffer[block_end + len(self.eot_token) :]
+                    continue
+
+                if not self.current_tool_name_sent and func_name in tool_indices:
+                    calls.append(ToolCallItem(tool_index=self.current_tool_id, name=func_name, parameters=""))
+                    self.current_tool_name_sent = True
+                break
 
             if block_end != -1:
                 if self.current_tool_name_sent:
+                    calls.append(ToolCallItem(tool_index=self.current_tool_id, name=None, parameters="{}"))
                     self.current_tool_id += 1
                 self.current_tool_name_sent = False
                 self._in_function_calls = False
                 self._buffer = self._buffer[block_end + len(self.eot_token) :]
                 continue
-
-            if not self.current_tool_name_sent:
-                match = self.partial_invoke_regex.search(self._buffer)
-                if match and match.group(1) in self._get_tool_indices(tools):
-                    calls.append(ToolCallItem(tool_index=self.current_tool_id, name=match.group(1), parameters=""))
-                    self.current_tool_name_sent = True
             break
+
+        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+
+    def flush(self, tools: List[Tool]) -> StreamingParseResult:
+        """Flush buffered text or unclosed DSML invokes at normal stream completion (EOS)."""
+        if not self._buffer and not self.current_tool_name_sent:
+            return StreamingParseResult()
+
+        if not self._in_function_calls:
+            normal_text = self._buffer
+            self._buffer = ""
+            return StreamingParseResult(normal_text=normal_text)
+
+        tool_indices = self._get_tool_indices(tools)
+        normal_parts: List[str] = []
+        calls: List[ToolCallItem] = []
+
+        while self._buffer and self._in_function_calls:
+            calls_end_m = None
+            for m in self._fallback_calls_end_regex.finditer(self._buffer):
+                calls_end_m = m
+            block_end = calls_end_m.start() if calls_end_m is not None else len(self._buffer)
+
+            open_match = self._find_valid_invoke_open(self._buffer, 0, block_end)
+
+            if open_match is None:
+                if self.current_tool_name_sent:
+                    calls.append(ToolCallItem(tool_index=self.current_tool_id, name=None, parameters="{}"))
+                    self.current_tool_id += 1
+                    self.current_tool_name_sent = False
+                if calls_end_m is not None:
+                    self._in_function_calls = False
+                    self._buffer = self._buffer[calls_end_m.end() :]
+                    if self._buffer:
+                        normal_parts.append(self._buffer)
+                        self._buffer = ""
+                else:
+                    self._buffer = ""
+                    self._in_function_calls = False
+                break
+
+            func_name = open_match.group(1)
+            body_start = open_match.end()
+            # Skip a literal opener inside an already-open parameter string.
+            next_open = self._find_valid_invoke_open(self._buffer, body_start, block_end)
+            search_limit = next_open.start() if next_open is not None else block_end
+            fb_close = self._find_last_fallback_invoke_end(self._buffer, body_start, search_limit)
+
+            if fb_close is not None:
+                inv_end = fb_close.start()
+                advance_to = fb_close.end()
+            elif next_open is not None:
+                inv_end = next_open.start()
+                advance_to = next_open.start()
+            else:
+                inv_end = block_end
+                advance_to = calls_end_m.end() if calls_end_m is not None else len(self._buffer)
+
+            self._emit_invoke(func_name, body_start, inv_end, tool_indices, calls, allow_fallback_tags=True)
+            self._buffer = self._buffer[advance_to:]
+
+            if fb_close is None and next_open is None:
+                self._in_function_calls = False
+                if calls_end_m is not None and self._buffer:
+                    normal_parts.append(self._buffer)
+                    self._buffer = ""
+                break
+
+        if self.current_tool_name_sent:
+            calls.append(ToolCallItem(tool_index=self.current_tool_id, name=None, parameters="{}"))
+            self.current_tool_id += 1
+            self.current_tool_name_sent = False
 
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
 
@@ -2157,6 +2390,13 @@ class FunctionCallParser:
             final_normal_text = sp_result.normal_text
 
         return final_normal_text, final_calls
+
+    def flush(self) -> Tuple[str, list[ToolCallItem]]:
+        """Flush buffered output at normal end of stream."""
+        if not self.tools:
+            return "", []
+        result = self.detector.flush(self.tools)
+        return result.normal_text, result.calls
 
 
 # --- Qwen3-Coder 参数里 null 文本是否保留 ---
