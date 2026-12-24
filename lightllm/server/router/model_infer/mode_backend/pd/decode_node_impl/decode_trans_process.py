@@ -184,9 +184,9 @@ class _DecodeTransModule:
         return
 
     def _warmup(self):
+        cur_mem = self.mem_managers[self.device_id]
         for dp_index in range(self.args.dp // self.args.nnodes):
             with torch.cuda.stream(stream=self.copy_cuda_stream):
-                cur_mem = self.mem_managers[self.device_id]
                 cur_mem.read_page_kv_move_buffer_to_mem(
                     mem_indexes=[0],
                     page_index=0,
@@ -195,6 +195,8 @@ class _DecodeTransModule:
                     dp_world_size=self.dp_world_size,
                 )
                 torch.cuda.current_stream().synchronize()
+        if hasattr(cur_mem, "warmup_pd_trans"):
+            cur_mem.warmup_pd_trans(self.mem_managers)
         return
 
     @log_exception

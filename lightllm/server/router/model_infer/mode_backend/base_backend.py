@@ -47,7 +47,7 @@ from lightllm.distributed.communication_op import (
 )
 from lightllm.server.core.objs.shm_objs_io_buffer import ShmObjsIOBuffer
 from lightllm.server.router.model_infer.mode_backend.overlap_events import OverlapEventManager, OverlapEventPack
-from lightllm.server.router.model_infer.mode_backend.generic_post_process import sample
+from lightllm.server.router.model_infer.mode_backend.generic_post_process import sample, warmup_sampling_backend
 from lightllm.common.basemodel.triton_kernel.gather_token_id import scatter_token
 from lightllm.server.pd_io_struct import PDChunckedTransTaskRet
 from lightllm.server.multi_level_kv_cache import create_cache_placement_controller
@@ -306,6 +306,8 @@ class ModeBackend:
             # Draft weights and graphs must coexist with the target's prefill peak.
             self.model._check_max_len_infer()
 
+        self._warmup_sampling_backend()
+
         # Freeze after both models and graphs are ready, before accepting requests.
         frozen = freeze_decode_heap(self.run_mode)
         if frozen:
@@ -318,6 +320,25 @@ class ModeBackend:
         self.infer_loop_thread1 = threading.Thread(target=self.infer_loop, daemon=True)
         self.infer_loop_thread1.start()
         return
+
+    def _warmup_sampling_backend(self):
+        if self.args.sampling_backend != "flashinfer":
+            return
+        started = time.monotonic()
+        warmed = False
+        # Build FlashInfer's JIT sampling extension once per node before peers
+        # load it, so readiness does not expose cold compilation to live traffic.
+        if self.is_master_in_node:
+            warmed = warmup_sampling_backend(self.args.sampling_backend)
+        if self.node_gloo_group is not None and self.node_world_size > 1:
+            dist.barrier(group=self.node_gloo_group)
+        if not self.is_master_in_node:
+            warmed = warmup_sampling_backend(self.args.sampling_backend)
+        if warmed and self.is_master_in_node:
+            self.logger.info(
+                f"warmed sampling_backend={self.args.sampling_backend} "
+                f"node_rank={self.node_rank} wall_seconds={time.monotonic() - started:.3f}"
+            )
 
     def init_custom(self):
         pass

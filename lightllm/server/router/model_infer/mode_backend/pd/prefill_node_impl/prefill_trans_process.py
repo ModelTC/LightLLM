@@ -168,9 +168,9 @@ class _PrefillTransModule:
         return
 
     def _warmup(self):
+        cur_mem = self.mem_managers[self.device_id]
         for dp_index in range(self.args.dp // self.args.nnodes):
             with torch.cuda.stream(stream=self.copy_cuda_stream):
-                cur_mem = self.mem_managers[self.device_id]
                 cur_mem.write_mem_to_page_kv_move_buffer(
                     mem_indexes=[0],
                     page_index=0,
@@ -179,6 +179,8 @@ class _PrefillTransModule:
                     dp_world_size=self.dp_world_size,
                 )
                 torch.cuda.current_stream().synchronize()
+        if hasattr(cur_mem, "warmup_pd_trans"):
+            cur_mem.warmup_pd_trans(self.mem_managers)
         return
 
     def _fail_waiting_task_locked(self, task: PDChunckedTransTask, error_info: str, uncertain=False):

@@ -174,6 +174,10 @@ class DeepseekV4MemoryManager(MemoryManager):
                 round_tail=True,
             )
 
+    def warmup_pd_trans(self, mem_managers):
+        if getattr(self, "att_state_page_helper", None) is not None:
+            self.att_state_page_helper.warmup_checkpoints(mem_managers)
+
 
 class DeepseekV4AttStatePageHelper:
     """整块迁移请求的 SWA 和 compressor ring，保持物理槽位顺序。"""
@@ -182,14 +186,14 @@ class DeepseekV4AttStatePageHelper:
         self.mem_manager = mem_manager
         self.checkpoint_storages = {}
 
-    def _checkpoint(self, mem, checkpoint):
+    def _ensure_checkpoint_storage(self, mem, kind):
         from lightllm.common.state_cache_manager.layer_cache import LayerCache
 
-        kind, buffer_id = checkpoint
         name, size, nbytes = mem.pd_checkpoint_metas[kind]
-        if name not in self.checkpoint_storages:
+        storage = self.checkpoint_storages.get(name)
+        if storage is None:
             # Attach only the data, not allocator metadata or its initialization lock.
-            self.checkpoint_storages[name] = LayerCache(
+            storage = LayerCache(
                 size=size,
                 dtype=torch.uint8,
                 shape=(nbytes,),
@@ -199,7 +203,17 @@ class DeepseekV4AttStatePageHelper:
                 shm_name=name,
                 shm_create=False,
             )
-        return self.checkpoint_storages[name].buffer[buffer_id, 0]
+            self.checkpoint_storages[name] = storage
+        return storage
+
+    def _checkpoint(self, mem, checkpoint):
+        kind, buffer_id = checkpoint
+        return self._ensure_checkpoint_storage(mem, kind).buffer[buffer_id, 0]
+
+    def warmup_checkpoints(self, mem_managers):
+        for mem in mem_managers:
+            for kind in getattr(mem, "pd_checkpoint_metas", ()):
+                self._ensure_checkpoint_storage(mem, kind)
 
     def write_req_to_page(self, page_index, req_idx, dp_mems, checkpoint=None):
         page = self.mem_manager.kv_move_buffer[page_index].reshape(-1)

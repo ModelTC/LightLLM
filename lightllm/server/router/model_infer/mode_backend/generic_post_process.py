@@ -126,6 +126,31 @@ def _top_p_top_k(probs: torch.Tensor, top_ps: torch.Tensor, top_ks: torch.Tensor
     return probs_sort, probs_idx
 
 
+def warmup_sampling_backend(sampling_backend: Optional[str] = None) -> bool:
+    """Pre-build lazy JIT sampling kernels before the server reports ready."""
+    backend = get_env_start_args().sampling_backend if sampling_backend is None else sampling_backend
+    if backend != "flashinfer":
+        return False
+    if not (torch.cuda.is_available() and torch.version.cuda):
+        return False
+
+    from flashinfer.sampling import top_k_top_p_sampling_from_probs
+
+    device = torch.device("cuda")
+    probs = torch.full((1, 128), 1.0 / 128.0, dtype=torch.float32, device=device)
+    top_ks = torch.tensor([16], dtype=torch.int32, device=device)
+    top_ps = torch.tensor([0.9], dtype=torch.float32, device=device)
+    top_k_top_p_sampling_from_probs(
+        probs,
+        top_ks,
+        top_ps,
+        filter_apply_order="joint",
+        check_nan=False,
+    )
+    torch.cuda.current_stream().synchronize()
+    return True
+
+
 def _top_p_top_k_sample(
     reqs: List[InferReq],
     probs: torch.Tensor,
