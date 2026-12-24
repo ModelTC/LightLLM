@@ -36,30 +36,26 @@ class GrammarMetadataStore:
     ):
         assert page_size >= 4096, f"page_size must be >= 4096, got {page_size}"
         assert max_total_shm_bytes >= 0, f"max_total_shm_bytes must be non-negative, got {max_total_shm_bytes}"
-        assert max_entry_bytes >= 0, f"max_entry_bytes must be non-negative, got {max_entry_bytes}"
+        assert max_entry_bytes > 0, f"max_entry_bytes must be positive, got {max_entry_bytes}"
         self.page_size = int(page_size)
+        num_pages = int(max_total_shm_bytes) // self.page_size
+        assert num_pages > 0, f"max_total_shm_bytes must be >= page_size ({self.page_size}), got {max_total_shm_bytes}"
 
         self._lock = threading.RLock()
         self._resident: OrderedDict[MetaKey, _Entry] = OrderedDict()
 
-        self._pool_bytes = 0
-        self.pool_shm_name = ""
-        self._pool: Optional[GrammarShmPool] = None
-        num_pages = int(max_total_shm_bytes) // self.page_size
-        if num_pages > 0 and max_entry_bytes > 0:
-            self._pool_bytes = num_pages * self.page_size
-            self.pool_shm_name = get_service_shm_name(pool_shm_name)
-            self._pool = GrammarShmPool.create(
-                pool_name=self.pool_shm_name,
-                pool_bytes=self._pool_bytes,
-                page_size=self.page_size,
-            )
-
-        self._page_manager = ShmPageManager(num_pages if self._pool is not None else 0)
-        self._max_entry_bytes = min(int(max_entry_bytes), self._pool_bytes) if self._pool_bytes > 0 else 0
+        self._pool_bytes = num_pages * self.page_size
+        self.pool_shm_name = get_service_shm_name(pool_shm_name)
+        self._pool = GrammarShmPool.create(
+            pool_name=self.pool_shm_name,
+            pool_bytes=self._pool_bytes,
+            page_size=self.page_size,
+        )
+        self._page_manager = ShmPageManager(num_pages)
+        self._max_entry_bytes = min(int(max_entry_bytes), self._pool_bytes)
 
     @property
-    def pool(self) -> Optional[GrammarShmPool]:
+    def pool(self) -> GrammarShmPool:
         return self._pool
 
     def pool_info(self) -> Tuple[str, int]:
@@ -87,7 +83,7 @@ class GrammarMetadataStore:
         page_count = int(page_count)
         assert page_count > 0, f"page_count must be positive, got {page_count}"
         max_entry_pages = (self._max_entry_bytes + self.page_size - 1) // self.page_size
-        if self._pool_bytes <= 0 or page_count > max_entry_pages:
+        if page_count > max_entry_pages:
             return ((), 0)
 
         with self._lock:
@@ -117,12 +113,7 @@ class GrammarMetadataStore:
         gen = int(generation)
         with self._lock:
             expected_pages = (total_bytes + self.page_size - 1) // self.page_size if total_bytes > 0 else 0
-            if (
-                self._pool_bytes <= 0
-                or total_bytes <= 0
-                or total_bytes > self._max_entry_bytes
-                or len(pages) != expected_pages
-            ):
+            if total_bytes <= 0 or total_bytes > self._max_entry_bytes or len(pages) != expected_pages:
                 self._page_manager.release(pages)
                 return False
 

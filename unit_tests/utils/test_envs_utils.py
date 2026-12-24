@@ -393,10 +393,12 @@ def test_grammar_cache_env_helpers_defaults_overrides_and_validation(monkeypatch
     assert envs_utils.get_model_grammar_cache_max_bytes() == 1024
     assert envs_utils.get_model_grammar_cache_max_entry_bytes() == 0
 
-    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", "-5")
+    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", "0")
+    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES", "0")
     for fn in getters:
         fn.cache_clear()
     assert envs_utils.get_grammar_cache_max_total_shm_bytes() == 512 * 1024 * 1024
+    assert envs_utils.get_grammar_cache_max_entry_bytes() == 32 * 1024 * 1024
 
     for fn in getters:
         fn.cache_clear()

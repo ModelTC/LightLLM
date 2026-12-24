@@ -407,21 +407,19 @@ def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monke
 
 @pytest.mark.parametrize(
     "cache_kwargs",
-    [{"max_total_shm_bytes": 0}, {"max_total_shm_bytes": 64 * 1024, "max_entry_bytes": 0}],
+    [
+        {"max_total_shm_bytes": 0},
+        {"max_total_shm_bytes": 4095},
+        {"max_total_shm_bytes": 64 * 1024, "max_entry_bytes": 0},
+    ],
 )
-def test_compile_skips_query_when_cache_disabled(meta_env, monkeypatch, cache_kwargs):
+def test_store_and_compiler_reject_invalid_cache_limits(meta_env, cache_kwargs):
+    with pytest.raises(AssertionError):
+        GrammarMetadataStore(**cache_kwargs)
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        disabled = OutputGrammarCompiler(object(), 257, [256], **cache_kwargs)
-    try:
-
-        async def forbid_query(key):
-            raise AssertionError("query must be skipped when shared caching is disabled")
-
-        monkeypatch.setattr(disabled._meta, "query", forbid_query)
-        assert asyncio.run(disabled.compile("regex", "ab"))
-    finally:
-        disabled.shutdown()
+        with pytest.raises(AssertionError):
+            OutputGrammarCompiler(object(), 257, [256], **cache_kwargs)
 
 
 def test_local_singleflight_and_cancel_cleanup(meta_env, monkeypatch):
@@ -465,7 +463,6 @@ def test_local_singleflight_and_cancel_cleanup(meta_env, monkeypatch):
                     value="cancel_me",
                     job=job,
                     compile_fn=lambda k, v: (started.set(), block.wait(5), b"ok")[2],
-                    cache_enabled=False,
                     max_entry_bytes=0,
                 )
             )

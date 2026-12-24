@@ -57,9 +57,7 @@ class GrammarMetadataClient:
             config={"allow_pickle": False, "sync_request_timeout": self.rpc_timeout_s},
         )
         self.pool_shm_name, self.page_size = self._call("pool_info")
-        self._pool: Optional[GrammarShmPool] = (
-            GrammarShmPool.link(self.pool_shm_name, page_size=self.page_size) if self.pool_shm_name else None
-        )
+        self._pool = GrammarShmPool.link(self.pool_shm_name, page_size=self.page_size)
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
         """查询元数据 LRU，返回页号元组及单调递增版本号 ``generation``。"""
@@ -120,7 +118,6 @@ class GrammarMetadataClient:
 
     def close(self) -> None:
         with self._lock:
-            self._pool = None
             if self._connection is not None:
                 try:
                     self._connection.close()
@@ -228,23 +225,21 @@ class GrammarCache:
         kind: str,
         value: str,
         compile_fn: Callable[[str, str], bytes],
-        cache_enabled: bool,
         max_entry_bytes: int,
         timeout: Optional[float] = None,
     ) -> bytes:
         effective_timeout = self.timeout if timeout is None else float(timeout)
         deadline = time.monotonic() + effective_timeout
-        if cache_enabled:
-            entry = await self.backend.query(key)
-            if entry.exists:
-                try:
-                    return await self.backend.read(
-                        entry,
-                        shm_executor=self._shm_executor,
-                        async_threshold_bytes=self._async_shm_io_threshold_bytes,
-                    )
-                except ValueError as exc:
-                    logger.warning("Grammar cache read verification failed; recompiling locally: %s", exc)
+        entry = await self.backend.query(key)
+        if entry.exists:
+            try:
+                return await self.backend.read(
+                    entry,
+                    shm_executor=self._shm_executor,
+                    async_threshold_bytes=self._async_shm_io_threshold_bytes,
+                )
+            except ValueError as exc:
+                logger.warning("Grammar cache read verification failed; recompiling locally: %s", exc)
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -267,7 +262,6 @@ class GrammarCache:
                     value=value,
                     job=job,
                     compile_fn=compile_fn,
-                    cache_enabled=cache_enabled,
                     max_entry_bytes=max_entry_bytes,
                 )
             )
@@ -291,7 +285,6 @@ class GrammarCache:
         value: str,
         job: _LocalJob,
         compile_fn: Callable[[str, str], bytes],
-        cache_enabled: bool,
         max_entry_bytes: int,
     ) -> None:
         loop = asyncio.get_running_loop()
@@ -299,7 +292,7 @@ class GrammarCache:
             payload = await loop.run_in_executor(self._compile_executor, compile_fn, kind, value)
             if not payload:
                 raise ValueError("Compiled grammar payload is empty")
-            if cache_enabled and len(payload) <= max_entry_bytes:
+            if len(payload) <= max_entry_bytes:
                 await self.backend.write(
                     key,
                     payload,
@@ -328,13 +321,13 @@ class GrammarCache:
 # --- 私有辅助函数与任务结构 ---
 async def _read_entry_pages(
     *,
-    pool: Optional[GrammarShmPool],
+    pool: GrammarShmPool,
     entry: GrammarCacheEntry,
     verify_fn: Callable[[MetaKey, int], Any],
     shm_executor: Optional[ThreadPoolExecutor],
     async_threshold_bytes: int,
 ) -> bytes:
-    if not entry.exists or entry.key is None or pool is None:
+    if not entry.exists or entry.key is None:
         raise ValueError("Cannot read non-existent grammar cache entry")
     payload = await _run_shm_io(
         func=pool.read,
@@ -355,7 +348,7 @@ async def _read_entry_pages(
 
 async def _write_entry_pages(
     *,
-    pool: Optional[GrammarShmPool],
+    pool: GrammarShmPool,
     payload: bytes,
     alloc_fn: Callable[[int], Any],
     release_fn: Callable[[Tuple[int, ...]], Any],
@@ -364,7 +357,7 @@ async def _write_entry_pages(
     async_threshold_bytes: int,
 ) -> bool:
     total_bytes = len(payload)
-    if total_bytes <= 0 or pool is None:
+    if total_bytes <= 0:
         return False
     page_count = (total_bytes + pool.page_size - 1) // pool.page_size
     try:

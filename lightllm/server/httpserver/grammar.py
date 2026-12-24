@@ -72,17 +72,15 @@ class OutputGrammarCompiler:
         self._compiler_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="grammar-compile")
         assert cache_size >= 1, f"cache_size must be >= 1, got {cache_size}"
-        assert max_total_shm_bytes >= 0, f"max_total_shm_bytes must be non-negative, got {max_total_shm_bytes}"
-        assert max_entry_bytes >= 0, f"max_entry_bytes must be non-negative, got {max_entry_bytes}"
+        assert max_total_shm_bytes >= 4096, f"max_total_shm_bytes must be >= 4096, got {max_total_shm_bytes}"
+        assert max_entry_bytes > 0, f"max_entry_bytes must be positive, got {max_entry_bytes}"
         assert malloc_trim_min_bytes >= 0, f"malloc_trim_min_bytes must be non-negative, got {malloc_trim_min_bytes}"
         assert (
             validation_trim_min_bytes >= 0
         ), f"validation_trim_min_bytes must be non-negative, got {validation_trim_min_bytes}"
         self._cache_size = int(cache_size)
         self._max_total_shm_bytes = int(max_total_shm_bytes)
-        self._max_entry_bytes = (
-            min(int(max_entry_bytes), self._max_total_shm_bytes) if self._max_total_shm_bytes > 0 else 0
-        )
+        self._max_entry_bytes = min(int(max_entry_bytes), self._max_total_shm_bytes)
         self._malloc_trim_min_bytes = int(malloc_trim_min_bytes)
         self._validation_trim_min_bytes = int(validation_trim_min_bytes)
         self._malloc_trim_interval_s = float(malloc_trim_interval_s)
@@ -134,7 +132,6 @@ class OutputGrammarCompiler:
             kind=kind,
             value=value,
             compile_fn=self._compile,
-            cache_enabled=self._max_entry_bytes > 0,
             max_entry_bytes=self._max_entry_bytes,
             timeout=self.timeout,
         )
