@@ -328,9 +328,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                         has_yielded_result = True
                         yield result
                 return
-            except ServerBusyError:
-                # 关闭节点自限流时，不启用与该策略配套的 busy 重试，直接透传异常。
-                if not self.enable_pd_node_self_request_limit:
+            except ServerBusyError as exc:
+                # 关闭节点自限流或集群无可用节点 (503) 时，不启用 busy 重试，避免空转并直接透传。
+                if not self.enable_pd_node_self_request_limit or exc.status_code == 503:
                     raise
 
                 # 已向客户端输出 token 后不能从头生成，否则会产生重复内容。
@@ -385,7 +385,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 )
                 if not p_node or not d_node:
                     logger.error(f"{origin_request_id}: No p_node or d_node found")
-                    raise Exception(f"{origin_request_id}: No p_node or d_node found")
+                    raise ServerBusyError(f"{origin_request_id}: No p_node or d_node found", status_code=503)
 
                 pending_prefill_load_chars = len(prompt)
                 await self.pd_node_stats.add_dispatched_info(p_node=p_node, chars=pending_prefill_load_chars, req_num=1)
@@ -1088,11 +1088,15 @@ class PDManager:
     async def select_p_d_node(
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
+        if not self.prefill_nodes:
+            raise ServerBusyError("No available prefill nodes", status_code=503)
+        if not self.decode_nodes:
+            raise ServerBusyError("No available decode nodes", status_code=503)
         return await self.selector.select_p_d_node(prompt, sampling_params, multimodal_params)
 
     async def select_decode_node(
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> PD_Client_Obj:
         if not self.decode_nodes:
-            raise ServerBusyError("No available decode nodes")
+            raise ServerBusyError("No available decode nodes", status_code=503)
         return await self.selector.select_decode_node(prompt, sampling_params, multimodal_params)

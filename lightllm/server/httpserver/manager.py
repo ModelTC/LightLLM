@@ -465,7 +465,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     logger.error(
                         f"pd prefill node wait pd_event {handshake_timeout}s time out, group_req_id {group_request_id}"
                     )
-                    raise Exception(f"group_req_id {group_request_id} wait pd_event time out")
+                    raise ServerBusyError(f"group_req_id {group_request_id} wait pd_event time out")
 
                 decode_node_info: PDDecodeNodeInfo = pd_event.decode_node_info
                 sampling_params.pd_kv_trans_params.set(pickle.dumps(decode_node_info))

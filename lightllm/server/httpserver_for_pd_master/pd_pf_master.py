@@ -119,7 +119,7 @@ class HttpPdPrefillFirstManagerHelper:
                         multimodal_params=multimodal_params,
                     )
                 if d_node is None:
-                    raise ServerBusyError("pd prefill-first found no decode node")
+                    raise ServerBusyError("pd prefill-first found no decode node", status_code=503)
                 d_websocket = d_node.pick_websocket()
                 if d_websocket is None:
                     raise ServerBusyError("pd decode node has no live httpserver connection")
