@@ -11,7 +11,7 @@ from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
 
-from .metadata_store import GrammarMetadataStore, create_grammar_metadata_store
+from .metadata_store import GrammarMetadataStore
 
 logger = init_logger(__name__)
 
@@ -127,7 +127,14 @@ def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
     """Process entrypoint launched by ``process_manager.start_submodule_processes``."""
     import setproctitle
 
-    from lightllm.utils.envs_utils import get_unique_server_name
+    from lightllm.utils.envs_utils import (
+        get_grammar_cache_max_bytes,
+        get_grammar_cache_max_entry_bytes,
+        get_grammar_cache_max_items,
+        get_grammar_cache_max_total_shm_bytes,
+        get_grammar_shm_reserve_bytes,
+        get_unique_server_name,
+    )
     from lightllm.utils.graceful_utils import graceful_registry
     from lightllm.utils.process_check import start_parent_check_thread
 
@@ -138,7 +145,14 @@ def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
 
     # Metadata-only service never imports xgrammar or loads the tokenizer.
     # Lifecycle is governed by the launcher (via graceful_registry) rather than closing RPyC inside a signal handler.
-    server = GrammarMetadataServer(create_grammar_metadata_store())
+    store = GrammarMetadataStore(
+        max_items=get_grammar_cache_max_items(),
+        max_cache_bytes=get_grammar_cache_max_bytes(),
+        max_entry_bytes=get_grammar_cache_max_entry_bytes(),
+        max_total_shm_bytes=get_grammar_cache_max_total_shm_bytes(),
+        shm_reserve_bytes=get_grammar_shm_reserve_bytes(),
+    )
+    server = GrammarMetadataServer(store)
     server._build_server()
     pipe_writer.send("init ok")
     try:

@@ -593,7 +593,7 @@ async def profiler_stop() -> Response:
 async def shutdown():
     logger.info("Received signal to shutdown. Performing graceful shutdown...")
     compiler = getattr(g_objs.httpserver_manager, "output_grammar_compiler", None)
-    if compiler is not None and hasattr(compiler, "shutdown"):
+    if compiler is not None:
         compiler.shutdown()
     await asyncio.sleep(3)
 

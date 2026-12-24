@@ -521,7 +521,7 @@ def get_grammar_cache_max_bytes() -> int:
 
     作用：按序列化 JSON 的 UTF-8 字节数限制节点级共享 POSIX SHM 池常驻总量，超过上限时按 LRU 淘汰旧条目。
     价值：多 HTTP worker 共享同一份产物池，避免 ``W × 256 MiB`` 重复缓存与重复编译。
-    约束：单位为字节；设为 0 表示关闭共享 SHM 缓存（单次编译结果仍直接写入请求槽并随槽释放回收）；
+    约束：单位为字节；设为 0 表示关闭共享 SHM 缓存（单次编译结果仍直接写入请求槽并按槽复用）；
     负数或非法值会记录警告并回退默认值；实际单条常驻上限不会超过本值。
     """
     return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES", default=256 * 1024 * 1024, min_value=0)
@@ -531,7 +531,7 @@ def get_grammar_cache_max_bytes() -> int:
 def get_grammar_cache_max_entry_bytes() -> int:
     """节点级共享 XGrammar 缓存池允许写入的单条序列化语法字节上限（默认 32 MiB，非负整数，重启生效）。
 
-    作用：超限语法跳过共享缓存池，直接返回给当前请求写入请求槽 SHM，槽位释放后立即 ``unlink`` 归还 ``/dev/shm``。
+    作用：超限语法跳过共享缓存池，直接返回给当前请求写入请求槽 SHM（按槽复用）。
     价值：防止单条超大语法驱逐高频中小语法或长期占用 ``/dev/shm``。
     约束：单位为字节；设为 0 表示不写入共享缓存；负数或非法值会记录警告并回退默认值；
     实际生效值为与 ``LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES`` 的较小值。

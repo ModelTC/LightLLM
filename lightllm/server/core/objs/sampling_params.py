@@ -561,7 +561,20 @@ class SamplingParams(ctypes.Structure):
     async def get_compiled_grammar(self, compiler, validate_only: bool = False) -> Optional[bytes]:
         """获取编译器缓存中的结果，未命中时执行异步编译；无输出约束或仅校验时返回 None。"""
         # P/D node admission also uses this boundary for forwarded SamplingParams.
-        self._verify_non_grammar_constraints(compiler)
+        self._check_thinking_budget_config()
+        reasoning_end = self.constraint_out_params.guided_reasoning_end.to_list()
+        if reasoning_end:
+            # Use the output vocabulary, including added tokens, rather than the tokenizer's base vocabulary.
+            if compiler is not None:
+                vocab_size = compiler.vocab_size
+            else:
+                cls = type(self)
+                if not hasattr(cls, "vocab_size"):
+                    setattr(cls, "vocab_size", get_vocab_size(get_env_start_args().model_dir))
+                vocab_size = cls.vocab_size
+            for token_id in reasoning_end:
+                if not 0 <= token_id < vocab_size:
+                    raise ValueError(f"guided_reasoning_end token ID {token_id} must be in [0, {vocab_size})")
         for kind, constraint in (
             ("grammar", self.constraint_out_params.guided_grammar),
             ("regex", self.constraint_out_params.regular_constraint),
@@ -590,22 +603,6 @@ class SamplingParams(ctypes.Structure):
             raise ValueError("thinking_token_budget is not supported by the gpt-oss reasoning parser")
         if args.target_vocab_topk_sampling is not None:
             raise ValueError("thinking_token_budget requires disabling --target_vocab_topk_sampling")
-
-    def _verify_non_grammar_constraints(self, compiler) -> None:
-        self._check_thinking_budget_config()
-        reasoning_end = self.constraint_out_params.guided_reasoning_end.to_list()
-        if reasoning_end:
-            # Use the output vocabulary, including added tokens, rather than the tokenizer's base vocabulary.
-            if compiler is not None:
-                vocab_size = compiler.vocab_size
-            else:
-                cls = type(self)
-                if not hasattr(cls, "vocab_size"):
-                    setattr(cls, "vocab_size", get_vocab_size(get_env_start_args().model_dir))
-                vocab_size = cls.vocab_size
-            for token_id in reasoning_end:
-                if not 0 <= token_id < vocab_size:
-                    raise ValueError(f"guided_reasoning_end token ID {token_id} must be in [0, {vocab_size})")
 
     def to_dict(self):
         return {

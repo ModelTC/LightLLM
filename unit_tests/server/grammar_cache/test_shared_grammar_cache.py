@@ -334,9 +334,6 @@ def test_client_exits_on_rpc_base_exception(meta_env, monkeypatch):
 
 
 def test_pd_master_uses_local_key_lru_without_shm_or_cache_server(meta_env, monkeypatch):
-    from lightllm.server.core.objs.req import Req
-    from lightllm.utils.shm_utils import create_or_link_shm
-
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
         compiler = OutputGrammarCompiler(object(), 257, [256], cache_size=2, validate_only=True)
@@ -362,14 +359,6 @@ def test_pd_master_uses_local_key_lru_without_shm_or_cache_server(meta_env, monk
         assert calls == [("regex", "a"), ("regex", "b"), ("regex", "c")]
     finally:
         compiler.shutdown()
-
-    req = Req()
-    req.index_in_shm_mem = 7
-    req.sample_params.init(None, regular_constraint="ab")
-    req.set_compiled_grammar(b"payload")
-    req.unlink_compiled_grammar()
-    with pytest.raises(FileNotFoundError):
-        create_or_link_shm("shm_grammar_7", -1, force_mode="link")
 
 
 def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monkeypatch):

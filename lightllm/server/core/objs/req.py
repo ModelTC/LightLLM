@@ -14,8 +14,7 @@ from lightllm.utils.config_utils import is_hybrid_att_model
 from lightllm.utils.kv_cache_utils import compute_token_list_hash
 from typing import Any, Dict, Optional, Union
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.shm_utils import ServiceSharedMemory, create_or_link_shm, get_service_shm_name
-from lightllm.server.grammar_cache.shm_io import check_shm_capacity
+from lightllm.utils.shm_utils import create_or_link_shm
 from .logprob_utils import logprob_info
 from .token_metadata import ReqFinalTokenMetadata
 
@@ -292,31 +291,13 @@ class Req(ctypes.Structure):
         """在请求转发 Router 前，将 HTTP 侧编译好的语法写入当前请求槽的共享内存。"""
         if not payload:
             return
-        # 共享内存按请求槽复用，槽位释放时 unlink 归还 /dev/shm。
-        # 创建时校验 /dev/shm 可用空间，避免延迟分配触发 SIGBUS。
-        shm = create_or_link_shm(
-            f"shm_grammar_{self.index_in_shm_mem}",
-            len(payload),
-            force_mode="create",
-            init_fn=lambda block: check_shm_capacity(block, reserve_bytes=0),
-        )
+        # 共享内存按请求槽复用，只在旧请求释放该槽后重建。
+        # 按编译结果的实际长度创建内存块，读取侧直接使用块长度，无需在 Req 中另存长度字段。
+        shm = create_or_link_shm(f"shm_grammar_{self.index_in_shm_mem}", len(payload), force_mode="create")
         try:
             shm.buf[: len(payload)] = payload
         finally:
             shm.close()
-
-    def unlink_compiled_grammar(self) -> None:
-        """槽位释放后清理该请求的语法共享内存，防止超大语法长期占用 /dev/shm。"""
-        if not self.sample_params.constraint_out_params.has_grammar_constraint():
-            return
-        try:
-            shm = ServiceSharedMemory(name=get_service_shm_name(f"shm_grammar_{self.index_in_shm_mem}"), create=False)
-            try:
-                shm.unlink()
-            finally:
-                shm.close()
-        except FileNotFoundError:
-            pass
 
     def get_compiled_grammar(self) -> Optional[bytes]:
         # 无语法约束的请求（包括仅有思考预算）跳过读取，避免误读旧请求留下的语法。

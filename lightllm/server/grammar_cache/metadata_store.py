@@ -201,25 +201,6 @@ class GrammarMetadataStore:
             self._free_pages.append(int(page))
 
 
-def create_grammar_metadata_store() -> GrammarMetadataStore:
-    """Construct the node-wide ``GrammarMetadataStore`` from environment limits."""
-    from lightllm.utils.envs_utils import (
-        get_grammar_cache_max_bytes,
-        get_grammar_cache_max_entry_bytes,
-        get_grammar_cache_max_items,
-        get_grammar_cache_max_total_shm_bytes,
-        get_grammar_shm_reserve_bytes,
-    )
-
-    return GrammarMetadataStore(
-        max_items=get_grammar_cache_max_items(),
-        max_cache_bytes=get_grammar_cache_max_bytes(),
-        max_entry_bytes=get_grammar_cache_max_entry_bytes(),
-        max_total_shm_bytes=get_grammar_cache_max_total_shm_bytes(),
-        shm_reserve_bytes=get_grammar_shm_reserve_bytes(),
-    )
-
-
 @dataclass
 class _Entry:
     # 缓存逻辑键 (serialization_version, kind, value)，用于在 resident LRU 中索引

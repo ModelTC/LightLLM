@@ -122,7 +122,7 @@ def test_http_generate_only_wraps_client_output(mode, slave):
         params.init(tokenizer, stop_sequences="END", max_new_tokens=10)
         websocket, pd_event = object(), object()
 
-        async def raw_results(prompt, sampling_params, multimodal, request, upload, event):
+        async def raw_results(prompt, sampling_params, multimodal, request, upload, event, compiled_grammar=None):
             assert upload is websocket
             assert event is pd_event
             yield 80, "helloENDextra", {"id": 10}, FinishStatus(FinishStatus.FINISHED_STOP)

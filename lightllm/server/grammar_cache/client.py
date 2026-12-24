@@ -81,18 +81,10 @@ class GrammarMetadataClient:
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bytes:
         """Read ``entry`` from local SHM and verify per-page MD5 digests; raises ``ValueError`` on mismatch."""
-        if not entry.exists or self._pool_shm is None:
-            raise ValueError("Cannot read non-existent grammar cache entry")
-        return await _run_shm_io(
-            func=read_pages_with_md5,
-            kwargs={
-                "shm_buf": self._pool_shm.buf,
-                "page_indexes": entry.page_indexes,
-                "total_bytes": entry.total_bytes,
-                "page_digests": entry.page_digests,
-                "page_size": self.page_size,
-            },
-            payload_len=entry.total_bytes,
+        return await _read_entry_pages(
+            shm_buf=self._pool_shm.buf if self._pool_shm is not None else None,
+            entry=entry,
+            page_size=self.page_size,
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
         )
@@ -105,38 +97,26 @@ class GrammarMetadataClient:
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
         """Allocate pages, write locally with per-page MD5, and publish into the server LRU (best-effort)."""
-        total_bytes = len(payload)
-        if total_bytes <= 0 or self._pool_shm is None:
-            return False
-        page_count = (total_bytes + self.page_size - 1) // self.page_size
-        try:
-            status, pages = await asyncio.to_thread(self._call, "alloc_pages", page_count)
+
+        def _alloc(page_count: int) -> Tuple[int, ...]:
+            status, pages = self._call("alloc_pages", page_count)
             if status == "busy":
                 code, msg = pages
                 raise ServerBusyError(msg, status_code=int(code))
-            page_indexes = tuple(pages)
-            if not page_indexes:
-                return False
-            try:
-                page_digests = await _run_shm_io(
-                    func=write_pages_with_md5,
-                    kwargs={
-                        "shm_buf": self._pool_shm.buf,
-                        "page_indexes": page_indexes,
-                        "payload": payload,
-                        "page_size": self.page_size,
-                    },
-                    payload_len=total_bytes,
-                    shm_executor=shm_executor,
-                    async_threshold_bytes=async_threshold_bytes,
-                )
-            except BaseException:
-                await asyncio.to_thread(self._call, "release_pages", page_indexes)
-                raise
-            return bool(await asyncio.to_thread(self._call, "publish", *key, page_indexes, total_bytes, page_digests))
-        except (ServerBusyError, ValueError, RuntimeError) as exc:
-            logger.warning("Skipping shared grammar cache write: %s", exc)
-            return False
+            return tuple(pages)
+
+        return await _write_entry_pages(
+            shm_buf=self._pool_shm.buf if self._pool_shm is not None else None,
+            page_size=self.page_size,
+            payload=payload,
+            alloc_fn=lambda page_count: asyncio.to_thread(_alloc, page_count),
+            release_fn=lambda pages: asyncio.to_thread(self._call, "release_pages", pages),
+            publish_fn=lambda pages, total, digests: asyncio.to_thread(
+                self._call, "publish", *key, pages, total, digests
+            ),
+            shm_executor=shm_executor,
+            async_threshold_bytes=async_threshold_bytes,
+        )
 
     async def stats(self) -> Dict[str, int]:
         return dict(await asyncio.to_thread(self._call, "stats"))
@@ -193,18 +173,10 @@ class LocalGrammarCacheClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bytes:
-        if not entry.exists or self.store.pool_buf is None:
-            raise ValueError("Cannot read non-existent grammar cache entry")
-        return await _run_shm_io(
-            func=read_pages_with_md5,
-            kwargs={
-                "shm_buf": self.store.pool_buf,
-                "page_indexes": entry.page_indexes,
-                "total_bytes": entry.total_bytes,
-                "page_digests": entry.page_digests,
-                "page_size": self.store.page_size,
-            },
-            payload_len=entry.total_bytes,
+        return await _read_entry_pages(
+            shm_buf=self.store.pool_buf,
+            entry=entry,
+            page_size=self.store.page_size,
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
         )
@@ -216,39 +188,25 @@ class LocalGrammarCacheClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
-        total_bytes = len(payload)
-        if total_bytes <= 0 or self.store.pool_buf is None:
-            return False
-        page_count = (total_bytes + self.store.page_size - 1) // self.store.page_size
-        try:
-            page_indexes = self.store.alloc_pages(page_count)
-            if not page_indexes:
-                return False
-            try:
-                page_digests = await _run_shm_io(
-                    func=write_pages_with_md5,
-                    kwargs={
-                        "shm_buf": self.store.pool_buf,
-                        "page_indexes": page_indexes,
-                        "payload": payload,
-                        "page_size": self.store.page_size,
-                    },
-                    payload_len=total_bytes,
-                    shm_executor=shm_executor,
-                    async_threshold_bytes=async_threshold_bytes,
-                )
-            except BaseException:
-                self.store.release_pages(page_indexes)
-                raise
-            return self.store.publish(
-                key=key,
-                page_indexes=page_indexes,
-                total_bytes=total_bytes,
-                page_digests=page_digests,
-            )
-        except (ServerBusyError, ValueError, RuntimeError) as exc:
-            logger.warning("Skipping shared grammar cache write: %s", exc)
-            return False
+        async def _alloc(page_count: int) -> Tuple[int, ...]:
+            return self.store.alloc_pages(page_count)
+
+        async def _release(pages: Tuple[int, ...]) -> None:
+            self.store.release_pages(pages)
+
+        async def _publish(pages: Tuple[int, ...], total: int, digests: Tuple[bytes, ...]) -> bool:
+            return self.store.publish(key=key, page_indexes=pages, total_bytes=total, page_digests=digests)
+
+        return await _write_entry_pages(
+            shm_buf=self.store.pool_buf,
+            page_size=self.store.page_size,
+            payload=payload,
+            alloc_fn=_alloc,
+            release_fn=_release,
+            publish_fn=_publish,
+            shm_executor=shm_executor,
+            async_threshold_bytes=async_threshold_bytes,
+        )
 
     async def stats(self) -> Dict[str, int]:
         return self.store.stats()
@@ -371,9 +329,6 @@ class GrammarCache:
             if not job.future.done():
                 job.future.set_result(payload)
         except Exception as exc:
-            with self._inflight_lock:
-                if self._inflight.get(key) is job:
-                    del self._inflight[key]
             err = exc if isinstance(exc, ValueError) else ValueError(f"Failed to compile {kind} grammar: {exc}")
             if not isinstance(exc, ValueError):
                 logger.exception("Failed to compile %s output grammar", kind)
@@ -388,6 +343,72 @@ class GrammarCache:
 
 
 # --- 私有辅助函数与任务结构 ---
+async def _read_entry_pages(
+    *,
+    shm_buf: Optional[memoryview],
+    entry: GrammarCacheEntry,
+    page_size: int,
+    shm_executor: Optional[ThreadPoolExecutor],
+    async_threshold_bytes: int,
+) -> bytes:
+    if not entry.exists or shm_buf is None:
+        raise ValueError("Cannot read non-existent grammar cache entry")
+    return await _run_shm_io(
+        func=read_pages_with_md5,
+        kwargs={
+            "shm_buf": shm_buf,
+            "page_indexes": entry.page_indexes,
+            "total_bytes": entry.total_bytes,
+            "page_digests": entry.page_digests,
+            "page_size": page_size,
+        },
+        payload_len=entry.total_bytes,
+        shm_executor=shm_executor,
+        async_threshold_bytes=async_threshold_bytes,
+    )
+
+
+async def _write_entry_pages(
+    *,
+    shm_buf: Optional[memoryview],
+    page_size: int,
+    payload: bytes,
+    alloc_fn: Callable[[int], Any],
+    release_fn: Callable[[Tuple[int, ...]], Any],
+    publish_fn: Callable[[Tuple[int, ...], int, Tuple[bytes, ...]], Any],
+    shm_executor: Optional[ThreadPoolExecutor],
+    async_threshold_bytes: int,
+) -> bool:
+    total_bytes = len(payload)
+    if total_bytes <= 0 or shm_buf is None:
+        return False
+    page_count = (total_bytes + page_size - 1) // page_size
+    try:
+        page_indexes = await alloc_fn(page_count)
+        if not page_indexes:
+            return False
+        try:
+            page_digests = await _run_shm_io(
+                func=write_pages_with_md5,
+                kwargs={
+                    "shm_buf": shm_buf,
+                    "page_indexes": page_indexes,
+                    "payload": payload,
+                    "page_size": page_size,
+                },
+                payload_len=total_bytes,
+                shm_executor=shm_executor,
+                async_threshold_bytes=async_threshold_bytes,
+            )
+        except BaseException:
+            await release_fn(page_indexes)
+            raise
+        return bool(await publish_fn(page_indexes, total_bytes, page_digests))
+    except (ServerBusyError, ValueError, RuntimeError) as exc:
+        logger.warning("Skipping shared grammar cache write: %s", exc)
+        return False
+
+
 async def _run_shm_io(
     *,
     func: Callable[..., Any],
