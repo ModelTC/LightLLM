@@ -74,7 +74,9 @@ def test_real_haproxy_starts_with_a_low_fd_hard_limit(tmp_path):
 
 
 @pytest.fixture
-def haproxy_proxy(tmp_path, request):
+def haproxy_proxy(tmp_path, request, monkeypatch):
+    monkeypatch.delenv("LIGHTLLM_PD_MASTER_MIN_HEALTHY_WORKERS", raising=False)
+    worker_count = 16 if getattr(request, "param", None) == "sixteen_workers" else 2
     binary = get_test_haproxy_binary()
     block_initial = getattr(request, "param", None) == "block_initial_health_checks"
     state = {
@@ -84,7 +86,9 @@ def haproxy_proxy(tmp_path, request):
         "release_initial_probes": threading.Event(),
         "stream_disconnected": threading.Event(),
         "runtime": tmp_path,
-        "probe_status": {worker: {path: 200 for path in ("/liveness", "/readiness", "/health")} for worker in range(2)},
+        "probe_status": {
+            worker: {path: 200 for path in ("/liveness", "/readiness", "/health")} for worker in range(worker_count)
+        },
         "probe_delays": {},
         "probe_observations": [],
     }
@@ -153,7 +157,7 @@ def haproxy_proxy(tmp_path, request):
     threads = []
     haproxy = None
     try:
-        for worker_id in range(2):
+        for worker_id in range(worker_count):
             server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
             server.daemon_threads = True
             server.worker_id = worker_id
@@ -168,7 +172,7 @@ def haproxy_proxy(tmp_path, request):
             run_mode="pd_master",
             host="0.0.0.0" if getattr(request, "param", None) == "wildcard_bind" else "127.0.0.1",
             port=public_port,
-            httpserver_workers=2,
+            httpserver_workers=worker_count,
         )
         worker_ports = [server.server_port for server in servers]
         state_file = tmp_path / "haproxy-health.state"
@@ -431,6 +435,52 @@ def test_real_haproxy_requires_every_worker_for_each_probe(haproxy_proxy, path, 
         assert _probe_response(opener, base_url, path, method)[:2] == (200, b"")
     else:
         assert json.loads(_probe_response(opener, base_url, path, method)[1]) == success_body
+
+
+@pytest.mark.parametrize("haproxy_proxy", ["sixteen_workers"], indirect=True)
+def test_real_haproxy_partial_outage_and_recovery(haproxy_proxy):
+    """With 16 workers, 12 ready and 12 healthy are both required."""
+    base_url, opener, state = haproxy_proxy
+
+    def set_status(path, workers, status):
+        with state["lock"]:
+            for worker in workers:
+                state["probe_status"][worker][path] = status
+
+    def wait_for_routes(expected):
+        # A successful aggregate probe does not imply that every recovered
+        # worker has been checked yet. Wait for the entire expected pool.
+        deadline = time.monotonic() + 15
+        while True:
+            seen = set()
+            for _ in range(64):
+                code, body, _ = _probe_response(opener, base_url, "/worker")
+                assert code == 200
+                seen.add(json.loads(body)["worker_id"])
+            if seen == expected:
+                return
+            assert time.monotonic() < deadline, seen
+            time.sleep(0.1)
+
+    wait_for_routes(set(range(16)))
+    set_status("/readiness", range(5), 503)
+    _wait_for_probe_response(opener, base_url, "/readiness", 503)
+    assert _probe_response(opener, base_url, "/health")[0] == 503
+    assert _probe_response(opener, base_url, "/get_server_info")[0] == 200
+
+    set_status("/readiness", [4], 200)
+    _wait_for_probe_response(opener, base_url, "/health", 200)
+    wait_for_routes(set(range(4, 16)))
+
+    set_status("/health", range(5), 503)
+    _wait_for_probe_response(opener, base_url, "/healthz", 503)
+    assert _probe_response(opener, base_url, "/readiness")[0] == 200
+    set_status("/health", [4], 200)
+    _wait_for_probe_response(opener, base_url, "/health", 200)
+
+    for path in ("/readiness", "/health"):
+        set_status(path, range(4), 200)
+    wait_for_routes(set(range(16)))
 
 
 def test_real_haproxy_allows_slow_health_checks_and_rejects_a_timed_out_worker(haproxy_proxy):
