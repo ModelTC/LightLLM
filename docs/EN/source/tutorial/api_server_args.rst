@@ -421,7 +421,9 @@ Scheduling Parameters
       remaining prefill tokens to the front of the normal queue. Preserve the relative order
       of all other normal requests. Fully processed prompts of unfinished requests count as zero. This mode is mainly
       intended for Prefill nodes in PD-disaggregated deployments to improve TTFT for some short
-      requests.
+      requests. On these nodes, while the same normal queue head makes no KV progress, another
+      chunk of the promoted request can continue. A different request may pass the head only
+      when the number of ready normal requests falls below its previous minimum at promotion.
     * ``hrrn``: keep negative-priority prefill requests first, then order normal requests with
       token-based Highest Response Ratio Next. Aging starts when a normal request first participates in HRRN ordering.
       The response ratio uses the number of prefill
