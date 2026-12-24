@@ -2,6 +2,7 @@ import dataclasses
 
 import torch
 
+from lightllm.common.attention.paged_mqa import guarded_paged_mqa_lengths
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo, paged_mqa_metadata_row_limit
 from lightllm.models.deepseek_v4.triton_kernel.build_c4_indexer_page_table import build_c4_indexer_page_table
 from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import build_swa_indices
@@ -87,7 +88,7 @@ class DeepseekV41InferStateInfo(DeepseekV4InferStateInfo):
         hold_req_id = self.req_manager.HOLD_REQUEST_ID
         valid_lengths = ((self.position_ids + 1) // ratio).to(torch.int32)
         valid_lengths.masked_fill_(self.dsv4_sparse_req_idx == hold_req_id, 0)
-        context_lengths = valid_lengths.clamp_min(1).view(-1, 1)
+        context_lengths = guarded_paged_mqa_lengths(valid_lengths, minimum=1)
         page_table = build_c4_indexer_page_table(
             self.b_req_idx if request_pages else self.dsv4_sparse_req_idx,
             self.b_seq_len // ratio if request_pages else valid_lengths,
