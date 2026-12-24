@@ -70,21 +70,64 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
     def method_name(self):
         return "fp8w8a8-b128-deepgemm"
 
+    @staticmethod
+    def warmup_lengths(max_m: int):
+        # SM90 normal GEMM selects layouts by ceil(M / {16, 32, 48, 64, 96, 128, 256}).
+        # Cover small sub-tile boundaries and every 64-row interval without changing the Triton autotune grid.
+        return sorted(m for m in {1, 16, 32, 48, 96, max_m, *range(64, max_m + 1, 64)} if m <= max_m)
+
     @torch.no_grad()
     def warmup(self, weight_pack: WeightPack, max_m: int, dtype: torch.dtype):
-        # SM90 normal GEMM selects layouts by ceil(M / {16, 32, 64, 128, 256}).
-        # Cover each 64-row interval without changing the Triton autotune grid.
+        self._warmup_dense_lengths(weight_pack, max_m, dtype, self.warmup_lengths(max_m))
+
+    @torch.no_grad()
+    def _warmup_dense_lengths(self, weight_pack: WeightPack, max_m: int, dtype: torch.dtype, lengths):
+        valid_lengths = [m for m in lengths if 1 <= m <= max_m]
+        if not valid_lengths:
+            return
         n, k = weight_pack.weight.shape
         device = weight_pack.weight.device
-        quant = torch.zeros((max_m, k), dtype=weight_pack.weight.dtype, device=device)
-        out = torch.empty((max_m, n), dtype=dtype, device=device)
-        lengths = sorted({1, 16, 32, max_m, *range(64, max_m + 1, 64)})
-        for m in lengths:
-            if m > max_m:
-                continue
+        buf_m = max(valid_lengths)
+        quant = torch.zeros((buf_m, k), dtype=weight_pack.weight.dtype, device=device)
+        out = torch.empty((buf_m, n), dtype=dtype, device=device)
+        for m in valid_lengths:
             # Each M needs its own TMA-aligned column-major scale stride.
             scale = torch.ones((k // self.block_size, (m + 3) // 4 * 4), dtype=torch.float32, device=device).T[:m]
             _deepgemm_fp8_nt((quant[:m], scale), (weight_pack.weight, weight_pack.weight_scale), out[:m])
+        torch.cuda.synchronize()
+
+    @staticmethod
+    def moe_grouped_warmup_lengths(max_m: int, alignment: int = 128):
+        if max_m <= alignment:
+            return [alignment]
+        return list(range(alignment, max_m + 1, alignment))
+
+    @torch.no_grad()
+    def warmup_moe_grouped(self, weight_pack: WeightPack, max_m: int, dtype: torch.dtype, lengths=None):
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
+            deepgemm_grouped_fp8_nt_contiguous,
+        )
+
+        alignment = deep_gemm.get_mk_alignment_for_contiguous_layout() if HAS_DEEPGEMM else 128
+        if lengths is None:
+            lengths = self.moe_grouped_warmup_lengths(max_m, alignment=alignment)
+        valid_lengths = [m for m in lengths if m >= alignment and m % alignment == 0]
+        if not valid_lengths:
+            return
+        _, n, k = weight_pack.weight.shape
+        device = weight_pack.weight.device
+        buf_m = max(valid_lengths)
+        quant = torch.zeros((buf_m, k), dtype=weight_pack.weight.dtype, device=device)
+        out = torch.empty((buf_m, n), dtype=dtype, device=device)
+        m_indices = torch.zeros((buf_m,), dtype=torch.int32, device=device)
+        for m in valid_lengths:
+            scale = torch.ones((k // self.block_size, (m + 3) // 4 * 4), dtype=torch.float32, device=device).T[:m]
+            deepgemm_grouped_fp8_nt_contiguous(
+                (quant[:m], scale),
+                (weight_pack.weight, weight_pack.weight_scale),
+                out[:m],
+                m_indices[:m],
+            )
         torch.cuda.synchronize()
 
     def quantize(self, weight: torch.Tensor, output: WeightPack):

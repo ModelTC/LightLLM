@@ -54,6 +54,7 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
     transformer_layer_infer_class = DeepseekV41TransformerLayerInfer
     post_layer_infer_class = DeepseekV41PostLayerInfer
     infer_state_class = DeepseekV41InferStateInfo
+    uses_shifted_mhc = True
 
     def autotune_layers(self):
         # Engram, shared KV sources and decoder selection are absent from layer 0.

@@ -67,6 +67,7 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
     has_vision = False
     has_bidirectional_image_attention = False
     decode_autotune_kernel_type = AutotuneKernelType.DECODE
+    uses_shifted_mhc = False
 
     pre_and_post_weight_class = DeepseekV4PreAndPostLayerWeight
     transformer_weight_class = DeepseekV4TransformerLayerWeight
@@ -187,6 +188,51 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         # Decode tunes GENERAL kernels with its padded graph rows instead of synthetic prefill requests.
         if self.args.run_mode != "decode":
             super()._autotune_warmup()
+
+    def _kernel_warmup(self):
+        super()._kernel_warmup()
+        layers = getattr(self, "trans_layers_weight", None)
+        if self.args.run_mode != "prefill" or not layers or not hasattr(self, "batch_max_tokens"):
+            return
+        layer0 = layers[0]
+        if not hasattr(layer0, "hc_attn_fn_"):
+            return
+        from lightllm.common.basemodel.triton_kernel.mhc.pre_norm import (
+            mhc_pre_norm_warmup_lengths,
+            warmup_mhc_pre_norm,
+        )
+        from lightllm.utils.dist_utils import get_current_rank_in_node, get_node_world_size
+
+        kwargs = dict(
+            max_tokens=self.batch_max_tokens,
+            fn=layer0.hc_attn_fn_.weight,
+            scale=layer0.hc_attn_scale_.weight,
+            base=layer0.hc_attn_base_.weight,
+            norm_weight=layer0.attn_norm_.weight,
+            streams=self.config["hc_mult"],
+            rms_eps=self.config.get("rms_norm_eps", 1e-6),
+            norm_eps=self.config.get("rms_norm_eps", 1e-6),
+            hc_eps=self.config["hc_eps"],
+            sinkhorn_iters=self.config["hc_sinkhorn_iters"],
+            shifted=self.uses_shifted_mhc,
+        )
+        all_lengths = mhc_pre_norm_warmup_lengths(self.batch_max_tokens)
+        node_world_size = get_node_world_size() if torch.distributed.is_initialized() else 1
+        if node_world_size > 1:
+            rank_in_node = get_current_rank_in_node()
+            mine = all_lengths[rank_in_node::node_world_size]
+            rest = [t for i, t in enumerate(all_lengths) if i % node_world_size != rank_in_node]
+            warmup_mhc_pre_norm(lengths=mine, **kwargs)
+            torch.distributed.barrier()
+            warmup_mhc_pre_norm(lengths=rest, **kwargs)
+        else:
+            warmup_mhc_pre_norm(lengths=all_lengths, **kwargs)
+        logger.info(
+            "Warmed mHC pre-norm kernels across %s lengths through %s tokens (shifted=%s)",
+            len(all_lengths),
+            self.batch_max_tokens,
+            self.uses_shifted_mhc,
+        )
 
     def _check_max_len_infer(self):
         if self.args.run_mode != "decode":

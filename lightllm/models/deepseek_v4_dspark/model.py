@@ -263,9 +263,18 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
     def _kernel_warmup(self):
         if self.args.run_mode != "prefill":
             return
-        # On GIN-only P nodes no draft proposal is ever dispatched.
+        # On GIN-only P nodes no draft proposal is dispatched, but KV-only commits
+        # still run main_proj_weight_ and context_wkv_weight across all prefill lengths.
         if getattr(dist_group_manager, "fi_gin", None) is None:
             super()._kernel_warmup()
+        else:
+            kv_commit_weights = [
+                getattr(self.pre_post_weight, "main_proj_weight_", None),
+                getattr(self, "context_wkv_weight", None),
+            ]
+            max_m = getattr(self.main_model, "batch_max_tokens", getattr(self, "batch_max_tokens", 0))
+            if max_m > 0:
+                self._warm_sm90_fp8_weights(kv_commit_weights, max_m)
         torch.distributed.barrier()
         lengths = self.main_model.autotune_lengths()
         for input_len in lengths:

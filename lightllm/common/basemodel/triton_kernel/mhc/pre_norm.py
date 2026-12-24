@@ -86,7 +86,7 @@ def _hc_mix_weights(
     return pre_values, post_values, matrix
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["gemm_stride_s", "sqrsum_stride_s"])
 def _hc_pre_norm_kernel(
     x,  # 输入 [T, S * H]，bf16；逻辑形状 [T, S, H]。
     gemm_partial,
@@ -717,3 +717,98 @@ def hc_pre_norm_shifted(x, previous_pre, fn, scale, base, norm_weight, rms_eps, 
         2.0,
         previous_pre=previous_pre,
     )
+
+
+def mhc_pre_norm_warmup_lengths(max_tokens: int) -> list[int]:
+    """Token counts covering every 64-row split-K bucket (plus H100 JSON transitions)."""
+    if max_tokens <= 0:
+        return []
+    candidates = {1, 32, 64, 128, 385, max_tokens, *range(64, max_tokens + 1, 64)}
+    return sorted(t for t in candidates if 1 <= t <= max_tokens)
+
+
+@torch.no_grad()
+def warmup_mhc_pre_norm(
+    max_tokens: int,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    norm_weight: torch.Tensor,
+    streams: int,
+    rms_eps: float,
+    norm_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    post_multiplier: float = 2.0,
+    shifted: bool = False,
+    lengths=None,
+) -> int:
+    """Pre-compile DeepGEMM split-K projection and Triton mHC pre-norm kernels across n_splits."""
+    if streams != 4 or max_tokens <= 0:
+        return 0
+    if lengths is None:
+        lengths = mhc_pre_norm_warmup_lengths(max_tokens)
+    valid_lengths = [t for t in lengths if 1 <= t <= max_tokens]
+    if not valid_lengths:
+        return 0
+    hidden = norm_weight.shape[0]
+    device = norm_weight.device
+    dtype = norm_weight.dtype
+    buf_tokens = max(valid_lengths)
+    x = torch.zeros((buf_tokens, streams * hidden), dtype=dtype, device=device)
+    if shifted:
+        prev_pre = torch.zeros((buf_tokens, streams), dtype=torch.float32, device=device)
+        fused_lengths = [t for t in valid_lengths if 32 <= t <= 128]
+        if fused_lengths and dtype == torch.bfloat16 and not LIGHTLLM_DISABLE_DEEPGEMM_MHC:
+            max_fused = max(fused_lengths)
+            layer_out = torch.zeros((max_fused, hidden), dtype=dtype, device=device)
+            res_mix = torch.zeros((max_fused, streams, streams), dtype=torch.float32, device=device)
+            post_mix = torch.zeros((max_fused, streams), dtype=torch.float32, device=device)
+            for t in fused_lengths:
+                hc_post_pre_norm(
+                    layer_output=layer_out[:t],
+                    residual=x[:t],
+                    residual_mix=res_mix[:t],
+                    post_mix=post_mix[:t],
+                    fn=fn,
+                    scale=scale,
+                    base=base,
+                    norm_weight=norm_weight,
+                    streams=streams,
+                    rms_eps=rms_eps,
+                    norm_eps=norm_eps,
+                    hc_eps=hc_eps,
+                    sinkhorn_iters=sinkhorn_iters,
+                    post_multiplier=post_multiplier,
+                    previous_pre=prev_pre[:t],
+                )
+        for t in valid_lengths:
+            hc_pre_norm_shifted(
+                x[:t],
+                prev_pre[:t],
+                fn,
+                scale,
+                base,
+                norm_weight,
+                rms_eps,
+                norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+            )
+    else:
+        for t in valid_lengths:
+            hc_pre_norm(
+                x=x[:t],
+                fn=fn,
+                scale=scale,
+                base=base,
+                norm_weight=norm_weight,
+                streams=streams,
+                rms_eps=rms_eps,
+                norm_eps=norm_eps,
+                hc_eps=hc_eps,
+                sinkhorn_iters=sinkhorn_iters,
+                post_multiplier=post_multiplier,
+            )
+    torch.cuda.synchronize()
+    return len(valid_lengths)

@@ -416,28 +416,89 @@ class TpPartBaseModel:
     def _init_custom(self):
         pass
 
+    def _warm_sm90_fp8_weights(self, weights, max_m: int, max_moe_grouped_m: int = 4096):
+        """Warm SM90 FP8 dense and MoE grouped GEMM shapes, sharding compiles across local ranks."""
+        from lightllm.common.basemodel.layer_weights.meta_weights import FusedMoeWeight, MMWeightTpl
+        from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
+        from lightllm.utils.device_utils import is_sm90_gpu
+        from lightllm.utils.dist_utils import get_current_rank_in_node, get_node_world_size
+
+        if self.args.run_mode != "prefill" or not is_sm90_gpu():
+            return 0, 0
+
+        dense_seen = set()
+        dense_items = []
+        moe_seen = set()
+        moe_items = []
+        for weight in weights:
+            if weight is None:
+                continue
+            if isinstance(weight, MMWeightTpl) and type(weight.quant_method) is DeepGEMMFP8w8a8B128QuantizationMethod:
+                key = (weight.mm_param.weight.shape, weight.data_type_)
+                if key not in dense_seen:
+                    dense_seen.add(key)
+                    dense_items.append((weight.quant_method, weight.mm_param, weight.data_type_))
+            elif (
+                isinstance(weight, FusedMoeWeight)
+                and type(weight.quant_method) is DeepGEMMFP8w8a8B128QuantizationMethod
+            ):
+                for pack in (getattr(weight, "w13", None), getattr(weight, "w2", None)):
+                    if pack is None or getattr(pack, "weight", None) is None or pack.weight.ndim != 3:
+                        continue
+                    key = (pack.weight.shape, weight.data_type_)
+                    if key not in moe_seen:
+                        moe_seen.add(key)
+                        moe_items.append((weight.quant_method, pack, weight.data_type_))
+
+        if not dense_items and not moe_items:
+            return 0, 0
+
+        node_world_size = get_node_world_size() if torch.distributed.is_initialized() else 1
+        use_sharding = node_world_size > 1
+        if not use_sharding:
+            for quant_method, pack, dtype in dense_items:
+                quant_method.warmup(pack, max_m, dtype)
+            for quant_method, pack, dtype in moe_items:
+                quant_method.warmup_moe_grouped(pack, max_moe_grouped_m, dtype)
+        else:
+            rank_in_node = get_current_rank_in_node()
+            dense_lengths = DeepGEMMFP8w8a8B128QuantizationMethod.warmup_lengths(max_m)
+            dense_mine = dense_lengths[rank_in_node::node_world_size]
+            dense_rest = [m for i, m in enumerate(dense_lengths) if i % node_world_size != rank_in_node]
+            for quant_method, pack, dtype in dense_items:
+                quant_method._warmup_dense_lengths(pack, max_m, dtype, dense_mine)
+            moe_plan = []
+            for quant_method, pack, dtype in moe_items:
+                moe_lengths = quant_method.moe_grouped_warmup_lengths(max_moe_grouped_m)
+                moe_mine = moe_lengths[rank_in_node::node_world_size]
+                moe_rest = [m for i, m in enumerate(moe_lengths) if i % node_world_size != rank_in_node]
+                quant_method.warmup_moe_grouped(pack, max_moe_grouped_m, dtype, lengths=moe_mine)
+                moe_plan.append((quant_method, pack, dtype, moe_rest))
+            torch.distributed.barrier()
+            for quant_method, pack, dtype in dense_items:
+                quant_method._warmup_dense_lengths(pack, max_m, dtype, dense_rest)
+            for quant_method, pack, dtype, moe_rest in moe_plan:
+                quant_method.warmup_moe_grouped(pack, max_moe_grouped_m, dtype, lengths=moe_rest)
+
+        if dense_items or moe_items:
+            logger.info(
+                "Warmed %s SM90 FP8 dense GEMM shapes through %s rows and %s MoE grouped shapes through %s rows",
+                len(dense_items),
+                max_m,
+                len(moe_items),
+                max_moe_grouped_m,
+            )
+        return len(dense_items), len(moe_items)
+
     def _kernel_warmup(self):
         """Warm model-specific kernels before CUDA graph capture."""
-        from lightllm.common.basemodel.layer_weights.meta_weights import MMWeightTpl
-        from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128QuantizationMethod
         from lightllm.utils.device_utils import is_sm90_gpu
 
         if self.args.run_mode != "prefill" or not is_sm90_gpu():
             return
-        warmed = set()
-        for weight in self.named_weights().values():
-            if (
-                not isinstance(weight, MMWeightTpl)
-                or type(weight.quant_method) is not DeepGEMMFP8w8a8B128QuantizationMethod
-            ):
-                continue
-            key = (weight.mm_param.weight.shape, weight.data_type_)
-            if key in warmed:
-                continue
-            weight.quant_method.warmup(weight.mm_param, self.batch_max_tokens, weight.data_type_)
-            warmed.add(key)
-        if warmed:
-            logger.info("Warmed %s SM90 FP8 dense GEMM shapes through %s rows", len(warmed), self.batch_max_tokens)
+        if not hasattr(self, "trans_layers_weight") or not hasattr(self, "batch_max_tokens"):
+            return
+        self._warm_sm90_fp8_weights(self.named_weights().values(), self.batch_max_tokens)
 
     def _init_hidden_collector(self):
         self.hidden_collector_prototype = self.mtp_manager.create_hidden_collector(model=self)
@@ -1175,7 +1236,7 @@ class TpPartBaseModel:
         return self.config.get("first_k_dense_replace", 0) + 1
 
     def autotune_lengths(self):
-        warmup_lengths = [1, 4, 8, 16, 32, 64, 128, 256, 1024, 2048, 4096]
+        warmup_lengths = [1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
         if self.batch_max_tokens not in warmup_lengths:
             warmup_lengths.append(self.batch_max_tokens)
         return sorted((length for length in warmup_lengths if length <= self.batch_max_tokens), reverse=True)
