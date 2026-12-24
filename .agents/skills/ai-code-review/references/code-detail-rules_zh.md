@@ -445,3 +445,27 @@ class ShmPageManager:
         assert num_pages >= 0, f"num_pages must be non-negative, got {num_pages}"
         self.num_pages = int(num_pages)
 ```
+
+## D-14：RPyC 输入输出优先按值传递，禁止在远程 `netref` 上做业务操作
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的 RPyC `@rpyc.exposed` 服务端方法及客户端 RPC 调用（不对未改动的老代码执行检查或修改）。
+- **检查要点**：
+  - 在进入核心业务逻辑前，对 RPyC 接口的**输入参数与返回值**统一确保为本地值对象（不要直接持有或在远程 `netref` 代理对象上做遍历、修改、比较等操作，避免隐藏的跨进程往返与并发问题）。
+  - 接口契约优先使用 RPyC brine 可直接按值序列化的不可变类型（`str`、`int`、`float`、`bool`、`bytes`、`None` 以及由它们组成的 `tuple`），并在启用 `pickle` 的通道或存在代理风险时在边界处显式调用 `obtain(...)`。
+  - **注意 `allow_pickle=False` 边界**：`rpyc.utils.classic.obtain` 底层依赖 `pickle.loads(pickle.dumps(proxy))`；若两端配置了 `allow_pickle=False`，严禁传递 `list`/`dict` 等可变对象（会变成 `netref` 并在 `obtain(...)` 时抛 `ValueError: pickling is disabled`），必须改为 `tuple` 等值类型。
+
+```python
+# 避免：在 allow_pickle=False 下传入 list 等可变对象，或直接操作可能为 netref 的入参/返回值
+@rpyc.exposed
+def release_pages(self, page_indexes):
+    for p in page_indexes:  # 若为 netref，逐元素访问会触发远程 RPC
+        ...
+
+
+# 推荐：契约使用不可变值类型（tuple/int/str 等），并在 RPC 边界统一先 obtain
+@rpyc.exposed
+def release_pages(self, page_indexes) -> None:
+    pages = tuple(int(p) for p in obtain(page_indexes))
+    ...
+```
