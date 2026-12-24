@@ -138,7 +138,6 @@ def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
         get_grammar_cache_max_entry_bytes,
         get_grammar_cache_max_items,
         get_grammar_cache_max_total_shm_bytes,
-        get_grammar_shm_reserve_bytes,
         get_unique_server_name,
     )
     from lightllm.utils.graceful_utils import graceful_registry
@@ -156,7 +155,6 @@ def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
         max_cache_bytes=get_grammar_cache_max_bytes(),
         max_entry_bytes=get_grammar_cache_max_entry_bytes(),
         max_total_shm_bytes=get_grammar_cache_max_total_shm_bytes(),
-        shm_reserve_bytes=get_grammar_shm_reserve_bytes(),
     )
     server = GrammarMetadataServer(store)
     server._build_server()

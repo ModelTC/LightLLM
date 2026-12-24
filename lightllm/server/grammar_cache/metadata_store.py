@@ -26,7 +26,6 @@ class GrammarMetadataStore:
         max_cache_bytes: int = 256 * 1024 * 1024,
         max_entry_bytes: int = 32 * 1024 * 1024,
         max_total_shm_bytes: int = 512 * 1024 * 1024,
-        shm_reserve_bytes: int = 256 * 1024 * 1024,
         page_size: int = 4096,
         pool_shm_name: str = "grammar_cache_pool",
     ):
@@ -35,7 +34,6 @@ class GrammarMetadataStore:
         assert max_cache_bytes >= 0, f"max_cache_bytes must be non-negative, got {max_cache_bytes}"
         assert max_entry_bytes >= 0, f"max_entry_bytes must be non-negative, got {max_entry_bytes}"
         assert max_total_shm_bytes >= 0, f"max_total_shm_bytes must be non-negative, got {max_total_shm_bytes}"
-        assert shm_reserve_bytes >= 0, f"shm_reserve_bytes must be non-negative, got {shm_reserve_bytes}"
         self.page_size = int(page_size)
         self._max_items = int(max_items)
         self._max_cache_bytes = int(max_cache_bytes)
@@ -61,7 +59,6 @@ class GrammarMetadataStore:
                     pool_name=self.pool_shm_name,
                     pool_bytes=self._pool_bytes,
                     page_size=self.page_size,
-                    reserve_bytes=int(shm_reserve_bytes),
                 )
 
         self._page_manager = ShmPageManager(num_pages)

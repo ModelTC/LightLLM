@@ -1,30 +1,9 @@
 """SHM arena wrapper exposing whole-entry ``write`` and ``read`` over 4 KiB pages."""
 
-import errno
 import os
-from typing import Any, Optional, Tuple
+from typing import Optional, Tuple
 
 from lightllm.utils.shm_utils import ServiceSharedMemory, create_or_link_shm
-
-
-def check_shm_capacity(shm: Any, reserve_bytes: int = 0) -> None:
-    """Ensure /dev/shm can back ``shm.size`` plus ``reserve_bytes`` without triggering SIGBUS."""
-    try:
-        stats = os.fstatvfs(shm._fd)
-        available = stats.f_bavail * stats.f_frsize
-        required = shm.size + max(0, int(reserve_bytes))
-        if available < required:
-            raise OSError(
-                errno.ENOSPC,
-                f"Shared memory {shm.name} needs {shm.size} bytes (+{max(0, int(reserve_bytes))} reserve) "
-                f"in /dev/shm, {available} available",
-            )
-    except BaseException:
-        try:
-            shm.close()
-        finally:
-            shm.unlink()
-        raise
 
 
 class GrammarShmPool:
@@ -43,16 +22,15 @@ class GrammarShmPool:
         pool_name: str,
         pool_bytes: int,
         page_size: int = 4096,
-        reserve_bytes: int = 0,
     ) -> "GrammarShmPool":
         """Create and upfront-allocate a single POSIX SHM arena backed in tmpfs."""
         shm = create_or_link_shm(
             name=pool_name,
             expected_size=pool_bytes,
             force_mode="create",
-            init_fn=lambda block: check_shm_capacity(shm=block, reserve_bytes=reserve_bytes),
         )
         try:
+            # 启动时提前在 tmpfs 中实体化全部底层页，避免运行期缺页触发 SIGBUS
             os.posix_fallocate(shm._fd, 0, pool_bytes)
         except BaseException:
             try:

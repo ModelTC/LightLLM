@@ -554,17 +554,6 @@ def get_grammar_cache_max_total_shm_bytes() -> int:
 
 
 @lru_cache(maxsize=None)
-def get_grammar_shm_reserve_bytes() -> int:
-    """启动时预分配共享 XGrammar SHM 池前要求 ``/dev/shm`` 保留的最低空闲字节数（默认 256 MiB，非负整数，重启生效）。
-
-    作用：启动阶段通过 ``fstatvfs`` 检查可用空间并执行 ``posix_fallocate`` 提前分配底层页。
-    价值：避免 Linux POSIX SHM 延迟分配在运行期写入时触发 ``SIGBUS`` 导致服务进程崩溃。
-    约束：单位为字节，非负整数；负数或非法值会记录警告并回退默认值 256 MiB。
-    """
-    return _parse_int_env(name="LIGHTLLM_GRAMMAR_SHM_RESERVE_BYTES", default=256 * 1024 * 1024, min_value=0)
-
-
-@lru_cache(maxsize=None)
 def get_model_grammar_cache_max_items(default: int = 512) -> int:
     """推理进程侧 XGrammar 反序列化语法缓存的最大条目数（默认 512，正整数，重启生效）。
 

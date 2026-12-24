@@ -17,7 +17,6 @@ from lightllm.utils.envs_utils import (
     get_grammar_cache_max_entry_bytes,
     get_grammar_cache_max_items,
     get_grammar_cache_max_total_shm_bytes,
-    get_grammar_shm_reserve_bytes,
 )
 from lightllm.utils.grammar_utils import create_tokenizer_info, maybe_malloc_trim
 
@@ -43,7 +42,6 @@ def create_output_grammar_compiler(args: Any, tokenizer: Any) -> Optional["Outpu
         max_cache_bytes=get_grammar_cache_max_bytes(),
         max_entry_bytes=get_grammar_cache_max_entry_bytes(),
         max_total_shm_bytes=get_grammar_cache_max_total_shm_bytes(),
-        shm_reserve_bytes=get_grammar_shm_reserve_bytes(),
         validate_only=validate_only,
         metadata_backend=metadata_backend,
     )
@@ -62,7 +60,6 @@ class OutputGrammarCompiler:
         max_cache_bytes: int = 256 * 1024 * 1024,
         max_entry_bytes: int = 32 * 1024 * 1024,
         max_total_shm_bytes: int = 512 * 1024 * 1024,
-        shm_reserve_bytes: int = 256 * 1024 * 1024,
         validate_only: bool = False,
         malloc_trim_min_bytes: int = 16 * 1024 * 1024,
         validation_trim_min_bytes: int = 4 * 1024 * 1024,
@@ -110,7 +107,6 @@ class OutputGrammarCompiler:
                     max_cache_bytes=max_cache_bytes,
                     max_entry_bytes=max_entry_bytes,
                     max_total_shm_bytes=max_total_shm_bytes,
-                    shm_reserve_bytes=shm_reserve_bytes,
                 )
                 metadata_backend = LocalGrammarCacheClient(store)
             self._meta = metadata_backend

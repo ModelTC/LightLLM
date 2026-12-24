@@ -400,8 +400,6 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
     store = compiler.metadata_store
     store._max_cache_bytes = 20
     store._max_entry_bytes = 12
-    store._max_total_shm_bytes = 100
-    store._shm_reserve_bytes = 0
     compiler._malloc_trim_min_bytes = 10
     payloads = {"a": b"1" * 10, "b": b"2" * 10, "c": b"3" * 10, "huge": b"4" * 15}
     calls = []

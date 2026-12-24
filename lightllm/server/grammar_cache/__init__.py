@@ -4,7 +4,7 @@ from .client import GrammarCache, GrammarCacheEntry, GrammarMetadataClient, Loca
 from .metadata_store import GrammarMetadataStore
 from .page_manager import ShmPageManager
 from .server import GrammarMetadataServer, GrammarMetadataService, start_grammar_cache_server
-from .shm_pool import GrammarShmPool, check_shm_capacity
+from .shm_pool import GrammarShmPool
 
 __all__ = [
     "GrammarCache",
@@ -16,6 +16,5 @@ __all__ = [
     "GrammarShmPool",
     "LocalGrammarCacheClient",
     "ShmPageManager",
-    "check_shm_capacity",
     "start_grammar_cache_server",
 ]
