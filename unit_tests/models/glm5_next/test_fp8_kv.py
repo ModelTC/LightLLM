@@ -1244,12 +1244,8 @@ def test_fp8_prefill_workspace_reuse_mutable_inputs_and_graph_replay(num_heads):
     fresh = _PrefillCase([16384, 32768, 16384], [9, 11, 13], num_heads, capacity=131072, backend=backend)
     fresh.check(fresh.run())
     assert {name: value.data_ptr() for name, value in backend._prefill_workspaces[0].items()} == pointers
-    for overrides in (
-        {"prefill_cuda_graph_exe_list": []},
-        {"graph_mode": GraphMode.CAPTURE},
-    ):
-        infer, state = case.new_state(**overrides)
-        case.check(case.run(state))
+    infer, state = case.new_state(graph_mode=GraphMode.CAPTURE)
+    case.check(case.run(state))
     graph, output = _capture_cuda_graph(case.run)
     case.mutate()
     graph.replay()

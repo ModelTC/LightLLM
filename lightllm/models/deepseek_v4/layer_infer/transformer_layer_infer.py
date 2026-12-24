@@ -14,7 +14,7 @@ from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight import DeepseekV4TransformerLayerWeight
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.dist_utils import get_global_world_size
-from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
+from lightllm.common.basemodel.prefill_cuda_graph import eager_on_prefill_graph
 from .compressor import CompressorInfer
 from .indexer import DeepseekV4IndexInfer
 from ..config import select_rope_params
@@ -457,35 +457,14 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         # attention reads it back via request-owned SWA indices (this custom forward bypasses the
         # tpl _post_cache_kv path).
         q, q_lora, full_x = self._get_qkv(x, infer_state, layer_weight)
-        o = self._context_attention_wrapper_run(q, q_lora, full_x, infer_state, layer_weight)
+        o = self._context_attention_kernel(
+            q=q,
+            q_lora=q_lora,
+            x=full_x,
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+        )
         return self._get_o(o, infer_state, layer_weight)
-
-    def _context_attention_wrapper_run(
-        self, q, q_lora, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight
-    ):
-        if torch.cuda.is_current_stream_capturing():
-            _q = tensor_to_no_ref_tensor(q)
-            _q_lora = tensor_to_no_ref_tensor(q_lora)
-            _x = tensor_to_no_ref_tensor(x)
-
-            pre_capture_graph = infer_state.prefill_cuda_graph_get_current_capture_graph()
-            pre_capture_graph.__exit__(None, None, None)
-
-            infer_state.prefill_cuda_graph_create_graph_obj()
-            infer_state.prefill_cuda_graph_get_current_capture_graph().__enter__()
-            # Same graph-split output handoff as the template, but avoid its dry-run because
-            # DSV4 attention mutates compressor/cache state before returning.
-            o = self.alloc_tensor((q.shape[0], q.shape[1], self.head_dim_), dtype=q.dtype, device=q.device)
-            _o = tensor_to_no_ref_tensor(o)
-
-            def att_func(new_infer_state: DeepseekV4InferStateInfo):
-                self._context_attention_kernel(_q, _q_lora, _x, new_infer_state, layer_weight, out=_o)
-                return
-
-            infer_state.prefill_cuda_graph_add_cpu_runnning_func(func=att_func, after_graph=pre_capture_graph)
-            return o[:, : self.tp_q_head_num_]
-
-        return self._context_attention_kernel(q, q_lora, x, infer_state, layer_weight)
 
     def _compress_and_index(self, q_lora, x, infer_state: DeepseekV4InferStateInfo, layer_weight):
         c4_aux = infer_state.dsv4_workspace.c4_prefill_aux if infer_state.dsv4_workspace is not None else None
@@ -529,23 +508,42 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.index_infer.write_indexer_k(x, infer_state, layer_weight)
         return self.index_infer.build_metadata(x, q_lora, infer_state, layer_weight)
 
-    def _context_attention_kernel(
+    @eager_on_prefill_graph
+    def _sparse_prefill_kernel(
         self,
-        q,
-        q_lora,
-        x,
+        q: torch.Tensor,
+        q_lora: torch.Tensor,
+        x: torch.Tensor,
         infer_state: DeepseekV4InferStateInfo,
         layer_weight: DeepseekV4TransformerLayerWeight,
-        out=None,
-    ):
+        out: torch.Tensor,
+    ) -> None:
         meta = self._compress_and_index(q_lora, x, infer_state, layer_weight)
-        if out is None:
-            out = self.alloc_tensor((q.shape[0], q.shape[1], self.v_head_dim), dtype=q.dtype, device=q.device)
         inputs = self._sparse_att_inputs(q, meta, infer_state, layer_weight)
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
-        out = backend.forward(infer_state, infer_state.att_metadata[backend.att_config], inputs, out=out)
+        backend.forward(infer_state, infer_state.att_metadata[backend.att_config], inputs, out=out)
+
+    def _context_attention_kernel(
+        self,
+        q: torch.Tensor,
+        q_lora: torch.Tensor,
+        x: torch.Tensor,
+        infer_state: DeepseekV4InferStateInfo,
+        layer_weight: DeepseekV4TransformerLayerWeight,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if out is None:
+            out = self.alloc_tensor((q.shape[0], q.shape[1], self.v_head_dim), dtype=q.dtype, device=q.device)
+        self._sparse_prefill_kernel(
+            q=q,
+            q_lora=q_lora,
+            x=x,
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+            out=out,
+        )
         return out[:, : self.tp_q_head_num_]
 
     # ------------------------------------------------------------------ attention (decode)

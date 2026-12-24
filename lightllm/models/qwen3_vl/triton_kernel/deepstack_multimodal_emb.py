@@ -1,6 +1,7 @@
 import torch
 import triton
 import triton.language as tl
+from lightllm.common.basemodel.prefill_cuda_graph import eager_on_prefill_graph
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
 
 
@@ -92,6 +93,7 @@ def add_deepstack_embs(
     return
 
 
+@eager_on_prefill_graph
 @torch.no_grad()
 def apply_deepstack_features(
     input_embeddings: torch.Tensor,

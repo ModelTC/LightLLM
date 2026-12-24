@@ -421,35 +421,40 @@ def test_prefill_cuda_graph_reads_new_request_state(monkeypatch, heads, ratio):
             attn_params["extra_lengths"] = torch.full_like(params["extra_lengths"], length)
         return _infer_state(case, "prefill", params=attn_params, infer_state=infer_state)
 
-    allocations = []
     callback_states = []
-
-    def alloc_output(shape, **kwargs):
-        buffer = torch.empty(shape, **kwargs)
-        allocations.append(buffer)
-        return buffer
 
     def compress_and_index(q_lora, x, infer_state, layer_weight):
         assert not torch.cuda.is_current_stream_capturing()
         callback_states.append(infer_state)
         return infer_state.attn_params
 
-    layer.alloc_tensor = alloc_output
+    layer.alloc_tensor = lambda shape, **kwargs: torch.empty(shape, **kwargs)
     layer._compress_and_index = compress_and_index
     q_lora = torch.empty((q.shape[0], 4), dtype=q.dtype, device=q.device)
     x = torch.empty((q.shape[0], 8), dtype=q.dtype, device=q.device)
 
     def prefill_func(inputs, infer_state):
         graph_q = inputs[0] * 1.0
-        att_out = layer._context_attention_wrapper_run(graph_q, inputs[1], inputs[2], infer_state, layer_weight)
+        att_out = layer._context_attention_kernel(
+            q=graph_q,
+            q_lora=inputs[1],
+            x=inputs[2],
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+        )
         assert att_out.shape == (q.shape[0], heads, 512)
-        assert att_out.data_ptr() == allocations[-1].data_ptr()
         assert att_out.stride(0) == layer.flashmla_q_head_num_ * 512
         # A graph segment after attention must read the output filled by the CPU callback.
         return [att_out + 0.125]
 
     infer_state = new_request(1)
-    layer._context_attention_wrapper_run(q, q_lora, x, infer_state, layer_weight)
+    layer._context_attention_kernel(
+        q=q,
+        q_lora=q_lora,
+        x=x,
+        infer_state=infer_state,
+        layer_weight=layer_weight,
+    )
     outputs = runner.capture_prefill(prefill_func, [q, q_lora, x], infer_state)
     torch.testing.assert_close(
         outputs[0],
@@ -457,7 +462,7 @@ def test_prefill_cuda_graph_reads_new_request_state(monkeypatch, heads, ratio):
         rtol=0.02,
         atol=5e-4,
     )
-    assert len(infer_state.prefill_cuda_graph_exe_list) == 3
+    assert len(runner.graph[q.shape[0]].graph.steps) == 3
     previous_meta = infer_state.att_metadata[case.backends["prefill"].att_config].sched_meta
     for length in (128, 64, 1, 64):
         q.mul_(1.25)

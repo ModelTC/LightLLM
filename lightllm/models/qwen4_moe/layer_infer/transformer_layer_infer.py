@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 import torch
 
@@ -22,7 +23,7 @@ from lightllm.common.attention.backend.backends.qsa.qsa_noquant import QSAAttCon
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import grouped_gemma_rmsnorm
-from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
+from lightllm.common.basemodel.prefill_cuda_graph import eager_on_prefill_graph
 from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
 from ..triton_kernel.hyper_connection import inject_and_norm, project_and_mix
 from ..triton_kernel.ple import add_ple_convolution_, ple_gate, update_ple_history
@@ -237,6 +238,43 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         hidden = self._tpsp_allgather(input_embdings, infer_state)
         query, kv = self._project_qkv(hidden, infer_state, layer_weight)
         self._post_cache_kv(kv, infer_state, layer_weight)
+        query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
+        output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)
+        core = self._qsa_prefill_core if infer_state.is_prefill else self._qsa_attention_core
+        core(
+            hidden=hidden,
+            query=query,
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+            out=output,
+        )
+        return self._get_o(output, infer_state, layer_weight)
+
+    @eager_on_prefill_graph
+    def _qsa_prefill_core(
+        self,
+        hidden: torch.Tensor,
+        query: torch.Tensor,
+        infer_state: Any,
+        layer_weight: Any,
+        out: torch.Tensor,
+    ) -> None:
+        self._qsa_attention_core(
+            hidden=hidden,
+            query=query,
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+            out=out,
+        )
+
+    def _qsa_attention_core(
+        self,
+        hidden: torch.Tensor,
+        query: torch.Tensor,
+        infer_state: Any,
+        layer_weight: Any,
+        out: torch.Tensor,
+    ) -> None:
         cache = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role,
             state_type_filter="qsa_",
@@ -285,8 +323,6 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             max_kv_seq_len=infer_state.max_kv_seq_len if infer_state.is_prefill else None,
             dist_group=infer_state.dist_group,
         )
-        query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
-        output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)
         if isinstance(cache, FP8PerTensorQSAFullAttentionState):
             att_inputs = FP8PerTensorQSAAttInputs(
                 q=query,
@@ -317,55 +353,14 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             infer_state=infer_state,
             att_metadata=att_metadata,
             att_inputs=att_inputs,
-            out=output,
+            out=out,
             alloc_func=self.alloc_tensor,
         )
-        return self._get_o(output, infer_state, layer_weight)
-
-    def _qsa_prefill_cuda_graph_wrapper(self, input_embdings: torch.Tensor, infer_state, layer_weight) -> torch.Tensor:
-        # 与 TransformerLayerInferTpl._context_attention_wrapper_run 一致：prefill CUDA graph 下
-        # QSA 作为图段间 CPU 步执行，replay 时直接读取 new_infer_state 与其 att_metadata。
-        input_embdings = input_embdings.contiguous()
-        captured_input = tensor_to_no_ref_tensor(input_embdings)
-        previous = infer_state.prefill_cuda_graph_get_current_capture_graph()
-        previous.__exit__(None, None, None)
-
-        def get_o_shape_dtype_device():
-            import gc
-
-            # 在临时图中试跑一次只为获取输出张量的形状、dtype 和设备，该临时图不保存不重放。
-            with torch.cuda.graph(cuda_graph=torch.cuda.CUDAGraph()):
-                probe_output = self._qsa_attention_forward(captured_input, infer_state, layer_weight)
-                shape = probe_output.shape
-                dtype = probe_output.dtype
-                device = probe_output.device
-                del probe_output
-
-            # 在退出流捕获后再回收临时对象，避免 GC 析构同步 CUDA 破坏捕获状态。
-            gc.collect()
-            torch.cuda.empty_cache()
-            return shape, dtype, device
-
-        output_shape, output_dtype, output_device = get_o_shape_dtype_device()
-        infer_state.prefill_cuda_graph_create_graph_obj()
-        infer_state.prefill_cuda_graph_get_current_capture_graph().__enter__()
-        output = torch.empty(output_shape, dtype=output_dtype, device=output_device)
-        captured_output = tensor_to_no_ref_tensor(output)
-
-        def attention(new_infer_state) -> None:
-            result = self._qsa_attention_forward(captured_input, new_infer_state, layer_weight)
-            assert result.shape == captured_output.shape
-            captured_output.copy_(result)
-
-        infer_state.prefill_cuda_graph_add_cpu_runnning_func(func=attention, after_graph=previous)
-        return output
 
     def context_attention_forward(self, input_embdings, infer_state, layer_weight):
         if self.is_linear_attention_layer:
             input_embdings = self._tpsp_allgather(input_embdings, infer_state)
             return super().context_attention_forward(input_embdings, infer_state, layer_weight)
-        if torch.cuda.is_current_stream_capturing() and hasattr(infer_state, "prefill_cuda_graph_exe_list"):
-            return self._qsa_prefill_cuda_graph_wrapper(input_embdings, infer_state, layer_weight)
         return self._qsa_attention_forward(input_embdings, infer_state, layer_weight)
 
     def token_attention_forward(self, input_embdings, infer_state, layer_weight):
