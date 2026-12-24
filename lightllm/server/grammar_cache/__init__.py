@@ -3,7 +3,7 @@
 from .client import GrammarMetadataClient
 from .metadata_store import GrammarMetadataStore, create_grammar_metadata_store
 from .server import GrammarMetadataServer, GrammarMetadataService, start_grammar_cache_server
-from .types import check_shm_capacity, read_artifact_bytes, shm_name_for_artifact, write_artifact_bytes
+from .shm_io import check_shm_capacity, read_artifact_bytes, shm_name_for_artifact, write_artifact_bytes
 
 __all__ = [
     "GrammarMetadataClient",

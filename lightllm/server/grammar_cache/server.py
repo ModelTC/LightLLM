@@ -134,6 +134,8 @@ class GrammarMetadataServer:
             socket_path=self.socket_address,
             protocol_config={"allow_pickle": False},
         )
+        # Call listen() before signalling readiness so clients connecting at startup cannot race with accept setup.
+        self._server._listen()
         logger.info("GrammarMetadataServer listening (validate_only=%s)", self.store.validate_only)
 
     def _start_reaper(self) -> None:

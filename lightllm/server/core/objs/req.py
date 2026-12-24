@@ -15,7 +15,7 @@ from lightllm.utils.kv_cache_utils import compute_token_list_hash
 from typing import Any, Dict, Optional, Union
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.shm_utils import ServiceSharedMemory, create_or_link_shm, get_service_shm_name
-from lightllm.server.grammar_cache.types import check_shm_capacity
+from lightllm.server.grammar_cache.shm_io import check_shm_capacity
 from .logprob_utils import logprob_info
 from .token_metadata import ReqFinalTokenMetadata
 

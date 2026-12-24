@@ -431,15 +431,13 @@ def test_try_publish_payload_degrades_gracefully_on_capacity_or_io_errors(meta_e
 
 
 def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monkeypatch):
-    from lightllm.server.httpserver import grammar as grammar_module
-
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
         compiler = OutputGrammarCompiler(
             object(), 257, [256], max_cache_bytes=4 * 1024 * 1024, max_entry_bytes=4 * 1024 * 1024, shm_reserve_bytes=0
         )
     release = Event()
-    large_payload = b"z" * (grammar_module._ASYNC_SHM_IO_THRESHOLD_BYTES + 16)
+    large_payload = b"z" * (OutputGrammarCompiler._async_shm_io_threshold_bytes + 16)
     try:
         key = compiler._make_key("regex", "cached_big")
         status, (entry_id, token) = compiler.metadata_store.register_write("local", key, len(large_payload))

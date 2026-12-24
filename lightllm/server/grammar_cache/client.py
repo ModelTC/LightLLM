@@ -3,7 +3,7 @@
 import asyncio
 import os
 import threading
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import uuid
 
 from rpyc.utils.classic import obtain
@@ -17,7 +17,7 @@ from .metadata_store import MetaKey
 
 logger = init_logger(__name__)
 
-# Intra-node RPyC runs inside the trusted domain; use a generous timeout and fail fast on transport errors.
+# Intra-node RPyC runs inside the trusted domain; keep one long connection with a generous timeout and fail fast.
 RPC_TIMEOUT_SECONDS = 150
 
 
@@ -35,7 +35,10 @@ class GrammarMetadataClient:
         self.worker_id = worker_id or f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.rpc_timeout_s = float(rpc_timeout_s)
         self._lock = threading.Lock()
-        self._connection = None
+        self._connection = unix_connect(
+            self.socket_address,
+            config={"allow_pickle": False, "sync_request_timeout": self.rpc_timeout_s},
+        )
 
     async def lookup(self, key: MetaKey) -> Tuple[str, Optional[tuple]]:
         return await asyncio.to_thread(self._call, "lookup", *key)
@@ -71,16 +74,11 @@ class GrammarMetadataClient:
                     pass
                 self._connection = None
 
-    def _call(self, method: str, *args):
+    def _call(self, method: str, *args) -> Any:
         with self._lock:
             try:
-                if self._connection is None or self._connection.closed:
-                    self._connection = unix_connect(
-                        self.socket_address,
-                        config={"allow_pickle": False, "sync_request_timeout": self.rpc_timeout_s},
-                    )
                 return obtain(getattr(self._connection.root, method)(*args))
-            except Exception as exc:
+            except BaseException as exc:
                 logger.exception(
                     "grammar cache rpyc call failed, method=%s, address=%r: %s",
                     method,

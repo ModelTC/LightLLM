@@ -8,17 +8,8 @@ import time
 from typing import Any, Dict, Optional, Sequence, Set, Tuple
 
 from lightllm.server.grammar_cache.client import GrammarMetadataClient
-from lightllm.server.grammar_cache.metadata_store import (
-    DEFAULT_MAX_CACHE_BYTES,
-    DEFAULT_MAX_ENTRY_BYTES,
-    DEFAULT_MAX_ITEMS,
-    DEFAULT_MAX_TOTAL_SHM_BYTES,
-    DEFAULT_SHM_RESERVE_BYTES,
-    DEFAULT_WRITE_TIMEOUT_S,
-    GrammarMetadataStore,
-    MetaKey,
-)
-from lightllm.server.grammar_cache.types import read_artifact_bytes, write_artifact_bytes
+from lightllm.server.grammar_cache.metadata_store import GrammarMetadataStore, MetaKey
+from lightllm.server.grammar_cache.shm_io import read_artifact_bytes, write_artifact_bytes
 from lightllm.utils.config_utils import get_eos_token_ids, get_vocab_size
 from lightllm.utils.envs_utils import (
     get_grammar_cache_max_bytes,
@@ -64,18 +55,20 @@ def create_output_grammar_compiler(args: Any, tokenizer: Any) -> Optional["Outpu
 class OutputGrammarCompiler:
     """Compiles grammars lazily on cache misses and copies cached bytes from shared POSIX SHM."""
 
+    _async_shm_io_threshold_bytes = 1024 * 1024
+
     def __init__(
         self,
         tokenizer: Any,
         vocab_size: int,
         eos_ids: Sequence[int],
         timeout: float = 30.0,
-        cache_size: int = DEFAULT_MAX_ITEMS,
-        max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES,
-        max_entry_bytes: int = DEFAULT_MAX_ENTRY_BYTES,
-        max_total_shm_bytes: int = DEFAULT_MAX_TOTAL_SHM_BYTES,
-        shm_reserve_bytes: int = DEFAULT_SHM_RESERVE_BYTES,
-        write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
+        cache_size: int = 512,
+        max_cache_bytes: int = 256 * 1024 * 1024,
+        max_entry_bytes: int = 32 * 1024 * 1024,
+        max_total_shm_bytes: int = 512 * 1024 * 1024,
+        shm_reserve_bytes: int = 256 * 1024 * 1024,
+        write_timeout_s: float = 60.0,
         validate_only: bool = False,
         malloc_trim_min_bytes: int = 16 * 1024 * 1024,
         validation_trim_min_bytes: int = 4 * 1024 * 1024,
@@ -146,6 +139,9 @@ class OutputGrammarCompiler:
                 key=key, kind=kind, value=value, is_validation=False, deadline=deadline
             )
         read_retries = 0
+        poll_min_s = 0.005
+        poll_max_s = 0.05
+        max_read_retries = 3
         while True:
             status, data = await self._meta.lookup(key)
             if status == "ready":
@@ -160,7 +156,7 @@ class OutputGrammarCompiler:
                 except FileNotFoundError:
                     # Rare race: entry was LRU-evicted between lookup and shm_open.
                     read_retries += 1
-                    if read_retries >= _MAX_READ_RETRIES:
+                    if read_retries >= max_read_retries:
                         return await self._await_local_singleflight(
                             key=key, kind=kind, value=value, is_validation=False, deadline=deadline
                         )
@@ -169,8 +165,8 @@ class OutputGrammarCompiler:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
-                hint_s = data[0] if data else _POLL_MAX_S
-                await asyncio.sleep(min(remaining, max(_POLL_MIN_S, min(_POLL_MAX_S, float(hint_s)))))
+                hint_s = data[0] if data else poll_max_s
+                await asyncio.sleep(min(remaining, max(poll_min_s, min(poll_max_s, float(hint_s)))))
                 continue
             return await self._await_local_singleflight(
                 key=key, kind=kind, value=value, is_validation=False, deadline=deadline
@@ -260,7 +256,7 @@ class OutputGrammarCompiler:
                 return
             entry_id, write_token = data
             try:
-                if payload_len >= _ASYNC_SHM_IO_THRESHOLD_BYTES:
+                if payload_len >= self._async_shm_io_threshold_bytes:
                     await loop.run_in_executor(self._shm_executor, write_artifact_bytes, entry_id, payload)
                 else:
                     write_artifact_bytes(entry_id, payload)
@@ -274,7 +270,7 @@ class OutputGrammarCompiler:
             logger.warning("Skipping shared grammar cache write: %s", exc)
 
     async def _read_payload(self, entry_id: int, payload_len: int) -> bytes:
-        if payload_len >= _ASYNC_SHM_IO_THRESHOLD_BYTES:
+        if payload_len >= self._async_shm_io_threshold_bytes:
             return await asyncio.get_running_loop().run_in_executor(
                 self._shm_executor, read_artifact_bytes, entry_id, payload_len
             )
@@ -322,13 +318,7 @@ class OutputGrammarCompiler:
             self._trim_pending = not maybe_malloc_trim(min_interval_s=self._malloc_trim_interval_s)
 
 
-# --- 本地适配器、单飞任务结构与私有默认参数 ---
-_ASYNC_SHM_IO_THRESHOLD_BYTES = 1024 * 1024
-_POLL_MIN_S = 0.005
-_POLL_MAX_S = 0.05
-_MAX_READ_RETRIES = 3
-
-
+# --- 本地适配器与单飞任务结构 ---
 class _LocalMetadataAdapter:
     """Async adapter wrapping an in-process ``GrammarMetadataStore`` (single-worker PD master / tests)."""
 

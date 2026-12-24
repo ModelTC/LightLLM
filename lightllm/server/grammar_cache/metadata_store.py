@@ -14,16 +14,9 @@ from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.shm_utils import ServiceSharedMemory, get_service_shm_name
 
-from .types import check_shm_capacity, shm_name_for_artifact
+from .shm_io import check_shm_capacity, shm_name_for_artifact
 
 logger = init_logger(__name__)
-
-DEFAULT_MAX_ITEMS = 512
-DEFAULT_MAX_CACHE_BYTES = 256 * 1024 * 1024
-DEFAULT_MAX_ENTRY_BYTES = 32 * 1024 * 1024
-DEFAULT_MAX_TOTAL_SHM_BYTES = 512 * 1024 * 1024
-DEFAULT_SHM_RESERVE_BYTES = 256 * 1024 * 1024
-DEFAULT_WRITE_TIMEOUT_S = 60.0
 
 MetaKey = Tuple[str, str, str]  # (serialization_version, kind, value)
 
@@ -34,12 +27,12 @@ class GrammarMetadataStore:
     def __init__(
         self,
         *,
-        max_items: int = DEFAULT_MAX_ITEMS,
-        max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES,
-        max_entry_bytes: int = DEFAULT_MAX_ENTRY_BYTES,
-        max_total_shm_bytes: int = DEFAULT_MAX_TOTAL_SHM_BYTES,
-        shm_reserve_bytes: int = DEFAULT_SHM_RESERVE_BYTES,
-        write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
+        max_items: int = 512,
+        max_cache_bytes: int = 256 * 1024 * 1024,
+        max_entry_bytes: int = 32 * 1024 * 1024,
+        max_total_shm_bytes: int = 512 * 1024 * 1024,
+        shm_reserve_bytes: int = 256 * 1024 * 1024,
+        write_timeout_s: float = 60.0,
         validate_only: bool = False,
     ):
         self.validate_only = bool(validate_only)
