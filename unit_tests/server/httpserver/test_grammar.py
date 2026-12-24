@@ -507,3 +507,182 @@ def test_digest_grammar_cache_enforces_byte_budget_and_skips_oversized():
     assert gt1 is not gt2  # < 4 KiB entry bypasses cache
     assert cache._cache_bytes == 2 * 4096
     assert loaded == [4096, 4096, 4096, 6000, 6000, 4095, 4095]
+
+
+def test_grammar_compile_timeout_skips_serialization(compiler, monkeypatch) -> None:
+    started = Event()
+    release = Event()
+    finished = Event()
+    serialize_calls = 0
+
+    class FakeSlowGrammar:
+        def serialize_json(self) -> str:
+            nonlocal serialize_calls
+            serialize_calls += 1
+            return '{"huge": true}'
+
+    def fake_compile_grammar(kind: str, value: str):
+        started.set()
+        assert release.wait(5)
+        return FakeSlowGrammar()
+
+    orig_compile = compiler._compile
+
+    def tracked_compile(kind: str, value: str, cancelled) -> bytes:
+        try:
+            return orig_compile(kind, value, cancelled)
+        finally:
+            finished.set()
+
+    orig_wait_for = asyncio.wait_for
+
+    async def wait_after_start(fut, timeout=None):
+        assert await asyncio.to_thread(started.wait, 5)
+        return await orig_wait_for(fut, timeout=0)
+
+    monkeypatch.setattr(compiler, "_compile_grammar", fake_compile_grammar)
+    monkeypatch.setattr(compiler, "_compile", tracked_compile)
+    monkeypatch.setattr(asyncio, "wait_for", wait_after_start)
+    compiler.timeout = 0.02
+
+    async def run() -> None:
+        with pytest.raises(ValueError, match=r"json grammar compilation timed out after 0\.02s"):
+            await compiler.compile("json", '{"type":"object"}')
+
+    try:
+        asyncio.run(run())
+        assert started.is_set()
+    finally:
+        release.set()
+    assert finished.wait(5)
+    assert serialize_calls == 0
+    assert compiler._cache_client.query(compiler._make_key("json", '{"type":"object"}')).exists is False
+
+
+def test_grammar_compile_cancel_skips_serialization_and_isolates_concurrent_miss(compiler, monkeypatch) -> None:
+    started = {"slow": Event(), "fast": Event()}
+    release = {"slow": Event(), "fast": Event()}
+    finished = {"slow": Event(), "fast": Event()}
+    serialize_calls = []
+
+    class FakeGrammar:
+        def __init__(self, value: str):
+            self.value = value
+
+        def serialize_json(self) -> str:
+            serialize_calls.append(self.value)
+            return json.dumps({"value": self.value})
+
+    def fake_compile_grammar(kind: str, value: str):
+        started[value].set()
+        assert release[value].wait(5)
+        return FakeGrammar(value)
+
+    orig_compile = compiler._compile
+
+    def tracked_compile(kind: str, value: str, cancelled) -> bytes:
+        try:
+            return orig_compile(kind, value, cancelled)
+        finally:
+            finished[value].set()
+
+    monkeypatch.setattr(compiler, "_compile_grammar", fake_compile_grammar)
+    monkeypatch.setattr(compiler, "_compile", tracked_compile)
+
+    async def run() -> None:
+        slow_task = asyncio.create_task(compiler.compile("regex", "slow"))
+        fast_task = asyncio.create_task(compiler.compile("regex", "fast"))
+        try:
+            assert await asyncio.to_thread(started["slow"].wait, 5)
+            assert await asyncio.to_thread(started["fast"].wait, 5)
+            slow_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await slow_task
+            release["slow"].set()
+            release["fast"].set()
+            assert await asyncio.to_thread(finished["slow"].wait, 5)
+            payload = await fast_task
+            assert payload == b'{"value": "fast"}'
+            assert await asyncio.to_thread(finished["fast"].wait, 5)
+            assert await compiler.compile("regex", "fast") == payload
+        finally:
+            release["slow"].set()
+            release["fast"].set()
+
+    asyncio.run(run())
+    assert serialize_calls == ["fast"]
+    assert compiler._cache_client.query(compiler._make_key("regex", "slow")).exists is False
+    assert compiler._cache_client.query(compiler._make_key("regex", "fast")).exists is True
+
+
+def test_grammar_compile_same_key_cancel_one_preserves_other_and_writes_once(compiler, monkeypatch) -> None:
+    import itertools
+    import threading
+
+    ids = itertools.count()
+    thread_local = threading.local()
+    started = [Event(), Event()]
+    release = [Event(), Event()]
+    finished = [Event(), Event()]
+    serialize_calls = []
+    write_calls = []
+
+    class FakeGrammar:
+        def __init__(self, idx: int):
+            self.idx = idx
+
+        def serialize_json(self) -> str:
+            serialize_calls.append(self.idx)
+            return json.dumps({"idx": self.idx})
+
+    def fake_compile_grammar(kind: str, value: str):
+        idx = next(ids)
+        thread_local.idx = idx
+        started[idx].set()
+        assert release[idx].wait(5)
+        return FakeGrammar(idx)
+
+    orig_compile = compiler._compile
+    orig_write = compiler._cache_client.write
+
+    def tracked_compile(kind: str, value: str, cancelled) -> bytes:
+        thread_local.idx = None
+        try:
+            return orig_compile(kind, value, cancelled)
+        finally:
+            if thread_local.idx is not None:
+                finished[thread_local.idx].set()
+
+    def tracked_write(key, payload: bytes) -> bool:
+        write_calls.append((key, payload))
+        return orig_write(key, payload)
+
+    monkeypatch.setattr(compiler, "_compile_grammar", fake_compile_grammar)
+    monkeypatch.setattr(compiler, "_compile", tracked_compile)
+    monkeypatch.setattr(compiler._cache_client, "write", tracked_write)
+
+    async def run() -> None:
+        key = compiler._make_key("regex", "same")
+        task0 = asyncio.create_task(compiler.compile("regex", "same"))
+        try:
+            assert await asyncio.to_thread(started[0].wait, 5)
+            task1 = asyncio.create_task(compiler.compile("regex", "same"))
+            assert await asyncio.to_thread(started[1].wait, 5)
+            task0.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task0
+            release[0].set()
+            assert await asyncio.to_thread(finished[0].wait, 5)
+            release[1].set()
+            payload = await task1
+            assert payload == b'{"idx": 1}'
+            assert await asyncio.to_thread(finished[1].wait, 5)
+            assert await compiler.compile("regex", "same") == payload
+        finally:
+            release[0].set()
+            release[1].set()
+        assert write_calls == [(key, b'{"idx": 1}')]
+
+    asyncio.run(run())
+    assert serialize_calls == [1]
+    assert compiler._cache_client.query(compiler._make_key("regex", "same")).exists is True

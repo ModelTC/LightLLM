@@ -183,9 +183,9 @@ def test_alloc_mark_id_mismatch_raises_on_read_and_compiler_recompiles_softly(me
             compile_calls = []
             orig_compile = compiler._compile
 
-            def tracking_compile(kind, value):
+            def tracking_compile(kind, value, cancelled):
                 compile_calls.append((kind, value))
-                return orig_compile(kind, value)
+                return orig_compile(kind, value, cancelled)
 
             monkeypatch.setattr(compiler, "_compile", tracking_compile)
             orig_query = client.query
@@ -323,7 +323,7 @@ def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monke
         large_payload = b"z" * (1024 * 1024 + 16)
         try:
 
-            def block_compile(kind, value):
+            def block_compile(kind, value, cancelled):
                 assert release.wait(5)
                 return b"small"
 

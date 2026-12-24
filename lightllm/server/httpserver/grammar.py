@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import threading
 from typing import Any, Optional, Sequence
 
 from lightllm.server.grammar_cache import GrammarMetadataClient
@@ -120,15 +121,20 @@ class OutputGrammarCompiler:
                 logger.warning("Grammar cache read verification failed; recompiling locally: %s", exc)
 
         # 阶段 3：在后台线程池独立执行编译与序列化
+        cancelled = threading.Event()
         try:
             loop = asyncio.get_running_loop()
             # 与原编译流程一致：每次未命中独立提交任务，避免单个请求超时或取消影响其他请求
             payload = await asyncio.wait_for(
-                loop.run_in_executor(self._executor, self._compile, kind, value),
+                loop.run_in_executor(self._executor, self._compile, kind, value, cancelled),
                 timeout=self.timeout,
             )
         except asyncio.TimeoutError as exc:
+            cancelled.set()
             raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         except ValueError:
             raise
         except Exception as exc:
@@ -163,6 +169,12 @@ class OutputGrammarCompiler:
             return self._compiler.compile_grammar(value)
         raise ValueError(f"Unsupported constraint kind: {kind}")
 
-    def _compile(self, kind: str, value: str) -> bytes:
+    def _compile(self, kind: str, value: str, cancelled: threading.Event) -> bytes:
         """编译语法并序列化为 UTF-8 JSON 字节流。"""
-        return self._compile_grammar(kind, value).serialize_json().encode("utf-8")
+        if cancelled.is_set():
+            return b""
+        grammar = self._compile_grammar(kind, value)
+        # 超时或取消后跳过可能数百 MB 的 JSON 序列化，避免后台线程白耗 CPU 与内存
+        if cancelled.is_set():
+            return b""
+        return grammar.serialize_json().encode("utf-8")
