@@ -1,4 +1,4 @@
-"""仅动态 MTP verify 使用的选行与 ModelInput 压缩算子。"""
+"""动态 MTP verify 选行/ModelInput 压缩与 decode 元数据填充算子。"""
 
 from typing import Optional
 
@@ -454,3 +454,132 @@ def prepare_dynamic_mtp_model_input(
 
     model_input.max_q_seq_len = 1
     return model_input, selected_row_mask
+
+
+def pad_decode_model_input_meta(
+    input_ids: Optional[torch.Tensor],
+    b_req_idx: Optional[torch.Tensor],
+    b_mtp_index: Optional[torch.Tensor],
+    b_seq_len: Optional[torch.Tensor],
+    b_position_delta: Optional[torch.Tensor],
+    b_shared_seq_len: Optional[torch.Tensor],
+    b_shared_radix_node_id: Optional[torch.Tensor],
+    old_batch_size: int,
+    new_batch_size: int,
+    hold_req_id: int,
+) -> Optional[tuple[torch.Tensor, ...]]:
+    """在单次 Triton launch 中将 7 个连续 1D decode 元数据张量填充到 new_batch_size。
+
+    若任一张量不满足融合前提（非空、同一 CUDA 设备、形状严格匹配 (old_batch_size,)、
+    连续存储且 dtype 为 int32/int64），返回 None 由调用方回退到 F.pad，避免越界读或隐式转换。
+    """
+    old_batch_size = int(old_batch_size)
+    new_batch_size = int(new_batch_size)
+    hold_req_id = int(hold_req_id)
+    assert new_batch_size >= old_batch_size >= 0
+
+    if input_ids is None or not input_ids.is_cuda:
+        return None
+    device = input_ids.device
+    expected_shape = (old_batch_size,)
+    for tensor in (
+        input_ids,
+        b_req_idx,
+        b_mtp_index,
+        b_seq_len,
+        b_position_delta,
+        b_shared_seq_len,
+        b_shared_radix_node_id,
+    ):
+        if (
+            tensor is None
+            or tensor.device != device
+            or tensor.shape != expected_shape
+            or not tensor.is_contiguous()
+            or tensor.dtype not in (torch.int32, torch.int64)
+        ):
+            return None
+
+    out_input_ids = torch.empty(size=(new_batch_size,), dtype=input_ids.dtype, device=device)
+    out_req_idx = torch.empty(size=(new_batch_size,), dtype=b_req_idx.dtype, device=device)
+    out_mtp_index = torch.empty(size=(new_batch_size,), dtype=b_mtp_index.dtype, device=device)
+    out_seq_len = torch.empty(size=(new_batch_size,), dtype=b_seq_len.dtype, device=device)
+    out_position_delta = torch.empty(size=(new_batch_size,), dtype=b_position_delta.dtype, device=device)
+    out_shared_seq_len = torch.empty(size=(new_batch_size,), dtype=b_shared_seq_len.dtype, device=device)
+    out_shared_radix_node_id = torch.empty(size=(new_batch_size,), dtype=b_shared_radix_node_id.dtype, device=device)
+    outputs = (
+        out_input_ids,
+        out_req_idx,
+        out_mtp_index,
+        out_seq_len,
+        out_position_delta,
+        out_shared_seq_len,
+        out_shared_radix_node_id,
+    )
+    if new_batch_size == 0:
+        return outputs
+
+    block_size = 256
+    # 切换至输入张量所在 CUDA 设备上下文发射 kernel，避免非当前卡调用触发 Triton 指针校验失败，并在退出时恢复。
+    with torch.cuda.device(device):
+        _pad_decode_model_input_meta_kernel[(triton.cdiv(new_batch_size, block_size),)](
+            in_input_ids=input_ids,
+            out_input_ids=out_input_ids,
+            in_req_idx=b_req_idx,
+            out_req_idx=out_req_idx,
+            in_mtp_index=b_mtp_index,
+            out_mtp_index=out_mtp_index,
+            in_seq_len=b_seq_len,
+            out_seq_len=out_seq_len,
+            in_position_delta=b_position_delta,
+            out_position_delta=out_position_delta,
+            in_shared_seq_len=b_shared_seq_len,
+            out_shared_seq_len=out_shared_seq_len,
+            in_shared_radix_node_id=b_shared_radix_node_id,
+            out_shared_radix_node_id=out_shared_radix_node_id,
+            old_batch_size=old_batch_size,
+            new_batch_size=new_batch_size,
+            hold_req_id=hold_req_id,
+            BLOCK_SIZE=block_size,
+            num_warps=4,
+        )
+    return outputs
+
+
+# 忽略 batch size 与 hold_req_id 的特化，避免 decode 步间动态 batch 尺寸触发重复编译。
+@triton.jit(do_not_specialize=["old_batch_size", "new_batch_size", "hold_req_id"])
+def _pad_decode_model_input_meta_kernel(
+    in_input_ids,
+    out_input_ids,
+    in_req_idx,
+    out_req_idx,
+    in_mtp_index,
+    out_mtp_index,
+    in_seq_len,
+    out_seq_len,
+    in_position_delta,
+    out_position_delta,
+    in_shared_seq_len,
+    out_shared_seq_len,
+    in_shared_radix_node_id,
+    out_shared_radix_node_id,
+    old_batch_size,
+    new_batch_size,
+    hold_req_id,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    in_new = offs < new_batch_size
+    in_old = offs < old_batch_size
+    # 合并 7 个连续 1D decode 元数据张量的拷贝与尾段常量填充，替代 7 次 F.pad 的多次分配与启动。
+    tl.store(out_input_ids + offs, tl.load(in_input_ids + offs, mask=in_old, other=1), mask=in_new)
+    tl.store(out_req_idx + offs, tl.load(in_req_idx + offs, mask=in_old, other=hold_req_id), mask=in_new)
+    tl.store(out_mtp_index + offs, tl.load(in_mtp_index + offs, mask=in_old, other=0), mask=in_new)
+    tl.store(out_seq_len + offs, tl.load(in_seq_len + offs, mask=in_old, other=2), mask=in_new)
+    tl.store(out_position_delta + offs, tl.load(in_position_delta + offs, mask=in_old, other=0), mask=in_new)
+    tl.store(out_shared_seq_len + offs, tl.load(in_shared_seq_len + offs, mask=in_old, other=0), mask=in_new)
+    tl.store(
+        out_shared_radix_node_id + offs,
+        tl.load(in_shared_radix_node_id + offs, mask=in_old, other=-1),
+        mask=in_new,
+    )

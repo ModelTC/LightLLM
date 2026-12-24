@@ -23,6 +23,7 @@ from lightllm.common.basemodel.layer_infer.cache_tensor_manager import g_cache_m
 from lightllm.common.basemodel.cuda_graph import CudaGraph
 from lightllm.common.basemodel.prefill_cuda_graph import PrefillCudaGraph
 from lightllm.common.quantization import Quantcfg
+from lightllm.common.basemodel.triton_kernel.dynamic_mtp_utils import pad_decode_model_input_meta
 from lightllm.common.basemodel.triton_kernel.gather_token_id import gather_token, gather_token_prefill_decode_mixed
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.dist_utils import get_dp_world_size, get_current_rank_in_dp
@@ -481,35 +482,64 @@ class TpPartBaseModel:
         if model_input.batch_size == new_batch_size:
             return model_input
 
-        assert model_input.batch_size <= new_batch_size
+        old_batch_size = model_input.batch_size
+        assert old_batch_size <= new_batch_size
 
-        padded_batch_size = new_batch_size - model_input.batch_size
+        padded_batch_size = new_batch_size - old_batch_size
         new_model_input = copy.copy(model_input)
         new_model_input.batch_size = new_batch_size
         new_model_input.total_token_num += padded_batch_size * 2
         new_model_input.max_kv_seq_len = max(2, model_input.max_kv_seq_len)
-        new_model_input.input_ids = F.pad(new_model_input.input_ids, (0, padded_batch_size), mode="constant", value=1)
-        new_model_input.b_req_idx = F.pad(
-            new_model_input.b_req_idx, (0, padded_batch_size), mode="constant", value=self.req_manager.HOLD_REQUEST_ID
+
+        input_ids = new_model_input.input_ids
+        b_req_idx = new_model_input.b_req_idx
+        b_mtp_index = new_model_input.b_mtp_index
+        b_seq_len = new_model_input.b_seq_len
+        b_position_delta = new_model_input.b_position_delta
+        b_shared_seq_len = new_model_input.b_shared_seq_len
+        b_shared_radix_node_id = new_model_input.b_shared_radix_node_id
+        # 融合前提校验统一收口在 pad_decode_model_input_meta 内；不满足时返回 None 并回退到 F.pad。
+        fused_meta = pad_decode_model_input_meta(
+            input_ids=input_ids,
+            b_req_idx=b_req_idx,
+            b_mtp_index=b_mtp_index,
+            b_seq_len=b_seq_len,
+            b_position_delta=b_position_delta,
+            b_shared_seq_len=b_shared_seq_len,
+            b_shared_radix_node_id=b_shared_radix_node_id,
+            old_batch_size=old_batch_size,
+            new_batch_size=new_batch_size,
+            hold_req_id=self.req_manager.HOLD_REQUEST_ID,
         )
-        new_model_input.b_mtp_index = F.pad(
-            new_model_input.b_mtp_index, (0, padded_batch_size), mode="constant", value=0
-        )
-        new_model_input.b_seq_len = F.pad(new_model_input.b_seq_len, (0, padded_batch_size), mode="constant", value=2)
-        if new_model_input.b_position_delta is not None:
-            new_model_input.b_position_delta = F.pad(
-                new_model_input.b_position_delta, (0, padded_batch_size), mode="constant", value=0
+        if fused_meta is not None:
+            (
+                new_model_input.input_ids,
+                new_model_input.b_req_idx,
+                new_model_input.b_mtp_index,
+                new_model_input.b_seq_len,
+                new_model_input.b_position_delta,
+                new_model_input.b_shared_seq_len,
+                new_model_input.b_shared_radix_node_id,
+            ) = fused_meta
+        else:
+            new_model_input.input_ids = F.pad(input_ids, (0, padded_batch_size), mode="constant", value=1)
+            new_model_input.b_req_idx = F.pad(
+                b_req_idx, (0, padded_batch_size), mode="constant", value=self.req_manager.HOLD_REQUEST_ID
             )
+            new_model_input.b_mtp_index = F.pad(b_mtp_index, (0, padded_batch_size), mode="constant", value=0)
+            new_model_input.b_seq_len = F.pad(b_seq_len, (0, padded_batch_size), mode="constant", value=2)
+            if b_position_delta is not None:
+                new_model_input.b_position_delta = F.pad(
+                    b_position_delta, (0, padded_batch_size), mode="constant", value=0
+                )
+            new_model_input.b_shared_seq_len = F.pad(b_shared_seq_len, (0, padded_batch_size), mode="constant", value=0)
+            new_model_input.b_shared_radix_node_id = F.pad(
+                b_shared_radix_node_id, (0, padded_batch_size), mode="constant", value=-1
+            )
+
         new_model_input.multimodal_params = new_model_input.multimodal_params + [
             {"images": [], "audios": []} for _ in range(padded_batch_size)
         ]
-
-        new_model_input.b_shared_seq_len = F.pad(
-            new_model_input.b_shared_seq_len, (0, padded_batch_size), mode="constant", value=0
-        )
-        new_model_input.b_shared_radix_node_id = F.pad(
-            new_model_input.b_shared_radix_node_id, (0, padded_batch_size), mode="constant", value=-1
-        )
 
         # 特殊模型，特殊模式的特殊变量的特殊 padding
         if new_model_input.mtp_draft_input_hiddens is not None:
