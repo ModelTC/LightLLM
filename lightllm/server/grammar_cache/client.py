@@ -88,10 +88,9 @@ class GrammarMetadataClient:
         total_bytes = len(payload)
         if total_bytes <= 0:
             return False
-        page_count = (total_bytes + self._pool.page_size - 1) // self._pool.page_size
         kind, value_sha256 = key
         try:
-            status, packed_pages, alloc_mark_id = self._call("alloc_pages", page_count)
+            status, packed_pages, alloc_mark_id = self._call("alloc_pages", total_bytes)
             if status != "ok":
                 return False
             self._pool.write(pickle.loads(packed_pages), payload)

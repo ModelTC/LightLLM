@@ -99,7 +99,7 @@ def test_fragmented_multi_page_round_trip(meta_env):
         max_total_shm_bytes=4 * page,
     )
     for i in range(4):
-        status, packed_pages, alloc_mark_id = store.alloc_pages(1)
+        status, packed_pages, alloc_mark_id = store.alloc_pages(page)
         assert status == "ok"
         payload = bytes([65 + i]) * page
         store.pool.write(pickle.loads(packed_pages), payload)
@@ -111,7 +111,7 @@ def test_fragmented_multi_page_round_trip(meta_env):
 
     # 2-page non-full payload spans evicted non-contiguous pages (0, 2).
     big_payload = bytes(range(256)) * 25  # 6400 bytes -> 2 pages (4096 + 2304)
-    status, packed_pages, alloc_mark_id = store.alloc_pages(2)
+    status, packed_pages, alloc_mark_id = store.alloc_pages(len(big_payload))
     assert status == "ok"
     page_indexes = pickle.loads(packed_pages)
     assert set(page_indexes) == {0, 2}
@@ -161,7 +161,9 @@ def test_alloc_mark_id_mismatch_raises_on_read_and_compiler_recompiles_softly(me
             stale_entry = client.query(key)
             assert stale_entry.exists is True
 
-            # Republish same key to simulate concurrent eviction + reinsertion with a new monotonic alloc_mark_id.
+            # Evict the entry and reinsert it to simulate concurrent eviction + reinsertion with a new alloc_mark_id.
+            for i in range(4):
+                assert client.write(("regex", f"evict_a_{i}"), b"A" * page) is True
             assert client.write(key, payload) is True
             newer_entry = client.query(key)
             assert newer_entry.alloc_mark_id > stale_entry.alloc_mark_id
@@ -212,15 +214,15 @@ def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
         max_entry_bytes=page,
         max_total_shm_bytes=page,
     )
-    status, packed_pages, alloc_mark_id = store.alloc_pages(1)
+    status, packed_pages, alloc_mark_id = store.alloc_pages(page)
     assert status == "ok"
     page_indexes = pickle.loads(packed_pages)
     assert len(page_indexes) == 1
     assert alloc_mark_id == 1
-    assert store.alloc_pages(1) == ("fail", b"", 0)
+    assert store.alloc_pages(page) == ("fail", b"", 0)
     store._page_manager.release(page_indexes)
     assert store._page_manager.free_count == 1
-    assert store.alloc_pages(2) == ("fail", b"", 0)
+    assert store.alloc_pages(2 * page) == ("fail", b"", 0)
 
     info = _byte_tokenizer_info()
     with remote_grammar_compiler(
@@ -233,7 +235,7 @@ def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
     ) as (compiler, compiler_store, _):
 
         async def run():
-            status, held_packed, _ = compiler_store.alloc_pages(1)
+            status, held_packed, _ = compiler_store.alloc_pages(page)
             assert status == "ok"
             held = pickle.loads(held_packed)
             assert len(held) == 1
@@ -349,3 +351,99 @@ def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monke
 def test_store_rejects_invalid_cache_limits(meta_env, cache_kwargs):
     with pytest.raises(AssertionError):
         GrammarMetadataService(**cache_kwargs)
+
+
+def test_alloc_pages_preserves_resident_entries_when_reclaimable_pages_insufficient(meta_env):
+    page = 4096
+    store = GrammarMetadataService(
+        max_entry_bytes=6 * page,
+        max_total_shm_bytes=10 * page,
+    )
+    for i in range(5):
+        status, packed_pages, alloc_mark_id = store.alloc_pages(page)
+        assert status == "ok"
+        assert (
+            store.publish(
+                kind="regex",
+                value_sha256=f"hot_{i}",
+                packed_pages=packed_pages,
+                total_bytes=page,
+                alloc_mark_id=alloc_mark_id,
+            )
+            is True
+        )
+    assert len(store._resident) == 5
+    assert store._resident_pages == 5
+    assert store._page_manager.free_count == 5
+
+    # 模拟在途并发写占用剩余 5 页；此时 free(0) + resident(5) = 5 < 6，分配必败且不应清空常驻缓存
+    status, inflight_packed, _ = store.alloc_pages(5 * page)
+    assert status == "ok"
+    assert store._page_manager.free_count == 0
+    assert store.alloc_pages(6 * page) == ("fail", b"", 0)
+    assert len(store._resident) == 5
+    assert store._resident_pages == 5
+    assert store._page_manager.free_count == 0
+
+    store._page_manager.release(pickle.loads(inflight_packed))
+    assert store._page_manager.free_count == 5
+
+
+def test_duplicate_publish_preserves_existing_alloc_mark_id_and_releases_pages(meta_env):
+    page = 4096
+    info = _byte_tokenizer_info()
+    with remote_grammar_compiler(
+        object(),
+        257,
+        [256],
+        tokenizer_info=info,
+        max_entry_bytes=2 * page,
+        max_total_shm_bytes=4 * page,
+    ) as (_, store, client):
+        key_a = ("regex", "dup_key")
+        key_b = ("regex", "other_key")
+        payload_a = b"A" * page
+        payload_b = b"B" * page
+
+        assert client.write(key_a, payload_a) is True
+        assert client.write(key_b, payload_b) is True
+        first_entry = client.query(key_a)
+        assert first_entry.exists is True
+        # 将 key_b 移至 MRU，使当前顺序为 [key_a, key_b]，验证重复 publish 会把 key_a 移回 MRU
+        assert client.query(key_b).exists is True
+        assert list(store._resident.keys()) == [key_a, key_b]
+        # 并发重复写入同一个 key，应保留既有条目与 alloc_mark_id，归还新申请页，并把 key 移至 MRU 端
+        assert client.write(key_a, payload_a) is True
+        assert list(store._resident.keys()) == [key_b, key_a]
+        after_entry = client.query(key_a)
+        assert after_entry.alloc_mark_id == first_entry.alloc_mark_id
+        assert after_entry.page_indexes == first_entry.page_indexes
+        assert client.read(first_entry) == payload_a
+        assert store._resident_pages == 2
+        assert store._page_manager.free_count == 2
+
+
+def test_unaligned_max_entry_bytes_rejects_oversized_entry_without_evicting_resident(meta_env):
+    page = 4096
+    info = _byte_tokenizer_info()
+    with remote_grammar_compiler(
+        object(),
+        257,
+        [256],
+        tokenizer_info=info,
+        max_entry_bytes=5000,
+        max_total_shm_bytes=2 * page,
+    ) as (_, store, client):
+        assert client.write(("regex", "hot_1"), b"1" * page) is True
+        assert client.write(("regex", "hot_2"), b"2" * page) is True
+        assert len(store._resident) == 2
+        assert store._resident_pages == 2
+        assert store._page_manager.free_count == 0
+
+        # 6000 > 5000（同属 2 页），应在 alloc_pages 阶段直接拒绝，不驱逐既有常驻条目
+        assert client.write(("regex", "oversized_2pages"), b"X" * 6000) is False
+        assert len(store._resident) == 2
+        assert store._resident_pages == 2
+        assert store._page_manager.free_count == 0
+        assert client.query(("regex", "hot_1")).exists is True
+        assert client.query(("regex", "hot_2")).exists is True

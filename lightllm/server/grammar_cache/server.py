@@ -43,6 +43,7 @@ class GrammarMetadataService(rpyc.Service):
 
         self._lock = threading.RLock()
         self._resident: OrderedDict[MetaKey, _Entry] = OrderedDict()
+        self._resident_pages = 0
         self._next_alloc_mark_id = 1
 
         self._pool_bytes = num_pages * self.page_size
@@ -90,17 +91,19 @@ class GrammarMetadataService(rpyc.Service):
             return entry is not None and entry.alloc_mark_id == expected_id
 
     @rpyc.exposed
-    def alloc_pages(self, page_count: int) -> Tuple[str, bytes, int]:
-        """申请 ``page_count`` 个 4 KiB 页，返回 ``("ok", packed_pages, alloc_mark_id)`` 或 ``("fail", b"", 0)``。"""
-        page_count = int(obtain(page_count))
-        assert page_count > 0, f"page_count must be positive, got {page_count}"
-        max_entry_pages = (self._max_entry_bytes + self.page_size - 1) // self.page_size
-        if page_count > max_entry_pages:
+    def alloc_pages(self, total_bytes: int) -> Tuple[str, bytes, int]:
+        """按 ``total_bytes`` 申请所需 4 KiB 页，返回 ``("ok", packed_pages, alloc_mark_id)`` 或 ``("fail", b"", 0)``。"""
+        total_bytes = int(obtain(total_bytes))
+        if total_bytes <= 0 or total_bytes > self._max_entry_bytes:
             return ("fail", b"", 0)
+        page_count = (total_bytes + self.page_size - 1) // self.page_size
 
         with self._lock:
+            if self._page_manager.free_count + self._resident_pages < page_count:
+                return ("fail", b"", 0)
             while self._resident and self._page_manager.free_count < page_count:
                 _, evicted = self._resident.popitem(last=False)
+                self._resident_pages -= len(evicted.page_indexes)
                 self._page_manager.release(evicted.page_indexes)
             page_indexes = self._page_manager.alloc(page_count)
             if not page_indexes:
@@ -135,14 +138,17 @@ class GrammarMetadataService(rpyc.Service):
                 return False
 
             key = (kind, value_sha256)
-            old = self._resident.pop(key, None)
-            if old is not None:
-                self._page_manager.release(old.page_indexes)
+            if key in self._resident:
+                # 同 key 对应不可变语法产物，保留既有常驻条目与 alloc_mark_id，避免打断在途读者复核
+                self._page_manager.release(pages)
+                self._resident.move_to_end(key)
+                return True
             self._resident[key] = _Entry(
                 page_indexes=pages,
                 total_bytes=total_bytes,
                 alloc_mark_id=mark_id,
             )
+            self._resident_pages += len(pages)
             return True
 
     def create_server(self, socket_address: Optional[bytes] = None) -> ThreadedServer:
