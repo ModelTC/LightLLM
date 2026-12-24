@@ -10,8 +10,7 @@ from typing import Dict, Optional, Tuple
 from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.shm_utils import get_service_shm_name
 
-from .page_manager import ShmPageManager
-from .shm_pool import GrammarShmPool
+from .shm_pool import GrammarShmPool, ShmPageManager
 
 MetaKey = Tuple[str, str, str]  # (serialization_version, kind, value)
 
