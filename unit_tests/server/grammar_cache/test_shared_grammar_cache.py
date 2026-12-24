@@ -126,22 +126,16 @@ def test_fragmented_multi_page_round_trip(meta_env):
 
 def test_page_manager_alloc_and_release_semantics():
     mgr = ShmPageManager(4)
-    pages1, gen1 = mgr.alloc(2)
-    pages2, gen2 = mgr.alloc(2)
-    assert pages1 == (0, 1) and gen1 == 1
-    assert pages2 == (2, 3) and gen2 == 2
+    pages1 = mgr.alloc(2)
+    pages2 = mgr.alloc(2)
+    assert pages1 == (0, 1)
+    assert pages2 == (2, 3)
     assert mgr.free_count == 0
-    assert mgr.alloc(1) == ((), 0)
+    assert mgr.alloc(1) == ()
 
-    # release 不要求版本号，直接将页面归还空闲栈
     mgr.release(pages2)
     assert mgr.free_count == 2
     mgr.release(pages1)
-    assert mgr.free_count == 4
-
-    pages3, gen3 = mgr.alloc(2)
-    assert gen3 > gen2
-    mgr.release(pages3)
     assert mgr.free_count == 4
 
 

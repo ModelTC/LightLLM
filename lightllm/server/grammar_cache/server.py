@@ -43,6 +43,7 @@ class GrammarMetadataService(rpyc.Service):
 
         self._lock = threading.RLock()
         self._resident: OrderedDict[MetaKey, _Entry] = OrderedDict()
+        self._next_alloc_mark_id = 1
 
         self._pool_bytes = num_pages * self.page_size
         self.pool_shm_name = get_service_shm_name(pool_shm_name)
@@ -96,9 +97,11 @@ class GrammarMetadataService(rpyc.Service):
             while self._resident and self._page_manager.free_count < page_count:
                 _, evicted = self._resident.popitem(last=False)
                 self._page_manager.release(evicted.page_indexes)
-            page_indexes, alloc_mark_id = self._page_manager.alloc(page_count)
+            page_indexes = self._page_manager.alloc(page_count)
             if not page_indexes:
                 return ("fail", (), 0)
+            alloc_mark_id = self._next_alloc_mark_id
+            self._next_alloc_mark_id += 1
             return ("ok", page_indexes, alloc_mark_id)
 
     @rpyc.exposed
