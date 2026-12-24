@@ -523,6 +523,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
             except BaseException:
                 await self._release_unregistered_shm_reqs(alloced_req_indexes, req_objs)
                 raise
+            # 序列化语法产物可能达数十至数百 MiB；上方已写入 SHM，此处断开引用避免流式输出期间滞留在协程帧中
+            compiled_grammar = None
             # RL：请求已登记到 req_id_to_out_inf 并即将转发下游，从 admission gate
             # 注销，避免 pause 统计里仍把它算作“等待准入”的 pending 请求。
             if self.rl_controller is not None:

@@ -55,6 +55,8 @@ class OutputConstraintStateFactory:
             if not 0 <= previous_output_len <= shm_req.input_len:
                 raise ValueError("pd_previous_output_len must be between 0 and the prompt length")
             grammar = self.get_grammar(payload) if payload is not None else None
+            # 反序列化完成后立即释放大块 payload 引用，避免在状态机创建与 PD 回放期间滞留内存
+            payload = None
             state = ConstraintState.from_grammar(
                 grammar,
                 constraint_params,
