@@ -54,7 +54,7 @@ def _fwd_kernel(
     cur_batch_in_all_start_index = tl.load(B_Start_Loc + cur_batch)
     prompt_cache_len = tl.load(b_prompt_cache_len + cur_batch)
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch) - prompt_cache_len
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
 
     block_start_loc = BLOCK_M * start_m
 

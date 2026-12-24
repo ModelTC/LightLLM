@@ -42,7 +42,7 @@ def _fwd_kernel(
     start_m = tl.program_id(2)
 
     cur_batch_in_all_start_index = tl.load(B_Start_Loc + cur_batch)
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
     ready_cache_len = tl.load(b_ready_cache_len + cur_batch)
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch) - ready_cache_len
 

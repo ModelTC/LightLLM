@@ -36,7 +36,7 @@ def _gen_nsa_ks_ke(
     # 兼容 prefill 和 decode 的情况， decode 可能存在 mtp 的情况，各个请求会共享一个req对象，其处理比较特殊
     q_seq_len = tl.load(b_q_seq_len + cur_index) + req_mark - 1
     cur_total_len = tl.load(b_seq_len + cur_index)
-    cur_req_idx = tl.load(b_req_idx + cur_index)
+    cur_req_idx = tl.load(b_req_idx + cur_index).to(tl.int64)
 
     b_q_seq_len_data = tl.load(b_q_seq_len + off, (off < (cur_index - req_mark + 1)), other=0)
     store_start_index = tl.sum(b_q_seq_len_data)

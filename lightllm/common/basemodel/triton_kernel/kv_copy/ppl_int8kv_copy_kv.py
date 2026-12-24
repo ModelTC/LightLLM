@@ -138,7 +138,7 @@ def _fwd_dequantize_int8kv(
 ):
     start_block_index = tl.program_id(0)
     cur_batch = tl.program_id(1)
-    cur_batch_req_idx = tl.load(b_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(b_req_idx + cur_batch).to(tl.int64)
     cur_seq_len = tl.load(b_seq_len + cur_batch)
     if start_block_index * SEQ_BLOCK_SIZE >= cur_seq_len:
         return
