@@ -73,7 +73,7 @@ class OutputGrammarCompiler:
             self._cache_client = metadata_backend
 
     async def validate(self, kind: str, value: str) -> None:
-        """在仅校验模式下验证语法合法性，并缓存通过/失败结果（超时不缓存）。"""
+        """在仅校验模式下验证语法合法性，仅缓存通过结果和明确的参数错误。"""
         # 阶段 1：查询本地校验结果 LRU，命中则直接放行或抛出缓存的错误信息
         key = self._make_key(kind, value)
         if key in self._validated_keys:
@@ -95,8 +95,9 @@ class OutputGrammarCompiler:
             raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
         except ValueError as exc:
             error = str(exc)
-        except Exception as exc:
-            error = f"Failed to compile {kind} grammar: {exc}"
+        except RuntimeError as exc:
+            # XGrammar 的语法错误与运行时故障均可能是 RuntimeError，不能据此缓存失败。
+            raise ValueError(f"Failed to compile {kind} grammar: {exc}") from exc
         # 阶段 3：写入校验结果并按 LRU 淘汰，失败时向调用方抛出 ValueError
         self._validated_keys[key] = error
         if len(self._validated_keys) > self._cache_size:

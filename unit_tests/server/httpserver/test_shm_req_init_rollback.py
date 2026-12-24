@@ -182,7 +182,9 @@ def test_req_init_failure_releases_borrowed_shm_resources(shm_req_manager, monke
 def test_set_compiled_grammar_failure_releases_borrowed_shm_resources(shm_req_manager, monkeypatch):
     async def run():
         manager = _make_manager(shm_req_manager)
-        manager.output_grammar_compiler = SimpleNamespace(compile=AsyncMock(return_value=b"compiled"))
+        manager.output_grammar_compiler = SimpleNamespace(
+            validate_only=False, compile=AsyncMock(return_value=b"compiled")
+        )
         borrowed = _record_borrowed(shm_req_manager, monkeypatch)
         original_set = Req.set_compiled_grammar
         grammar_calls = 0

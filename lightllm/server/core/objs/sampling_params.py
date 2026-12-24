@@ -542,17 +542,9 @@ class SamplingParams(ctypes.Structure):
                 raise ValueError("guided_grammar and guided_json can not be used in same time")
         return
 
-    async def verify_cpu_async(self, compiler) -> None:
-        """Run CPU-heavy validation before admission or HTTP streaming.
-
-        Each validator must offload expensive work to keep the event loop responsive.
-        Ordinary sampling parameters are already validated synchronously by init().
-        """
-        await self.verify_output_constraint(compiler)
-
-    async def verify_output_constraint(self, compiler) -> None:
-        """在请求准入或发送流式响应头前完成编译校验；结果由编译器缓存，不保存在采样参数对象上。"""
-        await self.get_compiled_grammar(compiler, validate_only=bool(getattr(compiler, "validate_only", False)))
+    async def verify_cpu_async(self, compiler) -> Optional[bytes]:
+        """在发送响应头前完成校验，返回本次请求可直接用于准入的语法产物。"""
+        return await self.get_compiled_grammar(compiler)
 
     def _check_thinking_budget_config(self) -> None:
         """Validate finite thinking budgets against this node's configuration."""
@@ -569,7 +561,7 @@ class SamplingParams(ctypes.Structure):
         if args.target_vocab_topk_sampling is not None:
             raise ValueError("thinking_token_budget requires disabling --target_vocab_topk_sampling")
 
-    async def get_compiled_grammar(self, compiler, validate_only: bool = False) -> Optional[bytes]:
+    async def get_compiled_grammar(self, compiler) -> Optional[bytes]:
         """获取编译器缓存中的结果，未命中时执行异步编译；无输出约束或仅校验时返回 None。"""
         # P/D 节点准入也复用该边界校验转发过来的 SamplingParams
         self._check_thinking_budget_config()
@@ -594,7 +586,7 @@ class SamplingParams(ctypes.Structure):
             if constraint.length:
                 if compiler is None:
                     raise ValueError("Output constraints require --output_constraint_mode xgrammar")
-                if validate_only:
+                if compiler.validate_only:
                     await compiler.validate(kind, constraint.to_str())
                     return None
                 return await compiler.compile(kind, constraint.to_str())

@@ -393,6 +393,19 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
     assert calls == ["a", "b", "c", "huge", "huge"]
 
 
+@pytest.mark.parametrize(
+    "failure,expected_error",
+    [(MemoryError("out of memory"), MemoryError), (RuntimeError("temporary failure"), ValueError)],
+)
+def test_pd_master_retries_transient_validation_failure(compiler, failure, expected_error):
+    with patch.object(compiler, "_compile_grammar", side_effect=[failure, object()]) as compile_grammar:
+        with pytest.raises(expected_error, match=str(failure)):
+            asyncio.run(compiler.validate("regex", "ab"))
+        asyncio.run(compiler.validate("regex", "ab"))
+        asyncio.run(compiler.validate("regex", "ab"))
+        assert compile_grammar.call_count == 2
+
+
 def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkeypatch, tmp_path):
     from lightllm.server.core.objs import StartArgs
     from lightllm.server.httpserver.grammar import create_output_grammar_compiler
@@ -415,7 +428,7 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
         def fake_compile_grammar(kind, value):
             compile_calls.append((kind, value))
             if value == "[":
-                raise RuntimeError("bad regex")
+                raise ValueError("bad regex")
             return FakeGrammar()
 
         monkeypatch.setattr(compiler, "_compile_grammar", fake_compile_grammar)
@@ -430,9 +443,9 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
 
         p_bad = SamplingParams()
         p_bad.init(None, regular_constraint="[")
-        with pytest.raises(ValueError, match="Failed to compile regex grammar: bad regex"):
+        with pytest.raises(ValueError, match="bad regex"):
             asyncio.run(p_bad.verify_cpu_async(compiler))
-        with pytest.raises(ValueError, match="Failed to compile regex grammar: bad regex"):
+        with pytest.raises(ValueError, match="bad regex"):
             asyncio.run(p_bad.verify_cpu_async(compiler))
         assert compile_calls == [("regex", "ab"), ("regex", "[")]
         assert len(compiler._validated_keys) == 2
