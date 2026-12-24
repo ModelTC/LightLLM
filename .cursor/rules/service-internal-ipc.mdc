@@ -1,7 +1,0 @@
----
-description: LightLLM 服务内部 ZMQ 通信的异常处理
-globs: lightllm/server/**/*.py
-alwaysApply: false
----
-
-修改或审查节点内 ZMQ 通道时，读取并应用 @.agents/skills/contribute-code/references/service-internal-ipc_zh.md 中的 D-06 规则。
