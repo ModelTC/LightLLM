@@ -147,6 +147,21 @@ def test_worker_port_table_preserves_dynamically_allocated_internal_ports(monkey
         get_env_start_args.cache_clear()
 
 
+@pytest.mark.parametrize("count,minimum", [(2, 2), (3, 3), (4, 3), (5, 4), (8, 6), (16, 12)])
+def test_pd_master_min_healthy_workers(monkeypatch, count, minimum):
+    monkeypatch.delenv("LIGHTLLM_PD_MASTER_MIN_HEALTHY_WORKERS", raising=False)
+    assert multiprocess._min_healthy_workers(count) == minimum
+
+
+def test_pd_master_min_healthy_workers_override(monkeypatch):
+    for bad in ("0", "-1", "17", "1.5", ""):
+        monkeypatch.setenv("LIGHTLLM_PD_MASTER_MIN_HEALTHY_WORKERS", bad)
+        with pytest.raises(ValueError, match="LIGHTLLM_PD_MASTER_MIN_HEALTHY_WORKERS"):
+            multiprocess._min_healthy_workers(16)
+    monkeypatch.setenv("LIGHTLLM_PD_MASTER_MIN_HEALTHY_WORKERS", "16")
+    assert multiprocess._min_healthy_workers(16) == 16
+
+
 def test_haproxy_config_streams_without_request_replay():
     state_path = Path("/tmp/lightllm-test-health.state")
     config = multiprocess._build_haproxy_config(_args(), _worker_ports(), state_path)

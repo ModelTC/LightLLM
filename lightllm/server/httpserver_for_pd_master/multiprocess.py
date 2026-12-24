@@ -92,6 +92,15 @@ def start_multiprocess_pd_master(
         process_manager.supervise_processes(proxy_process)
 
 
+def _min_healthy_workers(worker_count: int) -> int:
+    # Round up to 75%. Small pools of two or three retain the all-workers rule.
+    name = "LIGHTLLM_PD_MASTER_MIN_HEALTHY_WORKERS"
+    value = os.environ.get(name, str(worker_count - worker_count // 4))
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= worker_count:
+        raise ValueError(f"{name} must be an integer between 1 and {worker_count}, got {value!r}")
+    return int(value)
+
+
 def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state_path: Path) -> str:
     """生成 PD master 多 worker 的 HAProxy 配置。"""
     # A wildcard server address enables HAProxy's original-destination forwarding.
@@ -101,6 +110,12 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         for worker_index, worker_port in enumerate(worker_ports)
     ]
     worker_count = len(worker_ports)
+    minimum = _min_healthy_workers(worker_count)
+    logger.info("PD master HAProxy minimum healthy workers: %d/%d", minimum, worker_count)
+
+    def tracked_servers(probe):
+        return [f"{server} track pd_master_{probe}/worker_{i}" for i, server in enumerate(worker_servers)]
+
     listen_address = format_host_port(args.host, args.port)
     proxy_threads = min(args.httpserver_workers, MAX_PROXY_THREADS)
 
@@ -139,22 +154,30 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         "    use_backend pd_master_readiness if { path /readiness } { method GET POST }",
         "    use_backend pd_master_health if { path /health } { method GET HEAD }",
         "    use_backend pd_master_health if { path /healthz } { method GET }",
+        # Discovery must work before P/D peers register. Keep diagnostics available as well.
+        "    use_backend pd_master_discovery if { path /get_server_info /metrics }",
         "    default_backend pd_master_workers",
         "",
-        # 普通请求继续使用全部 worker，不受健康聚合 backend 状态影响。
+        # Readiness checks both event-loop responsiveness and P/D registration.
+        # Do not replay POSTs or close existing SSE sessions on a state change.
         "backend pd_master_workers",
         "    option http-no-delay",
         "    balance leastconn",
-        *worker_servers,
+        *tracked_servers("readiness"),
     ]
 
-    # 每类健康接口使用独立 backend。nbsrv 只有在全部 worker 正常时才满足条件。
+    # Count workers per probe. The slower /health check must not mask a loss of routing capacity.
     for name, interval, timeout, success_body, failure_body in (
         ("liveness", "6s", "6s", {"status": "ok"}, {"status": "not alive"}),
         ("readiness", "6s", "6s", {"status": "ok"}, {"status": "not ready"}),
         ("health", "10s", "12s", {"message": "Ok"}, {"message": "Error"}),
     ):
         backend_name = f"pd_master_{name}"
+        available = f"{{ nbsrv({backend_name}) ge {minimum} }}"
+        if name == "health":
+            available += f" {{ nbsrv(pd_master_workers) ge {minimum} }}"
+        # Retry lightweight probes quickly, without increasing P/D health fan-out.
+        recovery = "" if name == "health" else " downinter 1s"
         success_json = json.dumps(success_body, separators=(",", ":"))
         failure_json = json.dumps(failure_body, separators=(",", ":"))
         config.extend(
@@ -166,16 +189,18 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
                 f"    option httpchk GET /{name}",
                 "    http-check expect status 200",
                 f"    timeout check {timeout}",
-                f"    default-server check inter {interval} fall 1 rise 1",
+                f"    default-server check inter {interval}{recovery} fall 1 rise 1",
                 (
                     "    http-request return status 503 content-type application/json "
-                    f"string '{failure_json}' unless {{ nbsrv({backend_name}) eq {worker_count} }}"
+                    f"string '{failure_json}' unless {available}"
                 ),
                 ("    http-request return status 200 content-type application/json " f"string '{success_json}'"),
                 *worker_servers,
             ]
         )
 
+    # Append after the three probe backends to preserve the server-state file IDs.
+    config.extend(["", "backend pd_master_discovery", "    balance leastconn", *tracked_servers("liveness")])
     return "\n".join(config) + "\n"
 
 
@@ -192,8 +217,8 @@ def _build_initial_health_state(worker_ports: list[int]) -> str:
         ),
     ]
 
-    # 只写入三个健康 backend。普通请求 backend 不加载该文件，因此 worker 在
-    # 首次健康探测期间仍可接收业务请求。HAProxy state v1 中：
+    # Only probe backends load state. Traffic backends inherit DOWN via track
+    # until the first successful readiness or liveness check. HAProxy state v1:
     #   srv_op_state=0     表示 DOWN；
     #   srv_check_health=0 表示尚无成功探测；
     #   srv_check_state=6  表示健康检查已配置且启用。

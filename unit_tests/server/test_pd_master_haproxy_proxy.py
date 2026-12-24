@@ -76,6 +76,7 @@ def test_real_haproxy_starts_with_a_low_fd_hard_limit(tmp_path):
 @pytest.fixture
 def haproxy_proxy(tmp_path, request):
     binary = get_test_haproxy_binary()
+    block_initial = getattr(request, "param", None) == "block_initial_health_checks"
     state = {
         "requests": [],
         "lock": threading.Lock(),
@@ -87,7 +88,7 @@ def haproxy_proxy(tmp_path, request):
         "probe_delays": {},
         "probe_observations": [],
     }
-    if getattr(request, "param", None) != "block_initial_health_checks":
+    if not block_initial:
         state["release_initial_probes"].set()
 
     class Handler(BaseHTTPRequestHandler):
@@ -183,12 +184,16 @@ def haproxy_proxy(tmp_path, request):
             state["haproxy"] = haproxy
             opener = build_opener(ProxyHandler({}))
             base_url = f"http://127.0.0.1:{public_port}"
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 15
             while True:
                 assert haproxy.poll() is None, (tmp_path / "haproxy.stderr").read_text()
                 try:
-                    with opener.open(base_url + "/worker", timeout=0.5) as response:
-                        assert response.status == 200
+                    if block_initial:
+                        with socket.create_connection(("127.0.0.1", public_port), timeout=0.5):
+                            break
+                    for path in ("/readiness", "/liveness", "/health"):
+                        with opener.open(base_url + path, timeout=0.5) as response:
+                            assert response.status == 200
                     break
                 except (OSError, URLError):
                     if time.monotonic() >= deadline:
@@ -346,8 +351,7 @@ def test_real_haproxy_reports_unready_until_every_initial_probe_succeeds(haproxy
     # 后端首次探测仍在处理中时，三类健康接口及 healthz 别名必须全部返回 503。
     for path in ("/liveness", "/readiness", "/health", "/healthz"):
         assert _probe_response(opener, base_url, path)[0] == 503
-    with opener.open(base_url + "/worker", timeout=3) as response:
-        assert response.status == 200
+    assert _probe_response(opener, base_url, "/worker")[0] == 503
 
     state["release_initial_probes"].set()
     for path in ("/liveness", "/readiness", "/health", "/healthz"):
@@ -388,16 +392,19 @@ def test_real_haproxy_requires_every_worker_for_each_probe(haproxy_proxy, path, 
     assert content_type == "application/json"
     assert json.loads(body) == error_body
     for other in ("/liveness", "/readiness", "/health"):
-        if other != path:
+        if other == "/health" and path == "/readiness":
+            assert _probe_response(opener, base_url, other)[0] == 503
+        elif other != path:
             assert _probe_response(opener, base_url, other)[0] == 200
 
-    # Probe failure must not filter ordinary traffic.
-    for ordinary_path in ("/worker", "/metrics"):
+    # A stalled worker must not receive new traffic after its tracked check fails.
+    for ordinary_path in ("/worker", "/metrics", "/get_server_info"):
         workers = set()
         for _ in range(6):
             with opener.open(base_url + ordinary_path, timeout=3) as response:
                 workers.add(json.load(response)["worker_id"])
-        assert workers == {0, 1}
+        tracked = "/readiness" if ordinary_path == "/worker" else "/liveness"
+        assert workers == ({0} if path == tracked else {0, 1})
     aliases = ("/health", "/healthz") if path == "/health" else (path,)
     for alias in aliases:
         assert _probe_response(opener, base_url, alias + "?detail=1")[0] == 503
@@ -413,6 +420,9 @@ def test_real_haproxy_requires_every_worker_for_each_probe(haproxy_proxy, path, 
 
     change_worker_status(0, failure)
     assert _wait_for_probe_response(opener, base_url, path, 503)[0] == 503
+    if path == "/readiness":
+        assert _probe_response(opener, base_url, "/worker")[0] == 503
+        assert _probe_response(opener, base_url, "/get_server_info")[0] == 200
     change_worker_status(1, 200)
     assert _wait_for_probe_response(opener, base_url, path, 503)[0] == 503
     change_worker_status(0, 200)
