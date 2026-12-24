@@ -430,8 +430,32 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
 
         p_bad = SamplingParams()
         p_bad.init(None, regular_constraint="[")
-        with pytest.raises(ValueError, match="Failed to compile regex grammar"):
+        with pytest.raises(ValueError, match="Failed to compile regex grammar: bad regex"):
             asyncio.run(p_bad.verify_cpu_async(compiler))
+        with pytest.raises(ValueError, match="Failed to compile regex grammar: bad regex"):
+            asyncio.run(p_bad.verify_cpu_async(compiler))
+        assert compile_calls == [("regex", "ab"), ("regex", "[")]
+        assert len(compiler._validated_keys) == 2
+
+        # 超时不写入缓存，后续重试仍可重新编译并通过
+        orig_wait_for = asyncio.wait_for
+        timeout_once = {"done": False}
+
+        async def timeout_first(awaitable, timeout):
+            if not timeout_once["done"]:
+                timeout_once["done"] = True
+                awaitable.cancel()
+                raise asyncio.TimeoutError()
+            return await orig_wait_for(awaitable, timeout)
+
+        p_slow = SamplingParams()
+        p_slow.init(None, regular_constraint="slow")
+        monkeypatch.setattr(asyncio, "wait_for", timeout_first)
+        with pytest.raises(ValueError, match="timed out"):
+            asyncio.run(p_slow.verify_cpu_async(compiler))
+        assert compiler._make_key("regex", "slow") not in compiler._validated_keys
+        assert asyncio.run(p_slow.verify_cpu_async(compiler)) is None
+        assert compiler._validated_keys[compiler._make_key("regex", "slow")] is None
     finally:
         compiler.shutdown()
 

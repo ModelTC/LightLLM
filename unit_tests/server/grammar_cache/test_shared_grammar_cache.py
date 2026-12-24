@@ -346,10 +346,6 @@ def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monke
         {"max_total_shm_bytes": 64 * 1024, "max_entry_bytes": 0},
     ],
 )
-def test_store_and_compiler_reject_invalid_cache_limits(meta_env, cache_kwargs):
+def test_store_rejects_invalid_cache_limits(meta_env, cache_kwargs):
     with pytest.raises(AssertionError):
         GrammarMetadataService(**cache_kwargs)
-    info = _byte_tokenizer_info()
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        with pytest.raises(AssertionError):
-            OutputGrammarCompiler(object(), 257, [256], max_entry_bytes=0)

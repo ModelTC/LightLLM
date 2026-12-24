@@ -188,7 +188,6 @@ def remote_grammar_compiler(
     client = GrammarMetadataClient(socket_address=sock_addr)
     try:
         kwargs = dict(
-            max_entry_bytes=min(int(max_entry_bytes), int(max_total_shm_bytes)),
             metadata_backend=client,
             **compiler_kwargs,
         )
