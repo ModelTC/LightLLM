@@ -300,7 +300,7 @@ def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams
                         multimodal_params_dict["images"].append({"type": "url", "data": img})
                     elif img.startswith("data:image"):
                         # "data:image/jpeg;base64,{base64_image}"
-                        data_str = img.split(";", 1)[1]
+                        data_str = img.partition(";")[2]
                         if data_str.startswith("base64,"):
                             data = data_str[7:]
                             multimodal_params_dict["images"].append({"type": "base64", "data": data})
@@ -313,7 +313,7 @@ def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams
                     if audio.startswith("http://") or audio.startswith("https://"):
                         multimodal_params_dict["audios"].append({"type": "url", "data": audio})
                     elif audio.startswith("data:audio"):
-                        data_str = audio.split(";", 1)[1]
+                        data_str = audio.partition(";")[2]
                         if data_str.startswith("base64,"):
                             data = data_str[7:]
                             multimodal_params_dict["audios"].append({"type": "base64", "data": data})
