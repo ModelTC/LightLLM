@@ -720,10 +720,18 @@ def hc_pre_norm_shifted(x, previous_pre, fn, scale, base, norm_weight, rms_eps, 
 
 
 def mhc_pre_norm_warmup_lengths(max_tokens: int) -> list[int]:
-    """Token counts covering every 64-row split-K bucket (plus H100 JSON transitions)."""
+    """Token counts covering both endpoints of every 64-row split-K bucket (incl. H100 JSON tie-breaks like 385/833)."""
     if max_tokens <= 0:
         return []
-    candidates = {1, 32, 64, 128, 385, max_tokens, *range(64, max_tokens + 1, 64)}
+    candidates = {
+        1,
+        32,
+        64,
+        128,
+        max_tokens,
+        *range(64, max_tokens + 1, 64),
+        *range(65, max_tokens + 1, 64),
+    }
     return sorted(t for t in candidates if 1 <= t <= max_tokens)
 
 
@@ -742,6 +750,7 @@ def warmup_mhc_pre_norm(
     post_multiplier: float = 2.0,
     shifted: bool = False,
     lengths=None,
+    dtype: torch.dtype = None,
 ) -> int:
     """Pre-compile DeepGEMM split-K projection and Triton mHC pre-norm kernels across n_splits."""
     if streams != 4 or max_tokens <= 0:
@@ -753,7 +762,7 @@ def warmup_mhc_pre_norm(
         return 0
     hidden = norm_weight.shape[0]
     device = norm_weight.device
-    dtype = norm_weight.dtype
+    dtype = norm_weight.dtype if dtype is None else dtype
     buf_tokens = max(valid_lengths)
     x = torch.zeros((buf_tokens, streams * hidden), dtype=dtype, device=device)
     if shifted:

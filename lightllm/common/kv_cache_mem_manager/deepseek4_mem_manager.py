@@ -204,6 +204,11 @@ class DeepseekV4AttStatePageHelper:
                 shm_create=False,
             )
             self.checkpoint_storages[name] = storage
+        elif storage.buffer.shape[0] != size or storage.buffer.shape[-1] != nbytes:
+            raise ValueError(
+                f"Checkpoint SHM {name!r} metadata mismatch: cached shape {tuple(storage.buffer.shape)} "
+                f"vs requested size={size}, nbytes={nbytes}"
+            )
         return storage
 
     def _checkpoint(self, mem, checkpoint):

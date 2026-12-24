@@ -97,7 +97,13 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
         torch.cuda.synchronize()
 
     @staticmethod
-    def moe_grouped_warmup_lengths(max_m: int, alignment: int = 128):
+    def moe_grouped_alignment() -> int:
+        return deep_gemm.get_mk_alignment_for_contiguous_layout() if HAS_DEEPGEMM else 128
+
+    @staticmethod
+    def moe_grouped_warmup_lengths(max_m: int, alignment: int = None):
+        if alignment is None:
+            alignment = DeepGEMMFP8w8a8B128QuantizationMethod.moe_grouped_alignment()
         if max_m <= alignment:
             return [alignment]
         return list(range(alignment, max_m + 1, alignment))
@@ -108,7 +114,7 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             deepgemm_grouped_fp8_nt_contiguous,
         )
 
-        alignment = deep_gemm.get_mk_alignment_for_contiguous_layout() if HAS_DEEPGEMM else 128
+        alignment = self.moe_grouped_alignment()
         if lengths is None:
             lengths = self.moe_grouped_warmup_lengths(max_m, alignment=alignment)
         valid_lengths = [m for m in lengths if m >= alignment and m % alignment == 0]

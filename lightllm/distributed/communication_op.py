@@ -31,6 +31,7 @@ from lightllm.utils.envs_utils import (
     get_deepep_num_max_dispatch_tokens_per_rank_decode,
 )
 from lightllm.utils.dist_utils import (
+    create_new_group_for_current_node,
     get_global_world_size,
     get_dp_world_size,
     create_new_group_for_current_dp,
@@ -164,6 +165,7 @@ class CustomProcessGroup:
 class DistributeGroupManager:
     def __init__(self):
         self.groups = []
+        self.node_gloo_group = None
         self.dp_control_group = None
         self.ep_balance_monitor_group = None
         self.ep_buffer = None
@@ -192,6 +194,8 @@ class DistributeGroupManager:
             if not args.disable_flashinfer_allreduce:
                 group.init_flashinfer_reduce()
             self.groups.append(group)
+        if dist.is_initialized():
+            self.node_gloo_group = create_new_group_for_current_node("gloo")
         if args.dp > 1:
             self.dp_control_group = dist.new_group(ranks=list(range(get_global_world_size())), backend="gloo")
         if (

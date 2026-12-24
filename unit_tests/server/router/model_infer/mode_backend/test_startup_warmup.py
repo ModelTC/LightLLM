@@ -72,11 +72,14 @@ def test_mode_backend_warmup_sampling_orders_node_master_before_peers(monkeypatc
         events.append(("warmup", backend_name))
         return True
 
-    def fake_barrier(group=None):
-        events.append(("barrier", group))
+    def fake_all_gather(out_list, obj, group=None):
+        assert len(out_list) == 8 and group is node_group
+        out_list[:] = [None] * len(out_list)
+        out_list[0 if is_master else 1] = obj
+        events.append(("sync", group))
 
     monkeypatch.setattr(base_backend, "warmup_sampling_backend", fake_warmup)
-    monkeypatch.setattr(base_backend.dist, "barrier", fake_barrier)
+    monkeypatch.setattr(base_backend.dist, "all_gather_object", fake_all_gather)
 
     backend = base_backend.ModeBackend.__new__(base_backend.ModeBackend)
     backend.args = SimpleNamespace(sampling_backend="flashinfer")
@@ -89,17 +92,33 @@ def test_mode_backend_warmup_sampling_orders_node_master_before_peers(monkeypatc
     backend._warmup_sampling_backend()
 
     if is_master:
-        assert events == [("warmup", "flashinfer"), ("barrier", node_group)]
+        assert events == [("warmup", "flashinfer"), ("sync", node_group), ("sync", node_group)]
         assert len(logs) == 1 and "warmed sampling_backend=flashinfer" in logs[0]
     else:
-        assert events == [("barrier", node_group), ("warmup", "flashinfer")]
+        assert events == [("sync", node_group), ("warmup", "flashinfer"), ("sync", node_group)]
         assert logs == []
+
+    # Peer error must fail fast on master rather than hanging
+    if is_master:
+        call_num = [0]
+
+        def fail_peer(out_list, obj, group=None):
+            call_num[0] += 1
+            out_list[:] = [None] * len(out_list)
+            if call_num[0] == 2:
+                out_list[3] = "RuntimeError('peer load failed')"
+
+        monkeypatch.setattr(base_backend.dist, "all_gather_object", fail_peer)
+        with pytest.raises(RuntimeError, match="failed on local peer"):
+            backend._warmup_sampling_backend()
 
 
 def test_mode_backend_warmup_sampling_skips_barrier_when_single_rank_or_triton(monkeypatch):
     events = []
     monkeypatch.setattr(base_backend, "warmup_sampling_backend", lambda b: events.append(("warmup", b)) or True)
-    monkeypatch.setattr(base_backend.dist, "barrier", lambda group=None: events.append(("barrier", group)))
+    monkeypatch.setattr(
+        base_backend.dist, "all_gather_object", lambda *a, **kw: events.append(("sync", kw.get("group")))
+    )
 
     backend = base_backend.ModeBackend.__new__(base_backend.ModeBackend)
     backend.is_master_in_node = True
@@ -157,6 +176,11 @@ def test_dsv4_warmup_pd_trans_attaches_unique_checkpoint_shms_once(monkeypatch):
     slot = mem0.att_state_page_helper._checkpoint(mem1, ("small", 1))
     assert slot.shape == (64,)
     assert len(created) == 2
+
+    # Metadata mismatch for an already-cached SHM name must fail loudly.
+    bad_mem = SimpleNamespace(pd_checkpoint_metas={"small": ("srv_dsv4_small_pages", 4, 128)})
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        mem0.att_state_page_helper._checkpoint(bad_mem, ("small", 0))
 
 
 def test_decode_and_prefill_trans_warmup_call_warmup_pd_trans(monkeypatch):

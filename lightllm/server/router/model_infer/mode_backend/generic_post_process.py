@@ -137,17 +137,22 @@ def warmup_sampling_backend(sampling_backend: Optional[str] = None) -> bool:
     from flashinfer.sampling import top_k_top_p_sampling_from_probs
 
     device = torch.device("cuda")
-    probs = torch.full((1, 128), 1.0 / 128.0, dtype=torch.float32, device=device)
-    top_ks = torch.tensor([16], dtype=torch.int32, device=device)
-    top_ps = torch.tensor([0.9], dtype=torch.float32, device=device)
-    top_k_top_p_sampling_from_probs(
-        probs,
-        top_ks,
-        top_ps,
-        filter_apply_order="joint",
-        check_nan=False,
-    )
-    torch.cuda.current_stream().synchronize()
+    rng_state = torch.cuda.get_rng_state(device) if torch.cuda.is_initialized() else None
+    try:
+        probs = torch.full((1, 128), 1.0 / 128.0, dtype=torch.float32, device=device)
+        top_ks = torch.tensor([16], dtype=torch.int32, device=device)
+        top_ps = torch.tensor([0.9], dtype=torch.float32, device=device)
+        top_k_top_p_sampling_from_probs(
+            probs,
+            top_ks,
+            top_ps,
+            filter_apply_order="joint",
+            check_nan=False,
+        )
+        torch.cuda.current_stream().synchronize()
+    finally:
+        if rng_state is not None:
+            torch.cuda.set_rng_state(rng_state, device)
     return True
 
 

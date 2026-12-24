@@ -416,6 +416,35 @@ class TpPartBaseModel:
     def _init_custom(self):
         pass
 
+    @staticmethod
+    def _run_node_local_sharded_warmup(phase1_fn, phase2_fn, label: str):
+        """Run phase-1 local compiles, sync local peers over node Gloo group with error propagation, then phase-2."""
+        from lightllm.distributed.communication_op import dist_group_manager
+        from lightllm.utils.dist_utils import get_node_world_size
+
+        node_group = getattr(dist_group_manager, "node_gloo_group", None)
+        node_world_size = get_node_world_size() if torch.distributed.is_initialized() else 1
+        phase1_err = None
+        try:
+            phase1_fn()
+        except BaseException as exc:
+            phase1_err = exc
+        if node_world_size > 1:
+            group_size = node_world_size if node_group is not None else torch.distributed.get_world_size()
+            errors = [None] * group_size
+            torch.distributed.all_gather_object(
+                errors,
+                repr(phase1_err) if phase1_err is not None else None,
+                group=node_group,
+            )
+            if phase1_err is not None:
+                raise phase1_err
+            if any(errors):
+                raise RuntimeError(f"{label} failed on local peer: {errors}")
+        elif phase1_err is not None:
+            raise phase1_err
+        phase2_fn()
+
     def _warm_sm90_fp8_weights(self, weights, max_m: int, max_moe_grouped_m: int = 4096):
         """Warm SM90 FP8 dense and MoE grouped GEMM shapes, sharding compiles across local ranks."""
         from lightllm.common.basemodel.layer_weights.meta_weights import FusedMoeWeight, MMWeightTpl
@@ -441,6 +470,7 @@ class TpPartBaseModel:
             elif (
                 isinstance(weight, FusedMoeWeight)
                 and type(weight.quant_method) is DeepGEMMFP8w8a8B128QuantizationMethod
+                and getattr(weight.quant_method, "mega_moe_mma_type", None) is None
             ):
                 for pack in (getattr(weight, "w13", None), getattr(weight, "w2", None)):
                     if pack is None or getattr(pack, "weight", None) is None or pack.weight.ndim != 3:
@@ -453,8 +483,10 @@ class TpPartBaseModel:
         if not dense_items and not moe_items:
             return 0, 0
 
+        from lightllm.distributed.communication_op import dist_group_manager
+
         node_world_size = get_node_world_size() if torch.distributed.is_initialized() else 1
-        use_sharding = node_world_size > 1
+        use_sharding = node_world_size > 1 and getattr(dist_group_manager, "node_gloo_group", None) is not None
         if not use_sharding:
             for quant_method, pack, dtype in dense_items:
                 quant_method.warmup(pack, max_m, dtype)
@@ -465,20 +497,26 @@ class TpPartBaseModel:
             dense_lengths = DeepGEMMFP8w8a8B128QuantizationMethod.warmup_lengths(max_m)
             dense_mine = dense_lengths[rank_in_node::node_world_size]
             dense_rest = [m for i, m in enumerate(dense_lengths) if i % node_world_size != rank_in_node]
-            for quant_method, pack, dtype in dense_items:
-                quant_method._warmup_dense_lengths(pack, max_m, dtype, dense_mine)
             moe_plan = []
             for quant_method, pack, dtype in moe_items:
                 moe_lengths = quant_method.moe_grouped_warmup_lengths(max_moe_grouped_m)
                 moe_mine = moe_lengths[rank_in_node::node_world_size]
                 moe_rest = [m for i, m in enumerate(moe_lengths) if i % node_world_size != rank_in_node]
-                quant_method.warmup_moe_grouped(pack, max_moe_grouped_m, dtype, lengths=moe_mine)
-                moe_plan.append((quant_method, pack, dtype, moe_rest))
-            torch.distributed.barrier()
-            for quant_method, pack, dtype in dense_items:
-                quant_method._warmup_dense_lengths(pack, max_m, dtype, dense_rest)
-            for quant_method, pack, dtype, moe_rest in moe_plan:
-                quant_method.warmup_moe_grouped(pack, max_moe_grouped_m, dtype, lengths=moe_rest)
+                moe_plan.append((quant_method, pack, dtype, moe_mine, moe_rest))
+
+            def _phase1():
+                for quant_method, pack, dtype in dense_items:
+                    quant_method._warmup_dense_lengths(pack, max_m, dtype, dense_mine)
+                for quant_method, pack, dtype, moe_mine, _ in moe_plan:
+                    quant_method.warmup_moe_grouped(pack, max_moe_grouped_m, dtype, lengths=moe_mine)
+
+            def _phase2():
+                for quant_method, pack, dtype in dense_items:
+                    quant_method._warmup_dense_lengths(pack, max_m, dtype, dense_rest)
+                for quant_method, pack, dtype, _, moe_rest in moe_plan:
+                    quant_method.warmup_moe_grouped(pack, max_moe_grouped_m, dtype, lengths=moe_rest)
+
+            self._run_node_local_sharded_warmup(_phase1, _phase2, "SM90 FP8 kernel warmup")
 
         if dense_items or moe_items:
             logger.info(

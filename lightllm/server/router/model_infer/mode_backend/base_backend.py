@@ -231,7 +231,7 @@ class ModeBackend:
             self.pd_bind_snapshot = self.pd_control_tensor.numpy()[1:]
             if self.is_master_in_node:
                 self.pd_bind_lengths = self.shm_req_manager.get_pd_bind_lengths_view()
-        self.node_gloo_group = create_new_group_for_current_node("gloo")
+        self.node_gloo_group = dist_group_manager.node_gloo_group or create_new_group_for_current_node("gloo")
         self.node_nccl_group = create_new_group_for_current_node("nccl")
 
         # 用于在多节点tp模式下协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
@@ -326,14 +326,46 @@ class ModeBackend:
             return
         started = time.monotonic()
         warmed = False
-        # Build FlashInfer's JIT sampling extension once per node before peers
-        # load it, so readiness does not expose cold compilation to live traffic.
-        if self.is_master_in_node:
+        use_node_sync = self.node_gloo_group is not None and self.node_world_size > 1
+        if not use_node_sync:
             warmed = warmup_sampling_backend(self.args.sampling_backend)
-        if self.node_gloo_group is not None and self.node_world_size > 1:
-            dist.barrier(group=self.node_gloo_group)
-        if not self.is_master_in_node:
-            warmed = warmup_sampling_backend(self.args.sampling_backend)
+        else:
+            # Build FlashInfer's JIT sampling extension once per node before peers
+            # load it, then wait for all peers to finish before entering infer_loop.
+            master_err = None
+            if self.is_master_in_node:
+                try:
+                    warmed = warmup_sampling_backend(self.args.sampling_backend)
+                except BaseException as exc:
+                    master_err = exc
+            master_errors = [None] * self.node_world_size
+            dist.all_gather_object(
+                master_errors,
+                repr(master_err) if master_err is not None else None,
+                group=self.node_gloo_group,
+            )
+            if master_err is not None:
+                raise master_err
+            if any(master_errors):
+                raise RuntimeError(f"FlashInfer sampling warmup failed on node master: {master_errors}")
+
+            peer_err = None
+            if not self.is_master_in_node:
+                try:
+                    warmed = warmup_sampling_backend(self.args.sampling_backend)
+                except BaseException as exc:
+                    peer_err = exc
+            peer_errors = [None] * self.node_world_size
+            dist.all_gather_object(
+                peer_errors,
+                repr(peer_err) if peer_err is not None else None,
+                group=self.node_gloo_group,
+            )
+            if peer_err is not None:
+                raise peer_err
+            if any(peer_errors):
+                raise RuntimeError(f"FlashInfer sampling warmup failed on local peer: {peer_errors}")
+
         if warmed and self.is_master_in_node:
             self.logger.info(
                 f"warmed sampling_backend={self.args.sampling_backend} "

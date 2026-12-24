@@ -215,16 +215,21 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
             hc_eps=self.config["hc_eps"],
             sinkhorn_iters=self.config["hc_sinkhorn_iters"],
             shifted=self.uses_shifted_mhc,
+            dtype=getattr(self, "data_type", None),
         )
         all_lengths = mhc_pre_norm_warmup_lengths(self.batch_max_tokens)
+        from lightllm.distributed.communication_op import dist_group_manager
+
         node_world_size = get_node_world_size() if torch.distributed.is_initialized() else 1
-        if node_world_size > 1:
+        if node_world_size > 1 and getattr(dist_group_manager, "node_gloo_group", None) is not None:
             rank_in_node = get_current_rank_in_node()
             mine = all_lengths[rank_in_node::node_world_size]
             rest = [t for i, t in enumerate(all_lengths) if i % node_world_size != rank_in_node]
-            warmup_mhc_pre_norm(lengths=mine, **kwargs)
-            torch.distributed.barrier()
-            warmup_mhc_pre_norm(lengths=rest, **kwargs)
+            self._run_node_local_sharded_warmup(
+                lambda: warmup_mhc_pre_norm(lengths=mine, **kwargs),
+                lambda: warmup_mhc_pre_norm(lengths=rest, **kwargs),
+                "mHC pre-norm kernel warmup",
+            )
         else:
             warmup_mhc_pre_norm(lengths=all_lengths, **kwargs)
         logger.info(

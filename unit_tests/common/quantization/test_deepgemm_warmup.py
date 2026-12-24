@@ -194,12 +194,22 @@ def test_model_kernel_warmup_includes_moe_grouped_and_shards_across_node_ranks(m
         ("moe", (16, 256, 256), 4096, None),
     ]
 
-    # Multi-rank node-local sharding runs mine -> barrier -> rest
+    # Multi-rank node-local sharding runs mine -> node_gloo_group all_gather_object -> rest
+    from lightllm.distributed.communication_op import dist_group_manager
+
+    node_group = object()
     events = []
+    monkeypatch.setattr(dist_group_manager, "node_gloo_group", node_group)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(dist_utils, "get_node_world_size", lambda: 2)
     monkeypatch.setattr(dist_utils, "get_current_rank_in_node", lambda: 1)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: events.append("barrier"))
+
+    def fake_all_gather(out_list, obj, group=None):
+        assert group is node_group and len(out_list) == 2
+        out_list[:] = [None, obj]
+        events.append(("sync", group))
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
     monkeypatch.setattr(
         method,
         "_warmup_dense_lengths",
@@ -211,13 +221,34 @@ def test_model_kernel_warmup_includes_moe_grouped_and_shards_across_node_ranks(m
         lambda pack, rows, dtype, lengths=None: events.append(("moe", pack.weight.shape[1], list(lengths))),
     )
     model._kernel_warmup()
-    b_idx = events.index("barrier")
+    b_idx = events.index(("sync", node_group))
     before_dense = [x[1] for x in events[:b_idx] if x[0] == "dense"][0]
     after_dense = [x[1] for x in events[b_idx + 1 :] if x[0] == "dense"][0]
     all_dense = method.warmup_lengths(256)
     assert before_dense == all_dense[1::2]
     assert after_dense == all_dense[0::2]
     assert sorted(before_dense + after_dense) == all_dense
+
+    # Peer error during phase 1 propagates instead of hanging
+    def fake_all_gather_peer_fail(out_list, obj, group=None):
+        out_list[:] = ["RuntimeError('peer nvcc boom')", obj]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather_peer_fail)
+    with pytest.raises(RuntimeError, match="failed on local peer"):
+        model._kernel_warmup()
+
+    # GIN / Mega-MoE managed FusedMoeWeight must skip ordinary grouped DeepGEMM warmup
+    method.mega_moe_mma_type = "flashinfer_gin"
+    gin_calls = []
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(method, "warmup", lambda pack, rows, dtype: gin_calls.append(("dense", pack.weight.shape)))
+    monkeypatch.setattr(
+        method,
+        "warmup_moe_grouped",
+        lambda pack, rows, dtype, lengths=None: gin_calls.append(("moe", pack.weight.shape)),
+    )
+    model._kernel_warmup()
+    assert gin_calls == [("dense", (128, 256))]
 
 
 def test_dsv4_and_v41_kernel_warmup_warms_mhc_pre_norm_and_dspark_gin_kv_commit(monkeypatch):
@@ -271,3 +302,79 @@ def test_dsv4_and_v41_kernel_warmup_warms_mhc_pre_norm_and_dspark_gin_kv_commit(
     monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
     dspark._kernel_warmup()
     assert warmed_dspark == [(["MAIN_PROJ", "CONTEXT_WKV"], 4096)]
+
+
+def test_mhc_warmup_lengths_exhaustively_cover_all_h100_and_h200_json_splits():
+    import glob
+    import json
+    from pathlib import Path
+    from lightllm.common.basemodel.triton_kernel.mhc.pre_norm import mhc_pre_norm_warmup_lengths
+
+    repo_root = Path(__file__).resolve().parents[3]
+    json_paths = sorted(
+        glob.glob(
+            str(
+                repo_root
+                / "lightllm/common/triton_utils/autotune_kernel_configs/triton_3.6.0/*/mhc_prenorm_projection:v1/*.json"
+            )
+        )
+    )
+    assert json_paths, "expected mhc_prenorm_projection autotune JSON configs"
+    warm_lengths = mhc_pre_norm_warmup_lengths(4096)
+    assert 385 in warm_lengths and 833 in warm_lengths
+
+    import re
+
+    for path in json_paths:
+        items = list(json.loads(Path(path).read_text()).items())
+        k_match = re.search(r"K=(\d+)", Path(path).name)
+        k_cap = ((int(k_match.group(1)) + 63) // 64) // 4 if k_match else 80
+
+        def resolve_splits(tokens: int) -> int:
+            # Mirrors Autotuner.__call__: min() over JSON insertion order breaks ties to earliest key.
+            ns = min(items, key=lambda it: abs(tokens - int(it[0])))[1]["n_splits"]
+            if not ns:
+                ns = max(1, min(132 // ((tokens + 63) // 64), k_cap))
+            return ns
+
+        all_splits = {resolve_splits(t) for t in range(1, 4097)}
+        covered_splits = {resolve_splits(t) for t in warm_lengths}
+        assert all_splits == covered_splits, f"Missing splits for {path}: {sorted(all_splits - covered_splits)}"
+
+
+def test_mhc_warmup_respects_explicit_activation_dtype(monkeypatch):
+    from lightllm.common.basemodel.triton_kernel.mhc import pre_norm
+
+    seen_dtypes = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        pre_norm,
+        "hc_pre_norm_shifted",
+        lambda x, prev_pre, *args, **kw: seen_dtypes.append((x.dtype, prev_pre.dtype)),
+    )
+    monkeypatch.setattr(
+        pre_norm,
+        "hc_post_pre_norm",
+        lambda **kw: seen_dtypes.append(("fused", kw["layer_output"].dtype, kw["residual"].dtype)),
+    )
+    fn = torch.empty((24, 32), dtype=torch.float32)
+    scale = torch.empty((3,), dtype=torch.float32)
+    base = torch.empty((24,), dtype=torch.float32)
+    norm_fp32 = torch.empty((8,), dtype=torch.float32)
+    pre_norm.warmup_mhc_pre_norm(
+        max_tokens=64,
+        fn=fn,
+        scale=scale,
+        base=base,
+        norm_weight=norm_fp32,
+        streams=4,
+        rms_eps=1e-6,
+        norm_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+        shifted=True,
+        lengths=[1, 64],
+        dtype=torch.bfloat16,
+    )
+    assert ("fused", torch.bfloat16, torch.bfloat16) in seen_dtypes
+    assert (torch.bfloat16, torch.float32) in seen_dtypes
