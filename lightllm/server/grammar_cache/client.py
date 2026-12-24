@@ -17,7 +17,7 @@ from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
 
-from .metadata_store import GrammarMetadataStore, MetaKey
+from .server import GrammarMetadataStore, MetaKey
 from .shm_pool import GrammarShmPool
 
 logger = init_logger(__name__)

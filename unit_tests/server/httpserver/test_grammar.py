@@ -11,6 +11,7 @@ import xgrammar as xgr
 
 from lightllm.server.core.objs import FinishStatus
 from lightllm.server.core.objs.sampling_params import SamplingParams
+from lightllm.server.httpserver.grammar import OutputGrammarCompiler
 from unit_tests.server.grammar_helpers import configure, reset_args_cache
 
 
@@ -185,16 +186,20 @@ def test_completed_artifact_is_returned_without_executor_work(compiler, monkeypa
 
 
 def test_completed_artifact_cache_evicts_least_recently_used(compiler, monkeypatch):
-    compiler.metadata_store._max_items = 2
-    compile_grammar = MagicMock(wraps=compiler._compile)
-    monkeypatch.setattr(compiler, "_compile", compile_grammar)
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=compiler.tokenizer_info):
+        small_compiler = OutputGrammarCompiler(object(), 257, [256], max_total_shm_bytes=2 * 4096, max_entry_bytes=4096)
+    try:
+        compile_grammar = MagicMock(wraps=small_compiler._compile)
+        monkeypatch.setattr(small_compiler, "_compile", compile_grammar)
 
-    async def run():
-        for grammar in ("a", "b", "a", "c", "a", "b"):
-            await compiler.compile("regex", grammar)
+        async def run():
+            for grammar in ("a", "b", "a", "c", "a", "b"):
+                await small_compiler.compile("regex", grammar)
 
-    asyncio.run(run())
-    assert [call.args[1] for call in compile_grammar.call_args_list] == ["a", "b", "c", "b"]
+        asyncio.run(run())
+        assert [call.args[1] for call in compile_grammar.call_args_list] == ["a", "b", "c", "b"]
+    finally:
+        small_compiler.shutdown()
 
 
 def test_failed_compilation_is_retried_before_caching_success(compiler, monkeypatch):
@@ -395,13 +400,18 @@ def test_http_preserves_finish_status_and_inflight_token(status):
 def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler, monkeypatch):
     from lightllm.server.httpserver import grammar as grammar_module
 
-    compiler._max_cache_bytes = 20
-    compiler._max_entry_bytes = 12
-    store = compiler.metadata_store
-    store._max_cache_bytes = 20
-    store._max_entry_bytes = 12
-    compiler._malloc_trim_min_bytes = 10
-    payloads = {"a": b"1" * 10, "b": b"2" * 10, "c": b"3" * 10, "huge": b"4" * 15}
+    page = 4096
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=compiler.tokenizer_info):
+        small_compiler = OutputGrammarCompiler(
+            object(),
+            257,
+            [256],
+            max_total_shm_bytes=2 * page,
+            max_entry_bytes=page,
+            malloc_trim_min_bytes=page,
+        )
+    store = small_compiler.metadata_store
+    payloads = {"a": b"1" * page, "b": b"2" * page, "c": b"3" * page, "huge": b"4" * (page + 1)}
     calls = []
     trim_threads = []
     loop_thread_id = []
@@ -421,29 +431,32 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
         trim_threads.append(threading.get_ident())
         return True
 
-    monkeypatch.setattr(compiler, "_compile_grammar", fake_compile_grammar)
+    monkeypatch.setattr(small_compiler, "_compile_grammar", fake_compile_grammar)
     monkeypatch.setattr(grammar_module, "maybe_malloc_trim", fake_trim)
 
-    async def run():
-        import threading
+    try:
 
-        loop_thread_id.append(threading.get_ident())
-        assert await compiler.compile("regex", "a") == payloads["a"]
-        assert await compiler.compile("regex", "b") == payloads["b"]
-        assert store.stats()["resident_bytes"] == 20
-        assert await compiler.compile("regex", "c") == payloads["c"]
-        assert store.stats()["resident_bytes"] == 20
-        assert compiler._make_key("regex", "a") not in store._resident
-        # Oversized payload (> max_entry_bytes) is returned directly and never cached.
-        assert await compiler.compile("regex", "huge") == payloads["huge"]
-        assert compiler._make_key("regex", "huge") not in store._resident
-        assert store.stats()["resident_bytes"] == 20
-        # Calling huge again recompiles; calling b hits cache.
-        assert await compiler.compile("regex", "huge") == payloads["huge"]
-        assert await compiler.compile("regex", "b") == payloads["b"]
+        async def run():
+            import threading
 
-    asyncio.run(run())
-    compiler.shutdown()
+            loop_thread_id.append(threading.get_ident())
+            assert await small_compiler.compile("regex", "a") == payloads["a"]
+            assert await small_compiler.compile("regex", "b") == payloads["b"]
+            assert store.stats()["resident_bytes"] == 2 * page
+            assert await small_compiler.compile("regex", "c") == payloads["c"]
+            assert store.stats()["resident_bytes"] == 2 * page
+            assert small_compiler._make_key("regex", "a") not in store._resident
+            # 超出 max_entry_bytes 的产物直接返回，不写入共享缓存
+            assert await small_compiler.compile("regex", "huge") == payloads["huge"]
+            assert small_compiler._make_key("regex", "huge") not in store._resident
+            assert store.stats()["resident_bytes"] == 2 * page
+            # 再次请求 huge 会重编；再次请求 b 直接命中缓存
+            assert await small_compiler.compile("regex", "huge") == payloads["huge"]
+            assert await small_compiler.compile("regex", "b") == payloads["b"]
+
+        asyncio.run(run())
+    finally:
+        small_compiler.shutdown()
     assert calls == ["a", "b", "c", "huge", "huge"]
     assert trim_threads and all(tid != loop_thread_id[0] for tid in trim_threads)
 
@@ -451,9 +464,7 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
 def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(compiler, monkeypatch):
     from lightllm.server.httpserver.manager import HttpServerManager
 
-    compiler._max_cache_bytes = 20
     compiler._max_entry_bytes = 12
-    compiler.metadata_store._max_cache_bytes = 20
     compiler.metadata_store._max_entry_bytes = 12
     calls = []
 

@@ -51,8 +51,6 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
     sock_addr = get_abstract_unix_socket_address("grammar_cache", service_name)
     info = _byte_tokenizer_info()
     store = GrammarMetadataStore(
-        max_items=8,
-        max_cache_bytes=1024 * 1024,
         max_entry_bytes=512 * 1024,
         max_total_shm_bytes=1024 * 1024,
     )
@@ -98,8 +96,6 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
 def test_fragmented_multi_page_round_trip(meta_env):
     page = 4096
     store = GrammarMetadataStore(
-        max_items=8,
-        max_cache_bytes=4 * page,
         max_entry_bytes=2 * page,
         max_total_shm_bytes=4 * page,
     )
@@ -171,7 +167,6 @@ def test_generation_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_
             object(),
             257,
             [256],
-            max_cache_bytes=4 * page,
             max_entry_bytes=2 * page,
             max_total_shm_bytes=4 * page,
         )
@@ -235,8 +230,6 @@ def test_disconnect_reclaims_uncommitted_pages_immediately(meta_env):
     sock_addr = get_abstract_unix_socket_address("grammar_cache", service_name)
     page = 4096
     store = GrammarMetadataStore(
-        max_items=2,
-        max_cache_bytes=2 * page,
         max_entry_bytes=2 * page,
         max_total_shm_bytes=2 * page,
     )
@@ -275,8 +268,6 @@ def test_disconnect_reclaims_uncommitted_pages_immediately(meta_env):
 def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
     page = 4096
     store = GrammarMetadataStore(
-        max_items=4,
-        max_cache_bytes=2 * page,
         max_entry_bytes=page,
         max_total_shm_bytes=page,
     )
@@ -300,7 +291,6 @@ def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
             object(),
             257,
             [256],
-            max_cache_bytes=page,
             max_entry_bytes=page,
             max_total_shm_bytes=page,
         )
@@ -324,7 +314,7 @@ def test_client_exits_on_rpc_base_exception(meta_env, monkeypatch):
 
     assert client_module.RPC_TIMEOUT_SECONDS >= 150
     sock_addr = get_abstract_unix_socket_address("grammar_cache", meta_env)
-    store = GrammarMetadataStore(max_items=4, max_cache_bytes=4096, max_entry_bytes=4096, max_total_shm_bytes=4096)
+    store = GrammarMetadataStore(max_entry_bytes=4096, max_total_shm_bytes=4096)
     server = GrammarMetadataServer(store, socket_address=sock_addr)
     _start_server_in_background(server)
     client = GrammarMetadataClient(socket_address=sock_addr)
@@ -392,7 +382,6 @@ def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monke
             object(),
             257,
             [256],
-            max_cache_bytes=4 * 1024 * 1024,
             max_entry_bytes=4 * 1024 * 1024,
             max_total_shm_bytes=4 * 1024 * 1024,
         )
@@ -425,11 +414,14 @@ def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monke
         compiler.shutdown()
 
 
-@pytest.mark.parametrize("cache_kwargs", [{"max_cache_bytes": 0}, {"max_cache_bytes": 64 * 1024, "max_entry_bytes": 0}])
+@pytest.mark.parametrize(
+    "cache_kwargs",
+    [{"max_total_shm_bytes": 0}, {"max_total_shm_bytes": 64 * 1024, "max_entry_bytes": 0}],
+)
 def test_compile_skips_query_when_cache_disabled(meta_env, monkeypatch, cache_kwargs):
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        disabled = OutputGrammarCompiler(object(), 257, [256], max_total_shm_bytes=64 * 1024, **cache_kwargs)
+        disabled = OutputGrammarCompiler(object(), 257, [256], **cache_kwargs)
     try:
 
         async def forbid_query(key):

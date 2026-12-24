@@ -505,26 +505,15 @@ def get_pd_master_haproxy_keep_alive_timeout_seconds() -> int:
 
 
 @lru_cache(maxsize=None)
-def get_grammar_cache_max_items() -> int:
-    """节点级共享 XGrammar 产物缓存池（及 ``pd_master`` 进程内校验 key LRU）的最大条目数（默认 512，正整数，重启生效）。
+def get_grammar_cache_max_total_shm_bytes() -> int:
+    """节点级共享 XGrammar 预分配 SHM 池容量上限（默认 512 MiB，向下按 4 KiB 页对齐，重启生效）。
 
-    作用：限制单节点 ``GrammarMetadataServer`` 共享常驻产物数（不再按 HTTP worker 数量重复乘算）。
-    价值：防止海量不同短语法无限累积导致 ``/dev/shm`` 或进程常驻内存膨胀。
-    约束：非法值或小于 1 的值会记录警告并回退到默认值 512；总字节另受字节上限与 SHM 池容量约束。
+    作用：控制服务端启动时预分配的单块 4 KiB 分页 POSIX SHM 池大小，也是共享缓存的唯一总容量上限与开关；
+    空闲页不足时按 LRU 淘汰旧条目，仍不足则跳过写入共享缓存，当前请求仍可继续使用本地编译结果。
+    价值：多 HTTP worker 共享同一份产物池，消除运行期频繁创建/删除小段 SHM 文件的开销与碎片问题，并限制 ``/dev/shm`` 占用。
+    约束：单位为字节，非负整数；设为 0 表示关闭共享 SHM 缓存；负数或非法值会记录警告并回退默认值 512 MiB。
     """
-    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS", default=512, min_value=1)
-
-
-@lru_cache(maxsize=None)
-def get_grammar_cache_max_bytes() -> int:
-    """节点级共享 XGrammar 常驻产物池的总字节上限（默认 256 MiB，非负整数，重启生效）。
-
-    作用：按序列化 JSON 的 UTF-8 字节数限制节点级共享 POSIX SHM 池常驻总量，超过上限时按 LRU 淘汰旧条目。
-    价值：多 HTTP worker 共享同一份产物池，避免 ``W × 256 MiB`` 重复缓存与重复编译。
-    约束：单位为字节；设为 0 表示关闭共享 SHM 缓存（单次编译结果仍直接写入请求槽并按槽复用）；
-    负数或非法值会记录警告并回退默认值；实际单条常驻上限不会超过本值。
-    """
-    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES", default=256 * 1024 * 1024, min_value=0)
+    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", default=512 * 1024 * 1024, min_value=0)
 
 
 @lru_cache(maxsize=None)
@@ -534,23 +523,9 @@ def get_grammar_cache_max_entry_bytes() -> int:
     作用：超限语法跳过共享缓存池，直接返回给当前请求写入请求槽 SHM（按槽复用）。
     价值：防止单条超大语法驱逐高频中小语法或长期占用 ``/dev/shm``。
     约束：单位为字节；设为 0 表示不写入共享缓存；负数或非法值会记录警告并回退默认值；
-    实际生效值为与 ``LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES`` 的较小值。
+    实际生效值为与 ``LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES`` 的较小值。
     """
     return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=0)
-
-
-@lru_cache(maxsize=None)
-def get_grammar_cache_max_total_shm_bytes() -> int:
-    """节点级共享 XGrammar 预分配 SHM 池容量上限（向下按 4 KiB 页对齐，重启生效）。
-
-    作用：控制服务端启动时预分配的单块 4 KiB 分页 POSIX SHM 池大小；空闲页不足时先淘汰常驻条目，
-    仍不足则跳过写入共享缓存，当前请求仍可继续使用本地编译结果。
-    价值：消除运行期频繁创建/删除小段 SHM 文件的开销与碎片问题，并限制 ``/dev/shm`` 占用上限。
-    约束：单位为字节，非负整数；未设置时取 ``max(512 MiB, LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES)``；
-    非法值或负数会记录警告并回退该默认值。
-    """
-    default_total = max(512 * 1024 * 1024, get_grammar_cache_max_bytes())
-    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", default=default_total, min_value=0)
 
 
 @lru_cache(maxsize=None)

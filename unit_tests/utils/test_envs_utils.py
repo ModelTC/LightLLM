@@ -355,8 +355,6 @@ def test_deepep_buffer_capacity_keeps_explicit_environment_override(monkeypatch)
 
 def test_grammar_cache_env_helpers_defaults_overrides_and_validation(monkeypatch):
     getters = [
-        envs_utils.get_grammar_cache_max_items,
-        envs_utils.get_grammar_cache_max_bytes,
         envs_utils.get_grammar_cache_max_entry_bytes,
         envs_utils.get_grammar_cache_max_total_shm_bytes,
         envs_utils.get_model_grammar_cache_max_items,
@@ -364,8 +362,6 @@ def test_grammar_cache_env_helpers_defaults_overrides_and_validation(monkeypatch
         envs_utils.get_model_grammar_cache_max_entry_bytes,
     ]
     env_names = [
-        "LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS",
-        "LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES",
         "LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES",
         "LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES",
         "LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ITEMS",
@@ -377,36 +373,29 @@ def test_grammar_cache_env_helpers_defaults_overrides_and_validation(monkeypatch
     for fn in getters:
         fn.cache_clear()
 
-    assert envs_utils.get_grammar_cache_max_items() == 512
-    assert envs_utils.get_grammar_cache_max_bytes() == 256 * 1024 * 1024
     assert envs_utils.get_grammar_cache_max_entry_bytes() == 32 * 1024 * 1024
     assert envs_utils.get_grammar_cache_max_total_shm_bytes() == 512 * 1024 * 1024
     assert envs_utils.get_model_grammar_cache_max_items(default=16) == 16
     assert envs_utils.get_model_grammar_cache_max_bytes() == 256 * 1024 * 1024
     assert envs_utils.get_model_grammar_cache_max_entry_bytes() == 32 * 1024 * 1024
 
-    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS", "0")
-    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES", str(1024 * 1024 * 1024))
     monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES", "-1")
+    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", str(1024 * 1024 * 1024))
     monkeypatch.setenv("LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ITEMS", "abc")
     monkeypatch.setenv("LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES", "1024")
     monkeypatch.setenv("LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES", "0")
     for fn in getters:
         fn.cache_clear()
 
-    assert envs_utils.get_grammar_cache_max_items() == 512
-    assert envs_utils.get_grammar_cache_max_bytes() == 1024 * 1024 * 1024
     assert envs_utils.get_grammar_cache_max_entry_bytes() == 32 * 1024 * 1024
     assert envs_utils.get_grammar_cache_max_total_shm_bytes() == 1024 * 1024 * 1024
     assert envs_utils.get_model_grammar_cache_max_items(default=16) == 16
     assert envs_utils.get_model_grammar_cache_max_bytes() == 1024
     assert envs_utils.get_model_grammar_cache_max_entry_bytes() == 0
 
-    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES", "0")
     monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", "-5")
     for fn in getters:
         fn.cache_clear()
-    assert envs_utils.get_grammar_cache_max_bytes() == 0
     assert envs_utils.get_grammar_cache_max_total_shm_bytes() == 512 * 1024 * 1024
 
     for fn in getters:

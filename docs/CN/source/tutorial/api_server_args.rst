@@ -446,10 +446,8 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
 
     XGrammar 共享缓存池内存限制可通过以下环境变量配置（均为重启生效，非法值或越界值会记录警告并回退默认值）：
 
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ITEMS``: 节点级共享 XGrammar 产物缓存池（及 ``pd_master`` 进程内校验 key LRU）最大条目数，默认 ``512``（正整数）。
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES``: 节点级共享 POSIX SHM 常驻产物池总字节上限，默认 ``268435456``（256 MiB，非负整数；设为 ``0`` 关闭共享缓存）。服务端启动时预分配单块按 4 KiB 分页管理的 SHM 池，客户端提供 ``query`` / ``read`` / ``write`` 接口直接读写并在读后向服务端复核单调递增 ``generation`` 版本号；复核未通过时回退本地编译，命中后写入当前请求槽 ``shm_grammar_{index}``（随请求槽复用）。
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: 节点级共享池单条可缓存序列化语法字节上限，默认 ``33554432``（32 MiB，非负整数；设为 ``0`` 不写入共享缓存，实际生效值不超过总字节上限与池容量）。超限语法跳过共享池，直接返回给当前请求写入请求槽 SHM。
-    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES``: 节点级共享预分配 SHM 池容量上限（向下按 4 KiB 页对齐），默认取 ``max(512 MiB, LIGHTLLM_GRAMMAR_CACHE_MAX_BYTES)``（非负整数）；空闲页不足时先淘汰常驻条目，仍不足则跳过写入共享缓存，当前请求仍可继续使用本地编译结果。
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES``: 节点级共享预分配 4 KiB 分页 POSIX SHM 池容量上限（默认 ``536870912``，即 512 MiB，非负整数，向下按 4 KiB 页对齐；设为 ``0`` 关闭共享缓存）。服务端启动时预分配单块 SHM 池，客户端提供 ``query`` / ``read`` / ``write`` 接口直接读写并在读后向服务端复核单调递增 ``generation`` 版本号；复核未通过时回退本地编译，空闲页不足时先按 LRU 淘汰常驻条目，仍不足则跳过写入共享缓存，命中后写入当前请求槽 ``shm_grammar_{index}``（随请求槽复用）。
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: 节点级共享池单条可缓存序列化语法字节上限，默认 ``33554432``（32 MiB，非负整数；设为 ``0`` 不写入共享缓存，实际生效值不超过总池容量）。超限语法跳过共享池，直接返回给当前请求写入请求槽 SHM。
     * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ITEMS``: 推理进程侧 ``CompiledGrammar`` 缓存最大条目数，默认 ``512``（正整数）。
     * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES``: 推理进程侧按 ``CompiledGrammar.memory_size_bytes`` 计量的语法缓存总字节上限，默认 ``268435456``（256 MiB，非负整数；设为 ``0`` 关闭缓存）。
     * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: 推理进程侧允许缓存的单条语法 payload 字节上限，默认 ``33554432``（32 MiB，非负整数；设为 ``0`` 不缓存任何条目，实际生效值不超过总字节上限）。

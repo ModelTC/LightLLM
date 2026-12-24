@@ -10,12 +10,10 @@ from lightllm.server.grammar_cache import (
     GrammarMetadataStore,
     LocalGrammarCacheClient,
 )
-from lightllm.server.grammar_cache.metadata_store import MetaKey
+from lightllm.server.grammar_cache.server import MetaKey
 from lightllm.utils.config_utils import get_eos_token_ids, get_vocab_size
 from lightllm.utils.envs_utils import (
-    get_grammar_cache_max_bytes,
     get_grammar_cache_max_entry_bytes,
-    get_grammar_cache_max_items,
     get_grammar_cache_max_total_shm_bytes,
 )
 from lightllm.utils.grammar_utils import create_tokenizer_info, maybe_malloc_trim
@@ -37,8 +35,6 @@ def create_output_grammar_compiler(args: Any, tokenizer: Any) -> Optional["Outpu
         vocab_size=get_vocab_size(args.model_dir),
         eos_ids=eos_ids,
         timeout=args.grammar_compile_timeout,
-        cache_size=get_grammar_cache_max_items(),
-        max_cache_bytes=get_grammar_cache_max_bytes(),
         max_entry_bytes=get_grammar_cache_max_entry_bytes(),
         max_total_shm_bytes=get_grammar_cache_max_total_shm_bytes(),
         validate_only=validate_only,
@@ -56,7 +52,6 @@ class OutputGrammarCompiler:
         eos_ids: Sequence[int],
         timeout: float = 30.0,
         cache_size: int = 512,
-        max_cache_bytes: int = 256 * 1024 * 1024,
         max_entry_bytes: int = 32 * 1024 * 1024,
         max_total_shm_bytes: int = 512 * 1024 * 1024,
         validate_only: bool = False,
@@ -80,15 +75,17 @@ class OutputGrammarCompiler:
         self._compiler_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="grammar-compile")
         assert cache_size >= 1, f"cache_size must be >= 1, got {cache_size}"
-        assert max_cache_bytes >= 0, f"max_cache_bytes must be non-negative, got {max_cache_bytes}"
+        assert max_total_shm_bytes >= 0, f"max_total_shm_bytes must be non-negative, got {max_total_shm_bytes}"
         assert max_entry_bytes >= 0, f"max_entry_bytes must be non-negative, got {max_entry_bytes}"
         assert malloc_trim_min_bytes >= 0, f"malloc_trim_min_bytes must be non-negative, got {malloc_trim_min_bytes}"
         assert (
             validation_trim_min_bytes >= 0
         ), f"validation_trim_min_bytes must be non-negative, got {validation_trim_min_bytes}"
         self._cache_size = int(cache_size)
-        self._max_cache_bytes = int(max_cache_bytes)
-        self._max_entry_bytes = min(int(max_entry_bytes), self._max_cache_bytes) if self._max_cache_bytes > 0 else 0
+        self._max_total_shm_bytes = int(max_total_shm_bytes)
+        self._max_entry_bytes = (
+            min(int(max_entry_bytes), self._max_total_shm_bytes) if self._max_total_shm_bytes > 0 else 0
+        )
         self._malloc_trim_min_bytes = int(malloc_trim_min_bytes)
         self._validation_trim_min_bytes = int(validation_trim_min_bytes)
         self._malloc_trim_interval_s = float(malloc_trim_interval_s)
@@ -102,10 +99,8 @@ class OutputGrammarCompiler:
         else:
             if metadata_backend is None:
                 store = GrammarMetadataStore(
-                    max_items=self._cache_size,
-                    max_cache_bytes=max_cache_bytes,
-                    max_entry_bytes=max_entry_bytes,
-                    max_total_shm_bytes=max_total_shm_bytes,
+                    max_total_shm_bytes=self._max_total_shm_bytes,
+                    max_entry_bytes=self._max_entry_bytes,
                 )
                 metadata_backend = LocalGrammarCacheClient(store)
             self._meta = metadata_backend
@@ -142,7 +137,7 @@ class OutputGrammarCompiler:
             kind=kind,
             value=value,
             compile_fn=self._compile,
-            cache_enabled=self._max_cache_bytes > 0 and self._max_entry_bytes > 0,
+            cache_enabled=self._max_entry_bytes > 0,
             max_entry_bytes=self._max_entry_bytes,
             timeout=self.timeout,
         )
