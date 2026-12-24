@@ -188,7 +188,7 @@ def test_unconstrained_batch_does_not_compile_or_allocate_mask(compiler):
     init_request(compiler, req)
     assert allowed([req]).all()
     assert req.output_constraint is None
-    assert compiler.metadata_store.stats()["resident_items"] == 0
+    assert len(compiler.metadata_store._resident) == 0
 
 
 @pytest.mark.parametrize("current_dp_rank", [0, 1])

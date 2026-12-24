@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 import threading
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Optional, Set, Tuple
 
 import rpyc
 from rpyc.utils.classic import obtain
@@ -20,7 +20,7 @@ from .shm_pool import GrammarShmPool, ShmPageManager
 
 logger = init_logger(__name__)
 
-MetaKey = Tuple[str, str, str]  # (serialization_version, kind, value)
+MetaKey = Tuple[str, str]  # (kind, value)
 
 
 class GrammarMetadataStore:
@@ -41,9 +41,6 @@ class GrammarMetadataStore:
 
         self._lock = threading.RLock()
         self._resident: OrderedDict[MetaKey, _Entry] = OrderedDict()
-        self._hits = 0
-        self._misses = 0
-        self._shm_rejects = 0
 
         self._pool_bytes = 0
         self.pool_shm_name = ""
@@ -74,10 +71,8 @@ class GrammarMetadataStore:
         with self._lock:
             entry = self._resident.get(key)
             if entry is None:
-                self._misses += 1
                 return (False, (), 0, 0)
             self._resident.move_to_end(key)
-            self._hits += 1
             return (True, entry.page_indexes, entry.total_bytes, entry.generation)
 
     def verify_generation(self, key: MetaKey, generation: int) -> bool:
@@ -101,7 +96,6 @@ class GrammarMetadataStore:
                 self._page_manager.release(evicted.page_indexes)
             page_indexes, generation = self._page_manager.alloc(page_count)
             if not page_indexes:
-                self._shm_rejects += 1
                 raise ServerBusyError(
                     f"Grammar SHM pool full: need {page_count} pages, "
                     f"{self._page_manager.free_count}/{self._page_manager.num_pages} free",
@@ -136,7 +130,6 @@ class GrammarMetadataStore:
             if old is not None:
                 self._page_manager.release(old.page_indexes)
             self._resident[key] = _Entry(
-                key=key,
                 page_indexes=pages,
                 total_bytes=total_bytes,
                 generation=gen,
@@ -148,27 +141,6 @@ class GrammarMetadataStore:
         """将未发布的页面归还到空闲页栈（写失败或客户端断连清理）。"""
         with self._lock:
             self._page_manager.release(page_indexes)
-
-    def stats(self) -> Dict[str, int]:
-        with self._lock:
-            return {
-                "hits": self._hits,
-                "misses": self._misses,
-                "resident_items": len(self._resident),
-                "resident_bytes": sum(entry.total_bytes for entry in self._resident.values()),
-                "shm_rejects": self._shm_rejects,
-                "free_pages": self._page_manager.free_count,
-                "total_pages": self._page_manager.num_pages,
-                "page_size": self.page_size,
-            }
-
-    def shutdown(self) -> None:
-        with self._lock:
-            self._resident.clear()
-            self._page_manager.clear()
-            self._pool = None
-            self.pool_shm_name = ""
-            self._pool_bytes = 0
 
 
 @rpyc.service
@@ -195,14 +167,14 @@ class GrammarMetadataService(rpyc.Service):
         return self.store.pool_info()
 
     @rpyc.exposed
-    def query(self, version: str, kind: str, value: str):
-        version, kind, value = obtain((version, kind, value))
-        return self.store.query((version, kind, value))
+    def query(self, kind: str, value: str):
+        kind, value = obtain((kind, value))
+        return self.store.query((kind, value))
 
     @rpyc.exposed
-    def verify_generation(self, version: str, kind: str, value: str, generation: int) -> bool:
-        version, kind, value, generation = obtain((version, kind, value, generation))
-        return self.store.verify_generation((version, kind, value), int(generation))
+    def verify_generation(self, kind: str, value: str, generation: int) -> bool:
+        kind, value, generation = obtain((kind, value, generation))
+        return self.store.verify_generation((kind, value), int(generation))
 
     @rpyc.exposed
     def alloc_pages(self, page_count: int):
@@ -222,15 +194,15 @@ class GrammarMetadataService(rpyc.Service):
         return ("ok", (page_indexes, generation))
 
     @rpyc.exposed
-    def publish(self, version: str, kind: str, value: str, page_indexes, total_bytes: int, generation: int) -> bool:
-        version, kind, value, page_indexes, total_bytes, generation = obtain(
-            (version, kind, value, page_indexes, total_bytes, generation)
+    def publish(self, kind: str, value: str, page_indexes, total_bytes: int, generation: int) -> bool:
+        kind, value, page_indexes, total_bytes, generation = obtain(
+            (kind, value, page_indexes, total_bytes, generation)
         )
         pages = tuple(int(p) for p in page_indexes)
         with self._pages_lock:
             self._uncommitted_pages.difference_update(pages)
         return self.store.publish(
-            key=(version, kind, value),
+            key=(kind, value),
             page_indexes=pages,
             total_bytes=int(total_bytes),
             generation=int(generation),
@@ -245,43 +217,25 @@ class GrammarMetadataService(rpyc.Service):
         if owned:
             self.store.release_pages(owned)
 
-    @rpyc.exposed
-    def stats(self):
-        return tuple(sorted(self.store.stats().items()))
-
-
-class GrammarMetadataServer:
-    """通过抽象 Unix socket 托管 ``GrammarMetadataService``。"""
-
-    def __init__(self, store: GrammarMetadataStore, socket_address: Optional[bytes] = None):
-        self.store = store
-        self.socket_address = socket_address if socket_address is not None else get_grammar_cache_unix_socket_address()
-        self._server: Optional[ThreadedServer] = None
-
-    def close(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            self._server = None
-        self.store.shutdown()
-
-    def _build_server(self) -> None:
-        if self._server is not None:
-            return
-        store = self.store
+    @classmethod
+    def create_server(cls, store: GrammarMetadataStore, socket_address: Optional[bytes] = None) -> ThreadedServer:
+        """创建并开始监听绑定 ``store`` 的抽象 Unix socket RPyC 服务端。"""
+        addr = socket_address if socket_address is not None else get_grammar_cache_unix_socket_address()
 
         # 每个连接实例化独立服务对象，确保 on_disconnect 只回收该客户端自己的未发布页面
-        class _ConnectionGrammarMetadataService(GrammarMetadataService):
+        class _ConnectionService(cls):
             def __init__(self) -> None:
                 super().__init__(store=store)
 
-        self._server = ThreadedServer(
-            _ConnectionGrammarMetadataService,
-            socket_path=self.socket_address,
+        server = ThreadedServer(
+            _ConnectionService,
+            socket_path=addr,
             protocol_config={"allow_pickle": False},
         )
         # 在回报就绪前先调用 listen()，避免启动阶段客户端连接与 accept 初始化发生竞态
-        self._server._listen()
-        logger.info("GrammarMetadataServer listening (pool=%s)", self.store.pool_shm_name)
+        server._listen()
+        logger.info("GrammarMetadataService listening (pool=%s)", store.pool_shm_name)
+        return server
 
 
 def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
@@ -307,19 +261,16 @@ def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
         max_total_shm_bytes=get_grammar_cache_max_total_shm_bytes(),
         max_entry_bytes=get_grammar_cache_max_entry_bytes(),
     )
-    server = GrammarMetadataServer(store)
-    server._build_server()
+    server = GrammarMetadataService.create_server(store=store)
     pipe_writer.send("init ok")
     try:
-        server._server.start()
+        server.start()
     finally:
         server.close()
 
 
 @dataclass
 class _Entry:
-    # 缓存逻辑键 (serialization_version, kind, value)，用于在 resident LRU 中索引
-    key: MetaKey
     # 该条目在 4 KiB 预分配 SHM 池中占用的页号元组，按数据顺序排列
     page_indexes: Tuple[int, ...]
     # 序列化 JSON UTF-8 实际总字节数（单位：字节）

@@ -30,7 +30,7 @@ RPC_TIMEOUT_SECONDS = 150
 class GrammarCacheEntry:
     # 是否命中缓存条目（False 时其余字段为空或 0）
     exists: bool
-    # 缓存逻辑键 (serialization_version, kind, value)，读后复核 generation 时使用
+    # 缓存逻辑键 (kind, value)，读后复核 generation 时使用
     key: Optional[MetaKey] = None
     # 该条目在 4 KiB 预分配 SHM 池中占用的页号元组，按数据顺序排列
     page_indexes: Tuple[int, ...] = ()
@@ -118,9 +118,6 @@ class GrammarMetadataClient:
             async_threshold_bytes=async_threshold_bytes,
         )
 
-    async def stats(self) -> Dict[str, int]:
-        return dict(await asyncio.to_thread(self._call, "stats"))
-
     def close(self) -> None:
         with self._lock:
             self._pool = None
@@ -206,11 +203,8 @@ class LocalGrammarCacheClient:
             async_threshold_bytes=async_threshold_bytes,
         )
 
-    async def stats(self) -> Dict[str, int]:
-        return self.store.stats()
-
     def close(self) -> None:
-        self.store.shutdown()
+        pass
 
 
 class GrammarCache:
@@ -226,7 +220,6 @@ class GrammarCache:
         self._bg_tasks: Set[asyncio.Task] = set()
         self._inflight_lock = threading.Lock()
         self._inflight: Dict[MetaKey, _LocalJob] = {}
-        self._local_coalesced = 0
 
     async def get_or_compile(
         self,
@@ -261,9 +254,7 @@ class GrammarCache:
         start_job = False
         with self._inflight_lock:
             job = self._inflight.get(key)
-            if job is not None and job.loop is loop:
-                self._local_coalesced += 1
-            else:
+            if job is None or job.loop is not loop:
                 job = _LocalJob(loop=loop, future=loop.create_future())
                 self._inflight[key] = job
                 start_job = True
@@ -287,12 +278,6 @@ class GrammarCache:
             return await asyncio.wait_for(asyncio.shield(job.future), timeout=remaining)
         except asyncio.TimeoutError as exc:
             raise ValueError(f"{kind} grammar compilation timed out after {effective_timeout:g}s") from exc
-
-    async def stats(self) -> Dict[str, int]:
-        stats = dict(await self.backend.stats())
-        with self._inflight_lock:
-            stats["local_singleflight_coalesced"] = self._local_coalesced
-        return stats
 
     def close(self) -> None:
         self._shm_executor.shutdown(wait=True, cancel_futures=True)
@@ -363,7 +348,7 @@ async def _read_entry_pages(
     )
     if not await verify_fn(entry.key, entry.generation):
         raise ValueError(
-            f"Grammar cache entry generation changed during read (key={entry.key[:2]}, gen={entry.generation})"
+            f"Grammar cache entry generation changed during read (kind={entry.key[0]}, gen={entry.generation})"
         )
     return payload
 

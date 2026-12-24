@@ -10,7 +10,7 @@ import xgrammar as xgr
 from lightllm.server.grammar_cache import (
     GrammarCacheEntry,
     GrammarMetadataClient,
-    GrammarMetadataServer,
+    GrammarMetadataService,
     GrammarMetadataStore,
     ShmPageManager,
 )
@@ -41,9 +41,8 @@ def _make_compiler(info, backend, validate_only=False):
         return OutputGrammarCompiler(object(), 257, [256], validate_only=validate_only, metadata_backend=backend)
 
 
-def _start_server_in_background(server: GrammarMetadataServer) -> None:
-    server._build_server()
-    Thread(target=server._server.start, name="test-grammar-meta-rpyc", daemon=True).start()
+def _start_server_in_background(server) -> None:
+    Thread(target=server.start, name="test-grammar-meta-rpyc", daemon=True).start()
 
 
 def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_env):
@@ -54,7 +53,7 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
         max_entry_bytes=512 * 1024,
         max_total_shm_bytes=1024 * 1024,
     )
-    server = GrammarMetadataServer(store, socket_address=sock_addr)
+    server = GrammarMetadataService.create_server(store=store, socket_address=sock_addr)
     _start_server_in_background(server)
     clients = [GrammarMetadataClient(socket_address=sock_addr) for _ in range(3)]
     compilers = [_make_compiler(info, client) for client in clients]
@@ -82,9 +81,8 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
                     compilers[2].compile("regex", "ab"),
                 )
             assert p0 == p1 == p2
-            st = store.stats()
-            assert st["resident_items"] == 1
-            assert st["free_pages"] == st["total_pages"] - 1
+            assert len(store._resident) == 1
+            assert store._page_manager.free_count == store._page_manager.num_pages - 1
 
         asyncio.run(run())
     finally:
@@ -99,43 +97,40 @@ def test_fragmented_multi_page_round_trip(meta_env):
         max_entry_bytes=2 * page,
         max_total_shm_bytes=4 * page,
     )
-    try:
-        for i in range(4):
-            page_indexes, generation = store.alloc_pages(1)
-            payload = bytes([65 + i]) * page
-            store.pool.write(page_indexes, payload)
-            assert store.publish(
-                key=("v14", "regex", f"p{i}"),
-                page_indexes=page_indexes,
-                total_bytes=page,
-                generation=generation,
-            )
-
-        # Touch p1 and p3 so LRU order becomes [p0, p2, p1, p3].
-        for i in (1, 3):
-            assert store.query(("v14", "regex", f"p{i}"))[0] is True
-
-        # 2-page non-full payload spans evicted non-contiguous pages (0, 2).
-        big_payload = bytes(range(256)) * 25  # 6400 bytes -> 2 pages (4096 + 2304)
-        page_indexes, generation = store.alloc_pages(2)
-        assert set(page_indexes) == {0, 2}
-        assert generation == 5
-        store.pool.write(page_indexes, big_payload)
+    for i in range(4):
+        page_indexes, generation = store.alloc_pages(1)
+        payload = bytes([65 + i]) * page
+        store.pool.write(page_indexes, payload)
         assert store.publish(
-            key=("v14", "regex", "big"),
+            key=("regex", f"p{i}"),
             page_indexes=page_indexes,
-            total_bytes=len(big_payload),
+            total_bytes=page,
             generation=generation,
         )
 
-        exists, queried_pages, total_bytes, queried_gen = store.query(("v14", "regex", "big"))
-        assert exists is True
-        assert set(queried_pages) == {0, 2}
-        assert queried_gen == generation
-        assert store.verify_generation(("v14", "regex", "big"), queried_gen) is True
-        assert store.pool.read(queried_pages, total_bytes) == big_payload
-    finally:
-        store.shutdown()
+    # Touch p1 and p3 so LRU order becomes [p0, p2, p1, p3].
+    for i in (1, 3):
+        assert store.query(("regex", f"p{i}"))[0] is True
+
+    # 2-page non-full payload spans evicted non-contiguous pages (0, 2).
+    big_payload = bytes(range(256)) * 25  # 6400 bytes -> 2 pages (4096 + 2304)
+    page_indexes, generation = store.alloc_pages(2)
+    assert set(page_indexes) == {0, 2}
+    assert generation == 5
+    store.pool.write(page_indexes, big_payload)
+    assert store.publish(
+        key=("regex", "big"),
+        page_indexes=page_indexes,
+        total_bytes=len(big_payload),
+        generation=generation,
+    )
+
+    exists, queried_pages, total_bytes, queried_gen = store.query(("regex", "big"))
+    assert exists is True
+    assert set(queried_pages) == {0, 2}
+    assert queried_gen == generation
+    assert store.verify_generation(("regex", "big"), queried_gen) is True
+    assert store.pool.read(queried_pages, total_bytes) == big_payload
 
 
 def test_page_manager_alloc_and_release_semantics():
@@ -188,7 +183,7 @@ def test_generation_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_
 
             # Evicting the entry completely also fails post-read generation verification and triggers recompilation.
             for i in range(4):
-                assert await compiler._meta.write(("v14", "regex", f"evict_{i}"), b"E" * page) is True
+                assert await compiler._meta.write(("regex", f"evict_{i}"), b"E" * page) is True
             assert compiler.metadata_store.verify_generation(key, newer_entry.generation) is False
             with pytest.raises(ValueError, match="generation changed"):
                 await compiler._meta.read(newer_entry)
@@ -233,7 +228,7 @@ def test_disconnect_reclaims_uncommitted_pages_immediately(meta_env):
         max_entry_bytes=2 * page,
         max_total_shm_bytes=2 * page,
     )
-    server = GrammarMetadataServer(store, socket_address=sock_addr)
+    server = GrammarMetadataService.create_server(store=store, socket_address=sock_addr)
     _start_server_in_background(server)
     crashed_client = GrammarMetadataClient(socket_address=sock_addr)
     healthy_client = GrammarMetadataClient(socket_address=sock_addr)
@@ -244,17 +239,17 @@ def test_disconnect_reclaims_uncommitted_pages_immediately(meta_env):
             assert status == "ok"
             page_indexes, _ = result
             assert len(page_indexes) == 2
-            assert store.stats()["free_pages"] == 0
+            assert store._page_manager.free_count == 0
 
             crashed_client.close()
             for _ in range(50):
-                if store.stats()["free_pages"] == 2:
+                if store._page_manager.free_count == 2:
                     break
                 await asyncio.sleep(0.02)
-            assert store.stats()["free_pages"] == 2
+            assert store._page_manager.free_count == 2
 
-            assert await healthy_client.write(("v14", "regex", "ok"), b"X" * page) is True
-            entry = await healthy_client.query(("v14", "regex", "ok"))
+            assert await healthy_client.write(("regex", "ok"), b"X" * page) is True
+            entry = await healthy_client.query(("regex", "ok"))
             assert entry.exists is True
             assert await healthy_client.read(entry) == b"X" * page
 
@@ -271,19 +266,15 @@ def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
         max_entry_bytes=page,
         max_total_shm_bytes=page,
     )
-    try:
-        page_indexes, generation = store.alloc_pages(1)
-        assert len(page_indexes) == 1
-        assert generation == 1
-        with pytest.raises(ServerBusyError) as exc_info:
-            store.alloc_pages(1)
-        assert exc_info.value.status_code == 503
-        assert store.stats()["shm_rejects"] == 1
-        store.release_pages(page_indexes)
-        assert store.stats()["free_pages"] == 1
-        assert store.alloc_pages(2) == ((), 0)
-    finally:
-        store.shutdown()
+    page_indexes, generation = store.alloc_pages(1)
+    assert len(page_indexes) == 1
+    assert generation == 1
+    with pytest.raises(ServerBusyError) as exc_info:
+        store.alloc_pages(1)
+    assert exc_info.value.status_code == 503
+    store.release_pages(page_indexes)
+    assert store._page_manager.free_count == 1
+    assert store.alloc_pages(2) == ((), 0)
 
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
@@ -301,7 +292,7 @@ def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
             assert len(held) == 1
             payload = await compiler.compile("regex", "ab")
             assert payload
-            assert compiler.metadata_store.stats()["resident_items"] == 0
+            assert len(compiler.metadata_store._resident) == 0
             compiler.metadata_store.release_pages(held)
 
         asyncio.run(run())
@@ -315,7 +306,7 @@ def test_client_exits_on_rpc_base_exception(meta_env, monkeypatch):
     assert client_module.RPC_TIMEOUT_SECONDS >= 150
     sock_addr = get_abstract_unix_socket_address("grammar_cache", meta_env)
     store = GrammarMetadataStore(max_entry_bytes=4096, max_total_shm_bytes=4096)
-    server = GrammarMetadataServer(store, socket_address=sock_addr)
+    server = GrammarMetadataService.create_server(store=store, socket_address=sock_addr)
     _start_server_in_background(server)
     client = GrammarMetadataClient(socket_address=sock_addr)
     exit_codes = []
@@ -330,7 +321,7 @@ def test_client_exits_on_rpc_base_exception(meta_env, monkeypatch):
     try:
 
         async def run():
-            assert (await client.query(("v14", "regex", "x"))).exists is False
+            assert (await client.query(("regex", "x"))).exists is False
 
             def fail_obtain(*args, **kwargs):
                 raise EOFError("connection closed by peer")
@@ -338,7 +329,7 @@ def test_client_exits_on_rpc_base_exception(meta_env, monkeypatch):
             monkeypatch.setattr(client_module, "obtain", fail_obtain)
             monkeypatch.setattr(client_module.os, "_exit", fake_exit)
             with pytest.raises(_ExitCalled):
-                await client.query(("v14", "regex", "x"))
+                await client.query(("regex", "x"))
             assert exit_codes == [1]
 
         asyncio.run(run())

@@ -2,7 +2,7 @@ import asyncio
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import threading
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from lightllm.server.grammar_cache import (
     GrammarCache,
@@ -60,8 +60,6 @@ class OutputGrammarCompiler:
         malloc_trim_interval_s: float = 10.0,
         metadata_backend: Any = None,
     ):
-        import xgrammar as xgr
-
         self.timeout = float(timeout)
         self.vocab_size = vocab_size
         self.validate_only = bool(validate_only)
@@ -70,7 +68,6 @@ class OutputGrammarCompiler:
             vocab_size=vocab_size,
             eos_ids=list(eos_ids),
         )
-        self._serialization_version = xgr.get_serialization_version()
         self._compiler = None
         self._compiler_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="grammar-compile")
@@ -142,18 +139,13 @@ class OutputGrammarCompiler:
             timeout=self.timeout,
         )
 
-    async def stats(self) -> Dict[str, int]:
-        if self._cache is None:
-            return {"validated_keys": len(self._validated_keys)}
-        return await self._cache.stats()
-
     def shutdown(self) -> None:
         self._executor.shutdown(wait=True, cancel_futures=True)
         if self._cache is not None:
             self._cache.close()
 
     def _make_key(self, kind: str, value: str) -> MetaKey:
-        return (self._serialization_version, kind, value)
+        return (kind, value)
 
     def _get_compiler(self):
         if self._compiler is None:

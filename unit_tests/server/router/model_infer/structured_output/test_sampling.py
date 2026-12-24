@@ -78,7 +78,7 @@ def test_sample_disables_stale_constraint_mask_for_ordinary_requests(compiler, s
     assert next_tokens.tolist() == [ord("!")]
     assert torch.isfinite(logprobs).all()
     assert not sampling_manager.req_to_bitmask_enabled[req.req_idx]
-    assert compiler.metadata_store.stats()["resident_items"] == 0
+    assert len(compiler.metadata_store._resident) == 0
 
 
 @pytest.mark.parametrize("topk", [0, 1, 3, 20])

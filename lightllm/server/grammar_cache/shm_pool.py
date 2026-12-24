@@ -130,8 +130,3 @@ class ShmPageManager:
             0 <= p < self.num_pages for p in pages
         ), f"Invalid page_indexes for num_pages={self.num_pages}: {pages}"
         self._free_pages.extend(pages)
-
-    def clear(self) -> None:
-        """清空页管理器状态（服务关闭时调用）。"""
-        self.num_pages = 0
-        self._free_pages.clear()

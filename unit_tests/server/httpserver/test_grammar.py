@@ -442,14 +442,14 @@ def test_grammar_cache_enforces_byte_budget_and_skips_oversized_entries(compiler
             loop_thread_id.append(threading.get_ident())
             assert await small_compiler.compile("regex", "a") == payloads["a"]
             assert await small_compiler.compile("regex", "b") == payloads["b"]
-            assert store.stats()["resident_bytes"] == 2 * page
+            assert sum(entry.total_bytes for entry in store._resident.values()) == 2 * page
             assert await small_compiler.compile("regex", "c") == payloads["c"]
-            assert store.stats()["resident_bytes"] == 2 * page
+            assert sum(entry.total_bytes for entry in store._resident.values()) == 2 * page
             assert small_compiler._make_key("regex", "a") not in store._resident
             # 超出 max_entry_bytes 的产物直接返回，不写入共享缓存
             assert await small_compiler.compile("regex", "huge") == payloads["huge"]
             assert small_compiler._make_key("regex", "huge") not in store._resident
-            assert store.stats()["resident_bytes"] == 2 * page
+            assert sum(entry.total_bytes for entry in store._resident.values()) == 2 * page
             # 再次请求 huge 会重编；再次请求 b 直接命中缓存
             assert await small_compiler.compile("regex", "huge") == payloads["huge"]
             assert await small_compiler.compile("regex", "b") == payloads["b"]
@@ -479,7 +479,7 @@ def test_oversized_grammar_is_compiled_once_across_verify_and_http_generate(comp
     async def run():
         compiled = await sampling_params.verify_cpu_async(compiler)
         assert compiled == b"x" * 15
-        assert compiler.metadata_store.stats()["resident_items"] == 0
+        assert len(compiler.metadata_store._resident) == 0
 
         manager = HttpServerManager.__new__(HttpServerManager)
         manager.output_grammar_compiler = compiler
@@ -535,7 +535,7 @@ def test_pd_master_validate_only_skips_serialization_and_caches_keys_only(monkey
         assert asyncio.run(p_ok.verify_cpu_async(compiler)) is None
         assert compile_calls == [("regex", "ab")]
         assert compiler.metadata_store is None
-        assert asyncio.run(compiler.stats()) == {"validated_keys": 1}
+        assert len(compiler._validated_keys) == 1
         assert trim_calls == []
 
         p_bad = SamplingParams()
