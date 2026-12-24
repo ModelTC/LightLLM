@@ -1,7 +1,7 @@
 import asyncio
 import errno
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from unittest.mock import patch
 import uuid
 
@@ -42,6 +42,12 @@ def _make_compiler(info, backend, validate_only=False):
         return OutputGrammarCompiler(object(), 257, [256], validate_only=validate_only, metadata_backend=backend)
 
 
+def _start_server_in_background(server: GrammarMetadataServer) -> None:
+    server._build_server()
+    server._start_reaper()
+    Thread(target=server._server.start, name="test-grammar-meta-rpyc", daemon=True).start()
+
+
 def test_rpyc_metadata_server_shares_cached_bytes_across_workers(meta_env):
     sock_addr = get_abstract_unix_socket_address("grammar_cache", meta_env)
     info = _byte_tokenizer_info()
@@ -53,7 +59,7 @@ def test_rpyc_metadata_server_shares_cached_bytes_across_workers(meta_env):
         shm_reserve_bytes=0,
     )
     server = GrammarMetadataServer(store, socket_address=sock_addr)
-    server.start_background()
+    _start_server_in_background(server)
     compilers = [
         _make_compiler(info, GrammarMetadataClient(socket_address=sock_addr, worker_id=f"w{i}")) for i in range(3)
     ]
@@ -93,7 +99,7 @@ def test_write_timeout_reclaims_stalled_shm_automatically(meta_env):
         write_timeout_s=0.15,
     )
     server = GrammarMetadataServer(store, socket_address=sock_addr, reap_interval_s=0.04)
-    server.start_background()
+    _start_server_in_background(server)
     client = GrammarMetadataClient(socket_address=sock_addr, worker_id="stalled-writer")
     try:
 
@@ -221,7 +227,7 @@ def test_pd_master_shares_validated_keys_and_req_unlinks_shm_grammar(meta_env):
     info = _byte_tokenizer_info()
     val_store = GrammarMetadataStore(max_items=4, validate_only=True)
     val_server = GrammarMetadataServer(val_store, socket_address=val_addr)
-    val_server.start_background()
+    _start_server_in_background(val_server)
     p_comps = [
         _make_compiler(info, GrammarMetadataClient(socket_address=val_addr, worker_id=f"pdm-{i}"), validate_only=True)
         for i in range(2)
@@ -288,7 +294,7 @@ def test_client_resets_connection_on_rpc_error(meta_env, monkeypatch):
     sock_addr = get_abstract_unix_socket_address("grammar_cache", meta_env)
     store = GrammarMetadataStore(max_items=4, validate_only=True)
     server = GrammarMetadataServer(store, socket_address=sock_addr)
-    server.start_background()
+    _start_server_in_background(server)
     client = GrammarMetadataClient(socket_address=sock_addr, worker_id="reconnect-test")
     try:
 
@@ -351,3 +357,202 @@ def test_create_shm_enospc_evicts_resident_and_raises_503(meta_env, monkeypatch)
         assert store.stats()["shm_rejects"] == 1
     finally:
         store.shutdown()
+
+
+def test_disconnect_reclaims_uncommitted_write_immediately(meta_env):
+    service_name = meta_env
+    sock_addr = get_abstract_unix_socket_address("grammar_cache", service_name)
+    store = GrammarMetadataStore(
+        max_items=4,
+        max_cache_bytes=1024,
+        max_entry_bytes=512,
+        max_total_shm_bytes=1024,
+        shm_reserve_bytes=0,
+        write_timeout_s=60.0,
+    )
+    server = GrammarMetadataServer(store, socket_address=sock_addr, reap_interval_s=10.0)
+    _start_server_in_background(server)
+    crashed_client = GrammarMetadataClient(socket_address=sock_addr, worker_id="crashed-worker")
+    healthy_client = GrammarMetadataClient(socket_address=sock_addr, worker_id="healthy-worker")
+    try:
+
+        async def run():
+            key = ("v14", "regex", "crash")
+            status, (entry_id, token) = await crashed_client.register_write(key, 64)
+            assert status == "write"
+            assert store.stats()["writing_items"] == 1
+            assert (await healthy_client.lookup(key))[0] == "writing"
+
+            crashed_client.close()
+            for _ in range(50):
+                if store.stats()["writing_items"] == 0:
+                    break
+                await asyncio.sleep(0.02)
+            st = store.stats()
+            assert st["writing_items"] == 0
+            assert st["writing_bytes"] == 0
+            assert st["write_aborts"] == 1
+            assert not [e for e in Path("/dev/shm").iterdir() if e.name.startswith(f"{service_name}_")]
+            assert (await healthy_client.lookup(key))[0] == "miss"
+            assert (await healthy_client.commit_write(entry_id, token))[0] == "expired"
+
+        asyncio.run(run())
+    finally:
+        crashed_client.close()
+        healthy_client.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "publish_error",
+    [EOFError("connection closed by peer"), ValueError("size mismatch"), RuntimeError("executor shutdown")],
+)
+def test_try_publish_payload_degrades_gracefully_on_rpc_or_io_errors(meta_env, monkeypatch, publish_error):
+    info = _byte_tokenizer_info()
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
+        compiler = OutputGrammarCompiler(
+            object(), 257, [256], max_cache_bytes=64 * 1024, max_entry_bytes=64 * 1024, shm_reserve_bytes=0
+        )
+    try:
+
+        async def fail_register(key, payload_len):
+            raise publish_error
+
+        monkeypatch.setattr(compiler._meta, "register_write", fail_register)
+
+        async def run():
+            payload = await compiler.compile("regex", "ab")
+            assert payload
+            assert compiler.metadata_store.stats()["resident_items"] == 0
+
+        asyncio.run(run())
+    finally:
+        compiler.shutdown()
+
+
+def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monkeypatch):
+    from lightllm.server.httpserver import grammar as grammar_module
+
+    info = _byte_tokenizer_info()
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
+        compiler = OutputGrammarCompiler(
+            object(), 257, [256], max_cache_bytes=4 * 1024 * 1024, max_entry_bytes=4 * 1024 * 1024, shm_reserve_bytes=0
+        )
+    release = Event()
+    large_payload = b"z" * (grammar_module._ASYNC_SHM_IO_THRESHOLD_BYTES + 16)
+    try:
+        key = compiler._make_key("regex", "cached_big")
+        status, (entry_id, token) = compiler.metadata_store.register_write("local", key, len(large_payload))
+        assert status == "write"
+        write_artifact_bytes(entry_id, large_payload)
+        assert compiler.metadata_store.commit_write("local", entry_id, token)[0] == "ready"
+
+        def block_compile(kind, value):
+            assert release.wait(5)
+            return b"small"
+
+        monkeypatch.setattr(compiler, "_compile", block_compile)
+
+        async def run():
+            blockers = [asyncio.create_task(compiler.compile("regex", f"cold_{i}")) for i in range(4)]
+            await asyncio.sleep(0.05)
+            # All 4 compile threads are blocked, yet a >= 1 MiB cached SHM read must complete promptly.
+            got = await asyncio.wait_for(compiler.compile("regex", "cached_big"), timeout=1.0)
+            assert got == large_payload
+            release.set()
+            await asyncio.gather(*blockers)
+
+        asyncio.run(run())
+    finally:
+        release.set()
+        compiler.shutdown()
+
+
+def test_compile_skips_lookup_when_disabled_and_bounds_lookup_timeout(meta_env, monkeypatch):
+    info = _byte_tokenizer_info()
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
+        disabled = OutputGrammarCompiler(object(), 257, [256], max_cache_bytes=0)
+    try:
+
+        async def forbid_lookup(key):
+            raise AssertionError("lookup must be skipped when max_cache_bytes == 0")
+
+        monkeypatch.setattr(disabled._meta, "lookup", forbid_lookup)
+        assert asyncio.run(disabled.compile("regex", "ab"))
+    finally:
+        disabled.shutdown()
+
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
+        bounded = OutputGrammarCompiler(object(), 257, [256], timeout=0.05, max_cache_bytes=64 * 1024)
+    try:
+
+        async def slow_lookup(key):
+            await asyncio.sleep(1.0)
+            return ("miss", None)
+
+        monkeypatch.setattr(bounded._meta, "lookup", slow_lookup)
+        with pytest.raises(ValueError, match="timed out"):
+            asyncio.run(bounded.compile("regex", "ab"))
+    finally:
+        bounded.shutdown()
+
+
+def test_run_local_job_cleans_inflight_and_cancels_future_on_cancel(meta_env, monkeypatch):
+    info = _byte_tokenizer_info()
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
+        compiler = OutputGrammarCompiler(object(), 257, [256], validate_only=True)
+    started = Event()
+    release = Event()
+
+    def slow_validate(kind, value):
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(compiler, "_compile_for_validation", slow_validate)
+    try:
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            key = compiler._make_key("regex", "cancel_me")
+            fut = loop.create_future()
+            from lightllm.server.httpserver.grammar import _LocalJob
+
+            job = _LocalJob(is_validation=True, loop=loop, future=fut)
+            compiler._inflight[key] = job
+            task = loop.create_task(compiler._run_local_job(key=key, kind="regex", value="cancel_me", job=job))
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert key not in compiler._inflight
+            assert fut.cancelled()
+
+        asyncio.run(run())
+    finally:
+        release.set()
+        compiler.shutdown()
+
+
+def test_store_clamps_entry_bytes_to_total_shm_ceiling_and_record_validated_degrades(meta_env, monkeypatch):
+    store = GrammarMetadataStore(
+        max_items=4, max_cache_bytes=128, max_entry_bytes=64, max_total_shm_bytes=16, shm_reserve_bytes=0
+    )
+    try:
+        assert store.register_write("w1", ("v14", "regex", "too_big"), 32) == ("skip", None)
+        assert store.stats()["shm_rejects"] == 0
+    finally:
+        store.shutdown()
+
+    info = _byte_tokenizer_info()
+    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
+        compiler = OutputGrammarCompiler(object(), 257, [256], validate_only=True)
+    try:
+
+        async def fail_record(key):
+            raise EOFError("metadata connection lost")
+
+        monkeypatch.setattr(compiler._meta, "record_validated", fail_record)
+        asyncio.run(compiler.validate("regex", "ab"))
+    finally:
+        compiler.shutdown()

@@ -1,8 +1,7 @@
 """RPyC metadata LRU server for shared XGrammar POSIX SHM artifacts."""
 
-import signal
 import threading
-from typing import Any, Optional
+from typing import Any, Optional, Set, Tuple
 
 import rpyc
 from rpyc.utils.classic import obtain
@@ -19,10 +18,22 @@ logger = init_logger(__name__)
 
 @rpyc.service
 class GrammarMetadataService(rpyc.Service):
-    """Stateless RPyC RPC facade delegating microsecond metadata ops to ``GrammarMetadataStore``."""
+    """RPyC RPC facade delegating metadata ops to ``GrammarMetadataStore`` with disconnect lease cleanup."""
 
     def __init__(self, store: GrammarMetadataStore):
         self.store = store
+        self._writes_lock = threading.Lock()
+        self._active_writes: Set[Tuple[str, int, str]] = set()
+        self._disconnected = False
+
+    def on_disconnect(self, conn: Any) -> None:
+        """Reclaim any uncommitted SHM writes owned by this connection immediately on disconnect."""
+        with self._writes_lock:
+            self._disconnected = True
+            pending = list(self._active_writes)
+            self._active_writes.clear()
+        for worker_id, entry_id, write_token in pending:
+            self.store.abort_write(worker_id=worker_id, entry_id=entry_id, write_token=write_token)
 
     @rpyc.exposed
     def lookup(self, version: str, kind: str, value: str):
@@ -33,21 +44,37 @@ class GrammarMetadataService(rpyc.Service):
     def register_write(self, worker_id: str, version: str, kind: str, value: str, payload_len: int):
         worker_id, version, kind, value, payload_len = obtain((worker_id, version, kind, value, payload_len))
         try:
-            return self.store.register_write(
+            status, data = self.store.register_write(
                 worker_id=worker_id, key=(version, kind, value), payload_len=int(payload_len)
             )
         except ServerBusyError as exc:
             return ("busy", (int(exc.status_code), exc.message))
+        if status == "write" and data is not None:
+            entry_id, write_token = data
+            with self._writes_lock:
+                disconnected = self._disconnected
+                if not disconnected:
+                    self._active_writes.add((worker_id, int(entry_id), write_token))
+            if disconnected:
+                self.store.abort_write(worker_id=worker_id, entry_id=int(entry_id), write_token=write_token)
+                return ("expired", None)
+        return (status, data)
 
     @rpyc.exposed
     def commit_write(self, worker_id: str, entry_id: int, write_token: str):
         worker_id, entry_id, write_token = obtain((worker_id, entry_id, write_token))
-        return self.store.commit_write(worker_id=worker_id, entry_id=int(entry_id), write_token=write_token)
+        lease = (worker_id, int(entry_id), write_token)
+        with self._writes_lock:
+            self._active_writes.discard(lease)
+        return self.store.commit_write(worker_id=worker_id, entry_id=lease[1], write_token=write_token)
 
     @rpyc.exposed
     def abort_write(self, worker_id: str, entry_id: int, write_token: str) -> bool:
         worker_id, entry_id, write_token = obtain((worker_id, entry_id, write_token))
-        return self.store.abort_write(worker_id=worker_id, entry_id=int(entry_id), write_token=write_token)
+        lease = (worker_id, int(entry_id), write_token)
+        with self._writes_lock:
+            self._active_writes.discard(lease)
+        return self.store.abort_write(worker_id=worker_id, entry_id=lease[1], write_token=write_token)
 
     @rpyc.exposed
     def lookup_validated(self, version: str, kind: str, value: str) -> bool:
@@ -82,11 +109,6 @@ class GrammarMetadataServer:
         self._reaper_thread: Optional[threading.Thread] = None
         self._server: Optional[ThreadedServer] = None
 
-    def start_background(self) -> None:
-        self._build_server()
-        self._start_reaper()
-        threading.Thread(target=self._server.start, name="grammar-meta-rpyc", daemon=True).start()
-
     def close(self) -> None:
         self._stop_event.set()
         if self._reaper_thread is not None:
@@ -100,8 +122,15 @@ class GrammarMetadataServer:
     def _build_server(self) -> None:
         if self._server is not None:
             return
+        store = self.store
+
+        # Instantiate one service per connection so on_disconnect only aborts that client's leases.
+        class _ConnectionGrammarMetadataService(GrammarMetadataService):
+            def __init__(self) -> None:
+                super().__init__(store=store)
+
         self._server = ThreadedServer(
-            GrammarMetadataService(self.store),
+            _ConnectionGrammarMetadataService,
             socket_path=self.socket_address,
             protocol_config={"allow_pickle": False},
         )
@@ -135,15 +164,8 @@ def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::grammar_cache_server")
 
     # Metadata-only service never imports xgrammar or loads the tokenizer.
+    # Lifecycle is governed by the launcher (via graceful_registry) rather than closing RPyC inside a signal handler.
     server = GrammarMetadataServer(create_grammar_metadata_store(args))
-
-    def _handle_signal(signum: int, frame: Any) -> None:
-        if server._server is not None:
-            server._server.close()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, _handle_signal)
-
     server._build_server()
     server._start_reaper()
     pipe_writer.send("init ok")

@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import threading
 import time
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Set, Tuple
 
 from lightllm.server.grammar_cache.client import GrammarMetadataClient
 from lightllm.server.grammar_cache.metadata_store import (
@@ -96,6 +96,8 @@ class OutputGrammarCompiler:
         self._compiler = None
         self._compiler_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="grammar-compile")
+        self._shm_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="grammar-shm-io")
+        self._bg_tasks: Set[asyncio.Task] = set()
         self._max_cache_bytes = max(0, int(max_cache_bytes))
         self._max_entry_bytes = (
             min(max(0, int(max_entry_bytes)), self._max_cache_bytes) if self._max_cache_bytes > 0 else 0
@@ -127,11 +129,16 @@ class OutputGrammarCompiler:
 
     async def validate(self, kind: str, value: str) -> None:
         key = self._make_key(kind, value)
-        if await self._meta.lookup_validated(key):
-            return
-        await self._await_local_singleflight(
-            key=key, kind=kind, value=value, is_validation=True, deadline=time.monotonic() + self.timeout
-        )
+        deadline = time.monotonic() + self.timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
+        try:
+            if await asyncio.wait_for(self._meta.lookup_validated(key), timeout=remaining):
+                return
+        except asyncio.TimeoutError as exc:
+            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
+        await self._await_local_singleflight(key=key, kind=kind, value=value, is_validation=True, deadline=deadline)
 
     async def compile(self, kind: str, value: str) -> bytes:
         if self.validate_only:
@@ -139,13 +146,28 @@ class OutputGrammarCompiler:
 
         key = self._make_key(kind, value)
         deadline = time.monotonic() + self.timeout
+        if self._max_cache_bytes <= 0 or self._max_entry_bytes <= 0:
+            return await self._await_local_singleflight(
+                key=key, kind=kind, value=value, is_validation=False, deadline=deadline
+            )
         read_retries = 0
         while True:
-            status, data = await self._meta.lookup(key)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
+            try:
+                status, data = await asyncio.wait_for(self._meta.lookup(key), timeout=remaining)
+            except asyncio.TimeoutError as exc:
+                raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
             if status == "ready":
                 entry_id, payload_len = data
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
                 try:
-                    return await self._read_payload(entry_id, payload_len)
+                    return await asyncio.wait_for(self._read_payload(entry_id, payload_len), timeout=remaining)
+                except asyncio.TimeoutError as exc:
+                    raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
                 except FileNotFoundError:
                     # Rare race: entry was LRU-evicted between lookup and shm_open.
                     read_retries += 1
@@ -173,6 +195,7 @@ class OutputGrammarCompiler:
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=True, cancel_futures=True)
+        self._shm_executor.shutdown(wait=True, cancel_futures=True)
         self._meta.close()
 
     async def _await_local_singleflight(
@@ -194,19 +217,24 @@ class OutputGrammarCompiler:
                 start_job = True
 
         if start_job:
-            loop.create_task(self._run_local_job(key=key, kind=kind, value=value, job=job, deadline=deadline))
+            task = loop.create_task(self._run_local_job(key=key, kind=kind, value=value, job=job))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
         try:
             return await asyncio.wait_for(asyncio.shield(job.future), timeout=remaining)
         except asyncio.TimeoutError as exc:
             raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
 
-    async def _run_local_job(self, *, key: MetaKey, kind: str, value: str, job: _LocalJob, deadline: float) -> None:
+    async def _run_local_job(self, *, key: MetaKey, kind: str, value: str, job: _LocalJob) -> None:
         loop = asyncio.get_running_loop()
         try:
             if job.is_validation:
                 await loop.run_in_executor(self._executor, self._compile_for_validation, kind, value)
-                await self._meta.record_validated(key)
+                try:
+                    await self._meta.record_validated(key)
+                except (ServerBusyError, OSError, EOFError, RuntimeError) as exc:
+                    logger.warning("Skipping shared grammar validation cache update: %s", exc)
                 result = None
             else:
                 payload = await loop.run_in_executor(self._executor, self._compile, kind, value)
@@ -229,6 +257,12 @@ class OutputGrammarCompiler:
                 logger.exception("Failed to compile %s output grammar", kind)
             if not job.future.done():
                 job.future.set_exception(err)
+        finally:
+            with self._inflight_lock:
+                if self._inflight.get(key) is job:
+                    del self._inflight[key]
+            if not job.future.done():
+                job.future.cancel()
 
     async def _try_publish_payload(self, *, key: MetaKey, payload: bytes) -> None:
         """Best-effort publish into the shared SHM LRU; caller still returns ``payload`` if skipped."""
@@ -241,7 +275,7 @@ class OutputGrammarCompiler:
             entry_id, write_token = data
             try:
                 if payload_len >= _ASYNC_SHM_IO_THRESHOLD_BYTES:
-                    await loop.run_in_executor(self._executor, write_artifact_bytes, entry_id, payload)
+                    await loop.run_in_executor(self._shm_executor, write_artifact_bytes, entry_id, payload)
                 else:
                     write_artifact_bytes(entry_id, payload)
             except BaseException:
@@ -253,13 +287,13 @@ class OutputGrammarCompiler:
             commit_status, _ = await self._meta.commit_write(entry_id, write_token)
             if commit_status != "ready":
                 logger.warning("Grammar SHM write expired before commit for entry_id=%d", entry_id)
-        except (ServerBusyError, OSError) as exc:
+        except (ServerBusyError, OSError, EOFError, ValueError, RuntimeError) as exc:
             logger.warning("Skipping shared grammar cache write: %s", exc)
 
     async def _read_payload(self, entry_id: int, payload_len: int) -> bytes:
         if payload_len >= _ASYNC_SHM_IO_THRESHOLD_BYTES:
             return await asyncio.get_running_loop().run_in_executor(
-                self._executor, read_artifact_bytes, entry_id, payload_len
+                self._shm_executor, read_artifact_bytes, entry_id, payload_len
             )
         return read_artifact_bytes(entry_id, payload_len)
 

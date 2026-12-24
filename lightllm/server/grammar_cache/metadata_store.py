@@ -45,10 +45,12 @@ class GrammarMetadataStore:
         self.validate_only = bool(validate_only)
         self._max_items = max(1, int(max_items))
         self._max_cache_bytes = max(0, int(max_cache_bytes))
-        self._max_entry_bytes = (
-            min(max(0, int(max_entry_bytes)), self._max_cache_bytes) if self._max_cache_bytes > 0 else 0
-        )
         self._max_total_shm_bytes = max(0, int(max_total_shm_bytes))
+        self._max_entry_bytes = (
+            min(max(0, int(max_entry_bytes)), self._max_cache_bytes, self._max_total_shm_bytes)
+            if self._max_cache_bytes > 0
+            else 0
+        )
         self._shm_reserve_bytes = max(0, int(shm_reserve_bytes))
         self.write_timeout_s = max(0.001, float(write_timeout_s))
 
