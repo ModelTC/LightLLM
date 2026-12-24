@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 from pathlib import Path
+import pickle
 from threading import Event, Thread
 from unittest.mock import patch
 import uuid
@@ -97,11 +98,11 @@ def test_fragmented_multi_page_round_trip(meta_env):
         max_total_shm_bytes=4 * page,
     )
     for i in range(4):
-        status, page_indexes, alloc_mark_id = store.alloc_pages(1)
+        status, packed_pages, alloc_mark_id = store.alloc_pages(1)
         assert status == "ok"
         payload = bytes([65 + i]) * page
-        store.pool.write(page_indexes, payload)
-        assert store.publish("regex", f"p{i}", page_indexes, page, alloc_mark_id)
+        store.pool.write(pickle.loads(packed_pages), payload)
+        assert store.publish("regex", f"p{i}", packed_pages, page, alloc_mark_id)
 
     # Touch p1 and p3 so LRU order becomes [p0, p2, p1, p3].
     for i in (1, 3):
@@ -109,14 +110,16 @@ def test_fragmented_multi_page_round_trip(meta_env):
 
     # 2-page non-full payload spans evicted non-contiguous pages (0, 2).
     big_payload = bytes(range(256)) * 25  # 6400 bytes -> 2 pages (4096 + 2304)
-    status, page_indexes, alloc_mark_id = store.alloc_pages(2)
+    status, packed_pages, alloc_mark_id = store.alloc_pages(2)
     assert status == "ok"
+    page_indexes = pickle.loads(packed_pages)
     assert set(page_indexes) == {0, 2}
     assert alloc_mark_id == 5
     store.pool.write(page_indexes, big_payload)
-    assert store.publish("regex", "big", page_indexes, len(big_payload), alloc_mark_id)
+    assert store.publish("regex", "big", packed_pages, len(big_payload), alloc_mark_id)
 
-    exists, queried_pages, total_bytes, queried_id = store.query("regex", "big")
+    exists, queried_packed, total_bytes, queried_id = store.query("regex", "big")
+    queried_pages = pickle.loads(queried_packed)
     assert exists is True
     assert set(queried_pages) == {0, 2}
     assert queried_id == alloc_mark_id
@@ -211,14 +214,15 @@ def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
         max_entry_bytes=page,
         max_total_shm_bytes=page,
     )
-    status, page_indexes, alloc_mark_id = store.alloc_pages(1)
+    status, packed_pages, alloc_mark_id = store.alloc_pages(1)
     assert status == "ok"
+    page_indexes = pickle.loads(packed_pages)
     assert len(page_indexes) == 1
     assert alloc_mark_id == 1
-    assert store.alloc_pages(1) == ("fail", (), 0)
+    assert store.alloc_pages(1) == ("fail", b"", 0)
     store._page_manager.release(page_indexes)
     assert store._page_manager.free_count == 1
-    assert store.alloc_pages(2) == ("fail", (), 0)
+    assert store.alloc_pages(2) == ("fail", b"", 0)
 
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
@@ -232,8 +236,9 @@ def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
     try:
 
         async def run():
-            status, held, _ = compiler.metadata_store.alloc_pages(1)
+            status, held_packed, _ = compiler.metadata_store.alloc_pages(1)
             assert status == "ok"
+            held = pickle.loads(held_packed)
             assert len(held) == 1
             payload = await compiler.compile("regex", "ab")
             assert payload

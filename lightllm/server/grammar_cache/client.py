@@ -6,6 +6,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
+import pickle
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Set, Tuple
@@ -60,13 +61,13 @@ class GrammarMetadataClient:
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
         """查询元数据 LRU，返回页号元组及单调递增分配标记 ID ``alloc_mark_id``。"""
-        exists, page_indexes, total_bytes, alloc_mark_id = await asyncio.to_thread(self._call, "query", *key)
+        exists, packed_pages, total_bytes, alloc_mark_id = await asyncio.to_thread(self._call, "query", *key)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
             exists=True,
             key=key,
-            page_indexes=tuple(int(p) for p in page_indexes),
+            page_indexes=pickle.loads(packed_pages),
             total_bytes=int(total_bytes),
             alloc_mark_id=int(alloc_mark_id),
         )
@@ -96,17 +97,12 @@ class GrammarMetadataClient:
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
         """申请页面、在本地写入 SHM 并发布进服务端 LRU（尽力而为，池满时跳过写入）。"""
-
-        def _alloc(page_count: int) -> Tuple[str, Tuple[int, ...], int]:
-            status, page_indexes, alloc_mark_id = self._call("alloc_pages", page_count)
-            return (str(status), tuple(int(p) for p in page_indexes), int(alloc_mark_id))
-
         return await _write_entry_pages(
             pool=self._pool,
             payload=payload,
-            alloc_fn=lambda page_count: asyncio.to_thread(_alloc, page_count),
-            publish_fn=lambda page_indexes, total, alloc_mark_id: asyncio.to_thread(
-                self._call, "publish", *key, page_indexes, total, alloc_mark_id
+            alloc_fn=lambda page_count: asyncio.to_thread(self._call, "alloc_pages", page_count),
+            publish_fn=lambda packed_pages, total, alloc_mark_id: asyncio.to_thread(
+                self._call, "publish", *key, packed_pages, total, alloc_mark_id
             ),
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
@@ -142,13 +138,13 @@ class LocalGrammarCacheClient:
         self.store = store
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        exists, page_indexes, total_bytes, alloc_mark_id = self.store.query(*key)
+        exists, packed_pages, total_bytes, alloc_mark_id = self.store.query(*key)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
             exists=True,
             key=key,
-            page_indexes=page_indexes,
+            page_indexes=pickle.loads(packed_pages),
             total_bytes=total_bytes,
             alloc_mark_id=alloc_mark_id,
         )
@@ -177,11 +173,11 @@ class LocalGrammarCacheClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
-        async def _alloc(page_count: int) -> Tuple[str, Tuple[int, ...], int]:
+        async def _alloc(page_count: int) -> Tuple[str, bytes, int]:
             return self.store.alloc_pages(page_count)
 
-        async def _publish(page_indexes: Tuple[int, ...], total: int, alloc_mark_id: int) -> bool:
-            return self.store.publish(*key, page_indexes, total, alloc_mark_id)
+        async def _publish(packed_pages: bytes, total: int, alloc_mark_id: int) -> bool:
+            return self.store.publish(*key, packed_pages, total, alloc_mark_id)
 
         return await _write_entry_pages(
             pool=self.store.pool,
@@ -344,7 +340,7 @@ async def _write_entry_pages(
     pool: GrammarShmPool,
     payload: bytes,
     alloc_fn: Callable[[int], Any],
-    publish_fn: Callable[[Tuple[int, ...], int, int], Any],
+    publish_fn: Callable[[bytes, int, int], Any],
     shm_executor: Optional[ThreadPoolExecutor],
     async_threshold_bytes: int,
 ) -> bool:
@@ -353,9 +349,10 @@ async def _write_entry_pages(
         return False
     page_count = (total_bytes + pool.page_size - 1) // pool.page_size
     try:
-        status, page_indexes, alloc_mark_id = await alloc_fn(page_count)
+        status, packed_pages, alloc_mark_id = await alloc_fn(page_count)
         if status != "ok":
             return False
+        page_indexes = pickle.loads(packed_pages)
         await _run_shm_io(
             func=pool.write,
             kwargs={
@@ -366,7 +363,7 @@ async def _write_entry_pages(
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
         )
-        return bool(await publish_fn(page_indexes, total_bytes, alloc_mark_id))
+        return bool(await publish_fn(packed_pages, total_bytes, alloc_mark_id))
     except (ValueError, RuntimeError) as exc:
         logger.warning("Skipping shared grammar cache write: %s", exc)
         return False

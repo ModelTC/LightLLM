@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import pickle
 import threading
 from typing import Any, Optional, Tuple
 
@@ -65,15 +66,20 @@ class GrammarMetadataService(rpyc.Service):
         return (self.pool_shm_name, self.page_size)
 
     @rpyc.exposed
-    def query(self, kind: str, value_md5: str) -> Tuple[bool, Tuple[int, ...], int, int]:
-        """查询 LRU 中的 ``(kind, value_md5)``，返回 ``(exists, page_indexes, total_bytes, alloc_mark_id)``。"""
+    def query(self, kind: str, value_md5: str) -> Tuple[bool, bytes, int, int]:
+        """查询 LRU 中的 ``(kind, value_md5)``，返回 ``(exists, packed_pages, total_bytes, alloc_mark_id)``。"""
         key = obtain((kind, value_md5))
         with self._lock:
             entry = self._resident.get(key)
             if entry is None:
-                return (False, (), 0, 0)
+                return (False, b"", 0, 0)
             self._resident.move_to_end(key)
-            return (True, entry.page_indexes, entry.total_bytes, entry.alloc_mark_id)
+            return (
+                True,
+                pickle.dumps(entry.page_indexes, protocol=pickle.HIGHEST_PROTOCOL),
+                entry.total_bytes,
+                entry.alloc_mark_id,
+            )
 
     @rpyc.exposed
     def verify_alloc_mark_id(self, kind: str, value_md5: str, alloc_mark_id: int) -> bool:
@@ -85,13 +91,13 @@ class GrammarMetadataService(rpyc.Service):
             return entry is not None and entry.alloc_mark_id == expected_id
 
     @rpyc.exposed
-    def alloc_pages(self, page_count: int) -> Tuple[str, Tuple[int, ...], int]:
-        """申请 ``page_count`` 个 4 KiB 页，返回 ``("ok", page_indexes, alloc_mark_id)`` 或 ``("fail", (), 0)``。"""
+    def alloc_pages(self, page_count: int) -> Tuple[str, bytes, int]:
+        """申请 ``page_count`` 个 4 KiB 页，返回 ``("ok", packed_pages, alloc_mark_id)`` 或 ``("fail", b"", 0)``。"""
         page_count = int(obtain(page_count))
         assert page_count > 0, f"page_count must be positive, got {page_count}"
         max_entry_pages = (self._max_entry_bytes + self.page_size - 1) // self.page_size
         if page_count > max_entry_pages:
-            return ("fail", (), 0)
+            return ("fail", b"", 0)
 
         with self._lock:
             while self._resident and self._page_manager.free_count < page_count:
@@ -99,25 +105,25 @@ class GrammarMetadataService(rpyc.Service):
                 self._page_manager.release(evicted.page_indexes)
             page_indexes = self._page_manager.alloc(page_count)
             if not page_indexes:
-                return ("fail", (), 0)
+                return ("fail", b"", 0)
             alloc_mark_id = self._next_alloc_mark_id
             self._next_alloc_mark_id += 1
-            return ("ok", page_indexes, alloc_mark_id)
+            return ("ok", pickle.dumps(page_indexes, protocol=pickle.HIGHEST_PROTOCOL), alloc_mark_id)
 
     @rpyc.exposed
     def publish(
         self,
         kind: str,
         value_md5: str,
-        page_indexes: Tuple[int, ...],
+        packed_pages: bytes,
         total_bytes: int,
         alloc_mark_id: int,
     ) -> bool:
-        """将已写入的 ``page_indexes`` 及 ``alloc_pages`` 返回的 ``alloc_mark_id`` 发布进常驻 LRU。"""
-        kind, value_md5, page_indexes, total_bytes, alloc_mark_id = obtain(
-            (kind, value_md5, page_indexes, total_bytes, alloc_mark_id)
+        """将已写入的 ``packed_pages`` 及 ``alloc_pages`` 返回的 ``alloc_mark_id`` 发布进常驻 LRU。"""
+        kind, value_md5, packed_pages, total_bytes, alloc_mark_id = obtain(
+            (kind, value_md5, packed_pages, total_bytes, alloc_mark_id)
         )
-        pages = tuple(int(p) for p in page_indexes)
+        pages = pickle.loads(packed_pages) if packed_pages else ()
         total_bytes = int(total_bytes)
         mark_id = int(alloc_mark_id)
         with self._lock:
@@ -185,7 +191,7 @@ def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
 
 @dataclass
 class _Entry:
-    # 该条目在 4 KiB 预分配 SHM 池中占用的页号元组，按数据顺序排列
+    # 该条目在 4 KiB 预分配 SHM 池中占用的页号元组，供 query 序列化返回与淘汰归还空闲页栈使用
     page_indexes: Tuple[int, ...]
     # 序列化 JSON UTF-8 实际总字节数（单位：字节）
     total_bytes: int
