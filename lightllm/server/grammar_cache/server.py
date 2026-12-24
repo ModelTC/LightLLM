@@ -138,13 +138,6 @@ class GrammarMetadataService(rpyc.Service):
             self._resident.move_to_end(key)
             return True
 
-    @rpyc.exposed
-    def release_pages(self, page_indexes: Tuple[int, ...]) -> None:
-        """将未发布的页面归还到空闲页栈（写失败时由客户端调用）。"""
-        pages = tuple(int(p) for p in obtain(page_indexes))
-        with self._lock:
-            self._page_manager.release(pages)
-
     def create_server(self, socket_address: Optional[bytes] = None) -> ThreadedServer:
         """创建并开始监听绑定当前单例服务的抽象 Unix socket RPyC 服务端。"""
         addr = socket_address if socket_address is not None else get_grammar_cache_unix_socket_address()

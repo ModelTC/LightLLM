@@ -105,7 +105,6 @@ class GrammarMetadataClient:
             pool=self._pool,
             payload=payload,
             alloc_fn=lambda page_count: asyncio.to_thread(_alloc, page_count),
-            release_fn=lambda page_indexes: asyncio.to_thread(self._call, "release_pages", page_indexes),
             publish_fn=lambda page_indexes, total, alloc_mark_id: asyncio.to_thread(
                 self._call, "publish", *key, page_indexes, total, alloc_mark_id
             ),
@@ -181,9 +180,6 @@ class LocalGrammarCacheClient:
         async def _alloc(page_count: int) -> Tuple[str, Tuple[int, ...], int]:
             return self.store.alloc_pages(page_count)
 
-        async def _release(page_indexes: Tuple[int, ...]) -> None:
-            self.store.release_pages(page_indexes)
-
         async def _publish(page_indexes: Tuple[int, ...], total: int, alloc_mark_id: int) -> bool:
             return self.store.publish(*key, page_indexes, total, alloc_mark_id)
 
@@ -191,7 +187,6 @@ class LocalGrammarCacheClient:
             pool=self.store.pool,
             payload=payload,
             alloc_fn=_alloc,
-            release_fn=_release,
             publish_fn=_publish,
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
@@ -349,7 +344,6 @@ async def _write_entry_pages(
     pool: GrammarShmPool,
     payload: bytes,
     alloc_fn: Callable[[int], Any],
-    release_fn: Callable[[Tuple[int, ...]], Any],
     publish_fn: Callable[[Tuple[int, ...], int, int], Any],
     shm_executor: Optional[ThreadPoolExecutor],
     async_threshold_bytes: int,
@@ -362,20 +356,16 @@ async def _write_entry_pages(
         status, page_indexes, alloc_mark_id = await alloc_fn(page_count)
         if status != "ok":
             return False
-        try:
-            await _run_shm_io(
-                func=pool.write,
-                kwargs={
-                    "page_indexes": page_indexes,
-                    "payload": payload,
-                },
-                payload_len=total_bytes,
-                shm_executor=shm_executor,
-                async_threshold_bytes=async_threshold_bytes,
-            )
-        except BaseException:
-            await release_fn(page_indexes)
-            raise
+        await _run_shm_io(
+            func=pool.write,
+            kwargs={
+                "page_indexes": page_indexes,
+                "payload": payload,
+            },
+            payload_len=total_bytes,
+            shm_executor=shm_executor,
+            async_threshold_bytes=async_threshold_bytes,
+        )
         return bool(await publish_fn(page_indexes, total_bytes, alloc_mark_id))
     except (ValueError, RuntimeError) as exc:
         logger.warning("Skipping shared grammar cache write: %s", exc)

@@ -216,7 +216,7 @@ def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
     assert len(page_indexes) == 1
     assert alloc_mark_id == 1
     assert store.alloc_pages(1) == ("fail", (), 0)
-    store.release_pages(page_indexes)
+    store._page_manager.release(page_indexes)
     assert store._page_manager.free_count == 1
     assert store.alloc_pages(2) == ("fail", (), 0)
 
@@ -238,7 +238,7 @@ def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
             payload = await compiler.compile("regex", "ab")
             assert payload
             assert len(compiler.metadata_store._resident) == 0
-            compiler.metadata_store.release_pages(held)
+            compiler.metadata_store._page_manager.release(held)
 
         asyncio.run(run())
     finally:
