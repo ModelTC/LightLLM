@@ -36,7 +36,8 @@ class ShmPageManager:
     """
 
     def __init__(self, num_pages: int):
-        self.num_pages = max(0, int(num_pages))
+        assert num_pages >= 0, f"num_pages must be non-negative, got {num_pages}"
+        self.num_pages = int(num_pages)
         # Store free page IDs descending so pop() allocates ascending pages in O(1).
         self._free_pages: List[int] = list(range(self.num_pages - 1, -1, -1))
         self._uncommitted: Dict[int, PageRuns] = {}

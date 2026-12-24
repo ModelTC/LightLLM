@@ -30,11 +30,17 @@ class GrammarMetadataStore:
         page_size: int = 4096,
         pool_shm_name: str = "grammar_cache_pool",
     ):
-        self.page_size = max(4096, int(page_size))
-        self._max_items = max(1, int(max_items))
-        self._max_cache_bytes = max(0, int(max_cache_bytes))
-        self._max_total_shm_bytes = max(0, int(max_total_shm_bytes))
-        self._shm_reserve_bytes = max(0, int(shm_reserve_bytes))
+        assert page_size >= 4096, f"page_size must be >= 4096, got {page_size}"
+        assert max_items >= 1, f"max_items must be >= 1, got {max_items}"
+        assert max_cache_bytes >= 0, f"max_cache_bytes must be non-negative, got {max_cache_bytes}"
+        assert max_entry_bytes >= 0, f"max_entry_bytes must be non-negative, got {max_entry_bytes}"
+        assert max_total_shm_bytes >= 0, f"max_total_shm_bytes must be non-negative, got {max_total_shm_bytes}"
+        assert shm_reserve_bytes >= 0, f"shm_reserve_bytes must be non-negative, got {shm_reserve_bytes}"
+        self.page_size = int(page_size)
+        self._max_items = int(max_items)
+        self._max_cache_bytes = int(max_cache_bytes)
+        self._max_total_shm_bytes = int(max_total_shm_bytes)
+        self._shm_reserve_bytes = int(shm_reserve_bytes)
 
         self._lock = threading.RLock()
         self._resident: OrderedDict[MetaKey, _Entry] = OrderedDict()
@@ -62,7 +68,7 @@ class GrammarMetadataStore:
 
         self._page_manager = ShmPageManager(num_pages)
         self._max_entry_bytes = (
-            min(max(0, int(max_entry_bytes)), self._max_cache_bytes, self._pool_bytes)
+            min(int(max_entry_bytes), self._max_cache_bytes, self._pool_bytes)
             if self._max_cache_bytes > 0 and self._pool_bytes > 0
             else 0
         )

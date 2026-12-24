@@ -91,11 +91,15 @@ class _DigestGrammarCache:
         malloc_trim_min_bytes: int = 16 * 1024 * 1024,
         malloc_trim_interval_s: float = 15.0,
     ):
+        assert maxsize >= 1, f"maxsize must be >= 1, got {maxsize}"
+        assert max_cache_bytes >= 0, f"max_cache_bytes must be non-negative, got {max_cache_bytes}"
+        assert max_entry_bytes >= 0, f"max_entry_bytes must be non-negative, got {max_entry_bytes}"
+        assert malloc_trim_min_bytes >= 0, f"malloc_trim_min_bytes must be non-negative, got {malloc_trim_min_bytes}"
         self._loader = loader
-        self._maxsize = max(1, int(maxsize))
-        self._max_cache_bytes = max(0, int(max_cache_bytes))
-        self._max_entry_bytes = min(max(0, int(max_entry_bytes)), self._max_cache_bytes)
-        self._malloc_trim_min_bytes = max(0, int(malloc_trim_min_bytes))
+        self._maxsize = int(maxsize)
+        self._max_cache_bytes = int(max_cache_bytes)
+        self._max_entry_bytes = min(int(max_entry_bytes), self._max_cache_bytes)
+        self._malloc_trim_min_bytes = int(malloc_trim_min_bytes)
         self._malloc_trim_interval_s = float(malloc_trim_interval_s)
         self._cache: OrderedDict[Tuple[bytes, int], Tuple["CompiledGrammar", int]] = OrderedDict()
         self._cache_bytes = 0

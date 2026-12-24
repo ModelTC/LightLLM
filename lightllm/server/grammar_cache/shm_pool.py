@@ -33,10 +33,11 @@ class GrammarShmPool:
     """Wraps a single POSIX SHM arena and provides whole-entry ``write`` and ``read`` over ``PageRuns``."""
 
     def __init__(self, shm: ServiceSharedMemory, page_size: int = 4096):
+        assert page_size >= 4096, f"page_size must be >= 4096, got {page_size}"
         self._shm: Optional[ServiceSharedMemory] = shm
         self.name = shm.name
         self.size = shm.size
-        self.page_size = max(4096, int(page_size))
+        self.page_size = int(page_size)
 
     @classmethod
     def create(
