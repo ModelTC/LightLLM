@@ -32,7 +32,7 @@ def validate_grammar(kind: str, value: str) -> None:
 
 
 def maybe_malloc_trim(force: bool = False, min_interval_s: float = 10.0) -> bool:
-    """Release freed glibc arena pages back to the OS after large XGrammar allocations."""
+    """在大块 XGrammar 分配释放后尝试将 glibc arena 空闲页归还操作系统。"""
     global _last_malloc_trim_ts
     with _malloc_trim_lock:
         now = time.monotonic()
@@ -48,7 +48,7 @@ def maybe_malloc_trim(force: bool = False, min_interval_s: float = 10.0) -> bool
         return False
 
 
-# Process-wide rate limiting and libc handle for glibc arena trimming.
+# 进程级 glibc arena 回收限频锁与上次触发时间戳
 _malloc_trim_lock = threading.Lock()
 _last_malloc_trim_ts: Optional[float] = None
 

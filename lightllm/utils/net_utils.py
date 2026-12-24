@@ -22,7 +22,7 @@ def get_pd_master_unix_socket_address(service_name: str) -> bytes:
 
 
 def get_grammar_cache_unix_socket_address() -> bytes:
-    """Build the node-wide GrammarMetadataServer abstract Unix socket address."""
+    """构造节点级 ``GrammarMetadataServer`` 的抽象 Unix socket 地址。"""
     return get_pd_master_unix_socket_address("grammar_cache")
 
 

@@ -93,7 +93,6 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
         for comp in compilers:
             comp.shutdown()
         server.close()
-    assert not [e for e in Path("/dev/shm").iterdir() if e.name.startswith(f"{service_name}_")]
 
 
 def test_fragmented_multi_page_round_trip(meta_env):

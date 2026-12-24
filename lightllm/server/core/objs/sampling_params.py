@@ -543,10 +543,10 @@ class SamplingParams(ctypes.Structure):
         return
 
     async def verify_cpu_async(self, compiler) -> Optional[bytes]:
-        """Run CPU-heavy validation before admission or HTTP streaming.
+        """在请求准入或发送 HTTP 流式响应前执行高 CPU 开销校验。
 
-        Each validator must offload expensive work to keep the event loop responsive.
-        Ordinary sampling parameters are already validated synchronously by init().
+        各校验器须将耗时操作卸载到后台线程以保持事件循环响应；
+        普通采样参数已在 ``init()`` 中同步完成校验。
         """
         return await self.verify_output_constraint(compiler)
 
@@ -560,7 +560,7 @@ class SamplingParams(ctypes.Structure):
 
     async def get_compiled_grammar(self, compiler, validate_only: bool = False) -> Optional[bytes]:
         """获取编译器缓存中的结果，未命中时执行异步编译；无输出约束或仅校验时返回 None。"""
-        # P/D node admission also uses this boundary for forwarded SamplingParams.
+        # P/D 节点准入也复用该边界校验转发过来的 SamplingParams
         self._check_thinking_budget_config()
         reasoning_end = self.constraint_out_params.guided_reasoning_end.to_list()
         if reasoning_end:
@@ -590,7 +590,7 @@ class SamplingParams(ctypes.Structure):
         return None
 
     def _check_thinking_budget_config(self) -> None:
-        """Validate finite thinking budgets against this node's configuration."""
+        """按当前节点配置校验有限的 thinking budget 参数。"""
         if self.constraint_out_params.thinking_token_budget < 0:
             return
         args = get_env_start_args()
@@ -598,7 +598,7 @@ class SamplingParams(ctypes.Structure):
             raise ValueError("thinking_token_budget is disabled by --disable_thinking_budget")
         if not args.reasoning_parser:
             raise ValueError("thinking_token_budget requires --reasoning_parser")
-        # GPT-OSS's grammar marker is a final-header suffix, not a complete Harmony message transition.
+        # GPT-OSS 的语法标记只是最终 header 后缀，并非完整的 Harmony 消息切换边界
         if args.reasoning_parser.lower() == "gpt-oss":
             raise ValueError("thinking_token_budget is not supported by the gpt-oss reasoning parser")
         if args.target_vocab_topk_sampling is not None:

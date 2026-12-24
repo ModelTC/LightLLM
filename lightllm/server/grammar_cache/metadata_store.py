@@ -1,4 +1,4 @@
-"""Thread-safe metadata LRU coordinating ``ShmPageManager`` and ``GrammarShmPool``."""
+"""线程安全的元数据 LRU，协调 ``ShmPageManager`` 与 ``GrammarShmPool``。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ MetaKey = Tuple[str, str, str]  # (serialization_version, kind, value)
 
 
 class GrammarMetadataStore:
-    """In-memory LRU metadata store over a 4 KiB-paged SHM pool and page allocator."""
+    """基于 4 KiB 分页 SHM 池与页面分配器的内存 LRU 元数据存储。"""
 
     def __init__(
         self,
@@ -73,11 +73,11 @@ class GrammarMetadataStore:
         return self._pool
 
     def pool_info(self) -> Tuple[str, int]:
-        """Return ``(pool_shm_name, page_size)`` so clients attach once at startup."""
+        """返回 ``(pool_shm_name, page_size)``，供客户端启动时挂载一次。"""
         return (self.pool_shm_name, self.page_size)
 
     def query(self, key: MetaKey) -> Tuple[bool, Tuple[int, ...], int, int]:
-        """Look up ``key`` in the LRU and return ``(exists, page_indexes, total_bytes, generation)``."""
+        """查询 LRU 中的 ``key``，返回 ``(exists, page_indexes, total_bytes, generation)``。"""
         with self._lock:
             entry = self._resident.get(key)
             if entry is None:
@@ -88,14 +88,14 @@ class GrammarMetadataStore:
             return (True, entry.page_indexes, entry.total_bytes, entry.generation)
 
     def verify_generation(self, key: MetaKey, generation: int) -> bool:
-        """Confirm ``key`` is still resident with the exact monotonic ``generation`` after a local SHM read."""
+        """在本地 SHM 读取完成后确认 ``key`` 仍驻留且单调递增 ``generation`` 未变。"""
         expected_generation = int(generation)
         with self._lock:
             entry = self._resident.get(key)
             return entry is not None and entry.generation == expected_generation
 
     def alloc_pages(self, page_count: int) -> Tuple[Tuple[int, ...], int]:
-        """Reserve ``page_count`` 4 KiB pages and return ``(page_indexes, generation)``; ``((), 0)`` skips caching."""
+        """申请 ``page_count`` 个 4 KiB 页并返回 ``(page_indexes, generation)``；跳过缓存时返回 ``((), 0)``。"""
         page_count = int(page_count)
         if page_count <= 0:
             raise ValueError(f"page_count must be positive, got {page_count}")
@@ -163,7 +163,7 @@ class GrammarMetadataStore:
             return True
 
     def release_pages(self, page_indexes: Tuple[int, ...]) -> None:
-        """Return unpublished pages back to the free list (write failure or client disconnect)."""
+        """将未发布的页面归还到空闲页栈（写失败或客户端断连清理）。"""
         with self._lock:
             self._page_manager.release(page_indexes)
 
@@ -185,12 +185,9 @@ class GrammarMetadataStore:
             self._resident.clear()
             self._page_manager.clear()
             self._resident_bytes = 0
-            pool = self._pool
             self._pool = None
             self.pool_shm_name = ""
             self._pool_bytes = 0
-        if pool is not None:
-            pool.close(unlink=True)
 
 
 @dataclass

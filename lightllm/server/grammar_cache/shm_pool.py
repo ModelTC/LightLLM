@@ -1,17 +1,21 @@
-"""SHM arena wrapper exposing whole-entry ``write`` and ``read`` over 4 KiB pages."""
+"""SHM 共享内存池封装：提供按 4 KiB 页索引的整条 ``write`` 与 ``read`` 接口。"""
 
 import os
-from typing import Optional, Tuple
+from typing import Tuple
 
 from lightllm.utils.shm_utils import ServiceSharedMemory, create_or_link_shm
 
 
 class GrammarShmPool:
-    """Wraps a single POSIX SHM arena and provides whole-entry ``write`` and ``read`` over 4 KiB pages."""
+    """包裹单块常驻 POSIX SHM 池，提供按 4 KiB 页索引的整条 ``write`` 与 ``read`` 接口。
+
+    底层共享内存由 launcher 拉起的 ``service_shm_cleanup`` 进程在服务退出后按服务前缀统一回收，
+    因此本类不提供 ``close`` / ``unlink`` 生命周期接口。
+    """
 
     def __init__(self, shm: ServiceSharedMemory, page_size: int = 4096):
         assert page_size >= 4096, f"page_size must be >= 4096, got {page_size}"
-        self._shm: Optional[ServiceSharedMemory] = shm
+        self._shm = shm
         self.name = shm.name
         self.size = shm.size
         self.page_size = int(page_size)
@@ -23,7 +27,7 @@ class GrammarShmPool:
         pool_bytes: int,
         page_size: int = 4096,
     ) -> "GrammarShmPool":
-        """Create and upfront-allocate a single POSIX SHM arena backed in tmpfs."""
+        """创建并在 tmpfs 中提前实体化分配单块 POSIX SHM 池。"""
         shm = create_or_link_shm(
             name=pool_name,
             expected_size=pool_bytes,
@@ -42,13 +46,13 @@ class GrammarShmPool:
 
     @classmethod
     def link(cls, pool_name: str, page_size: int = 4096) -> "GrammarShmPool":
-        """Attach to an existing POSIX SHM arena created by the metadata server."""
+        """挂载由元数据服务创建的既有 POSIX SHM 池。"""
         shm = create_or_link_shm(name=pool_name, expected_size=-1, force_mode="link")
         return cls(shm=shm, page_size=page_size)
 
     def write(self, page_indexes: Tuple[int, ...], payload: bytes) -> None:
-        """Write ``payload`` across ``page_indexes`` in the backing SHM arena."""
-        shm_buf = self._require_buf()
+        """将 ``payload`` 按 ``page_indexes`` 写入底层 SHM 池。"""
+        shm_buf = self._shm.buf
         total_bytes = len(payload)
         expected_pages = (total_bytes + self.page_size - 1) // self.page_size if total_bytes > 0 else 0
         if len(page_indexes) != expected_pages:
@@ -64,8 +68,8 @@ class GrammarShmPool:
             written += chunk_len
 
     def read(self, page_indexes: Tuple[int, ...], total_bytes: int) -> bytes:
-        """Read ``total_bytes`` from ``page_indexes`` without intermediate per-page bytes copies."""
-        shm_buf = self._require_buf()
+        """从 ``page_indexes`` 读取 ``total_bytes`` 字节，避免中间逐页创建临时 ``bytes`` 拷贝。"""
+        shm_buf = self._shm.buf
         if total_bytes <= 0:
             raise ValueError(f"Grammar cache entry total_bytes must be positive, got {total_bytes}")
         expected_pages = (total_bytes + self.page_size - 1) // self.page_size
@@ -85,23 +89,3 @@ class GrammarShmPool:
             out[copied : copied + chunk_len] = shm_buf[offset : offset + chunk_len]
             copied += chunk_len
         return bytes(out)
-
-    def close(self, unlink: bool = False) -> None:
-        shm = self._shm
-        if shm is None:
-            return
-        self._shm = None
-        if unlink:
-            try:
-                shm.unlink()
-            except FileNotFoundError:
-                pass
-            finally:
-                shm.close()
-        else:
-            shm.close()
-
-    def _require_buf(self) -> memoryview:
-        if self._shm is None:
-            raise RuntimeError("Grammar SHM pool is closed")
-        return self._shm.buf

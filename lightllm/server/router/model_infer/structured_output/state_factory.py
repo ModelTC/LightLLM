@@ -79,7 +79,7 @@ class OutputConstraintStateFactory:
 
 
 class _DigestGrammarCache:
-    """LRU cache keyed by a payload digest with explicit ``memory_size_bytes`` limits."""
+    """按 payload 摘要作为 key、并按 ``memory_size_bytes`` 限制容量的 LRU 缓存。"""
 
     def __init__(
         self,

@@ -1,4 +1,4 @@
-"""Cohesive query/read/write client and singleflight coordinator for the 4 KiB-paged grammar SHM pool."""
+"""4 KiB 分页语法 SHM 池的 ``query`` / ``read`` / ``write`` 客户端与本地单飞协调器。"""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from .shm_pool import GrammarShmPool
 
 logger = init_logger(__name__)
 
-# Intra-node RPyC runs inside the trusted domain; keep one long connection with a generous timeout and fail fast.
+# 节点内 RPyC 处于信任域内，保持单条长连接并配置较长超时，出错时直接 fail-fast 退出进程
 RPC_TIMEOUT_SECONDS = 150
 
 
@@ -41,7 +41,7 @@ class GrammarCacheEntry:
 
 
 class GrammarMetadataClient:
-    """Encapsulates query/read/write over one long RPyC connection and a pre-mapped grammar SHM arena."""
+    """基于单条 RPyC 长连接与预映射 SHM 池封装 ``query`` / ``read`` / ``write`` 接口。"""
 
     def __init__(
         self,
@@ -62,7 +62,7 @@ class GrammarMetadataClient:
         )
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        """Query metadata LRU and return page indexes plus monotonic generation."""
+        """查询元数据 LRU，返回页号元组及单调递增版本号 ``generation``。"""
         exists, page_indexes, total_bytes, generation = await asyncio.to_thread(self._call, "query", *key)
         if not exists:
             return GrammarCacheEntry(exists=False)
@@ -80,7 +80,7 @@ class GrammarMetadataClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bytes:
-        """Read ``entry`` from local SHM and confirm its generation did not change; raises ``ValueError`` otherwise."""
+        """从本地 SHM 读取 ``entry`` 并复核 ``generation`` 未变；若被驱逐或覆盖则抛出 ``ValueError``。"""
         return await _read_entry_pages(
             pool=self._pool,
             entry=entry,
@@ -96,7 +96,7 @@ class GrammarMetadataClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
-        """Allocate pages, write locally into SHM, and publish into the server LRU (best-effort)."""
+        """申请页面、在本地写入 SHM 并发布进服务端 LRU（尽力而为，池满时跳过写入）。"""
 
         def _alloc(page_count: int) -> Tuple[Tuple[int, ...], int]:
             status, result = self._call("alloc_pages", page_count)
@@ -123,12 +123,7 @@ class GrammarMetadataClient:
 
     def close(self) -> None:
         with self._lock:
-            if self._pool is not None:
-                try:
-                    self._pool.close(unlink=False)
-                except Exception:
-                    pass
-                self._pool = None
+            self._pool = None
             if self._connection is not None:
                 try:
                     self._connection.close()
@@ -151,7 +146,7 @@ class GrammarMetadataClient:
 
 
 class LocalGrammarCacheClient:
-    """In-process adapter exposing the same query/read/write API over ``GrammarMetadataStore``."""
+    """在进程内直接适配 ``GrammarMetadataStore``，暴露与远程客户端一致的 ``query`` / ``read`` / ``write`` 接口。"""
 
     def __init__(self, store: GrammarMetadataStore):
         self.store = store
@@ -219,7 +214,7 @@ class LocalGrammarCacheClient:
 
 
 class GrammarCache:
-    """Coordinates query/read (generation-verified soft fallback), SHM I/O offloading, and local singleflight."""
+    """协调缓存查询读取（版本号复核失败时软回退重编）、SHM I/O 线程池卸载与本地单飞去重。"""
 
     _async_shm_io_threshold_bytes = 1024 * 1024
 

@@ -1,4 +1,4 @@
-"""Shared RPyC metadata LRU over a 4 KiB-paged POSIX SHM pool with generation verification."""
+"""基于 4 KiB 分页 POSIX SHM 池与单调版本号复核的共享 RPyC 元数据 LRU。"""
 
 from .client import GrammarCache, GrammarCacheEntry, GrammarMetadataClient, LocalGrammarCacheClient
 from .metadata_store import GrammarMetadataStore

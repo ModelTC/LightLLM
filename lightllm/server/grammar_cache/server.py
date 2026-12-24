@@ -1,4 +1,4 @@
-"""RPyC metadata LRU server hosting the pre-allocated 4 KiB-paged grammar SHM arena."""
+"""托管 4 KiB 分页语法 SHM 池的 RPyC 元数据 LRU 服务端。"""
 
 import threading
 from typing import Any, Optional, Set, Tuple
@@ -18,7 +18,7 @@ logger = init_logger(__name__)
 
 @rpyc.service
 class GrammarMetadataService(rpyc.Service):
-    """RPyC RPC facade exposing metadata query, page allocation, publish, and disconnect cleanup."""
+    """暴露元数据查询、页申请、发布与断连回收的 RPyC RPC 门面。"""
 
     def __init__(self, store: GrammarMetadataStore):
         self.store = store
@@ -27,7 +27,7 @@ class GrammarMetadataService(rpyc.Service):
         self._disconnected = False
 
     def on_disconnect(self, conn: Any) -> None:
-        """Immediately return any unpublished pages owned by this connection when it disconnects."""
+        """连接断开时立即归还该连接尚未发布的页面。"""
         with self._pages_lock:
             self._disconnected = True
             pending = tuple(self._uncommitted_pages)
@@ -96,7 +96,7 @@ class GrammarMetadataService(rpyc.Service):
 
 
 class GrammarMetadataServer:
-    """Hosts ``GrammarMetadataService`` over an abstract Unix socket."""
+    """通过抽象 Unix socket 托管 ``GrammarMetadataService``。"""
 
     def __init__(self, store: GrammarMetadataStore, socket_address: Optional[bytes] = None):
         self.store = store
@@ -114,7 +114,7 @@ class GrammarMetadataServer:
             return
         store = self.store
 
-        # Instantiate one service per connection so on_disconnect only releases that client's unpublished pages.
+        # 每个连接实例化独立服务对象，确保 on_disconnect 只回收该客户端自己的未发布页面
         class _ConnectionGrammarMetadataService(GrammarMetadataService):
             def __init__(self) -> None:
                 super().__init__(store=store)
@@ -124,13 +124,13 @@ class GrammarMetadataServer:
             socket_path=self.socket_address,
             protocol_config={"allow_pickle": False},
         )
-        # Call listen() before signalling readiness so clients connecting at startup cannot race with accept setup.
+        # 在回报就绪前先调用 listen()，避免启动阶段客户端连接与 accept 初始化发生竞态
         self._server._listen()
         logger.info("GrammarMetadataServer listening (pool=%s)", self.store.pool_shm_name)
 
 
 def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
-    """Process entrypoint launched by ``process_manager.start_submodule_processes``."""
+    """由 ``process_manager.start_submodule_processes`` 拉起的独立进程入口。"""
     import setproctitle
 
     from lightllm.utils.envs_utils import (
@@ -148,8 +148,8 @@ def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
     graceful_registry("start_grammar_cache_server")
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::grammar_cache_server")
 
-    # Metadata-only service never imports xgrammar or loads the tokenizer.
-    # Lifecycle is governed by the launcher (via graceful_registry) rather than closing RPyC inside a signal handler.
+    # 纯元数据服务不导入 xgrammar，也不加载 tokenizer；
+    # 生命周期由启动器（graceful_registry）统一管理，不在信号处理器中直接关闭 RPyC
     store = GrammarMetadataStore(
         max_items=get_grammar_cache_max_items(),
         max_cache_bytes=get_grammar_cache_max_bytes(),

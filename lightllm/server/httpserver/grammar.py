@@ -22,11 +22,10 @@ from lightllm.utils.grammar_utils import create_tokenizer_info, maybe_malloc_tri
 
 
 def create_output_grammar_compiler(args: Any, tokenizer: Any) -> Optional["OutputGrammarCompiler"]:
-    """Create a grammar compiler; pd_master validates locally while inference nodes share the SHM cache."""
+    """创建语法编译器；``pd_master`` 仅做本地校验，推理节点共享 SHM 缓存池。"""
     if args.output_constraint_mode != "xgrammar":
         return None
-    # PD master starts without loading a model, so it may not have resolved
-    # --eos_id yet. Use the same model-config fallback as inference startup.
+    # PD master 启动时不加载模型，可能尚未解析 --eos_id；此处复用与推理启动相同的模型配置回退逻辑
     eos_ids = args.eos_id if args.eos_id is not None else get_eos_token_ids(args.model_dir)
     run_mode = getattr(args, "run_mode", None)
     validate_only = run_mode == "pd_master"
@@ -48,7 +47,7 @@ def create_output_grammar_compiler(args: Any, tokenizer: Any) -> Optional["Outpu
 
 
 class OutputGrammarCompiler:
-    """Compile and serialize grammars before requests enter the inference pipeline."""
+    """在请求进入推理流水线前编译并序列化输出语法约束。"""
 
     def __init__(
         self,
