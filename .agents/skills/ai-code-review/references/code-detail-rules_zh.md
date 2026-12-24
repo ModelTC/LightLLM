@@ -422,3 +422,26 @@ def get_pd_master_tokenizer_threads() -> int:
         raise ValueError("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS must be a positive integer")
     return threads
 ```
+
+## D-13：类成员初始化禁止用 `max`/`min` 强行钳制参数范围
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的类 `__init__` 等成员初始化逻辑（不对未改动的老代码执行检查或修改）。
+- **检查要点**：
+  - 在类成员初始化时，不要使用 `max(0, int(x))`、`max(1, x)`、`min(limit, x)` 等方式默默将参数强制钳制到看似合理的范围，避免掩盖调用方的传参错误。
+  - 直接赋值给成员属性；如果参数存在取值范围限制，直接用 `assert` 断言明确暴露问题。
+  - 仅在需求或外部契约明确规定必须做饱和截断/钳制（并在注释或文档中写明）时例外。
+
+```python
+# 避免：初始化时用 max 强行钳制参数范围，掩盖非法输入
+class ShmPageManager:
+    def __init__(self, num_pages: int):
+        self.num_pages = max(0, int(num_pages))
+
+
+# 推荐：有范围限制时直接 assert 断言，再直接赋值
+class ShmPageManager:
+    def __init__(self, num_pages: int):
+        assert num_pages >= 0, f"num_pages must be non-negative, got {num_pages}"
+        self.num_pages = int(num_pages)
+```
