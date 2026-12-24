@@ -91,6 +91,10 @@ def build_batch(req_ids: list[int]) -> Batch:
   - Pass configuration, thresholds, tile sizes and state explicitly or define them in a class, configuration object or local scope.
   - Keep local values local. Reuse alone is insufficient reason to introduce an uppercase module constant or hidden mutable state.
   - Obtain explicit user agreement or instructions before adding a necessary module-level variable or constant.
+  - **Verification and exemptions.** Scan added or modified module-level assignments (`Assign`/`AnnAssign`) file by file rather than skimming by eye. `logger`, `__all__` and type aliases (such as `TypeAlias`) are exempt.
+  - **Automatic-edit boundary** (when automatic edits are enabled):
+    - **Edit directly:** Inline thresholds, retry counts and default configuration constants used only within the same file, class or module default parameters into parameter defaults, local variables or class attributes (updating test references within the diff).
+    - **Confirm with the user:** Mutable process-level global state genuinely shared across objects or modules (such as global locks, rate-limit timestamps or singleton caches), or top-level constants tied to external contracts or aligned with existing public constants in adjacent modules.
 
 ```python
 # Avoid introducing unrequested module-level constants or mutable caches.
@@ -108,7 +112,7 @@ def process_items(items: list[int], block_size: int = 128) -> None:
 - **Source.** [Coding convention D-05](../../contribute-code/SKILL.md).
 - **Scope.** Newly written files, classes and code blocks.
 - **Checks**
-  - Place public functions, classes and constants before functions and constants used only within the file.
+  - Place public functions, classes and constants before functions and constants used only within the file (for constants, this applies only to top-level constants explicitly retained under `D-04`; adding new top-level constants is discouraged).
   - Within a class, put public methods before private ones.
   - Keep cohesive code together with block comments to distinguish groups. Preserve public-before-private order inside each group.
   - Avoid moving unchanged declarations just to reorder an existing file.

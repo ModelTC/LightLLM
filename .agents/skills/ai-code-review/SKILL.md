@@ -118,11 +118,12 @@ After checking for bugs, apply the [implementation rules](./references/code-deta
 
 #### Naming
 
-Review **function, variable and class names**, including method and parameter names, introduced or changed in the diff.
+Review **function, variable and class names**, including method and parameter names, as well as newly added or renamed **directory names, directory structures and file names**, introduced or changed in the diff.
 
-- **First, match local conventions.** Follow adjacent modules for case, private `_` prefixes, domain vocabulary, common prefixes and suffixes and naming patterns for similar operators and classes.
+- **First, match local conventions.** Follow adjacent modules for case, private `_` prefixes, domain vocabulary, common prefixes and suffixes and naming patterns for similar operators and classes; newly added directories and files must match sibling hierarchy, naming style (such as lowercase `snake_case`) and module boundaries.
 - **Then check precision and readability.** Names should convey responsibilities, meaning, units and state boundaries. Avoid misleading names, vague wording and obscure abbreviations. Keep short, unambiguous names that already communicate intent.
-- **Limits on automatic renaming.** If edits are authorized, rename local or internal identifiers within a controlled scope and newly introduced names whose references can all be updated. Get confirmation for changes to public APIs, configuration fields or cross-repository contracts.
+- **Directory structure and file organization.** Place new code in an existing directory matching its responsibility or split cleanly along module boundaries. Avoid unnecessary nesting, creating a standalone directory for a single small file, mixing unrelated responsibilities into an existing directory or file, or hiding true responsibilities behind vague names such as `misc`, `utils` or `common` (also follow domain-specific conventions such as `S-05` for attention backends).
+- **Limits on automatic renaming.** If edits are authorized, rename local or internal identifiers within a controlled scope and **newly introduced** identifiers, file names or directory names whose references can all be updated. Get confirmation for changes to public APIs, configuration fields, existing module paths or cross-repository contracts.
 
 #### Scope and output
 
@@ -130,7 +131,7 @@ Review **function, variable and class names**, including method and parameter na
 - **Resolve conflicts.** Follow the [coding conventions](../contribute-code/SKILL.md) except for explicit review overrides in the [implementation rules](./references/code-detail-rules.md), such as `D-02`.
 - **Action**
   - Review only (default). For each finding, provide the rule ID, file and line number, violation, any suggested replacement name and the smallest correction.
-  - Automatic edits allowed. Make minimal corrections to the diff using the [implementation rules](./references/code-detail-rules.md) and naming guidance. Report files, locations, rule IDs and renames. Leave semantic trade-offs, the need for global state and changes to external contracts to the user.
+  - Automatic edits allowed. Make minimal corrections to the diff using the [implementation rules](./references/code-detail-rules.md) and naming guidance. Report files, locations, rule IDs and renames. Leave semantic trade-offs, whether cross-object or process-level mutable global state is truly necessary (see the `D-04` automatic-edit boundary) and changes to external contracts to the user.
 
 ---
 
