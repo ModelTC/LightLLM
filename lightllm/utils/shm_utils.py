@@ -1,7 +1,9 @@
+import contextlib
+import fcntl
+import os
 from multiprocessing import shared_memory
 from threading import RLock
 from unittest.mock import patch
-from filelock import FileLock
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.log_utils import init_logger
 
@@ -74,13 +76,28 @@ def create_or_link_shm(name, expected_size, force_mode=None, init_fn=None):
     lock_name = f"/tmp/{name}.lock"
 
     if force_mode == "create":
-        with FileLock(lock_name):
+        with _flock_shm(lock_name, shared=False):
             return _force_create_shm(name=name, expected_size=expected_size, init_fn=init_fn)
     elif force_mode == "link":
-        return _force_link_shm(name=name, expected_size=expected_size)
+        with _flock_shm(lock_name, shared=True):
+            return _force_link_shm(name=name, expected_size=expected_size)
     else:
-        with FileLock(lock_name):
+        with _flock_shm(lock_name, shared=False):
             return _smart_create_or_link_shm(name=name, expected_size=expected_size, init_fn=init_fn)
+
+
+@contextlib.contextmanager
+def _flock_shm(lock_name: str, shared: bool = False):
+    # 使用内核阻塞 flock 替代 50ms 轮询的 FileLock，并让多 reader link 并发通过。
+    fd = os.open(lock_name, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _force_create_shm(name, expected_size, init_fn=None):
