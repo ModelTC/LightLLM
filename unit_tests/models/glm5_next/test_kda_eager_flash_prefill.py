@@ -130,22 +130,37 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
 
     assert isinstance(backend, (FlashKDAPrefillBackend, ReplayFlashKDAPrefillBackend)) == (requested == "flashkda")
     if graph:
+        from lightllm.common.basemodel.prefill_cuda_graph import BreakableCudaGraph
+
         capture = InferStateInfo()
-        capture.mem_pool = torch.cuda.graph_pool_handle()
-        capture.prefill_cuda_graph_create_graph_obj()
-        capture.prefill_cuda_graph_get_current_capture_graph().__enter__()
-        mixed, gate, beta, output_gate = layer._kda_projections(hidden, infer, layer_weight)
-        fixed = layer._kda_prefill_cuda_graph_wrapper(mixed, gate, beta, capture, layer_weight)
-        output = layer._kda_post(fixed, output_gate, infer, layer_weight)
-        capture.prefill_cuda_graph_get_current_capture_graph().__exit__(None, None, None)
+        capture.att_state_manager = manager
+        capture.att_state_role = "main"
+        capture.attention_backend_manager = infer.attention_backend_manager
+        capture.att_metadata = infer.att_metadata
+        with BreakableCudaGraph(mem_pool=torch.cuda.graph_pool_handle()) as breakable_graph:
+            output = layer.context_attention_forward(
+                input_embeddings=hidden,
+                infer_state=capture,
+                layer_weight=layer_weight,
+            )
         forward = backend.forward
+        captured_out_ptrs = []
 
         def check_destination(infer_state, att_metadata, inputs, *, out, alloc_func):
-            assert out.data_ptr() == fixed.data_ptr()
+            assert out is not None
+            captured_out_ptrs.append(out.data_ptr())
             return forward(infer_state, att_metadata, inputs, out=out, alloc_func=alloc_func)
 
         backend.forward = check_destination
-        capture.prefill_replay(infer)
+        breakable_graph.replay(infer)
+        first_output = output.clone()
+        conv.copy_(conv0)
+        ssm.copy_(ssm0)
+        breakable_graph.replay(infer)
+        assert len(breakable_graph.steps) == 3
+        assert len(captured_out_ptrs) == 2
+        assert captured_out_ptrs[0] == captured_out_ptrs[1]
+        torch.testing.assert_close(output, first_output)
     else:
         output = layer.context_attention_forward(hidden, infer, layer_weight)
     return output, ssm
