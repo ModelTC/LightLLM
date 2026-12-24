@@ -20,7 +20,7 @@ from .shm_pool import GrammarShmPool, ShmPageManager
 
 logger = init_logger(__name__)
 
-MetaKey = Tuple[str, str]  # (kind, value)
+MetaKey = Tuple[str, str]  # (kind, value_md5)
 
 
 class GrammarMetadataStore:
@@ -158,14 +158,14 @@ class GrammarMetadataService(rpyc.Service):
         return self.store.pool_info()
 
     @rpyc.exposed
-    def query(self, kind: str, value: str):
-        kind, value = obtain((kind, value))
-        return self.store.query((kind, value))
+    def query(self, kind: str, value_md5: str):
+        kind, value_md5 = obtain((kind, value_md5))
+        return self.store.query((kind, value_md5))
 
     @rpyc.exposed
-    def verify_generation(self, kind: str, value: str, generation: int) -> bool:
-        kind, value, generation = obtain((kind, value, generation))
-        return self.store.verify_generation((kind, value), int(generation))
+    def verify_generation(self, kind: str, value_md5: str, generation: int) -> bool:
+        kind, value_md5, generation = obtain((kind, value_md5, generation))
+        return self.store.verify_generation((kind, value_md5), int(generation))
 
     @rpyc.exposed
     def alloc_pages(self, page_count: int):
@@ -185,15 +185,15 @@ class GrammarMetadataService(rpyc.Service):
         return ("ok", (page_indexes, generation))
 
     @rpyc.exposed
-    def publish(self, kind: str, value: str, page_indexes, total_bytes: int, generation: int) -> bool:
-        kind, value, page_indexes, total_bytes, generation = obtain(
-            (kind, value, page_indexes, total_bytes, generation)
+    def publish(self, kind: str, value_md5: str, page_indexes, total_bytes: int, generation: int) -> bool:
+        kind, value_md5, page_indexes, total_bytes, generation = obtain(
+            (kind, value_md5, page_indexes, total_bytes, generation)
         )
         pages = tuple(int(p) for p in page_indexes)
         with self._pages_lock:
             self._uncommitted_pages.difference_update(pages)
         return self.store.publish(
-            key=(kind, value),
+            key=(kind, value_md5),
             page_indexes=pages,
             total_bytes=int(total_bytes),
             generation=int(generation),

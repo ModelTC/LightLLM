@@ -1,6 +1,7 @@
 import asyncio
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import threading
 from typing import Any, Optional, Sequence
 
@@ -142,7 +143,7 @@ class OutputGrammarCompiler:
             self._cache.close()
 
     def _make_key(self, kind: str, value: str) -> MetaKey:
-        return (kind, value)
+        return (kind, hashlib.md5(value.encode("utf-8")).hexdigest())
 
     def _get_compiler(self):
         if self._compiler is None:

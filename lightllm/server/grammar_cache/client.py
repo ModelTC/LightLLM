@@ -30,7 +30,7 @@ RPC_TIMEOUT_SECONDS = 150
 class GrammarCacheEntry:
     # 是否命中缓存条目（False 时其余字段为空或 0）
     exists: bool
-    # 缓存逻辑键 (kind, value)，读后复核 generation 时使用
+    # 缓存逻辑键 (kind, value_md5)，读后复核 generation 时使用
     key: Optional[MetaKey] = None
     # 该条目在 4 KiB 预分配 SHM 池中占用的页号元组，按数据顺序排列
     page_indexes: Tuple[int, ...] = ()

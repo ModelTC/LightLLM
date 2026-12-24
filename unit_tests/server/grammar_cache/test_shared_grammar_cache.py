@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import patch
@@ -67,7 +68,7 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
             entry = await clients[1].query(key)
             assert isinstance(entry, GrammarCacheEntry)
             assert entry.exists is True
-            assert entry.key == key
+            assert entry.key == key == ("regex", hashlib.md5(b"ab").hexdigest())
             assert entry.total_bytes == len(p0)
             assert len(entry.page_indexes) == 1
             assert entry.generation == 1
