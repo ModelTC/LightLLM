@@ -11,7 +11,6 @@ import rpyc
 from rpyc.utils.classic import obtain
 from rpyc.utils.server import ThreadedServer
 
-from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
 from lightllm.utils.shm_utils import get_service_shm_name
@@ -63,41 +62,37 @@ class GrammarMetadataStore:
         return (self.pool_shm_name, self.page_size)
 
     def query(self, key: MetaKey) -> Tuple[bool, Tuple[int, ...], int, int]:
-        """查询 LRU 中的 ``key``，返回 ``(exists, page_indexes, total_bytes, generation)``。"""
+        """查询 LRU 中的 ``key``，返回 ``(exists, page_indexes, total_bytes, alloc_mark_id)``。"""
         with self._lock:
             entry = self._resident.get(key)
             if entry is None:
                 return (False, (), 0, 0)
             self._resident.move_to_end(key)
-            return (True, entry.page_indexes, entry.total_bytes, entry.generation)
+            return (True, entry.page_indexes, entry.total_bytes, entry.alloc_mark_id)
 
-    def verify_generation(self, key: MetaKey, generation: int) -> bool:
-        """在本地 SHM 读取完成后确认 ``key`` 仍驻留且单调递增 ``generation`` 未变。"""
-        expected_generation = int(generation)
+    def verify_alloc_mark_id(self, key: MetaKey, alloc_mark_id: int) -> bool:
+        """在本地 SHM 读取完成后确认 ``key`` 仍驻留且单调递增 ``alloc_mark_id`` 未变。"""
+        expected_id = int(alloc_mark_id)
         with self._lock:
             entry = self._resident.get(key)
-            return entry is not None and entry.generation == expected_generation
+            return entry is not None and entry.alloc_mark_id == expected_id
 
-    def alloc_pages(self, page_count: int) -> Tuple[Tuple[int, ...], int]:
-        """申请 ``page_count`` 个 4 KiB 页并返回 ``(page_indexes, generation)``；跳过缓存时返回 ``((), 0)``。"""
+    def alloc_pages(self, page_count: int) -> Tuple[str, Tuple[int, ...], int]:
+        """申请 ``page_count`` 个 4 KiB 页，返回 ``("ok", page_indexes, alloc_mark_id)`` 或 ``("fail", (), 0)``。"""
         page_count = int(page_count)
         assert page_count > 0, f"page_count must be positive, got {page_count}"
         max_entry_pages = (self._max_entry_bytes + self.page_size - 1) // self.page_size
         if page_count > max_entry_pages:
-            return ((), 0)
+            return ("fail", (), 0)
 
         with self._lock:
             while self._resident and self._page_manager.free_count < page_count:
                 _, evicted = self._resident.popitem(last=False)
                 self._page_manager.release(evicted.page_indexes)
-            page_indexes, generation = self._page_manager.alloc(page_count)
+            page_indexes, alloc_mark_id = self._page_manager.alloc(page_count)
             if not page_indexes:
-                raise ServerBusyError(
-                    f"Grammar SHM pool full: need {page_count} pages, "
-                    f"{self._page_manager.free_count}/{self._page_manager.num_pages} free",
-                    status_code=503,
-                )
-            return (page_indexes, generation)
+                return ("fail", (), 0)
+            return ("ok", page_indexes, alloc_mark_id)
 
     def publish(
         self,
@@ -105,12 +100,12 @@ class GrammarMetadataStore:
         key: MetaKey,
         page_indexes: Tuple[int, ...],
         total_bytes: int,
-        generation: int,
+        alloc_mark_id: int,
     ) -> bool:
-        """将已写入的 ``page_indexes`` 及 ``alloc_pages`` 返回的 ``generation`` 发布进常驻 LRU。"""
+        """将已写入的 ``page_indexes`` 及 ``alloc_pages`` 返回的 ``alloc_mark_id`` 发布进常驻 LRU。"""
         pages = tuple(int(p) for p in page_indexes)
         total_bytes = int(total_bytes)
-        gen = int(generation)
+        mark_id = int(alloc_mark_id)
         with self._lock:
             expected_pages = (total_bytes + self.page_size - 1) // self.page_size if total_bytes > 0 else 0
             if total_bytes <= 0 or total_bytes > self._max_entry_bytes or len(pages) != expected_pages:
@@ -123,7 +118,7 @@ class GrammarMetadataStore:
             self._resident[key] = _Entry(
                 page_indexes=pages,
                 total_bytes=total_bytes,
-                generation=gen,
+                alloc_mark_id=mark_id,
             )
             self._resident.move_to_end(key)
             return True
@@ -163,31 +158,29 @@ class GrammarMetadataService(rpyc.Service):
         return self.store.query((kind, value_md5))
 
     @rpyc.exposed
-    def verify_generation(self, kind: str, value_md5: str, generation: int) -> bool:
-        kind, value_md5, generation = obtain((kind, value_md5, generation))
-        return self.store.verify_generation((kind, value_md5), int(generation))
+    def verify_alloc_mark_id(self, kind: str, value_md5: str, alloc_mark_id: int) -> bool:
+        kind, value_md5, alloc_mark_id = obtain((kind, value_md5, alloc_mark_id))
+        return self.store.verify_alloc_mark_id((kind, value_md5), int(alloc_mark_id))
 
     @rpyc.exposed
-    def alloc_pages(self, page_count: int):
+    def alloc_pages(self, page_count: int) -> Tuple[str, Tuple[int, ...], int]:
         page_count = int(obtain(page_count))
-        try:
-            page_indexes, generation = self.store.alloc_pages(page_count)
-        except ServerBusyError as exc:
-            return ("busy", (int(exc.status_code), exc.message))
-        if page_indexes:
-            with self._pages_lock:
-                disconnected = self._disconnected
-                if not disconnected:
-                    self._uncommitted_pages.update(page_indexes)
-            if disconnected:
-                self.store.release_pages(page_indexes)
-                return ("ok", ((), 0))
-        return ("ok", (page_indexes, generation))
+        status, page_indexes, alloc_mark_id = self.store.alloc_pages(page_count)
+        if status != "ok":
+            return ("fail", (), 0)
+        with self._pages_lock:
+            disconnected = self._disconnected
+            if not disconnected:
+                self._uncommitted_pages.update(page_indexes)
+        if disconnected:
+            self.store.release_pages(page_indexes)
+            return ("fail", (), 0)
+        return ("ok", page_indexes, alloc_mark_id)
 
     @rpyc.exposed
-    def publish(self, kind: str, value_md5: str, page_indexes, total_bytes: int, generation: int) -> bool:
-        kind, value_md5, page_indexes, total_bytes, generation = obtain(
-            (kind, value_md5, page_indexes, total_bytes, generation)
+    def publish(self, kind: str, value_md5: str, page_indexes, total_bytes: int, alloc_mark_id: int) -> bool:
+        kind, value_md5, page_indexes, total_bytes, alloc_mark_id = obtain(
+            (kind, value_md5, page_indexes, total_bytes, alloc_mark_id)
         )
         pages = tuple(int(p) for p in page_indexes)
         with self._pages_lock:
@@ -196,7 +189,7 @@ class GrammarMetadataService(rpyc.Service):
             key=(kind, value_md5),
             page_indexes=pages,
             total_bytes=int(total_bytes),
-            generation=int(generation),
+            alloc_mark_id=int(alloc_mark_id),
         )
 
     @rpyc.exposed
@@ -266,5 +259,5 @@ class _Entry:
     page_indexes: Tuple[int, ...]
     # 序列化 JSON UTF-8 实际总字节数（单位：字节）
     total_bytes: int
-    # alloc_pages 分配的单调递增版本号（永不复用），用于读后复核防止并发驱逐覆写撕裂
-    generation: int
+    # alloc_pages 分配的单调递增标记 ID（永不复用），用于读后复核防止并发驱逐覆写撕裂
+    alloc_mark_id: int

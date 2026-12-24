@@ -13,7 +13,6 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple
 from rpyc.utils.classic import obtain
 from rpyc.utils.factory import unix_connect
 
-from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
 
@@ -30,14 +29,14 @@ RPC_TIMEOUT_SECONDS = 150
 class GrammarCacheEntry:
     # 是否命中缓存条目（False 时其余字段为空或 0）
     exists: bool
-    # 缓存逻辑键 (kind, value_md5)，读后复核 generation 时使用
+    # 缓存逻辑键 (kind, value_md5)，读后复核 alloc_mark_id 时使用
     key: Optional[MetaKey] = None
     # 该条目在 4 KiB 预分配 SHM 池中占用的页号元组，按数据顺序排列
     page_indexes: Tuple[int, ...] = ()
     # 序列化语法数据的实际总字节数（单位：字节）
     total_bytes: int = 0
-    # 条目单调递增版本号（永不复用），读完后向 server 复核以防止并发驱逐覆写
-    generation: int = 0
+    # 条目单调递增分配标记 ID（永不复用），读完后向 server 复核以防止并发驱逐覆写
+    alloc_mark_id: int = 0
 
 
 class GrammarMetadataClient:
@@ -60,8 +59,8 @@ class GrammarMetadataClient:
         self._pool = GrammarShmPool.link(self.pool_shm_name, page_size=self.page_size)
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        """查询元数据 LRU，返回页号元组及单调递增版本号 ``generation``。"""
-        exists, page_indexes, total_bytes, generation = await asyncio.to_thread(self._call, "query", *key)
+        """查询元数据 LRU，返回页号元组及单调递增分配标记 ID ``alloc_mark_id``。"""
+        exists, page_indexes, total_bytes, alloc_mark_id = await asyncio.to_thread(self._call, "query", *key)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
@@ -69,7 +68,7 @@ class GrammarMetadataClient:
             key=key,
             page_indexes=tuple(int(p) for p in page_indexes),
             total_bytes=int(total_bytes),
-            generation=int(generation),
+            alloc_mark_id=int(alloc_mark_id),
         )
 
     async def read(
@@ -78,11 +77,13 @@ class GrammarMetadataClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bytes:
-        """从本地 SHM 读取 ``entry`` 并复核 ``generation`` 未变；若被驱逐或覆盖则抛出 ``ValueError``。"""
+        """从本地 SHM 读取 ``entry`` 并复核 ``alloc_mark_id`` 未变；若被驱逐或覆盖则抛出 ``ValueError``。"""
         return await _read_entry_pages(
             pool=self._pool,
             entry=entry,
-            verify_fn=lambda key, generation: asyncio.to_thread(self._call, "verify_generation", *key, generation),
+            verify_fn=lambda key, alloc_mark_id: asyncio.to_thread(
+                self._call, "verify_alloc_mark_id", *key, alloc_mark_id
+            ),
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
         )
@@ -96,21 +97,17 @@ class GrammarMetadataClient:
     ) -> bool:
         """申请页面、在本地写入 SHM 并发布进服务端 LRU（尽力而为，池满时跳过写入）。"""
 
-        def _alloc(page_count: int) -> Tuple[Tuple[int, ...], int]:
-            status, result = self._call("alloc_pages", page_count)
-            if status == "busy":
-                code, msg = result
-                raise ServerBusyError(msg, status_code=int(code))
-            page_indexes, generation = result
-            return (tuple(int(p) for p in page_indexes), int(generation))
+        def _alloc(page_count: int) -> Tuple[str, Tuple[int, ...], int]:
+            status, page_indexes, alloc_mark_id = self._call("alloc_pages", page_count)
+            return (str(status), tuple(int(p) for p in page_indexes), int(alloc_mark_id))
 
         return await _write_entry_pages(
             pool=self._pool,
             payload=payload,
             alloc_fn=lambda page_count: asyncio.to_thread(_alloc, page_count),
             release_fn=lambda page_indexes: asyncio.to_thread(self._call, "release_pages", page_indexes),
-            publish_fn=lambda page_indexes, total, generation: asyncio.to_thread(
-                self._call, "publish", *key, page_indexes, total, generation
+            publish_fn=lambda page_indexes, total, alloc_mark_id: asyncio.to_thread(
+                self._call, "publish", *key, page_indexes, total, alloc_mark_id
             ),
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
@@ -146,7 +143,7 @@ class LocalGrammarCacheClient:
         self.store = store
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        exists, page_indexes, total_bytes, generation = self.store.query(key)
+        exists, page_indexes, total_bytes, alloc_mark_id = self.store.query(key)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
@@ -154,7 +151,7 @@ class LocalGrammarCacheClient:
             key=key,
             page_indexes=page_indexes,
             total_bytes=total_bytes,
-            generation=generation,
+            alloc_mark_id=alloc_mark_id,
         )
 
     async def read(
@@ -163,8 +160,8 @@ class LocalGrammarCacheClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bytes:
-        async def _verify(key: MetaKey, generation: int) -> bool:
-            return self.store.verify_generation(key, generation)
+        async def _verify(key: MetaKey, alloc_mark_id: int) -> bool:
+            return self.store.verify_alloc_mark_id(key, alloc_mark_id)
 
         return await _read_entry_pages(
             pool=self.store.pool,
@@ -181,14 +178,16 @@ class LocalGrammarCacheClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
-        async def _alloc(page_count: int) -> Tuple[Tuple[int, ...], int]:
+        async def _alloc(page_count: int) -> Tuple[str, Tuple[int, ...], int]:
             return self.store.alloc_pages(page_count)
 
         async def _release(page_indexes: Tuple[int, ...]) -> None:
             self.store.release_pages(page_indexes)
 
-        async def _publish(page_indexes: Tuple[int, ...], total: int, generation: int) -> bool:
-            return self.store.publish(key=key, page_indexes=page_indexes, total_bytes=total, generation=generation)
+        async def _publish(page_indexes: Tuple[int, ...], total: int, alloc_mark_id: int) -> bool:
+            return self.store.publish(
+                key=key, page_indexes=page_indexes, total_bytes=total, alloc_mark_id=alloc_mark_id
+            )
 
         return await _write_entry_pages(
             pool=self.store.pool,
@@ -339,9 +338,10 @@ async def _read_entry_pages(
         shm_executor=shm_executor,
         async_threshold_bytes=async_threshold_bytes,
     )
-    if not await verify_fn(entry.key, entry.generation):
+    if not await verify_fn(entry.key, entry.alloc_mark_id):
         raise ValueError(
-            f"Grammar cache entry generation changed during read (kind={entry.key[0]}, gen={entry.generation})"
+            f"Grammar cache entry alloc_mark_id changed during read "
+            f"(kind={entry.key[0]}, alloc_mark_id={entry.alloc_mark_id})"
         )
     return payload
 
@@ -361,8 +361,8 @@ async def _write_entry_pages(
         return False
     page_count = (total_bytes + pool.page_size - 1) // pool.page_size
     try:
-        page_indexes, generation = await alloc_fn(page_count)
-        if not page_indexes:
+        status, page_indexes, alloc_mark_id = await alloc_fn(page_count)
+        if status != "ok":
             return False
         try:
             await _run_shm_io(
@@ -378,8 +378,8 @@ async def _write_entry_pages(
         except BaseException:
             await release_fn(page_indexes)
             raise
-        return bool(await publish_fn(page_indexes, total_bytes, generation))
-    except (ServerBusyError, ValueError, RuntimeError) as exc:
+        return bool(await publish_fn(page_indexes, total_bytes, alloc_mark_id))
+    except (ValueError, RuntimeError) as exc:
         logger.warning("Skipping shared grammar cache write: %s", exc)
         return False
 

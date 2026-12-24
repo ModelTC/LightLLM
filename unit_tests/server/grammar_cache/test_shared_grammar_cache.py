@@ -17,7 +17,6 @@ from lightllm.server.grammar_cache import (
 )
 from lightllm.server.httpserver.grammar import OutputGrammarCompiler
 from lightllm.utils.envs_utils import get_unique_server_name
-from lightllm.utils.error_utils import ServerBusyError
 from lightllm.utils.net_utils import get_abstract_unix_socket_address
 
 
@@ -46,7 +45,7 @@ def _start_server_in_background(server) -> None:
     Thread(target=server.start, name="test-grammar-meta-rpyc", daemon=True).start()
 
 
-def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_env):
+def test_single_paged_arena_shares_entries_with_alloc_mark_id_across_workers(meta_env):
     service_name = meta_env
     sock_addr = get_abstract_unix_socket_address("grammar_cache", service_name)
     info = _byte_tokenizer_info()
@@ -71,7 +70,7 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
             assert entry.key == key == ("regex", hashlib.md5(b"ab").hexdigest())
             assert entry.total_bytes == len(p0)
             assert len(entry.page_indexes) == 1
-            assert entry.generation == 1
+            assert entry.alloc_mark_id == 1
 
             with (
                 patch.object(compilers[1], "_compile", side_effect=AssertionError("worker 1 must hit cache")),
@@ -99,14 +98,15 @@ def test_fragmented_multi_page_round_trip(meta_env):
         max_total_shm_bytes=4 * page,
     )
     for i in range(4):
-        page_indexes, generation = store.alloc_pages(1)
+        status, page_indexes, alloc_mark_id = store.alloc_pages(1)
+        assert status == "ok"
         payload = bytes([65 + i]) * page
         store.pool.write(page_indexes, payload)
         assert store.publish(
             key=("regex", f"p{i}"),
             page_indexes=page_indexes,
             total_bytes=page,
-            generation=generation,
+            alloc_mark_id=alloc_mark_id,
         )
 
     # Touch p1 and p3 so LRU order becomes [p0, p2, p1, p3].
@@ -115,22 +115,23 @@ def test_fragmented_multi_page_round_trip(meta_env):
 
     # 2-page non-full payload spans evicted non-contiguous pages (0, 2).
     big_payload = bytes(range(256)) * 25  # 6400 bytes -> 2 pages (4096 + 2304)
-    page_indexes, generation = store.alloc_pages(2)
+    status, page_indexes, alloc_mark_id = store.alloc_pages(2)
+    assert status == "ok"
     assert set(page_indexes) == {0, 2}
-    assert generation == 5
+    assert alloc_mark_id == 5
     store.pool.write(page_indexes, big_payload)
     assert store.publish(
         key=("regex", "big"),
         page_indexes=page_indexes,
         total_bytes=len(big_payload),
-        generation=generation,
+        alloc_mark_id=alloc_mark_id,
     )
 
-    exists, queried_pages, total_bytes, queried_gen = store.query(("regex", "big"))
+    exists, queried_pages, total_bytes, queried_id = store.query(("regex", "big"))
     assert exists is True
     assert set(queried_pages) == {0, 2}
-    assert queried_gen == generation
-    assert store.verify_generation(("regex", "big"), queried_gen) is True
+    assert queried_id == alloc_mark_id
+    assert store.verify_alloc_mark_id(("regex", "big"), queried_id) is True
     assert store.pool.read(queried_pages, total_bytes) == big_payload
 
 
@@ -155,7 +156,7 @@ def test_page_manager_alloc_and_release_semantics():
     assert mgr.free_count == 4
 
 
-def test_generation_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_env, monkeypatch):
+def test_alloc_mark_id_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_env, monkeypatch):
     page = 4096
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
@@ -174,19 +175,19 @@ def test_generation_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_
             stale_entry = await compiler._meta.query(key)
             assert stale_entry.exists is True
 
-            # Republish same key to simulate concurrent eviction + reinsertion with a new monotonic generation.
+            # Republish same key to simulate concurrent eviction + reinsertion with a new monotonic alloc_mark_id.
             assert await compiler._meta.write(key, payload) is True
             newer_entry = await compiler._meta.query(key)
-            assert newer_entry.generation > stale_entry.generation
+            assert newer_entry.alloc_mark_id > stale_entry.alloc_mark_id
 
-            with pytest.raises(ValueError, match="generation changed"):
+            with pytest.raises(ValueError, match="alloc_mark_id changed"):
                 await compiler._meta.read(stale_entry)
 
-            # Evicting the entry completely also fails post-read generation verification and triggers recompilation.
+            # Evicting the entry completely also fails post-read alloc_mark_id verification and triggers recompilation.
             for i in range(4):
                 assert await compiler._meta.write(("regex", f"evict_{i}"), b"E" * page) is True
-            assert compiler.metadata_store.verify_generation(key, newer_entry.generation) is False
-            with pytest.raises(ValueError, match="generation changed"):
+            assert compiler.metadata_store.verify_alloc_mark_id(key, newer_entry.alloc_mark_id) is False
+            with pytest.raises(ValueError, match="alloc_mark_id changed"):
                 await compiler._meta.read(newer_entry)
 
             compile_calls = []
@@ -211,9 +212,9 @@ def test_generation_mismatch_raises_on_read_and_compiler_recompiles_softly(meta_
             assert recovered == payload
             assert compile_calls == [("regex", "ab")]
 
-            # Re-compiled entry was republished and passes generation verification again.
+            # Re-compiled entry was republished and passes alloc_mark_id verification again.
             entry2 = await compiler._meta.query(key)
-            assert entry2.generation > newer_entry.generation
+            assert entry2.alloc_mark_id > newer_entry.alloc_mark_id
             assert await compiler._meta.read(entry2) == payload
 
         asyncio.run(run())
@@ -236,9 +237,8 @@ def test_disconnect_reclaims_uncommitted_pages_immediately(meta_env):
     try:
 
         async def run():
-            status, result = await asyncio.to_thread(crashed_client._call, "alloc_pages", 2)
+            status, page_indexes, _ = await asyncio.to_thread(crashed_client._call, "alloc_pages", 2)
             assert status == "ok"
-            page_indexes, _ = result
             assert len(page_indexes) == 2
             assert store._page_manager.free_count == 0
 
@@ -261,21 +261,20 @@ def test_disconnect_reclaims_uncommitted_pages_immediately(meta_env):
         server.close()
 
 
-def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
+def test_pool_full_returns_fail_and_write_degrades_gracefully(meta_env):
     page = 4096
     store = GrammarMetadataStore(
         max_entry_bytes=page,
         max_total_shm_bytes=page,
     )
-    page_indexes, generation = store.alloc_pages(1)
+    status, page_indexes, alloc_mark_id = store.alloc_pages(1)
+    assert status == "ok"
     assert len(page_indexes) == 1
-    assert generation == 1
-    with pytest.raises(ServerBusyError) as exc_info:
-        store.alloc_pages(1)
-    assert exc_info.value.status_code == 503
+    assert alloc_mark_id == 1
+    assert store.alloc_pages(1) == ("fail", (), 0)
     store.release_pages(page_indexes)
     assert store._page_manager.free_count == 1
-    assert store.alloc_pages(2) == ((), 0)
+    assert store.alloc_pages(2) == ("fail", (), 0)
 
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
@@ -289,7 +288,8 @@ def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
     try:
 
         async def run():
-            held, _ = compiler.metadata_store.alloc_pages(1)
+            status, held, _ = compiler.metadata_store.alloc_pages(1)
+            assert status == "ok"
             assert len(held) == 1
             payload = await compiler.compile("regex", "ab")
             assert payload

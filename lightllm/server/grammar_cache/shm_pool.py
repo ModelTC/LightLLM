@@ -103,7 +103,7 @@ class ShmPageManager:
         self.num_pages = int(num_pages)
         # 按降序存放空闲页号，使 pop() 能以 O(1) 优先分配升序页号
         self._free_pages: List[int] = list(range(self.num_pages - 1, -1, -1))
-        self._next_generation = 1
+        self._next_alloc_mark_id = 1
 
     @property
     def free_count(self) -> int:
@@ -117,9 +117,9 @@ class ShmPageManager:
         if len(self._free_pages) < page_count:
             return ((), 0)
         page_indexes = tuple(self._free_pages.pop() for _ in range(page_count))
-        generation = self._next_generation
-        self._next_generation += 1
-        return (page_indexes, generation)
+        alloc_mark_id = self._next_alloc_mark_id
+        self._next_alloc_mark_id += 1
+        return (page_indexes, alloc_mark_id)
 
     def release(self, page_indexes: Iterable[int]) -> None:
         """将 ``page_indexes`` 归还到空闲页栈（不校验版本号，用于写失败、断连清理或 LRU 淘汰）。"""
