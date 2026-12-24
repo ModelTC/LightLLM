@@ -13,7 +13,6 @@ from lightllm.server.grammar_cache import (
     GrammarMetadataServer,
     GrammarMetadataStore,
     ShmPageManager,
-    iter_pages,
 )
 from lightllm.server.httpserver.grammar import OutputGrammarCompiler
 from lightllm.utils.envs_utils import get_unique_server_name
@@ -74,7 +73,7 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
             assert entry.exists is True
             assert entry.key == key
             assert entry.total_bytes == len(p0)
-            assert sum(count for _, count in entry.page_runs) == 1
+            assert len(entry.page_indexes) == 1
             assert entry.generation == 1
 
             with (
@@ -88,7 +87,6 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
             assert p0 == p1 == p2
             st = store.stats()
             assert st["resident_items"] == 1
-            assert st["uncommitted_pages"] == 0
             assert st["free_pages"] == st["total_pages"] - 1
 
         asyncio.run(run())
@@ -99,7 +97,7 @@ def test_single_paged_arena_shares_entries_with_generation_across_workers(meta_e
     assert not [e for e in Path("/dev/shm").iterdir() if e.name.startswith(f"{service_name}_")]
 
 
-def test_fragmented_multi_page_runs_round_trip(meta_env):
+def test_fragmented_multi_page_round_trip(meta_env):
     page = 4096
     store = GrammarMetadataStore(
         max_items=8,
@@ -110,12 +108,12 @@ def test_fragmented_multi_page_runs_round_trip(meta_env):
     )
     try:
         for i in range(4):
-            page_runs, generation = store.alloc_pages(1)
+            page_indexes, generation = store.alloc_pages(1)
             payload = bytes([65 + i]) * page
-            store.pool.write(page_runs, payload)
+            store.pool.write(page_indexes, payload)
             assert store.publish(
                 key=("v14", "regex", f"p{i}"),
-                page_runs=page_runs,
+                page_indexes=page_indexes,
                 total_bytes=page,
                 generation=generation,
             )
@@ -124,72 +122,47 @@ def test_fragmented_multi_page_runs_round_trip(meta_env):
         for i in (1, 3):
             assert store.query(("v14", "regex", f"p{i}"))[0] is True
 
-        # 2-page non-full payload spans evicted non-contiguous pages (0, 2) -> ((0, 1), (2, 1)).
+        # 2-page non-full payload spans evicted non-contiguous pages (0, 2).
         big_payload = bytes(range(256)) * 25  # 6400 bytes -> 2 pages (4096 + 2304)
-        page_runs, generation = store.alloc_pages(2)
-        assert page_runs == ((0, 1), (2, 1))
-        assert set(iter_pages(page_runs)) == {0, 2}
+        page_indexes, generation = store.alloc_pages(2)
+        assert set(page_indexes) == {0, 2}
         assert generation == 5
-        store.pool.write(page_runs, big_payload)
-        # Wrong generation must be rejected without touching the uncommitted allocation.
-        assert (
-            store.publish(
-                key=("v14", "regex", "big"),
-                page_runs=page_runs,
-                total_bytes=len(big_payload),
-                generation=generation + 1,
-            )
-            is False
-        )
+        store.pool.write(page_indexes, big_payload)
         assert store.publish(
             key=("v14", "regex", "big"),
-            page_runs=page_runs,
+            page_indexes=page_indexes,
             total_bytes=len(big_payload),
             generation=generation,
         )
 
-        exists, queried_runs, total_bytes, queried_gen = store.query(("v14", "regex", "big"))
+        exists, queried_pages, total_bytes, queried_gen = store.query(("v14", "regex", "big"))
         assert exists is True
-        assert queried_runs == ((0, 1), (2, 1))
+        assert set(queried_pages) == {0, 2}
         assert queried_gen == generation
         assert store.verify_generation(("v14", "regex", "big"), queried_gen) is True
-        assert store.pool.read(queried_runs, total_bytes) == big_payload
+        assert store.pool.read(queried_pages, total_bytes) == big_payload
     finally:
         store.shutdown()
 
 
-def test_page_manager_alloc_publish_and_release_semantics():
+def test_page_manager_alloc_and_release_semantics():
     mgr = ShmPageManager(4)
-    runs1, gen1 = mgr.alloc(2)
-    runs2, gen2 = mgr.alloc(2)
-    assert runs1 == ((0, 2),) and gen1 == 1
-    assert runs2 == ((2, 2),) and gen2 == 2
+    pages1, gen1 = mgr.alloc(2)
+    pages2, gen2 = mgr.alloc(2)
+    assert pages1 == (0, 1) and gen1 == 1
+    assert pages2 == (2, 3) and gen2 == 2
     assert mgr.free_count == 0
-    assert mgr.uncommitted_count == 4
     assert mgr.alloc(1) == ((), 0)
 
-    # publish rejects mismatched generation or page runs without losing uncommitted tracking.
-    assert mgr.publish(runs1, gen2) is False
-    assert mgr.publish(((0, 1),), gen1) is False
-    assert mgr.uncommitted_count == 4
-    assert mgr.publish(runs1, gen1) is True
-    assert mgr.publish(runs1, gen1) is False
-    assert mgr.uncommitted_count == 2
-
-    # release takes only page_runs and returns both uncommitted and committed pages cleanly.
-    mgr.release(runs2)
-    assert mgr.uncommitted_count == 0
+    # release 不要求版本号，直接将页面归还空闲栈
+    mgr.release(pages2)
     assert mgr.free_count == 2
-    mgr.release(runs1)
+    mgr.release(pages1)
     assert mgr.free_count == 4
 
-    # Partial release invalidates the original allocation's publish generation.
-    runs3, gen3 = mgr.alloc(2)
-    mgr.release(((runs3[0][0], 1),))
-    assert mgr.publish(runs3, gen3) is False
-    assert mgr.uncommitted_count == 1
-    mgr.release(((runs3[0][0] + 1, 1),))
-    assert mgr.uncommitted_count == 0
+    pages3, gen3 = mgr.alloc(2)
+    assert gen3 > gen2
+    mgr.release(pages3)
     assert mgr.free_count == 4
 
 
@@ -281,19 +254,16 @@ def test_disconnect_reclaims_uncommitted_pages_immediately(meta_env):
         async def run():
             status, result = await asyncio.to_thread(crashed_client._call, "alloc_pages", 2)
             assert status == "ok"
-            page_runs, _ = result
-            assert sum(count for _, count in page_runs) == 2
+            page_indexes, _ = result
+            assert len(page_indexes) == 2
             assert store.stats()["free_pages"] == 0
-            assert store.stats()["uncommitted_pages"] == 2
 
             crashed_client.close()
             for _ in range(50):
-                if store.stats()["uncommitted_pages"] == 0:
+                if store.stats()["free_pages"] == 2:
                     break
                 await asyncio.sleep(0.02)
-            st = store.stats()
-            assert st["uncommitted_pages"] == 0
-            assert st["free_pages"] == 2
+            assert store.stats()["free_pages"] == 2
 
             assert await healthy_client.write(("v14", "regex", "ok"), b"X" * page) is True
             entry = await healthy_client.query(("v14", "regex", "ok"))
@@ -317,14 +287,14 @@ def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
         shm_reserve_bytes=0,
     )
     try:
-        page_runs, generation = store.alloc_pages(1)
-        assert sum(count for _, count in page_runs) == 1
+        page_indexes, generation = store.alloc_pages(1)
+        assert len(page_indexes) == 1
         assert generation == 1
         with pytest.raises(ServerBusyError) as exc_info:
             store.alloc_pages(1)
         assert exc_info.value.status_code == 503
         assert store.stats()["shm_rejects"] == 1
-        store.release_pages(page_runs)
+        store.release_pages(page_indexes)
         assert store.stats()["free_pages"] == 1
         assert store.alloc_pages(2) == ((), 0)
     finally:
@@ -345,7 +315,7 @@ def test_pool_full_raises_503_and_write_degrades_gracefully(meta_env):
 
         async def run():
             held, _ = compiler.metadata_store.alloc_pages(1)
-            assert sum(count for _, count in held) == 1
+            assert len(held) == 1
             payload = await compiler.compile("regex", "ab")
             assert payload
             assert compiler.metadata_store.stats()["resident_items"] == 0

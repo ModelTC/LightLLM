@@ -18,7 +18,6 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
 
 from .metadata_store import GrammarMetadataStore, MetaKey
-from .page_manager import PageRuns
 from .shm_pool import GrammarShmPool
 
 logger = init_logger(__name__)
@@ -33,8 +32,8 @@ class GrammarCacheEntry:
     exists: bool
     # 缓存逻辑键 (serialization_version, kind, value)，读后复核 generation 时使用
     key: Optional[MetaKey] = None
-    # 该条目在 4 KiB 预分配 SHM 池中占用的连续页段元组 ((start_page, count), ...)
-    page_runs: PageRuns = ()
+    # 该条目在 4 KiB 预分配 SHM 池中占用的页号元组，按数据顺序排列
+    page_indexes: Tuple[int, ...] = ()
     # 序列化语法数据的实际总字节数（单位：字节）
     total_bytes: int = 0
     # 条目单调递增版本号（永不复用），读完后向 server 复核以防止并发驱逐覆写
@@ -63,14 +62,14 @@ class GrammarMetadataClient:
         )
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        """Query metadata LRU and return page runs plus monotonic generation."""
-        exists, page_runs, total_bytes, generation = await asyncio.to_thread(self._call, "query", *key)
+        """Query metadata LRU and return page indexes plus monotonic generation."""
+        exists, page_indexes, total_bytes, generation = await asyncio.to_thread(self._call, "query", *key)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
             exists=True,
             key=key,
-            page_runs=tuple((int(start), int(count)) for start, count in page_runs),
+            page_indexes=tuple(int(p) for p in page_indexes),
             total_bytes=int(total_bytes),
             generation=int(generation),
         )
@@ -97,23 +96,23 @@ class GrammarMetadataClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
-        """Allocate page runs, write locally into SHM, and publish into the server LRU (best-effort)."""
+        """Allocate pages, write locally into SHM, and publish into the server LRU (best-effort)."""
 
-        def _alloc(page_count: int) -> Tuple[PageRuns, int]:
+        def _alloc(page_count: int) -> Tuple[Tuple[int, ...], int]:
             status, result = self._call("alloc_pages", page_count)
             if status == "busy":
                 code, msg = result
                 raise ServerBusyError(msg, status_code=int(code))
-            page_runs, generation = result
-            return (tuple((int(start), int(count)) for start, count in page_runs), int(generation))
+            page_indexes, generation = result
+            return (tuple(int(p) for p in page_indexes), int(generation))
 
         return await _write_entry_pages(
             pool=self._pool,
             payload=payload,
             alloc_fn=lambda page_count: asyncio.to_thread(_alloc, page_count),
-            release_fn=lambda page_runs: asyncio.to_thread(self._call, "release_pages", page_runs),
-            publish_fn=lambda page_runs, total, generation: asyncio.to_thread(
-                self._call, "publish", *key, page_runs, total, generation
+            release_fn=lambda page_indexes: asyncio.to_thread(self._call, "release_pages", page_indexes),
+            publish_fn=lambda page_indexes, total, generation: asyncio.to_thread(
+                self._call, "publish", *key, page_indexes, total, generation
             ),
             shm_executor=shm_executor,
             async_threshold_bytes=async_threshold_bytes,
@@ -158,13 +157,13 @@ class LocalGrammarCacheClient:
         self.store = store
 
     async def query(self, key: MetaKey) -> GrammarCacheEntry:
-        exists, page_runs, total_bytes, generation = self.store.query(key)
+        exists, page_indexes, total_bytes, generation = self.store.query(key)
         if not exists:
             return GrammarCacheEntry(exists=False)
         return GrammarCacheEntry(
             exists=True,
             key=key,
-            page_runs=page_runs,
+            page_indexes=page_indexes,
             total_bytes=total_bytes,
             generation=generation,
         )
@@ -193,14 +192,14 @@ class LocalGrammarCacheClient:
         shm_executor: Optional[ThreadPoolExecutor] = None,
         async_threshold_bytes: int = 1024 * 1024,
     ) -> bool:
-        async def _alloc(page_count: int) -> Tuple[PageRuns, int]:
+        async def _alloc(page_count: int) -> Tuple[Tuple[int, ...], int]:
             return self.store.alloc_pages(page_count)
 
-        async def _release(page_runs: PageRuns) -> None:
-            self.store.release_pages(page_runs)
+        async def _release(page_indexes: Tuple[int, ...]) -> None:
+            self.store.release_pages(page_indexes)
 
-        async def _publish(page_runs: PageRuns, total: int, generation: int) -> bool:
-            return self.store.publish(key=key, page_runs=page_runs, total_bytes=total, generation=generation)
+        async def _publish(page_indexes: Tuple[int, ...], total: int, generation: int) -> bool:
+            return self.store.publish(key=key, page_indexes=page_indexes, total_bytes=total, generation=generation)
 
         return await _write_entry_pages(
             pool=self.store.pool,
@@ -360,7 +359,7 @@ async def _read_entry_pages(
     payload = await _run_shm_io(
         func=pool.read,
         kwargs={
-            "page_runs": entry.page_runs,
+            "page_indexes": entry.page_indexes,
             "total_bytes": entry.total_bytes,
         },
         payload_len=entry.total_bytes,
@@ -379,8 +378,8 @@ async def _write_entry_pages(
     pool: Optional[GrammarShmPool],
     payload: bytes,
     alloc_fn: Callable[[int], Any],
-    release_fn: Callable[[PageRuns], Any],
-    publish_fn: Callable[[PageRuns, int, int], Any],
+    release_fn: Callable[[Tuple[int, ...]], Any],
+    publish_fn: Callable[[Tuple[int, ...], int, int], Any],
     shm_executor: Optional[ThreadPoolExecutor],
     async_threshold_bytes: int,
 ) -> bool:
@@ -389,14 +388,14 @@ async def _write_entry_pages(
         return False
     page_count = (total_bytes + pool.page_size - 1) // pool.page_size
     try:
-        page_runs, generation = await alloc_fn(page_count)
-        if not page_runs:
+        page_indexes, generation = await alloc_fn(page_count)
+        if not page_indexes:
             return False
         try:
             await _run_shm_io(
                 func=pool.write,
                 kwargs={
-                    "page_runs": page_runs,
+                    "page_indexes": page_indexes,
                     "payload": payload,
                 },
                 payload_len=total_bytes,
@@ -404,9 +403,9 @@ async def _write_entry_pages(
                 async_threshold_bytes=async_threshold_bytes,
             )
         except BaseException:
-            await release_fn(page_runs)
+            await release_fn(page_indexes)
             raise
-        return bool(await publish_fn(page_runs, total_bytes, generation))
+        return bool(await publish_fn(page_indexes, total_bytes, generation))
     except (ServerBusyError, ValueError, RuntimeError) as exc:
         logger.warning("Skipping shared grammar cache write: %s", exc)
         return False
