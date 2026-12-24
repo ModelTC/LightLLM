@@ -83,6 +83,29 @@ def create_or_link_shm(name, expected_size, force_mode=None, init_fn=None):
             return _smart_create_or_link_shm(name=name, expected_size=expected_size, init_fn=init_fn)
 
 
+def unlink_shm(name: str) -> None:
+    """按当前服务命名空间直接删除可能残留的共享内存段（不存在时静默返回）。"""
+    scoped_name = get_service_shm_name(name=name)
+    if shared_memory._USE_POSIX:
+        try:
+            shared_memory._posixshmem.shm_unlink(f"/{scoped_name}")
+        except FileNotFoundError:
+            return
+        return
+
+    try:
+        shm = ServiceSharedMemory(name=scoped_name)
+    except FileNotFoundError:
+        return
+    try:
+        shm.close()
+    finally:
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _force_create_shm(name, expected_size, init_fn=None):
     """强制创建新的共享内存"""
     try:

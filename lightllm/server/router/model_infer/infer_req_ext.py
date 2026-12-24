@@ -192,23 +192,28 @@ class FinalTokenMetadataExt:
         # HTTP 对该模式直接从 shm_logprobs 读 logprob/rank。
         req.prompt_selected_logprobs.flush()
 
+        prompt_logprobs_mgr = PromptLogprobsCaptureManager.get_instance()
+        has_prompt_logprobs_capture = prompt_logprobs_mgr is not None and prompt_logprobs_mgr.is_buffer_initialized()
+        moe_mgr = MoeRouteInfoManager.get_instance()
+        has_moe_route_capture = moe_mgr is not None and moe_mgr.is_buffer_initialized()
+        if not (has_prompt_logprobs_capture or has_moe_route_capture):
+            return
+
         # 阶段 2：收集 prompt_logprobs>0 的 top-k 结果。
         # 数据按 KV mem slot 存在 PromptLogprobsCaptureManager 中，
         # 按当前 req 的 mem_indexes extract 后交给 metadata shm。
-        prompt_logprobs_mgr = PromptLogprobsCaptureManager.get_instance()
-        if prompt_logprobs_mgr is not None and prompt_logprobs_mgr.is_buffer_initialized():
+        if has_prompt_logprobs_capture:
             collected = self.collect_prompt_logprobs()
             if collected is not None:
                 prompt_top_token_ids, prompt_top_logprobs = collected
 
         # 阶段 3：收集 MoE routed experts（若开启 enable_return_routed_experts）。
         # 同样按 mem slot 从 MoeRouteInfoManager 导出。
-        moe_mgr = MoeRouteInfoManager.get_instance()
-        if moe_mgr is not None and moe_mgr.is_buffer_initialized():
+        if has_moe_route_capture:
             routed_experts = self.collect_routed_experts()
 
         # 阶段 4：统一 pickle 写入 final token metadata shm，供 HTTP 编码进响应。
-        ReqFinalTokenMetadata(req.shm_req).save(
+        ReqFinalTokenMetadata(req=req.shm_req).save(
             prompt_top_token_ids=prompt_top_token_ids,
             prompt_top_logprobs=prompt_top_logprobs,
             routed_experts=routed_experts,

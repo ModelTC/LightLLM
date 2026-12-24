@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.shm_utils import create_or_link_shm
+from lightllm.utils.shm_utils import create_or_link_shm, unlink_shm
 
 from .logprob_utils import logprob_info
 
@@ -28,6 +28,7 @@ class ReqFinalTokenMetadata:
         routed_experts: Optional[np.ndarray] = None,
     ) -> None:
         if prompt_top_token_ids is None and prompt_top_logprobs is None and routed_experts is None:
+            self._unlink_stale_shm()
             return
 
         has_token_ids = prompt_top_token_ids is not None
@@ -36,6 +37,8 @@ class ReqFinalTokenMetadata:
             raise ValueError("prompt_top_token_ids and prompt_top_logprobs must be set together")
 
         payload = {
+            # 绑定当前请求 ID；HTTP 侧 read() 按此校验并丢弃槽位复用前残留的旧请求元数据。
+            "request_id": int(self.req.request_id),
             "prompt_top_token_ids": prompt_top_token_ids,
             "prompt_top_logprobs": prompt_top_logprobs,
             "routed_experts": routed_experts,
@@ -62,9 +65,17 @@ class ReqFinalTokenMetadata:
         try:
             shm = create_or_link_shm(self._shm_name(), -1, force_mode="link")
             payload = pickle.loads(shm.buf)
-            packed_prompt_ids = payload.get("prompt_top_token_ids")
-            packed_prompt_logprobs = payload.get("prompt_top_logprobs")
-            packed_routed = payload.get("routed_experts")
+            expected_request_id = int(self.req.request_id)
+            payload_request_id = payload.get("request_id") if isinstance(payload, dict) else None
+            if type(payload_request_id) is not int or payload_request_id != expected_request_id:
+                logger.warning(
+                    f"Ignoring stale final token metadata shm for req {expected_request_id} "
+                    f"(found request_id={payload_request_id}), name={self._shm_name()}"
+                )
+            else:
+                packed_prompt_ids = payload.get("prompt_top_token_ids")
+                packed_prompt_logprobs = payload.get("prompt_top_logprobs")
+                packed_routed = payload.get("routed_experts")
         except BaseException as e:
             logger.warning(
                 f"Failed to read final token metadata shm for req "
@@ -72,8 +83,7 @@ class ReqFinalTokenMetadata:
             )
         finally:
             if shm is not None:
-                shm.close()
-                shm.unlink()
+                self._close_and_unlink_shm(shm=shm)
 
         return {
             "prompt_token_ids": self.req.shm_prompt_ids.arr[: self.req.input_len].tolist(),
@@ -172,6 +182,33 @@ class ReqFinalTokenMetadata:
             "dtype": str(packed_routed.dtype),
             "data": base64.b64encode(packed_routed.tobytes()).decode("ascii"),
         }
+
+    def _close_and_unlink_shm(self, shm: Any) -> None:
+        try:
+            shm.close()
+        except Exception as e:
+            logger.warning(
+                f"Failed to close final token metadata shm for req "
+                f"{self.req.request_id}, name={self._shm_name()}: {type(e).__name__}: {e}"
+            )
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.warning(
+                f"Failed to unlink final token metadata shm for req "
+                f"{self.req.request_id}, name={self._shm_name()}: {type(e).__name__}: {e}"
+            )
+
+    def _unlink_stale_shm(self) -> None:
+        try:
+            unlink_shm(name=self._shm_name())
+        except Exception as e:
+            logger.warning(
+                f"Failed to unlink stale final token metadata shm for req "
+                f"{self.req.request_id}, name={self._shm_name()}: {type(e).__name__}: {e}"
+            )
 
     def _shm_name(self) -> str:
         return f"shm_final_token_metadata_{self.req.index_in_shm_mem}"
