@@ -1,0 +1,30 @@
+---
+name: contribute-code
+description: 编写或修改 LightLLM 的 Python 代码、推理后端、Triton 算子和服务时，遵循项目的接口、命名、状态管理和测试约定。
+---
+
+# 修改 LightLLM 代码
+
+[English](SKILL.md) | 简体中文
+
+只对本次新增或修改的代码应用这些约定。沿用相邻模块的命名、领域术语、单位和私有前缀，保留无关代码的签名、调用方式和声明顺序。
+
+## 通用约定
+
+- **D-01 字段注释**　为 `Config`、`Metadata`、`Inputs`、`BuildInfo`、dataclass 等结构的每个新增或变更字段单独写中文注释。说明含义、消费者和必要的单位、边界、shape、dtype、padding 或尾部约定。改名或语义变化时同步更新。
+- **D-02 调用与类型**　新参数带类型标注。新调用显式写 `name=value`，避免用 `*args` 或 `**kwargs` 隐藏一组实参。保留内置函数、仅支持按位置传参的接口和 `items.append(x)` 等惯用写法。Triton 启动时张量、标量、编译期常量和 `num_warps` 等启动参数全部具名。
+- **D-03 生产接口**　只接收真实推理所需的数据。测试、benchmark 和对照实现所需的参数、函数和分支留在对应测试或 benchmark 中。
+- **D-04 状态归属**　将状态、阈值、配置和分块大小放在局部作用域、所属对象或显式参数中。未经用户明确要求，不新增模块级全局变量、缓存单例或常量。
+- **D-05 声明顺序**　文件、类及内聚的代码块中，公开接口在前，私有实现靠后。
+- **D-07 函数拆分**　简短且只用一次的步骤留在主流程。遇到稳定复用、复杂独立职责或不同算法路径时再拆分。
+- **D-12 环境变量**　统一经 [envs_utils.py](../../../lightllm/utils/envs_utils.py) 读取。布尔开关复用 `enable_env_vars`，其他类型用带类型标注的专用函数。用中文说明用途、收益、默认值、合法范围与单位、异常和回退行为、生效时机及副作用。面向用户或运维的配置同步更新中英文文档。
+
+## 专项规则
+
+- 同一服务内进程间的 ZMQ 通道遵循 [D-06 内部通信](references/service-internal-ipc_zh.md)。
+- 修改 Triton kernel、参数或调用时检查 [D-08 至 D-11 寻址与特化](references/triton_zh.md)。
+- 设计优化路径、attention backend、协议或多态接口时参考 [S-01 至 S-06 设计规则](references/design_zh.md)。
+
+## 验证
+
+先跑受影响的 `unit_tests/`，按 [仓库配置](../../../.pre-commit-config.yaml) 检查改动的 Python 文件。涉及模型行为的回归按 [inference-tests](../inference-tests/SKILL_ZH.md) 选择场景。交付时说明已执行的检查和未验证的路径。

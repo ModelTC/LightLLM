@@ -1,0 +1,175 @@
+# Step 2. Simplification rules
+
+English | [简体中文](simplification-rules_zh.md)
+
+Use these rules when evaluating designs in Step 2. For matching cases, propose a simpler, less coupled, more cohesive and readable design. Apply it directly when authorized.
+
+> Extend this list as more cases arise during reviews.
+
+## Entry template
+
+Use this structure for each new case.
+
+```markdown
+### <Case ID> <Case name>
+
+- **Signals**  Identify matching code patterns, paths or designs.
+- **Problem**  Explain the complexity, coupling or difficulty for readers.
+- **Recommendation**  Describe a simpler alternative and include a short comparison if useful.
+- **Trade-offs**  Describe acceptable duplication and where to stop abstracting.
+- **Exceptions**  Explain when this recommendation does not apply.
+```
+
+## Simplification rules
+
+### S-01. Accelerating operators for specific inputs, such as a specialized Triton kernel
+
+- **Signals.** A new fast path for particular sizes, shapes, alignment, batch sizes or sequence lengths shares a function or kernel with the general algorithm. A common example is a single `@triton.jit` kernel with multiple `tl.constexpr` options or `if/else` branches selecting different algorithms.
+- **Problem.** Sharing a kernel to reuse some code increases cyclomatic complexity and couples register usage and compilation settings. This makes each algorithm harder to verify independently. Changes to one path can break the other.
+- **Recommendation.** Keep **one public entry point** that selects the implementation using explicit input conditions. Give the **original** and **accelerated** algorithms independent operator functions.
+
+```python
+def my_op(x, ...):
+    if _match_fast_path(x, ...):
+        return _my_op_fast_kernel(...)
+    return _my_op_generic_kernel(...)
+```
+
+  Keep each implementation linear and independent so it can be reviewed, benchmarked and changed on its own.
+- **Trade-offs.** Some repeated code between operator functions is acceptable when it isolates responsibilities, reduces review and maintenance costs and preserves the speedup on eligible inputs.
+- **Exceptions.** Keep one function for launch-only differences such as `BLOCK`, `num_warps` or `num_stages`, or for small differences with little effect on nesting and cyclomatic complexity.
+
+### S-02. Redundant protocol prefixes and configuration or tokenizer signatures inside one deployment
+
+- **Signals.** Components within one deployment using the same model version, e.g. PD Master and Prefill/Decode, exchange internal structures or pre-tokenized token IDs. They serialize objects, configuration or vocabularies, compute fingerprints such as SHA-256, prepend a version string such as `"uint24-v1:<sha256>"` and maintain fields such as `tokenizer_signature: str` at registration, capability aggregation, node selection and send time.
+- **Problem.** Internal nodes usually run the same code from the same model directory. Handling hypothetical mixed versions, internal format evolution or configuration drift with expensive signatures, per-connection capability dictionaries, repeated intersection over all nodes and extra checks before sending adds state, cross-file dependencies and branches. A single field cannot guarantee correct operation if deployments actually mix code versions or weights.
+- **Recommendation.** Remove redundant version prefixes, configuration or tokenizer fingerprints and per-hop compatibility checks. Use a feature switch, existing fields or a simple boolean with startup validation to select the path.
+  - Avoid introducing fingerprint fields such as `tokenizer_signature`, `schema_hash` or `protocol_version_prefix`.
+  - If a node's capability matters, expose it directly through a boolean or existing field. Avoid propagating and comparing hash strings throughout registration, aggregation and sending.
+- **Trade-offs.** Enforce consistent code, model weights and tokenizer weights through deployment and release practices. Keep the core runtime free of extra signatures for accidental mixed deployments.
+- **Exceptions.** Preserve compatibility for external protocols, public clients requiring long-lived version support and persistent formats. During a genuine rolling upgrade that requires prolonged coexistence of old and new versions where a switch or field is insufficient, temporary checks are acceptable. State their scope and removal plan in the PR.
+
+### S-03. Operator optimizations or fallbacks for cases the service cannot reach
+
+- **Signals.** An operator, Triton kernel or metadata builder adds masks, branches, fallbacks, kernel launches or specializations for conditions excluded by the scheduler or caller contract. Examples include `query_len == 0` in a prefill batch, collections guaranteed to be nonempty and impossible configuration or shape combinations.
+- **Problem.** Unreachable inputs add ongoing costs such as an extra `eq` or `masked_fill` kernel on every step, more complex control flow and additional maintenance and tests. The fallback can hide the contract and conceal a future upstream violation.
+- **Recommendation**
+  1. Trace the real call chain through scheduling, preprocessing, validation and upstream invariants. Use the standard in [bug ignore rule E-02](./bug-ignore-rules.md).
+  2. Once unreachability is confirmed, **remove the dedicated handling or optimization from the operator or hot path**, including unnecessary branches, masks and fallbacks.
+  3. If future regressions or misuse are a concern, fail fast with an `assert` that includes key values at the **CPU input or scheduler boundary**, while the values are Python scalars or lists. Avoid checks such as `assert (tensor ...).all()` in GPU hot paths, `create_att_metadata` and kernel wrappers. They may force GPU-to-CPU synchronization or break CUDA Graph capture.
+
+```python
+# Avoid extra GPU metadata masks for empty segments that scheduling excludes.
+b_conv_buffer_idx = req.masked_fill(bounds[1:] == bounds[:-1], -1)
+
+# Assert at CPU input construction time without synchronizing the GPU.
+input_token_len = seq_len - req.cur_kv_len
+assert input_token_len > 0, f"prefill req_idx={req.req_idx} must have query_len > 0, got {input_token_len}"
+```
+
+- **Trade-offs.** An assertion at the boundary exposes a contract violation immediately and keeps operators and hot paths simple, cheap and explicit.
+- **Exceptions.** Keep handling for cases that are reachable in the real service. Leave changes in place when they introduce no added complexity or overhead, such as moving a condition to an outer `if` to keep operator behavior consistent with tests and existing state semantics.
+
+<!-- Use this entry structure for further cases. -->
+
+### S-04. Add support for a new case incrementally
+
+- **Signals.** A PR adding support or an optimized path also removes, merges or rewrites proven conditions, thresholds or implementations. Examples include combining both paths under a broad `try_*` or `handle_*` entry point and adding forwarding wrappers across several layers.
+- **Problem.** Rewriting existing paths to create a shared abstraction can silently change behavior and increase the size and regression risk of the diff. Reviewers have difficulty distinguishing the new feature from changes in established behavior.
+- **Recommendation**
+  1. **Preserve the existing path.** Keep its conditions, thresholds and implementation unless the task explicitly requires a change.
+  2. **Add a separate path.** Use a clear branch and an independent implementation alongside the existing logic.
+  3. **Limit the layers involved.** When the caller can handle the change, avoid extra forwarding wrappers and general abstractions across modules.
+  4. **Explain changes to existing behavior separately.** Give the reason, compare old and new behavior and provide verification evidence.
+
+```python
+# Avoid rewriting existing conditions to merge both cases into one broad handler.
+result = try_run_unified(x, ...)
+
+# Preserve the original path and add the new case in its own branch.
+if existing_condition:
+    result = run_existing(x)
+elif new_condition:
+    result = run_new(x)
+else:
+    result = run_default(x)
+```
+
+- **Trade-offs.** A little repetition between branches keeps the existing implementation intact, the diff clear and the cost of review and rollback low.
+- **Exceptions.** Unification or changes to existing policy are the explicit goal of the PR, with a clear account of behavior changes and complete validation.
+
+<!-- Use this entry structure for further cases. -->
+
+### S-05. Split attention backends by phase and inherit directly from the phase base class
+
+- **Signals.** Look for any of the following when adding or modifying an attention backend under `lightllm/common/attention/backend/backends/`.
+  - A file such as `triton.py` or `flashinfer.py` contains both `prefill` and `decode` backends.
+  - An intermediate base class or mixin, such as `NVFP4DeviceBackend` or `NVFP4FlashInferBase`, shares validation, workspace allocation, metadata construction or `forward` logic.
+  - A concrete backend inherits from another concrete implementation, e.g. `NVFP4FA3PrefillBackend(NVFP4TritonPrefillBackend)`, `NVFP4TritonDecodeBackend(..., TritonGQADecodeBackend)` or `NVFP4FlashInferPrefillBackend(..., FlashInferGQAPrefillBackend)`. This creates multiple inheritance or inheritance across quantization schemes or operators.
+- **Problem.** Prefill and decode, different operators (Triton, FA3, FlashInfer) and different quantization strategies have different constraints and evolve independently. Intermediate or cross-backend inheritance couples implementations, obscures the method resolution order and constructor sequence and makes it hard to change `create_att_metadata`, `forward` or `check_runtime_available` in isolation.
+- **Recommendation.** Follow the existing layout and inheritance used by `gqa/gqa_noquant/`, `gqa/gqa_fp8kv/`, `gqa/gqa_intxkv/`, `mla/`, `qsa/`, `gdn/`, `kda/` and `sparse_mla/`.
+  1. **Split the files by phase.** Use `<impl>_prefill.py` and `<impl>_decode.py`, for example `triton_prefill.py`, `triton_decode.py`, `fa3_prefill.py`, `flashinfer_prefill.py` and `flashinfer_decode.py`. Reserve `__init__.py` for structures such as `AttConfig` and `AttInputs`.
+  2. **Inherit directly from the phase base.** Use `PrefillAttentionBackend[Config, Metadata, Inputs]` for prefill and `DecodeAttentionBackend[Config, Metadata, Inputs]` for decode. Each implementation owns its `*Metadata`, `__init__`, `create_att_metadata`, `forward`, `check_att_config_supported` and `check_runtime_available`.
+  3. **Share only pure functions.** Put stateless device checks, configuration validation, view construction or fallback calls in `utils.py` or a kernel module. Have each backend invoke them explicitly. Call fallback kernels or entry functions directly. Avoid inheriting from a fallback backend.
+
+```python
+# Avoid mixing phases in one file and combining mixins, intermediate bases and cross-backend inheritance.
+class MyDeviceBackend: ...
+class MyFlashInferBase(MyDeviceBackend): ...
+class MyFlashInferPrefillBackend(MyFlashInferBase, FlashInferGQAPrefillBackend): ...
+class MyFA3PrefillBackend(MyTritonPrefillBackend): ...
+
+# Use separate files, phase bases and pure functions as in gqa_noquant, gqa_fp8kv and mla.
+# triton_prefill.py
+class MyTritonPrefillBackend(PrefillAttentionBackend[MyAttConfig, MyTritonPrefillMetadata, GQAAttInputs]): ...
+
+# triton_decode.py
+class MyTritonDecodeBackend(DecodeAttentionBackend[MyAttConfig, MyTritonDecodeMetadata, GQAAttInputs]): ...
+
+# fa3_prefill.py calls the Triton fallback kernel directly without inheriting from MyTritonPrefillBackend.
+class MyFA3PrefillBackend(PrefillAttentionBackend[MyAttConfig, MyFA3PrefillMetadata | MyTritonPrefillMetadata, GQAAttInputs]): ...
+
+# flashinfer_prefill.py / flashinfer_decode.py
+class MyFlashInferPrefillBackend(PrefillAttentionBackend[MyAttConfig, MyFlashInferPrefillMetadata, GQAAttInputs]): ...
+class MyFlashInferDecodeBackend(DecodeAttentionBackend[MyAttConfig, MyFlashInferDecodeMetadata, GQAAttInputs]): ...
+```
+
+- **Trade-offs.** **Allow modest duplication across backend files**, including `get_scratch_buffer_bytes`, `create_att_metadata`, CUDA Graph wrapper maintenance and `check_runtime_available` boilerplate. Each file should be self-contained, readable and independently extensible.
+- **Exceptions.** None. Every concrete class in `lightllm/common/attention/backend/backends/` inherits directly from `PrefillAttentionBackend` or `DecodeAttentionBackend`.
+
+<!-- Use this entry structure for further cases. -->
+
+### S-06. Keep concrete subclass logic out of base classes and generic wrappers
+
+- **Signals.** Look for any of these patterns in a base class, abstraction, general wrapper or dispatcher for polymorphic subclasses such as `ReasoningParser`.
+  - A check such as `isinstance(self.detector, SomeConcreteSubclass)`, `isinstance(self, SomeConcreteSubclass)` or a comparison against a subclass name or enum selects a different signature, arguments or handling for one subclass.
+  - A wrapper reads or copies private subclass attributes such as `self.detector._dsml_token_id` or `self.detector._token_id_capable`.
+  - A base class or wrapper maintains state, a cache window or helper logic for a single subclass in `__init__` or another method. Examples include `_tool_token_window` and `_tool_window_line_start` in `ReasoningParser` specifically for `DeepSeekV4ReasoningDetector`.
+- **Problem.** Generic code should depend on a stable interface. Special cases for subclasses create **dependencies in both directions**. Adding or modifying a subclass then requires editing the base class or wrapper, increasing the risk of regressions and burdening unrelated subclasses with extra branches and state.
+- **Recommendation**
+  1. **Use a polymorphic contract for shared responsibilities.** Align signatures and default behavior in the base class and relevant subclasses. Place specialized logic, state and validation in the corresponding subclass. A base class or wrapper calls the shared interface without checking concrete types with `isinstance` or reading subclass-private fields.
+  2. **Isolate features unique to one subclass.** If a capability belongs to a single subclass, implement it there or at its own entry point. Keep the base contract and generic wrapper independent of that subclass.
+
+```python
+# Avoid depending on concrete subclasses through isinstance in a common wrapper or base class.
+class ReasoningParser:
+    def parse_stream_chunk(self, chunk_text: str, token_id: Optional[int] = None) -> Tuple[Optional[str], Optional[str]]:
+        if isinstance(self.detector, DeepSeekV4ReasoningDetector):
+            ret = self.detector.parse_streaming_increment(chunk_text, token_id=token_id)
+        else:
+            ret = self.detector.parse_streaming_increment(chunk_text)
+        return ret.reasoning_text, ret.normal_text
+
+
+# Use one interface. Give each subclass its own specialized logic and state.
+# The wrapper calls the shared interface without knowing the concrete type.
+class ReasoningParser:
+    def parse_stream_chunk(self, chunk_text: str, token_id: Optional[int] = None) -> Tuple[Optional[str], Optional[str]]:
+        ret = self.detector.parse_streaming_increment(new_text=chunk_text, token_id=token_id)
+        return ret.reasoning_text, ret.normal_text
+```
+
+- **Trade-offs.** Minimal default implementations or unused shared parameters in unrelated subclasses are acceptable to preserve dependency direction. Avoid adding an `isinstance` branch to a base class or wrapper merely to save signature changes.
+- **Exceptions.** References to concrete types are allowed only at **creation boundaries**, such as a factory registry or `DetectorMap` selecting and constructing a subclass from configuration. Execution and parsing paths must remain independent of concrete subclass types.
+
+<!-- Add further cases using the format “### S-07. …” -->

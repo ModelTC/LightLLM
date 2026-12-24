@@ -1,0 +1,30 @@
+---
+name: contribute-code
+description: Apply LightLLM coding and testing conventions when changing Python code, inference backends, Triton kernels, or server components.
+---
+
+# Contribute to LightLLM
+
+English | [简体中文](SKILL_ZH.md)
+
+Apply these conventions to new and changed code. Follow nearby modules for names, terminology, units, and private prefixes. Leave unrelated signatures, calls, and declarations in place.
+
+## General conventions
+
+- **D-01 Field comments.** Write a separate Chinese comment for each new or changed field in a `Config`, `Metadata`, `Inputs`, `BuildInfo`, dataclass, or equivalent structure. Explain what it represents, who reads it, and relevant units, bounds, shape, dtype, padding, or tail handling. Update the comment when the name or meaning changes.
+- **D-02 Calls and types.** Annotate new parameters. Use explicit `name=value` arguments for new calls. Avoid hiding arguments behind `*args` or `**kwargs`. Keep idiomatic calls to built-ins, positional-only APIs, and methods such as `items.append(x)`. Name every Triton launch argument, including tensors, scalars, compile-time constants, and options such as `num_warps`.
+- **D-03 Production APIs.** Accept only inputs that inference needs. Keep test, benchmark, and reference functions, parameters, and branches in the relevant tests or benchmarks.
+- **D-04 State ownership.** Keep state, thresholds, configuration, and tile sizes local, on their owning objects, or in explicit parameters. Introduce module-level globals, cache singletons, or constants only when the user explicitly requests them.
+- **D-05 Declaration order.** Put public interfaces before private implementations in files, classes, and cohesive groups of code.
+- **D-07 Function boundaries.** Keep short, single-use steps inline. Extract functions for stable reuse, distinct complex responsibilities, or separate algorithms.
+- **D-12 Environment variables.** Read them through [envs_utils.py](../../../lightllm/utils/envs_utils.py). Reuse `enable_env_vars` for booleans and typed helpers for other values. Document the purpose, benefit, default, range, units, error and fallback behavior, activation time, and side effects in Chinese. Update both English and Chinese documentation for settings exposed to users or operators.
+
+## Specialized rules
+
+- For ZMQ channels between processes in one service, follow [D-06 on internal communication](references/service-internal-ipc.md).
+- For Triton kernels, parameters, or call sites, check [D-08 through D-11 on addressing and specialization](references/triton.md).
+- For optimized paths, attention backends, protocols, and polymorphic interfaces, consult [design rules S-01 through S-06](references/design.md).
+
+## Verification
+
+Run the affected `unit_tests/` and check changed Python files against the [repository configuration](../../../.pre-commit-config.yaml). For changes to model behavior, select scenarios from [inference-tests](../inference-tests/SKILL.md). Report which checks ran and which paths remain unverified.

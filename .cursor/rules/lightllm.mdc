@@ -1,0 +1,8 @@
+---
+description: LightLLM 开发、审查和验证流程
+alwaysApply: true
+---
+
+编写或修改代码前，读取并应用 @.agents/skills/contribute-code/SKILL_ZH.md 中的增量编码规范。
+审查改动时，按 @.agents/skills/ai-code-review/SKILL_ZH.md 中的范围和阈值执行。
+模型回归与性能采集按 @.agents/README_zh.md 选择对应入口。

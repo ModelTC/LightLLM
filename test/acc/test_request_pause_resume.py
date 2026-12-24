@@ -96,14 +96,18 @@ def main():
             "thinking_token_budget": args.thinking_token_budget,
             "guided_reasoning_end": args.reasoning_end_token_ids,
         }
-    from lightllm.server.tokenizer import get_tokenizer
+    from lightllm.server.tokenizer import encode_to_numpy, get_tokenizer
 
     tokenizer = get_tokenizer(args.model_dir)
     run_id = uuid.uuid4().hex
-    content_ids = tokenizer.encode("Continue the numbered explanation of language model inference and caching. ")
+    content_ids = encode_to_numpy(
+        tokenizer=tokenizer, prompt="Continue the numbered explanation of language model inference and caching. "
+    ).tolist()
 
     def build_prompt(index):
-        prefix_ids = tokenizer.encode(f"{run_id}-{index}: ", add_special_tokens=False)
+        prefix_ids = encode_to_numpy(
+            tokenizer=tokenizer, prompt=f"{run_id}-{index}: ", add_special_tokens=False
+        ).tolist()
         return (prefix_ids + content_ids * (args.input_tokens // len(content_ids) + 1))[: args.input_tokens]
 
     report = {"settings": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}}

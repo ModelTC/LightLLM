@@ -22,7 +22,7 @@ def main():
     args = parser.parse_args()
     if args.cpu_cache and args.server_log is None:
         parser.error("--cpu-cache requires --server-log")
-    from lightllm.server.tokenizer import get_tokenizer
+    from lightllm.server.tokenizer import encode_to_numpy, get_tokenizer
 
     tokenizer = get_tokenizer(args.model_dir)
     content = "Question: What is 2 + 3?\nAnswer: 5.\n"
@@ -39,7 +39,7 @@ def main():
         return text
 
     def generate(prompt_text, label, output_tokens=32):
-        input_ids = tokenizer.encode(prompt_text)
+        input_ids = encode_to_numpy(tokenizer=tokenizer, prompt=prompt_text).tolist()
         request_id = f"{run_id}-{label}"
         response = requests.post(
             args.url.rstrip("/") + "/generate",
