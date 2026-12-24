@@ -288,37 +288,37 @@ def test_local_singleflight_compiles_once(meta_env, monkeypatch):
         compiler.shutdown()
 
 
-def test_client_resets_connection_on_rpc_error(meta_env, monkeypatch):
+def test_client_exits_on_rpc_error(meta_env, monkeypatch):
     from lightllm.server.grammar_cache import client as client_module
 
+    assert client_module.RPC_TIMEOUT_SECONDS >= 150
     sock_addr = get_abstract_unix_socket_address("grammar_cache", meta_env)
     store = GrammarMetadataStore(max_items=4, validate_only=True)
     server = GrammarMetadataServer(store, socket_address=sock_addr)
     _start_server_in_background(server)
-    client = GrammarMetadataClient(socket_address=sock_addr, worker_id="reconnect-test")
+    client = GrammarMetadataClient(socket_address=sock_addr, worker_id="fail-fast-test")
+    exit_codes = []
+
+    class _ExitCalled(BaseException):
+        pass
+
+    def fake_exit(code):
+        exit_codes.append(code)
+        raise _ExitCalled()
+
     try:
 
         async def run():
             assert await client.lookup_validated(("v14", "regex", "x")) is False
-            broken_conn = client._connection
-            orig_close = broken_conn.close
-            closed_flags = []
-            broken_conn.close = lambda: (closed_flags.append(True), orig_close())
 
-            def fail_once(*args, **kwargs):
-                raise TimeoutError("simulated rpc timeout")
+            def fail_obtain(*args, **kwargs):
+                raise EOFError("connection closed by peer")
 
-            orig_obtain = client_module.obtain
-            monkeypatch.setattr(client_module, "obtain", fail_once)
-            with pytest.raises(TimeoutError):
+            monkeypatch.setattr(client_module, "obtain", fail_obtain)
+            monkeypatch.setattr(client_module.os, "_exit", fake_exit)
+            with pytest.raises(_ExitCalled):
                 await client.lookup_validated(("v14", "regex", "x"))
-            assert closed_flags == [True]
-            assert client._connection is None
-
-            monkeypatch.setattr(client_module, "obtain", orig_obtain)
-            await client.record_validated(("v14", "regex", "x"))
-            assert await client.lookup_validated(("v14", "regex", "x")) is True
-            assert client._connection is not None
+            assert exit_codes == [1]
 
         asyncio.run(run())
     finally:
@@ -405,9 +405,9 @@ def test_disconnect_reclaims_uncommitted_write_immediately(meta_env):
 
 @pytest.mark.parametrize(
     "publish_error",
-    [EOFError("connection closed by peer"), ValueError("size mismatch"), RuntimeError("executor shutdown")],
+    [ServerBusyError("shm full", status_code=503), ValueError("size mismatch"), RuntimeError("executor shutdown")],
 )
-def test_try_publish_payload_degrades_gracefully_on_rpc_or_io_errors(meta_env, monkeypatch, publish_error):
+def test_try_publish_payload_degrades_gracefully_on_capacity_or_io_errors(meta_env, monkeypatch, publish_error):
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
         compiler = OutputGrammarCompiler(
@@ -468,33 +468,20 @@ def test_shm_io_executor_is_isolated_from_saturated_compile_pool(meta_env, monke
         compiler.shutdown()
 
 
-def test_compile_skips_lookup_when_disabled_and_bounds_lookup_timeout(meta_env, monkeypatch):
+@pytest.mark.parametrize("cache_kwargs", [{"max_cache_bytes": 0}, {"max_cache_bytes": 64 * 1024, "max_entry_bytes": 0}])
+def test_compile_skips_lookup_when_cache_disabled(meta_env, monkeypatch, cache_kwargs):
     info = _byte_tokenizer_info()
     with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        disabled = OutputGrammarCompiler(object(), 257, [256], max_cache_bytes=0)
+        disabled = OutputGrammarCompiler(object(), 257, [256], **cache_kwargs)
     try:
 
         async def forbid_lookup(key):
-            raise AssertionError("lookup must be skipped when max_cache_bytes == 0")
+            raise AssertionError("lookup must be skipped when shared caching is disabled")
 
         monkeypatch.setattr(disabled._meta, "lookup", forbid_lookup)
         assert asyncio.run(disabled.compile("regex", "ab"))
     finally:
         disabled.shutdown()
-
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        bounded = OutputGrammarCompiler(object(), 257, [256], timeout=0.05, max_cache_bytes=64 * 1024)
-    try:
-
-        async def slow_lookup(key):
-            await asyncio.sleep(1.0)
-            return ("miss", None)
-
-        monkeypatch.setattr(bounded._meta, "lookup", slow_lookup)
-        with pytest.raises(ValueError, match="timed out"):
-            asyncio.run(bounded.compile("regex", "ab"))
-    finally:
-        bounded.shutdown()
 
 
 def test_run_local_job_cleans_inflight_and_cancels_future_on_cancel(meta_env, monkeypatch):
@@ -534,7 +521,7 @@ def test_run_local_job_cleans_inflight_and_cancels_future_on_cancel(meta_env, mo
         compiler.shutdown()
 
 
-def test_store_clamps_entry_bytes_to_total_shm_ceiling_and_record_validated_degrades(meta_env, monkeypatch):
+def test_store_clamps_entry_bytes_to_total_shm_ceiling(meta_env):
     store = GrammarMetadataStore(
         max_items=4, max_cache_bytes=128, max_entry_bytes=64, max_total_shm_bytes=16, shm_reserve_bytes=0
     )
@@ -543,16 +530,3 @@ def test_store_clamps_entry_bytes_to_total_shm_ceiling_and_record_validated_degr
         assert store.stats()["shm_rejects"] == 0
     finally:
         store.shutdown()
-
-    info = _byte_tokenizer_info()
-    with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-        compiler = OutputGrammarCompiler(object(), 257, [256], validate_only=True)
-    try:
-
-        async def fail_record(key):
-            raise EOFError("metadata connection lost")
-
-        monkeypatch.setattr(compiler._meta, "record_validated", fail_record)
-        asyncio.run(compiler.validate("regex", "ab"))
-    finally:
-        compiler.shutdown()

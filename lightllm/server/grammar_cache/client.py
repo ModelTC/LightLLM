@@ -10,11 +10,15 @@ from rpyc.utils.classic import obtain
 from rpyc.utils.factory import unix_connect
 
 from lightllm.utils.error_utils import ServerBusyError
+from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_grammar_cache_unix_socket_address
 
 from .metadata_store import MetaKey
 
-RPC_TIMEOUT_SECONDS = 30
+logger = init_logger(__name__)
+
+# Intra-node RPyC runs inside the trusted domain; use a generous timeout and fail fast on transport errors.
+RPC_TIMEOUT_SECONDS = 150
 
 
 class GrammarMetadataClient:
@@ -69,18 +73,18 @@ class GrammarMetadataClient:
 
     def _call(self, method: str, *args):
         with self._lock:
-            if self._connection is None or self._connection.closed:
-                self._connection = unix_connect(
-                    self.socket_address,
-                    config={"allow_pickle": False, "sync_request_timeout": self.rpc_timeout_s},
-                )
             try:
+                if self._connection is None or self._connection.closed:
+                    self._connection = unix_connect(
+                        self.socket_address,
+                        config={"allow_pickle": False, "sync_request_timeout": self.rpc_timeout_s},
+                    )
                 return obtain(getattr(self._connection.root, method)(*args))
-            except Exception:
-                # Clear potentially broken or desynchronized RPyC connection (e.g. after timeout/EOF).
-                try:
-                    self._connection.close()
-                except Exception:
-                    pass
-                self._connection = None
-                raise
+            except Exception as exc:
+                logger.exception(
+                    "grammar cache rpyc call failed, method=%s, address=%r: %s",
+                    method,
+                    self.socket_address,
+                    exc,
+                )
+                os._exit(1)

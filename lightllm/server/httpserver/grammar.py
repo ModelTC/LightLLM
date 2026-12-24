@@ -129,16 +129,11 @@ class OutputGrammarCompiler:
 
     async def validate(self, kind: str, value: str) -> None:
         key = self._make_key(kind, value)
-        deadline = time.monotonic() + self.timeout
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
-        try:
-            if await asyncio.wait_for(self._meta.lookup_validated(key), timeout=remaining):
-                return
-        except asyncio.TimeoutError as exc:
-            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
-        await self._await_local_singleflight(key=key, kind=kind, value=value, is_validation=True, deadline=deadline)
+        if await self._meta.lookup_validated(key):
+            return
+        await self._await_local_singleflight(
+            key=key, kind=kind, value=value, is_validation=True, deadline=time.monotonic() + self.timeout
+        )
 
     async def compile(self, kind: str, value: str) -> bytes:
         if self.validate_only:
@@ -152,13 +147,7 @@ class OutputGrammarCompiler:
             )
         read_retries = 0
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
-            try:
-                status, data = await asyncio.wait_for(self._meta.lookup(key), timeout=remaining)
-            except asyncio.TimeoutError as exc:
-                raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s") from exc
+            status, data = await self._meta.lookup(key)
             if status == "ready":
                 entry_id, payload_len = data
                 remaining = deadline - time.monotonic()
@@ -231,10 +220,7 @@ class OutputGrammarCompiler:
         try:
             if job.is_validation:
                 await loop.run_in_executor(self._executor, self._compile_for_validation, kind, value)
-                try:
-                    await self._meta.record_validated(key)
-                except (ServerBusyError, OSError, EOFError, RuntimeError) as exc:
-                    logger.warning("Skipping shared grammar validation cache update: %s", exc)
+                await self._meta.record_validated(key)
                 result = None
             else:
                 payload = await loop.run_in_executor(self._executor, self._compile, kind, value)
@@ -279,15 +265,12 @@ class OutputGrammarCompiler:
                 else:
                     write_artifact_bytes(entry_id, payload)
             except BaseException:
-                try:
-                    await self._meta.abort_write(entry_id, write_token)
-                except Exception:
-                    logger.warning("Failed to abort grammar SHM write entry_id=%d", entry_id, exc_info=True)
+                await self._meta.abort_write(entry_id, write_token)
                 raise
             commit_status, _ = await self._meta.commit_write(entry_id, write_token)
             if commit_status != "ready":
                 logger.warning("Grammar SHM write expired before commit for entry_id=%d", entry_id)
-        except (ServerBusyError, OSError, EOFError, ValueError, RuntimeError) as exc:
+        except (ServerBusyError, OSError, ValueError, RuntimeError) as exc:
             logger.warning("Skipping shared grammar cache write: %s", exc)
 
     async def _read_payload(self, entry_id: int, payload_len: int) -> bytes:
