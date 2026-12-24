@@ -2,6 +2,7 @@ import os
 import tempfile
 import time
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -40,6 +41,7 @@ class DiskCacheWorker:
         disk_cache_dir: Optional[str] = None,
     ):
         self.cpu_cache_client = cpu_cache_client
+        self._pending_reads = deque()
         self._pages_all_idle = False
 
         assert disk_cache_storage_size > 0
@@ -88,13 +90,33 @@ class DiskCacheWorker:
                     f"disk cache task '{cond_name}' wait timeout after "
                     f"{TASK_WAIT_TIMEOUT_S:.1f}s, aborting task to avoid hang"
                 )
-                try:
-                    self.service.abort(task)
-                except Exception as e:
-                    logger.error(f"disk cache abort task failed: {e}")
+                # Reads handle timeout and polling errors together in load_pages.
+                if cond_name != "ready":
+                    try:
+                        self.service.abort(task)
+                    except Exception as e:
+                        logger.error(f"disk cache abort task failed: {e}")
                 return False
             time.sleep(0.001)
         return True
+
+    def reap_pending_reads(self) -> None:
+        # Only the manager loop drains this queue. Match threads append when
+        # LightMem cannot confirm that a read stopped writing to its pages.
+        for _ in range(len(self._pending_reads)):
+            task, pages = self._pending_reads.popleft()
+            try:
+                safe = task.data_safe()
+            except Exception:
+                safe = False
+            if not safe:
+                self._pending_reads.append((task, pages))
+                continue
+            self.cpu_cache_client.lock.acquire_sleep1ms()
+            try:
+                self.cpu_cache_client.recycle_pages(pages)
+            finally:
+                self.cpu_cache_client.lock.release()
 
     def run(self) -> None:
         while True:
@@ -191,7 +213,8 @@ class DiskCacheWorker:
         return max(0, first_missing_pos - start_pos)
 
     # 从磁盘读取数据到内存
-    def load_pages(self, hashs: List[int], page_indexes: List[int], start_pos: int = 0) -> bool:
+    def load_pages(self, hashs: List[int], page_indexes: List[int], start_pos: int = 0) -> Optional[bool]:
+        """Return success, or None if the worker must release the read's pages later."""
         if not hashs or not page_indexes or len(hashs) != len(page_indexes):
             return False
         if start_pos < 0 or start_pos >= len(hashs):
@@ -208,6 +231,18 @@ class DiskCacheWorker:
             page_indexes = page_indexes[start_pos:]
         kv_indexer = torch.tensor(page_indexes, dtype=torch.int32, device="cpu")
         task = self.service.create(hash_128s=hashs, kv_page_indexer=kv_indexer, mode="r")
-        if not self._wait_task(task, "ready"):
+        try:
+            ready = self._wait_task(task, "ready")
+        except Exception:
+            logger.exception("Disk cache read failed while waiting for completion")
+            ready = False
+        if not ready:
+            # Stop in-flight reads before the manager recycles their destination pages.
+            try:
+                self.service.abort(task)
+            except Exception:
+                logger.exception("Disk read abort failed, deferring page release until completion")
+                self._pending_reads.append((task, page_indexes))
+                return None
             return False
         return all(state == PyState.Finished for state in task.state())
