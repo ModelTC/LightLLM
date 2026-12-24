@@ -1,0 +1,220 @@
+---
+name: ai-code-review
+description: >-
+  Standardized 6-step automated AI code review workflow for the LightLLM repository.
+  Use when asked to review a pull request, branch diff, commit, or local changes.
+  Evaluate PR scope and value, propose or apply simpler designs, find P0/P1
+  bugs with ignore rules and real-environment checks, review incremental code
+  details, run 3 convergence passes and optional 200+ boundary tests on a real
+  small model, and deliver a final Markdown report.
+---
+
+# LightLLM automated AI code review
+
+English | [简体中文](SKILL_ZH.md)
+
+Use this workflow for code reviews in the LightLLM repository.
+
+## Confirm the review settings
+
+Confirm both settings before starting. Honor any choices the user has already given without asking again.
+
+1. **May the reviewer edit code automatically?** (`yes` / `no`)
+   - **No, review only.** In Steps 2–4, describe simpler solutions, report `P0`/`P1` bugs and list violations in the diff. Leave the code unchanged.
+   - **Yes, automatic edits.** Apply simpler designs in Step 2, fix confirmed `P0`/`P1` bugs in Step 3 and correct incremental violations in Step 4. **A Step 1 `REJECT` still forbids all edits.**
+2. **Run final tests on a real model in Step 5.3?** (`yes` / `no`)
+   - **Yes.** After the three passes in Step 5.1 converge and the required checks in Step 5.2 pass, run Step 5.3 on a real small model with 200+ boundary cases.
+   - **No.** Skip Step 5.3. Still complete Step 5.1 and, **whenever the reviewer edited code**, the unit tests and basic checks in Step 5.2. Record “Final model tests disabled at the user's request” in Step 6.
+
+If a choice is missing, wait for the user to confirm before changing code or starting a model service.
+
+## Review workflow
+
+### Step 1. Assess the scope and value of the PR
+
+Before reading the implementation in detail, compare the PR title and description, commit messages and diff. Decide **whether the change is worth merging and whether its scope is clear**. Check both criteria below.
+
+#### 1.1 Single responsibility
+
+- **Rule.** One PR should fix **one problem**, add **one feature** or implement **one optimization**. Keep unrelated work separate.
+- **Look for**
+  - Feature work mixed with unrelated bug fixes or extensive reformatting, reordering or refactoring.
+  - Edits to multiple subsystems with no direct causal link or a diff unrelated to the PR title and description.
+  - Debug scripts, temporary logging, local experiments or unexplained incidental optimizations.
+- **Allow related changes.** Tests, necessary adaptations to callers or interfaces and directly related updates to configuration, comments or documentation can all support the same goal.
+- **Action.** For multiple independent goals, group the changes by purpose, give file paths and explain how to split them into independent PRs. For serious scope problems, issue `REJECT` and ask for separate submissions.
+
+#### 1.2 System benefit and cost to architecture and readability
+
+- **Rule.** Establish the measurable benefit to the system. **Reject an optimization with negligible system benefit when it also damages the architecture, introduces unnecessary complexity or reduces readability or maintainability.**
+- **Evaluate**
+  - **System impact.** Does the optimization address a real bottleneck or hot path? Look for end-to-end or representative benchmarks. Identify conclusions that rely only on isolated microbenchmarks or assumptions, such as saving microseconds on a cold path.
+  - **Cost.** Look for implicit global state, dependencies across layers, bypassed abstractions, obscure workarounds, extensive duplication, special cases and ongoing maintenance.
+  - **Trade-off.** Compare the magnitude and reach of the benefit with the damage to component boundaries and future maintenance. When the risk or complexity is high and benefits are tiny or unsupported, preserve the simpler design and reject the change.
+- **Allow justified complexity.** Correctness, security and stability fixes or measured hot-path optimizations may need more code. Judge them by system behavior and evidence. Line count alone cannot justify rejection.
+- **Evidence for rejection.** Explain which execution path changes and why its system benefit is negligible or unproven. Identify the affected architectural boundaries or readability problems with file paths and line numbers. For a real problem, describe a simpler, less invasive alternative or specify the missing benchmarks.
+
+#### Step 1 decision
+
+- **Proceed** when the PR has one clear purpose and demonstrated value or a reasonable cost to benefit ratio.
+- **Reject or return for splitting (`REJECT`)** if the PR mixes substantially unrelated work or its minimal benefit comes at the cost of architecture and readability. **Go straight to Step 6. Skip Steps 2–5. Do not edit code even if automatic edits were allowed.** Give the decision, evidence and proposed split or alternative. Omit minor style comments. Flag any urgent risk of severe security issues or data corruption.
+
+---
+
+### Step 2. Examine the design and propose a simpler solution
+
+After Step 1 passes, read the relevant functions, callers, callees and module boundaries to understand the change and its purpose. **Look for a simpler, more direct implementation**. Consult the [simplification rules](./references/simplification-rules.md) for matching cases. Consider all four dimensions.
+
+- **Simplicity.** Could the change use fewer abstractions, redundant states, nested blocks, branches or layers of indirection?
+- **Coupling.** Can the change affect fewer modules, clarify dependency direction or avoid coupling unrelated modules or layers?
+- **Cohesion.** Does each piece of logic live in the function or module responsible for its state?
+- **Readability.** Do control flow and names make the intent and boundaries clear at a glance?
+
+#### Trade-offs
+
+- **Allow modest duplication.** A small amount of repetition can be easier to understand than a general abstraction, layers of wrappers or indirect callbacks introduced solely to deduplicate.
+- **Preserve correctness and contracts.** Retain functionality, boundary conditions, performance requirements and necessary safeguards.
+- **Avoid forced changes.** If the design is already simple and clear and there is no clear improvement, say “The current solution is sufficiently simple.”
+
+#### Deliverables and execution
+
+When a simpler, clearer solution exists, follow the chosen review mode.
+
+- **Review only (default).** Describe the full alternative, including
+  1. The main redundancy, coupling or readability issues, with files and line numbers.
+  2. The recommended solution with key changes, brief pseudocode or an example.
+  3. Improvements in simplicity, coupling, cohesion and readability, plus any remaining duplication or trade-offs.
+- **Automatic edits allowed.** If the user requested optimization or fixes and the alternative preserves behavior and constraints, **apply it directly**. Briefly compare the structures before and after the change and include validation results.
+
+---
+
+### Step 3. Find bugs and effects on adjacent modules
+
+After assessing the design, examine the changed code and its direct callers and callees for two kinds of defects.
+
+- **Defects in the change.** Check logic, boundary cases, null values, exception handling, races, deadlocks, lock ownership, resource or reference-count leaks, dtype and shape mismatches, index overflow and numerical errors.
+- **Regressions in related modules.** Check callers' and callees' interface and semantic contracts, side effects on shared state, configuration and metadata, changed assumptions across modules and related branches or paths that still rely on old behavior.
+
+#### Severity
+
+- **P0 (critical).** Certain or highly likely crashes, hangs or deadlocks, silent data corruption or incorrect output, severe security flaws.
+- **P1 (serious).** Incorrect results on specific real paths, races, resource or memory leaks, broken contracts with neighboring modules, significant performance or stability regressions.
+- **P2 (minor).** Low-risk edge cases, local robustness issues and noncritical performance or maintainability concerns.
+
+#### Reporting and automatic fixes
+
+- **Report only `P0` and `P1` bugs by default.** Keep the user's attention on significant issues.
+- **Apply the [bug ignore rules](./references/bug-ignore-rules.md) before reporting.** Check for intentional behavior and already established exceptions.
+- **Prove reachability under real startup and runtime conditions.** Trace argument validation, initialization and upstream guarantees. Exclude hypothetical or injected states that the real service cannot reach.
+- **Include `P2` only when explicitly requested.**
+- **Automatic fixes allowed.** Make minimal fixes for confirmed **`P0` and `P1`** bugs. Validate each fix with targeted checks and report the original issue, the change and results. Leave decisions about design trade-offs and cases that cannot be fixed safely to the user.
+- Confirm every reported or fixed bug in context. Provide **severity (P0/P1), file and line number, trigger, failure mechanism, effects on related modules and a recommended or applied fix**. If none qualify, say “No P0/P1 bugs found.”
+
+---
+
+### Step 4. Review implementation details
+
+After checking for bugs, apply the [implementation rules](./references/code-detail-rules.md), which draw on the [coding conventions](../contribute-code/SKILL.md).
+
+#### Naming
+
+Review **function, variable and class names**, including method and parameter names, introduced or changed in the diff.
+
+- **First, match local conventions.** Follow adjacent modules for case, private `_` prefixes, domain vocabulary, common prefixes and suffixes and naming patterns for similar operators and classes.
+- **Then check precision and readability.** Names should convey responsibilities, meaning, units and state boundaries. Avoid misleading names, vague wording and obscure abbreviations. Keep short, unambiguous names that already communicate intent.
+- **Limits on automatic renaming.** If edits are authorized, rename local or internal identifiers within a controlled scope and newly introduced names whose references can all be updated. Get confirmation for changes to public APIs, configuration fields or cross-repository contracts.
+
+#### Scope and output
+
+- **Check only the diff.** Limit checks and edits to added or modified lines, new functions and calls, and new or changed fields and names. Leave untouched legacy code alone.
+- **Resolve conflicts.** Follow the [coding conventions](../contribute-code/SKILL.md) except for explicit review overrides in the [implementation rules](./references/code-detail-rules.md), such as `D-02`.
+- **Action**
+  - Review only (default). For each finding, provide the rule ID, file and line number, violation, any suggested replacement name and the smallest correction.
+  - Automatic edits allowed. Make minimal corrections to the diff using the [implementation rules](./references/code-detail-rules.md) and naming guidance. Report files, locations, rule IDs and renames. Leave semantic trade-offs, the need for global state and changes to external contracts to the user.
+
+---
+
+### Step 5. Perform three review passes and test boundary cases on a real small model
+
+Complete the review passes first. Start a real service for broad boundary testing only once the review converges.
+
+#### 5.1 Repeat Steps 1–4 for three passes
+
+- **Run Steps 1–4 three times** unless Step 1 returns `REJECT`, which goes directly to Step 6. Start each independent pass from the latest code. After automatic edits, review the updated diff through all four steps to catch new defects and missed effects on related modules.
+- **Keep stable decisions.** Focus later passes on changes and missed issues. Avoid reversing sound structural choices from earlier passes as you move between simplification and rule checks.
+- **Exit criteria (at most three passes).** Proceed to Steps 5.2 and 5.3 only after **no new valid issues emerge**. If pass three still finds new `P0`/`P1` bugs or unresolved implementation or architecture issues, **stop**. Report findings for each pass, explain what remains unsettled and leave the decision to the user.
+
+#### 5.2 Mandatory unit tests and basic checks after edits, even when final model tests are disabled
+
+- **Whenever the reviewer edits code in Steps 2, 3 or 4, run unit tests even if Step 5.3 is disabled.** Run the affected modules' `unit_tests/`. Where coverage is missing, add targeted tests when possible and run them to completion.
+- **Static checks.** For edited `.py` files, run a syntax check such as `python3 -m py_compile` and the read-only checks from `.pre-commit-config.yaml` using `black --check --line-length=120 --target-version=py310` and `flake8 --max-line-length=120`.
+- If GPUs or tools are unavailable, identify each skipped check and its specific blocker. Claim success only for completed checks.
+
+#### 5.3 Start a relevant small model and run 200+ boundary cases when enabled
+
+> If the user disabled final model tests, skip this subsection, retain the requirements of Step 5.2 and record “Final model tests disabled at the user's request” in Step 6.
+
+- **Model and configuration.** Start a **real service** and prefer a **small model** that exercises the changed path. Consult [inference-tests](../inference-tests/SKILL.md) for relevant launch examples. Ensure the settings activate the affected branches and features.
+- **Coverage and quality.** Design and run **at least 200 distinct boundary cases** based on the changed logic, input domain, runtime states and neighboring modules. Cover applicable combinations of empty, very short and long inputs, aligned and unaligned length, page, chunk and batch boundaries, special characters, multibyte text and special tokens, concurrency, cancellation, pause and resume, invalid or missing arguments and key feature switches. Exclude duplicate requests. If the domain genuinely has fewer than 200 independent boundaries, report the actual maximum. Avoid artificial combinations to meet a quota.
+- **Assertions and cleanup**
+  - Assert against **a baseline, reference implementation or explicit invariant**, such as token ID or logprob agreement, state and reference counts returning to zero or numerical error tolerances. HTTP 200 alone is insufficient. Check logs for crashes, hangs, stack traces and resource anomalies.
+  - Clean up the temporary processes and files created for the test. **Keep temporary test scripts, logs and artifacts out of the repository diff.**
+  - Report the findings and convergence status of each pass, the model and launch arguments, categories of boundary cases and pass/fail counts. Include a minimal reproduction and log summary for each failure.
+  - If a GPU, model weights or deployment prerequisites are missing, state the limitation and verification gap. Never report unexecuted tests as passed.
+
+---
+
+### Step 6. Deliver a final Markdown report
+
+After the preceding steps or an immediate Step 1 rejection, summarize the review in **Markdown**. Include all of the following.
+
+- **Verdict.** Choose `Pass`, `Needs user action` or `Reject (REJECT)` and give one sentence explaining why.
+- **Purpose and value.** Describe the problem, feature or optimization, actual system benefit and scope.
+- **PR changes.** Summarize affected modules, key files and implementation logic.
+- **Reviewer changes and findings**
+  - Simplification (Step 2). Explain the changes applied or present the simpler alternative.
+  - Bugs (Step 3). List `P0` and `P1` findings with location, real trigger, impact and fix status. Include `P2` only on explicit request.
+  - Incremental details and naming (Step 4). List corrected violations and renames with rule IDs and identify decisions left to the user.
+- **Review and verification (Step 5).** Summarize all three passes, unit tests and static checks for reviewer edits, real-model results for 200+ boundary cases and outstanding gaps.
+
+#### Suggested report template
+
+```markdown
+## Final AI code review report
+
+- **Verdict**  `Pass` | `Needs user action` | `Reject (REJECT)`
+- **Settings**  Automatic edits `yes` / `no` | Final model tests `yes` / `no`
+- **Summary**  Explain the decision in one sentence.
+
+### Purpose and value
+Describe the problem, benefit to the system and whether the PR has one clear purpose.
+
+### PR changes
+- Summarize the main changes and implementation by module or file.
+
+### Reviewer changes and recommendations
+- **Simplification (Step 2)**  Describe changes applied or proposed. If none, write “The current solution is sufficiently simple.”
+- **Bugs (Step 3, P0/P1 only)**  For each issue, give severity, location, real trigger, impact and status (fixed automatically or awaiting user analysis). If none, write “No P0/P1 bugs found.”
+- **Implementation details (Step 4, diff only)**  Include rule IDs, corrections, naming adjustments and pending decisions. If none, write “No incremental rule or naming issues found.”
+
+### Review and verification (Step 5)
+- **Three passes**  Summarize the findings in passes 1, 2 and 3 and whether they converged.
+- **Unit tests and basic checks (required after edits)**  List actual `unit_tests/`, syntax checks and read-only `black` and `flake8` commands and results. Identify cases with no edits or environmental limitations.
+- **Real small model and 200+ boundary cases**  Give the model, key launch arguments, counts by category and in total, pass/fail counts and failure reproductions. If disabled, write “Final model tests disabled at the user's request.” If blocked, explain why.
+
+### Outstanding issues and recommendations
+- List decisions, verification gaps, proposed splits or alternatives. Write “None” if complete.
+```
+
+## Final checklist
+
+Before delivering the report, verify each item.
+
+- [ ] Both settings were confirmed or explicitly supplied by the user.
+- [ ] Every file and line number was verified against the actual source or diff.
+- [ ] Step 1 evaluated responsibility and value. Any `REJECT` includes evidence and a proposed split or alternative.
+- [ ] Every reported `P0`/`P1` passed the [bug ignore rules](./references/bug-ignore-rules.md) and is reachable in the real service. `P2` was excluded by default.
+- [ ] Step 4 checks and edits covered only added or changed code and left legacy code untouched.
+- [ ] Step 5 accurately reports all three passes, the unit tests and static checks required after edits, and either the 200+ case results, “Final model tests disabled at the user's request” or the environmental limitations.
+- [ ] The Step 6 Markdown report includes the verdict, PR purpose, PR changes and reviewer changes.
+- [ ] Local untracked temporary files were excluded from findings.
