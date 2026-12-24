@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import threading
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from lightllm.server.grammar_cache.client import GrammarMetadataClient
 from lightllm.server.grammar_cache.metadata_store import (
@@ -32,52 +34,8 @@ from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
-_ASYNC_SHM_IO_THRESHOLD_BYTES = 1024 * 1024
-_POLL_MIN_S = 0.005
-_POLL_MAX_S = 0.05
-_MAX_READ_RETRIES = 3
 
-
-class _LocalMetadataAdapter:
-    """Async adapter wrapping an in-process ``GrammarMetadataStore`` (single-worker PD master / tests)."""
-
-    def __init__(self, store: GrammarMetadataStore, worker_id: str = "local"):
-        self.store = store
-        self.worker_id = worker_id
-
-    async def lookup(self, key: MetaKey) -> Tuple[str, Optional[tuple]]:
-        return self.store.lookup(key)
-
-    async def register_write(self, key: MetaKey, payload_len: int) -> Tuple[str, Optional[tuple]]:
-        return self.store.register_write(self.worker_id, key, payload_len)
-
-    async def commit_write(self, entry_id: int, write_token: str) -> Tuple[str, Optional[tuple]]:
-        return self.store.commit_write(self.worker_id, entry_id, write_token)
-
-    async def abort_write(self, entry_id: int, write_token: str) -> bool:
-        return self.store.abort_write(self.worker_id, entry_id, write_token)
-
-    async def lookup_validated(self, key: MetaKey) -> bool:
-        return self.store.lookup_validated(key)
-
-    async def record_validated(self, key: MetaKey) -> None:
-        self.store.record_validated(key)
-
-    async def stats(self) -> Dict[str, int]:
-        return self.store.stats()
-
-    def close(self) -> None:
-        self.store.shutdown()
-
-
-@dataclass
-class _LocalJob:
-    is_validation: bool
-    loop: asyncio.AbstractEventLoop
-    future: asyncio.Future
-
-
-def create_output_grammar_compiler(args, tokenizer):
+def create_output_grammar_compiler(args: Any, tokenizer: Any) -> Optional["OutputGrammarCompiler"]:
     """Create a grammar compiler backed by the RPyC metadata LRU server (or local store for 1-worker pd_master)."""
     if args.output_constraint_mode != "xgrammar":
         return None
@@ -108,7 +66,7 @@ class OutputGrammarCompiler:
 
     def __init__(
         self,
-        tokenizer,
+        tokenizer: Any,
         vocab_size: int,
         eos_ids: Sequence[int],
         timeout: float = 30.0,
@@ -122,14 +80,18 @@ class OutputGrammarCompiler:
         malloc_trim_min_bytes: int = 16 * 1024 * 1024,
         validation_trim_min_bytes: int = 4 * 1024 * 1024,
         malloc_trim_interval_s: float = 10.0,
-        metadata_backend=None,
+        metadata_backend: Any = None,
     ):
         import xgrammar as xgr
 
         self.timeout = float(timeout)
         self.vocab_size = vocab_size
         self.validate_only = bool(validate_only)
-        self.tokenizer_info = create_tokenizer_info(tokenizer, vocab_size, list(eos_ids))
+        self.tokenizer_info = create_tokenizer_info(
+            tokenizer=tokenizer,
+            vocab_size=vocab_size,
+            eos_ids=list(eos_ids),
+        )
         self._serialization_version = xgr.get_serialization_version()
         self._compiler = None
         self._compiler_lock = threading.Lock()
@@ -193,7 +155,11 @@ class OutputGrammarCompiler:
                         )
                     continue
             if status == "writing":
-                await self._sleep_until_retry(kind, deadline, data[0] if data else _POLL_MAX_S)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
+                hint_s = data[0] if data else _POLL_MAX_S
+                await asyncio.sleep(min(remaining, max(_POLL_MIN_S, min(_POLL_MAX_S, float(hint_s)))))
                 continue
             return await self._await_local_singleflight(
                 key=key, kind=kind, value=value, is_validation=False, deadline=deadline
@@ -297,12 +263,6 @@ class OutputGrammarCompiler:
             )
         return read_artifact_bytes(entry_id, payload_len)
 
-    async def _sleep_until_retry(self, kind: str, deadline: float, hint_s: float) -> None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ValueError(f"{kind} grammar compilation timed out after {self.timeout:g}s")
-        await asyncio.sleep(min(remaining, max(_POLL_MIN_S, min(_POLL_MAX_S, float(hint_s)))))
-
     def _make_key(self, kind: str, value: str) -> MetaKey:
         return (self._serialization_version, kind, value)
 
@@ -343,3 +303,52 @@ class OutputGrammarCompiler:
         del grammar
         if memory_size_bytes >= self._validation_trim_min_bytes or self._trim_pending:
             self._trim_pending = not maybe_malloc_trim(min_interval_s=self._malloc_trim_interval_s)
+
+
+# --- 本地适配器、单飞任务结构与私有默认参数 ---
+_ASYNC_SHM_IO_THRESHOLD_BYTES = 1024 * 1024
+_POLL_MIN_S = 0.005
+_POLL_MAX_S = 0.05
+_MAX_READ_RETRIES = 3
+
+
+class _LocalMetadataAdapter:
+    """Async adapter wrapping an in-process ``GrammarMetadataStore`` (single-worker PD master / tests)."""
+
+    def __init__(self, store: GrammarMetadataStore, worker_id: str = "local"):
+        self.store = store
+        self.worker_id = worker_id
+
+    async def lookup(self, key: MetaKey) -> Tuple[str, Optional[tuple]]:
+        return self.store.lookup(key)
+
+    async def register_write(self, key: MetaKey, payload_len: int) -> Tuple[str, Optional[tuple]]:
+        return self.store.register_write(worker_id=self.worker_id, key=key, payload_len=payload_len)
+
+    async def commit_write(self, entry_id: int, write_token: str) -> Tuple[str, Optional[tuple]]:
+        return self.store.commit_write(worker_id=self.worker_id, entry_id=entry_id, write_token=write_token)
+
+    async def abort_write(self, entry_id: int, write_token: str) -> bool:
+        return self.store.abort_write(worker_id=self.worker_id, entry_id=entry_id, write_token=write_token)
+
+    async def lookup_validated(self, key: MetaKey) -> bool:
+        return self.store.lookup_validated(key)
+
+    async def record_validated(self, key: MetaKey) -> None:
+        self.store.record_validated(key)
+
+    async def stats(self) -> Dict[str, int]:
+        return self.store.stats()
+
+    def close(self) -> None:
+        self.store.shutdown()
+
+
+@dataclass
+class _LocalJob:
+    # 是否为 pd_master 仅校验任务（True 时不序列化、不写共享 SHM，仅记录 validated key）
+    is_validation: bool
+    # 创建该单飞任务的 asyncio 事件循环，确保仅在同事件循环内合并等待者
+    loop: asyncio.AbstractEventLoop
+    # 承载编译结果或校验异常的 Future，等待者通过 asyncio.shield 共享结果并隔离取消
+    future: asyncio.Future

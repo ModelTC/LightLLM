@@ -74,4 +74,13 @@ class GrammarMetadataClient:
                     self.socket_address,
                     config={"allow_pickle": False, "sync_request_timeout": self.rpc_timeout_s},
                 )
-            return obtain(getattr(self._connection.root, method)(*args))
+            try:
+                return obtain(getattr(self._connection.root, method)(*args))
+            except Exception:
+                # Clear potentially broken or desynchronized RPyC connection (e.g. after timeout/EOF).
+                try:
+                    self._connection.close()
+                except Exception:
+                    pass
+                self._connection = None
+                raise

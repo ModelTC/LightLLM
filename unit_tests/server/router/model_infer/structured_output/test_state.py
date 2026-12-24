@@ -51,6 +51,23 @@ def test_model_grammar_cache_enforces_byte_budget(monkeypatch):
     assert trim_calls == []
 
 
+def test_model_grammar_cache_skips_oversized_cpp_object_without_evicting_hot_entries():
+    from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
+
+    def load(payload):
+        if payload == b"huge":
+            return SimpleNamespace(memory_size_bytes=100)
+        return SimpleNamespace(memory_size_bytes=4)
+
+    cache = _DigestGrammarCache(loader=load, maxsize=4, max_cache_bytes=10, max_entry_bytes=10)
+    hot = cache(b"ok")
+    assert cache(b"ok") is hot
+    huge = cache(b"huge")
+    assert huge.memory_size_bytes == 100
+    assert cache.cache_info().currsize == 1
+    assert cache(b"ok") is hot
+
+
 def test_sampling_preparation_without_constraint_buffers():
     req = make_req()
     manager = SimpleNamespace(req_to_bitmask=None, req_to_bitmask_enabled=None)

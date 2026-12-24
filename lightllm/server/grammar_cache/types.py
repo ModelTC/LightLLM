@@ -2,6 +2,7 @@
 
 import errno
 import os
+from typing import Any
 
 from lightllm.utils.shm_utils import create_or_link_shm
 
@@ -11,7 +12,7 @@ def shm_name_for_artifact(entry_id: int) -> str:
     return f"gcache_{int(entry_id)}"
 
 
-def check_shm_capacity(shm, reserve_bytes: int = 0) -> None:
+def check_shm_capacity(shm: Any, reserve_bytes: int = 0) -> None:
     """Ensure /dev/shm can back ``shm.size`` plus ``reserve_bytes`` without triggering SIGBUS."""
     try:
         stats = os.fstatvfs(shm._fd)

@@ -280,3 +280,74 @@ def test_local_singleflight_compiles_once(meta_env, monkeypatch):
     finally:
         release.set()
         compiler.shutdown()
+
+
+def test_client_resets_connection_on_rpc_error(meta_env, monkeypatch):
+    from lightllm.server.grammar_cache import client as client_module
+
+    sock_addr = get_abstract_unix_socket_address("grammar_cache", meta_env)
+    store = GrammarMetadataStore(max_items=4, validate_only=True)
+    server = GrammarMetadataServer(store, socket_address=sock_addr)
+    server.start_background()
+    client = GrammarMetadataClient(socket_address=sock_addr, worker_id="reconnect-test")
+    try:
+
+        async def run():
+            assert await client.lookup_validated(("v14", "regex", "x")) is False
+            broken_conn = client._connection
+            orig_close = broken_conn.close
+            closed_flags = []
+            broken_conn.close = lambda: (closed_flags.append(True), orig_close())
+
+            def fail_once(*args, **kwargs):
+                raise TimeoutError("simulated rpc timeout")
+
+            orig_obtain = client_module.obtain
+            monkeypatch.setattr(client_module, "obtain", fail_once)
+            with pytest.raises(TimeoutError):
+                await client.lookup_validated(("v14", "regex", "x"))
+            assert closed_flags == [True]
+            assert client._connection is None
+
+            monkeypatch.setattr(client_module, "obtain", orig_obtain)
+            await client.record_validated(("v14", "regex", "x"))
+            assert await client.lookup_validated(("v14", "regex", "x")) is True
+            assert client._connection is not None
+
+        asyncio.run(run())
+    finally:
+        client.close()
+        server.close()
+
+
+def test_create_shm_enospc_evicts_resident_and_raises_503(meta_env, monkeypatch):
+    from lightllm.server.grammar_cache import metadata_store as ms_module
+
+    store = GrammarMetadataStore(
+        max_items=4, max_cache_bytes=128, max_entry_bytes=64, max_total_shm_bytes=128, shm_reserve_bytes=0
+    )
+    try:
+        status, (e1, t1) = store.register_write("w1", ("v14", "regex", "r1"), 16)
+        assert status == "write"
+        write_artifact_bytes(e1, b"a" * 16)
+        assert store.commit_write("w1", e1, t1)[0] == "ready"
+        assert store.stats()["resident_items"] == 1
+
+        orig_shm = ms_module.ServiceSharedMemory
+        attempts = []
+
+        def flaky_shm(*, name, create=False, size=0):
+            if create:
+                attempts.append(name)
+                raise OSError(errno.ENOSPC, "no space left on device")
+            return orig_shm(name=name, create=create, size=size)
+
+        monkeypatch.setattr(ms_module, "ServiceSharedMemory", flaky_shm)
+        with pytest.raises(ServerBusyError) as exc_info:
+            store.register_write("w1", ("v14", "regex", "r2"), 16)
+        assert exc_info.value.status_code == 503
+        assert len(attempts) == 2
+        assert store.stats()["resident_items"] == 0
+        assert store.stats()["shm_rejects"] == 1
+    finally:
+        store.shutdown()

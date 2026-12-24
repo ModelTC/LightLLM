@@ -79,7 +79,7 @@ class OutputConstraintStateFactory:
 
 
 class _DigestGrammarCache:
-    """LRU cache keyed by a payload digest with explicit serialized-byte limits."""
+    """LRU cache keyed by a payload digest with explicit ``memory_size_bytes`` limits."""
 
     def __init__(
         self,
@@ -121,6 +121,8 @@ class _DigestGrammarCache:
 
         grammar = self._loader(payload)
         entry_bytes = int(getattr(grammar, "memory_size_bytes", payload_len))
+        if entry_bytes > self._max_cache_bytes:
+            return grammar
         evicted = []
         evicted_bytes = 0
         with self._lock:

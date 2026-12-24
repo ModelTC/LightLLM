@@ -2,7 +2,7 @@
 
 import signal
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 import rpyc
 from rpyc.utils.classic import obtain
@@ -33,19 +33,21 @@ class GrammarMetadataService(rpyc.Service):
     def register_write(self, worker_id: str, version: str, kind: str, value: str, payload_len: int):
         worker_id, version, kind, value, payload_len = obtain((worker_id, version, kind, value, payload_len))
         try:
-            return self.store.register_write(worker_id, (version, kind, value), int(payload_len))
+            return self.store.register_write(
+                worker_id=worker_id, key=(version, kind, value), payload_len=int(payload_len)
+            )
         except ServerBusyError as exc:
             return ("busy", (int(exc.status_code), exc.message))
 
     @rpyc.exposed
     def commit_write(self, worker_id: str, entry_id: int, write_token: str):
         worker_id, entry_id, write_token = obtain((worker_id, entry_id, write_token))
-        return self.store.commit_write(worker_id, int(entry_id), write_token)
+        return self.store.commit_write(worker_id=worker_id, entry_id=int(entry_id), write_token=write_token)
 
     @rpyc.exposed
     def abort_write(self, worker_id: str, entry_id: int, write_token: str) -> bool:
         worker_id, entry_id, write_token = obtain((worker_id, entry_id, write_token))
-        return self.store.abort_write(worker_id, int(entry_id), write_token)
+        return self.store.abort_write(worker_id=worker_id, entry_id=int(entry_id), write_token=write_token)
 
     @rpyc.exposed
     def lookup_validated(self, version: str, kind: str, value: str) -> bool:
@@ -74,7 +76,7 @@ class GrammarMetadataServer:
     ):
         self.store = store
         self.socket_address = socket_address if socket_address is not None else get_grammar_cache_unix_socket_address()
-        default_reap = min(5.0, max(0.05, store._write_timeout_s / 4.0))
+        default_reap = min(5.0, max(0.05, store.write_timeout_s / 4.0))
         self.reap_interval_s = default_reap if reap_interval_s is None else max(0.02, float(reap_interval_s))
         self._stop_event = threading.Event()
         self._reaper_thread: Optional[threading.Thread] = None
@@ -120,7 +122,7 @@ class GrammarMetadataServer:
         self._reaper_thread.start()
 
 
-def start_grammar_cache_server(args, pipe_writer) -> None:
+def start_grammar_cache_server(args: Any, pipe_writer: Any) -> None:
     """Process entrypoint launched by ``process_manager.start_submodule_processes``."""
     import setproctitle
 
@@ -135,7 +137,7 @@ def start_grammar_cache_server(args, pipe_writer) -> None:
     # Metadata-only service never imports xgrammar or loads the tokenizer.
     server = GrammarMetadataServer(create_grammar_metadata_store(args))
 
-    def _handle_signal(signum, frame) -> None:
+    def _handle_signal(signum: int, frame: Any) -> None:
         if server._server is not None:
             server._server.close()
 

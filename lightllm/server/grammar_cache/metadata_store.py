@@ -1,11 +1,13 @@
 """Minimal thread-safe metadata LRU managing POSIX SHM creation, write timeouts, and eviction."""
 
+from __future__ import annotations
+
 from collections import OrderedDict
 from dataclasses import dataclass
 import errno
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from lightllm.utils.error_utils import ServerBusyError
@@ -24,19 +26,6 @@ DEFAULT_SHM_RESERVE_BYTES = 256 * 1024 * 1024
 DEFAULT_WRITE_TIMEOUT_S = 60.0
 
 MetaKey = Tuple[str, str, str]  # (serialization_version, kind, value)
-
-
-@dataclass
-class _Entry:
-    entry_id: int
-    key: MetaKey
-    payload_len: int
-    shm_name: str
-    state: str  # "writing" | "ready"
-    write_owner: Optional[str] = None
-    write_token: Optional[str] = None
-    write_deadline: float = 0.0
-    unlinked: bool = False
 
 
 class GrammarMetadataStore:
@@ -61,7 +50,7 @@ class GrammarMetadataStore:
         )
         self._max_total_shm_bytes = max(0, int(max_total_shm_bytes))
         self._shm_reserve_bytes = max(0, int(shm_reserve_bytes))
-        self._write_timeout_s = max(0.001, float(write_timeout_s))
+        self.write_timeout_s = max(0.001, float(write_timeout_s))
 
         self._lock = threading.RLock()
         self._entries: Dict[int, _Entry] = {}
@@ -146,7 +135,7 @@ class GrammarMetadataStore:
                 state="writing",
                 write_owner=worker_id,
                 write_token=write_token,
-                write_deadline=time.monotonic() + self._write_timeout_s,
+                write_deadline=time.monotonic() + self.write_timeout_s,
             )
             self._entries[entry_id] = entry
             self._writing[key] = entry_id
@@ -282,7 +271,7 @@ class GrammarMetadataStore:
                 expired.append(entry)
                 logger.warning(
                     "Grammar SHM write timed out after %.1fs; reclaiming entry_id=%d bytes=%d owner=%s",
-                    self._write_timeout_s,
+                    self.write_timeout_s,
                     entry_id,
                     entry.payload_len,
                     entry.write_owner,
@@ -291,8 +280,8 @@ class GrammarMetadataStore:
 
     def _create_shm_with_retry_locked(self, *, shm_name: str, size: int) -> None:
         for attempt in range(2):
-            shm = ServiceSharedMemory(name=shm_name, create=True, size=size)
             try:
+                shm = ServiceSharedMemory(name=shm_name, create=True, size=size)
                 check_shm_capacity(shm, reserve_bytes=self._shm_reserve_bytes)
             except OSError as exc:
                 if exc.errno == errno.ENOSPC and attempt == 0:
@@ -345,7 +334,7 @@ class GrammarMetadataStore:
                 logger.exception("Failed to unlink grammar artifact SHM %s", entry.shm_name)
 
 
-def create_grammar_metadata_store(args) -> GrammarMetadataStore:
+def create_grammar_metadata_store(args: Any) -> GrammarMetadataStore:
     """Construct the node-wide ``GrammarMetadataStore`` from startup args and env limits."""
     from lightllm.utils.envs_utils import (
         get_grammar_cache_max_bytes,
@@ -365,3 +354,25 @@ def create_grammar_metadata_store(args) -> GrammarMetadataStore:
         write_timeout_s=get_grammar_cache_write_timeout_s(),
         validate_only=getattr(args, "run_mode", None) == "pd_master",
     )
+
+
+@dataclass
+class _Entry:
+    # 单调递增的缓存条目 ID，同时用于派生唯一的 POSIX SHM 逻辑名，由 GrammarMetadataStore 维护
+    entry_id: int
+    # 缓存逻辑键 (serialization_version, kind, value)，用于在 resident/writing 索引间映射
+    key: MetaKey
+    # 序列化 JSON UTF-8 字节长度，单位为字节，用于容量预算记账与读取长度校验
+    payload_len: int
+    # 带服务前缀的完整 POSIX SHM 名称，用于 create/unlink 对应共享内存段
+    shm_name: str
+    # 条目生命周期状态："writing"（写入租约中）或 "ready"（已提交可读取）
+    state: str
+    # 当前持有写入租约的 worker 标识；commit/abort 时用于归属校验，ready 后置为 None
+    write_owner: Optional[str] = None
+    # 写入租约一次性令牌；防止超时回收后的迟到 commit/abort 误操作新条目，ready 后置为 None
+    write_token: Optional[str] = None
+    # 写入超时截止 monotonic 时间戳（秒）；超过后由惰性扫描或后台 reaper 回收并 unlink
+    write_deadline: float = 0.0
+    # 幂等标记：该条目对应的 POSIX SHM 是否已执行 unlink，防止重复删除
+    unlinked: bool = False

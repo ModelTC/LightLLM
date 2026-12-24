@@ -556,7 +556,7 @@ def get_grammar_cache_max_total_shm_bytes() -> int:
 def get_grammar_shm_reserve_bytes() -> int:
     """写入共享 XGrammar SHM 产物前要求 ``/dev/shm`` 保留的最低空闲字节数（默认 256 MiB，非负整数，重启生效）。
 
-    作用：写入前通过 ``fstatvfs`` 检查可用空间，空间不足时先尝试淘汰未引用常驻条目，仍不足则拒绝写入返回 503。
+    作用：写入前通过 ``fstatvfs`` 检查可用空间，空间不足时先尝试淘汰常驻条目，仍不足则跳过写入共享缓存（服务端返回 503 由客户端捕获降级）。
     价值：避免 Linux POSIX SHM 延迟分配触发 ``SIGBUS`` 导致服务进程崩溃。
     约束：单位为字节，非负整数；负数或非法值会记录警告并回退默认值 256 MiB。
     """

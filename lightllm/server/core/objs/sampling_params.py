@@ -556,9 +556,7 @@ class SamplingParams(ctypes.Structure):
         在仅校验模式（如 pd_master）下跳过序列化并返回 None；否则返回编译产物供调用方直接复用，
         避免超过单条缓存上限的语法在后续 _generate 中重复编译与序列化。
         """
-        if getattr(compiler, "validate_only", False):
-            return await self.get_compiled_grammar(compiler, validate_only=True)
-        return await self.get_compiled_grammar(compiler)
+        return await self.get_compiled_grammar(compiler, validate_only=bool(getattr(compiler, "validate_only", False)))
 
     async def get_compiled_grammar(self, compiler, validate_only: bool = False) -> Optional[bytes]:
         """获取编译器缓存中的结果，未命中时执行异步编译；无输出约束或仅校验时返回 None。"""
