@@ -558,6 +558,21 @@ class SamplingParams(ctypes.Structure):
         """
         return await self.get_compiled_grammar(compiler, validate_only=bool(getattr(compiler, "validate_only", False)))
 
+    def _check_thinking_budget_config(self) -> None:
+        """Validate finite thinking budgets against this node's configuration."""
+        if self.constraint_out_params.thinking_token_budget < 0:
+            return
+        args = get_env_start_args()
+        if args.disable_thinking_budget:
+            raise ValueError("thinking_token_budget is disabled by --disable_thinking_budget")
+        if not args.reasoning_parser:
+            raise ValueError("thinking_token_budget requires --reasoning_parser")
+        # GPT-OSS's grammar marker is a final-header suffix, not a complete Harmony message transition.
+        if args.reasoning_parser.lower() == "gpt-oss":
+            raise ValueError("thinking_token_budget is not supported by the gpt-oss reasoning parser")
+        if args.target_vocab_topk_sampling is not None:
+            raise ValueError("thinking_token_budget requires disabling --target_vocab_topk_sampling")
+
     async def get_compiled_grammar(self, compiler, validate_only: bool = False) -> Optional[bytes]:
         """获取编译器缓存中的结果，未命中时执行异步编译；无输出约束或仅校验时返回 None。"""
         # P/D 节点准入也复用该边界校验转发过来的 SamplingParams
@@ -588,21 +603,6 @@ class SamplingParams(ctypes.Structure):
                     return None
                 return await compiler.compile(kind, constraint.to_str())
         return None
-
-    def _check_thinking_budget_config(self) -> None:
-        """按当前节点配置校验有限的 thinking budget 参数。"""
-        if self.constraint_out_params.thinking_token_budget < 0:
-            return
-        args = get_env_start_args()
-        if args.disable_thinking_budget:
-            raise ValueError("thinking_token_budget is disabled by --disable_thinking_budget")
-        if not args.reasoning_parser:
-            raise ValueError("thinking_token_budget requires --reasoning_parser")
-        # GPT-OSS 的语法标记只是最终 header 后缀，并非完整的 Harmony 消息切换边界
-        if args.reasoning_parser.lower() == "gpt-oss":
-            raise ValueError("thinking_token_budget is not supported by the gpt-oss reasoning parser")
-        if args.target_vocab_topk_sampling is not None:
-            raise ValueError("thinking_token_budget requires disabling --target_vocab_topk_sampling")
 
     def to_dict(self):
         return {
