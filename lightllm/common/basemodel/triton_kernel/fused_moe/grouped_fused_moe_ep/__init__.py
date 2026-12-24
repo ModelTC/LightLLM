@@ -38,3 +38,4 @@ __all__ = [
     "set_mk_alignment_for_contiguous_layout",
     "use_sm100_mega_moe",
 ]
+from .fp4_nvls_trtllm import nvls_trtllm_moe_impl, use_sm103_nvls_trtllm_moe

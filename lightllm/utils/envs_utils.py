@@ -507,3 +507,61 @@ def get_pd_master_haproxy_keep_alive_timeout_seconds() -> int:
 @lru_cache(maxsize=None)
 def get_lightllm_url_pool_maxsize() -> int:
     return int(os.getenv("LIGHTLLM_URL_POOL_MAXSIZE", 512))
+
+
+@lru_cache(maxsize=None)
+def get_trtllm_moe_autotune_cache_paths() -> tuple[str, ...]:
+    """返回 SM103 NVLS TRTLLM-Gen FP4 MoE 的 FlashInfer AutoTuner 配置缓存文件路径列表。
+
+    作用与解决的问题：
+        通过 ``LIGHTLLM_TRTLLM_MOE_AUTOTUNE_CACHE`` 指定预调优的 FlashInfer MoE tactic JSON 文件，
+        避免线上服务每次重启重复搜索 tactic 或落入低效默认 tactic。
+
+    取值、边界与生效方式：
+        支持以冒号 ``:`` 分隔的多个文件路径；未设置或为空白时返回空元组（不加载外部缓存）。
+        修改后需重启服务生效。路径不存在的文件会在加载阶段被跳过。
+    """
+    raw = os.getenv("LIGHTLLM_TRTLLM_MOE_AUTOTUNE_CACHE", "").strip()
+    if not raw:
+        return ()
+    return tuple(path.strip() for path in raw.split(":") if path.strip())
+
+
+@lru_cache(maxsize=None)
+def get_nvls_trtllm_moe_max_tokens(is_prefill: bool) -> int:
+    """返回 SM103 NVLS TRTLLM-Gen FP4 MoE 对称显存缓冲区单 rank 支持的最大 token 数。
+
+    作用与解决的问题：
+        控制 NVLS multimem P2P 双缓冲 symmetric memory 的最大行数（单 rank），确保 prefill/decode
+        批次不会越界，同时避免按过大容量过度占用显存。
+
+    环境变量优先级与默认值：
+        - Prefill（``is_prefill=True``）：优先读取 ``LIGHTLLM_PREFILL_TRTLLM_NVLS_MAX_TOKENS``；
+          未设置时回退至 ``NUM_MAX_DISPATCH_TOKENS_PER_RANK_PREFILL``（若未设置则默认 ``16640``）。
+        - Decode（``is_prefill=False``）：读取 ``LIGHTLLM_MEGA_MOE_MAX_TOKENS``，默认 ``640``。
+
+    取值、边界与生效方式：
+        需为正整数（单位：tokens/rank）；非整数或 ``<= 0`` 会直接抛出 ``ValueError``。
+        修改后需重启服务生效。
+    """
+    if is_prefill:
+        raw = os.getenv("LIGHTLLM_PREFILL_TRTLLM_NVLS_MAX_TOKENS", "").strip()
+        if raw:
+            env_name = "LIGHTLLM_PREFILL_TRTLLM_NVLS_MAX_TOKENS"
+        else:
+            raw = os.getenv("NUM_MAX_DISPATCH_TOKENS_PER_RANK_PREFILL", "").strip()
+            if not raw:
+                return 16640
+            env_name = "NUM_MAX_DISPATCH_TOKENS_PER_RANK_PREFILL"
+    else:
+        raw = os.getenv("LIGHTLLM_MEGA_MOE_MAX_TOKENS", "").strip()
+        if not raw:
+            return 640
+        env_name = "LIGHTLLM_MEGA_MOE_MAX_TOKENS"
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{env_name} must be a positive integer, got {raw!r}") from exc
+    if val <= 0:
+        raise ValueError(f"{env_name} must be > 0, got {val}")
+    return val

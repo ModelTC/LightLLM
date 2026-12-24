@@ -737,6 +737,19 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
     * ``fp4``，仅支持 SM100 GPU
     * ``None`` (默认)
 
+    在 SM100/SM103 GPU 的 EP4/EP8 FP4 MoE 场景下，可通过以下环境变量启用与配置 NVLS multimem P2P +
+    FlashInfer TRTLLM-Gen FP4 MoE 路径（布尔开关遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` /
+    ``TRUE`` / ``1`` 启用，大小写不敏感；所有变量修改后需重启服务生效）：
+
+    * ``LIGHTLLM_TRTLLM_NVLS_MOE``（默认 ``False``）：启用 SM103 NVLS multimem P2P + FlashInfer TRTLLM-Gen FP4 MoE。
+    * ``LIGHTLLM_NVLS_SE_OVERLAP``（默认 ``False``）：将 shared expert 放到独立 CUDA side stream 与路由 MoE 并行。
+    * ``LIGHTLLM_NVLS_SE_EARLY``（默认 ``False``）：在 decode 阶段将 shared expert 提前至 router 之前发射以重叠路由与通信。
+    * ``LIGHTLLM_KEEP_NVLS_MOE_RAW_WEIGHTS``（默认 ``False``）：保留重排前的原始 FP4 权重显存；默认释放以节约显存。
+    * ``LIGHTLLM_TRTLLM_MOE_AUTOTUNE_CACHE``（默认空）：冒号分隔的 FlashInfer MoE AutoTuner JSON 缓存路径列表。
+    * ``LIGHTLLM_PREFILL_TRTLLM_NVLS_MAX_TOKENS``（正整数，默认回退 ``NUM_MAX_DISPATCH_TOKENS_PER_RANK_PREFILL`` 或 ``16640``）：
+      prefill 阶段单 rank 对称缓冲区最大 token 数。
+    * ``LIGHTLLM_MEGA_MOE_MAX_TOKENS``（正整数，默认 ``640``）：decode 阶段单 rank 对称缓冲区最大 token 数。
+
 .. option:: --vit_quant_type
 
     ViT 量化方法，可选值：

@@ -1,6 +1,9 @@
+from typing import Optional, Tuple
+
 import torch
 import triton
 from lightllm.common.basemodel import TransformerLayerInferTpl
+from lightllm.utils.envs_utils import enable_env_vars
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttConfig, CxSWAAttInputs
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, hc_pre_norm
@@ -589,10 +592,19 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
 
     # ------------------------------------------------------------------ moe
     def _ffn_shared_expert(
-        self, input, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight
+        self,
+        input,
+        infer_state: DeepseekV4InferStateInfo,
+        layer_weight: DeepseekV4TransformerLayerWeight,
+        use_custom_tm: bool = True,
     ):
         input = input.view(-1, self.embed_dim_)
-        gate_up = layer_weight.gate_up_proj.mm(input)
+        alloc_fn = (
+            self.alloc_tensor
+            if use_custom_tm
+            else lambda shape, dtype: torch.empty(size=shape, dtype=dtype, device=input.device)
+        )
+        gate_up = layer_weight.gate_up_proj.mm(input, use_custom_tensor_mananger=use_custom_tm)
         if (
             isinstance(layer_weight.down_proj.quant_method, DeepGEMMFP8w8a8B128QuantizationMethod)
             and layer_weight.down_proj.quant_method.use_ue8m0_scales
@@ -603,14 +615,14 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
                 layer_weight.down_proj.quant_method.block_size,
                 layer_weight.down_proj.mm_param.weight.dtype,
                 limit=self.swiglu_limit,
-                alloc_func=self.alloc_tensor,
+                alloc_func=alloc_fn,
             )
             shared.scale = scale
             del gate_up
             # FP8 输入不再携带原始激活 dtype，由调用方保留浮点输出类型。
-            out = self.alloc_tensor((input.size(0), layer_weight.down_proj.mm_param.weight.shape[0]), input.dtype)
-            return layer_weight.down_proj.mm(shared, out=out)
-        shared = self.alloc_tensor((input.size(0), gate_up.size(1) // 2), input.dtype)
+            out = alloc_fn((input.size(0), layer_weight.down_proj.mm_param.weight.shape[0]), input.dtype)
+            return layer_weight.down_proj.mm(shared, out=out, use_custom_tensor_mananger=use_custom_tm)
+        shared = alloc_fn((input.size(0), gate_up.size(1) // 2), input.dtype)
         silu_and_mul_fwd(
             gate_up,
             shared,
@@ -619,7 +631,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             clamp_up_add_one=False,
         )
         del gate_up
-        return layer_weight.down_proj.mm(shared)
+        return layer_weight.down_proj.mm(shared, use_custom_tensor_mananger=use_custom_tm)
 
     def _ffn_mega_moe(
         self,
@@ -672,6 +684,41 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             out = out + shared
         return self._tpsp_reduce(input=out, infer_state=infer_state)
 
+    def _get_se_overlap_state(
+        self, device: torch.device
+    ) -> Tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]:
+        state = getattr(self, "_se_overlap_state", None)
+        if state is None:
+            state = (
+                torch.cuda.Stream(device=device),
+                torch.cuda.Event(enable_timing=False),
+                torch.cuda.Event(enable_timing=False),
+            )
+            self._se_overlap_state = state
+        return state
+
+    def _launch_shared_expert_async(
+        self,
+        x: torch.Tensor,
+        infer_state: DeepseekV4InferStateInfo,
+        layer_weight: DeepseekV4TransformerLayerWeight,
+    ) -> Tuple[torch.Tensor, torch.cuda.Event]:
+        main_stream = torch.cuda.current_stream(x.device)
+        se_stream, ev_fork, ev_done = self._get_se_overlap_state(device=x.device)
+        ev_fork.record(main_stream)
+        se_stream.wait_event(ev_fork)
+        x.record_stream(se_stream)
+        with torch.cuda.stream(se_stream):
+            shared = self._ffn_shared_expert(
+                input=x,
+                infer_state=infer_state,
+                layer_weight=layer_weight,
+                use_custom_tm=False,
+            )
+            ev_done.record(se_stream)
+        shared.record_stream(main_stream)
+        return shared, ev_done
+
     def _ffn_ep(
         self,
         x,
@@ -679,8 +726,48 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         layer_weight: DeepseekV4TransformerLayerWeight,
         topk_weights,
         topk_indices,
+        early_shared: Optional[Tuple[torch.Tensor, torch.cuda.Event]] = None,
     ):
         experts = layer_weight.experts
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep.fp4_nvls_trtllm import (
+            nvls_trtllm_moe_impl,
+            use_sm103_nvls_trtllm_moe,
+        )
+
+        if use_sm103_nvls_trtllm_moe(
+            quant_method=getattr(experts, "quant_method", None),
+            is_prefill=bool(infer_state.is_prefill),
+            num_experts=layer_weight.n_routed_experts,
+            topk=self.num_experts_per_tok,
+            w13=getattr(experts, "w13", None),
+        ):
+            # 环境变量 LIGHTLLM_NVLS_SE_OVERLAP（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1）：
+            # 作用：在 NVLS TRTLLM-Gen FP4 MoE 路径下，将 shared expert 放到独立 CUDA side stream 与路由 MoE 并行执行。
+            # 约束：仅在 LIGHTLLM_TRTLLM_NVLS_MOE=1 时生效；side stream 禁用 custom tensor manager 以避免跨流显存复用竞态。
+            if early_shared is not None:
+                shared, ev_done = early_shared
+            elif enable_env_vars("LIGHTLLM_NVLS_SE_OVERLAP"):
+                shared, ev_done = self._launch_shared_expert_async(
+                    x=x,
+                    infer_state=infer_state,
+                    layer_weight=layer_weight,
+                )
+            else:
+                shared = self._ffn_shared_expert(input=x, infer_state=infer_state, layer_weight=layer_weight)
+                ev_done = None
+            return nvls_trtllm_moe_impl(
+                hidden_states=x,
+                w13=experts.w13,
+                w2=experts.w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_indices,
+                layer_idx=self.layer_idx_,
+                is_prefill=bool(infer_state.is_prefill),
+                infer_state=infer_state,
+                activation_clamp=self.swiglu_limit,
+                shared_out=shared,
+                shared_ready_event=ev_done,
+            )
         if use_sm100_mega_moe(experts.quant_method):
             return self._ffn_mega_moe(x, infer_state, layer_weight, topk_weights, topk_indices)
         return experts.experts_with_topk(
@@ -698,9 +785,31 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
     def _ffn(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
         x = x.view(-1, self.embed_dim_)
         x = self._tpsp_allgather(input=x, infer_state=infer_state)
+        early_shared = None
+        # 环境变量 LIGHTLLM_NVLS_SE_EARLY（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1）：
+        # 作用：在 decode 阶段将 shared expert 提前至 router 选专家之前在 side stream 发射，与 router + NVLS AllGather 并行。
+        # 约束：仅在 enable_ep_moe 且 LIGHTLLM_TRTLLM_NVLS_MOE=1 的 decode 路径下生效。
+        if (
+            self.enable_ep_moe
+            and not infer_state.is_prefill
+            and enable_env_vars("LIGHTLLM_NVLS_SE_EARLY")
+            and enable_env_vars("LIGHTLLM_TRTLLM_NVLS_MOE")
+        ):
+            early_shared = self._launch_shared_expert_async(
+                x=x,
+                infer_state=infer_state,
+                layer_weight=layer_weight,
+            )
         topk_weights, topk_indices = self._select_experts(x, infer_state, layer_weight)
         if self.enable_ep_moe:
-            return self._ffn_ep(x, infer_state, layer_weight, topk_weights, topk_indices)
+            return self._ffn_ep(
+                x=x,
+                infer_state=infer_state,
+                layer_weight=layer_weight,
+                topk_weights=topk_weights,
+                topk_indices=topk_indices,
+                early_shared=early_shared,
+            )
         return self._ffn_tp(x, infer_state, layer_weight, topk_weights, topk_indices)
 
     def _select_experts(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
