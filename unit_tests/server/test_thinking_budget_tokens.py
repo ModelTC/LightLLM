@@ -299,7 +299,10 @@ def test_chat_completions_wires_thinking_budget_tokens_into_sampling_params(
             assert text == "</think>"
             return [128822]
 
-    async def generate(prompt: str, sampling_params: SamplingParams, multimodal_params: object, request: object = None):
+    async def generate(
+        prompt: str, sampling_params: SamplingParams, multimodal_params: object, request=None, compiled_grammar=None
+    ):
+        assert compiled_grammar is None
         captured["budget"] = sampling_params.constraint_out_params.thinking_token_budget
         captured["end_ids"] = sampling_params.constraint_out_params.guided_reasoning_end.to_list()
         yield 0, "done", {"id": 42, "prompt_tokens": 10}, FinishStatus(FinishStatus.FINISHED_STOP)

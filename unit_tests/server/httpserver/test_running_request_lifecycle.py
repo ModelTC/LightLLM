@@ -86,6 +86,46 @@ def _multimodal_params():
     return SimpleNamespace(audios=[], images=[], verify_and_preload=AsyncMock())
 
 
+@pytest.mark.parametrize("batch_size,stream", [(1, False), (2, False), (1, True)])
+def test_oversized_grammar_compiled_once_per_http_request(compiler, monkeypatch, batch_size, stream):
+    from lightllm.server import api_http, api_openai
+
+    manager = _make_manager(NodeRole.NORMAL)
+    manager.output_grammar_compiler = compiler
+    manager.tokenizer = None
+    manager.enable_multimodal = False
+    manager.args.chunked_prefill_size = 1
+    manager.alloc_req_id.side_effect = range(batch_size)
+    manager._alloc_shm_req_indexes = AsyncMock(side_effect=[[i] for i in range(batch_size)])
+    reqs = [MagicMock() for _ in range(batch_size)]
+    manager.shm_req_manager.async_get_req_obj_by_index = AsyncMock(side_effect=reqs)
+    manager.transfer_to_next_module_or_node = AsyncMock()
+    monkeypatch.setattr(api_http.g_objs, "httpserver_manager", manager)
+    monkeypatch.setattr(compiler.metadata_store, "_max_entry_bytes", 1)
+
+    async def results(*args):
+        yield 0, "{}", {"id": 256, "prompt_tokens": 1}, FinishStatus(FinishStatus.FINISHED_STOP)
+
+    manager._wait_to_token_package = results
+    request = api_openai.CompletionRequest(
+        model="test", prompt=["test"] * batch_size, stream=stream, response_format={"type": "json_object"}
+    )
+
+    async def run():
+        response = await api_openai.completions_impl(request, None)
+        if stream:
+            chunks = [chunk async for chunk in response.body_iterator]
+            assert chunks[-1].strip() == "data: [DONE]"
+
+    with patch.object(compiler, "_compile", wraps=compiler._compile) as compile_grammar:
+        asyncio.run(run())
+        compile_grammar.assert_called_once_with("grammar", "json")
+    assert not compiler.metadata_store._resident
+    for req in reqs:
+        req.set_compiled_grammar.assert_called_once()
+        assert req.set_compiled_grammar.call_args.args[0] is reqs[0].set_compiled_grammar.call_args.args[0]
+
+
 @pytest.mark.parametrize("mode", [NodeRole.NORMAL, NodeRole.P, NodeRole.D])
 @pytest.mark.parametrize("warm_cache", [False, True])
 def test_http_publishes_grammar_for_all_choices_before_forwarding(compiler, mode, warm_cache):
@@ -140,7 +180,9 @@ def test_http_publishes_grammar_for_all_choices_before_forwarding(compiler, mode
 def test_grammar_get_failure_precedes_request_admission_and_pd_handshake(mode):
     async def run():
         manager = _make_manager(mode)
-        manager.output_grammar_compiler = SimpleNamespace(compile=AsyncMock(side_effect=ValueError("compile failed")))
+        manager.output_grammar_compiler = SimpleNamespace(
+            validate_only=False, compile=AsyncMock(side_effect=ValueError("compile failed"))
+        )
         manager._alloc_shm_req_indexes = AsyncMock()
         params = SamplingParams()
         params.init(None, regular_constraint="ab", max_new_tokens=1, group_request_id=123)

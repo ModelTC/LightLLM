@@ -505,5 +505,67 @@ def get_pd_master_haproxy_keep_alive_timeout_seconds() -> int:
 
 
 @lru_cache(maxsize=None)
+def get_grammar_cache_max_total_shm_bytes() -> int:
+    """节点级共享 XGrammar 预分配 SHM 池容量上限（默认 512 MiB，至少 4096 字节，向下按 4 KiB 页对齐，重启生效）。
+
+    作用：控制服务端启动时预分配的单块 4 KiB 分页 POSIX SHM 池大小；
+    空闲页不足时按 LRU 淘汰旧条目，仍不足则跳过写入共享缓存，当前请求仍可继续使用本地编译结果。
+    价值：多 HTTP worker 共享同一份产物池，消除运行期频繁创建/删除小段 SHM 文件的开销与碎片问题，并限制 ``/dev/shm`` 占用。
+    约束：单位为字节，至少为 4096；小于 4096 或非法值会记录警告并回退默认值 512 MiB。
+    """
+    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", default=512 * 1024 * 1024, min_value=4096)
+
+
+@lru_cache(maxsize=None)
+def get_grammar_cache_max_entry_bytes() -> int:
+    """节点级共享 XGrammar 缓存池允许写入的单条序列化语法字节上限（默认 32 MiB，正整数，重启生效）。
+
+    作用：超限语法跳过共享缓存池，直接返回给当前请求写入请求槽 SHM（按槽复用）。
+    价值：防止单条超大语法驱逐高频中小语法或长期占用 ``/dev/shm``。
+    约束：单位为字节，必须为正整数；小于 1 或非法值会记录警告并回退默认值 32 MiB；
+    实际生效值为与 ``LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES`` 的较小值。
+    """
+    return _parse_int_env(name="LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=1)
+
+
+@lru_cache(maxsize=None)
+def get_model_grammar_cache_max_bytes() -> int:
+    """推理进程侧 XGrammar 语法缓存的总字节上限（默认 256 MiB，非负整数，重启生效）。
+
+    作用：按 ``CompiledGrammar.memory_size_bytes`` 限制推理进程 LRU 缓存总量，并以输入 payload 的 SHA-256 摘要作为 key。
+    价值：避免序列化 JSON 与 C++ 对象大小偏差（可达数倍），消除旧 lru_cache 长期持有完整序列化 bytes key 的内存膨胀。
+    约束：单位为字节；设为 0 表示关闭缓存；负数或非法值会记录警告并回退默认值。
+    """
+    return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES", default=256 * 1024 * 1024, min_value=0)
+
+
+@lru_cache(maxsize=None)
+def get_model_grammar_cache_max_entry_bytes() -> int:
+    """推理进程侧允许缓存的单条 XGrammar 语法 payload 字节上限（默认 32 MiB，非负整数，重启生效）。
+
+    作用：超出上限的语法仍会按请求反序列化执行，但跳过摘要计算与缓存写入，避免驱逐高频语法或长期驻留内存。
+    价值：保护推理进程稳态 RSS 并避免超大语法对缓存命中率与 SHA-256 计算的冲击。
+    约束：单位为字节；设为 0 表示不缓存任何条目；负数或非法值会记录警告并回退默认值；
+    实际生效值为与 ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES`` 的较小值。
+    """
+    return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=0)
+
+
+@lru_cache(maxsize=None)
 def get_lightllm_url_pool_maxsize() -> int:
     return int(os.getenv("LIGHTLLM_URL_POOL_MAXSIZE", 512))
+
+
+def _parse_int_env(name: str, default: int, min_value: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid %s=%r; using default %d", name, raw, default)
+        return default
+    if value < min_value:
+        logger.warning("Ignoring %s=%d (< %d); using default %d", name, value, min_value, default)
+        return default
+    return value

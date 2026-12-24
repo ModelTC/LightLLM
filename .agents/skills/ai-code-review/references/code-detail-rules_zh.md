@@ -91,6 +91,10 @@ def build_batch(req_ids: list[int]) -> Batch:
   - 配置、阈值、分块大小或状态优先通过参数显式传递，或放在类/配置对象/局部作用域内部定义。
   - 不要为了复用顺手把局部值抽成模块顶层的全大写常数，也不要自行引入隐藏的模块级可变全局状态。
   - 如确有必要新增模块级全局变量或全局常数，须先得到用户明确同意或指令。
+  - **核查方式与豁免**：审查时须逐文件扫描本次 diff 新增/修改的模块顶层赋值（`Assign`/`AnnAssign`），不要仅靠肉眼跳过；`logger`、`__all__` 及类型别名（如 `TypeAlias`）豁免。
+  - **自动化处置边界**（允许自动修改时）：
+    - **直接自动修改**：仅在本文件、本类或本模块默认参数内使用的阈值、重试次数、默认配置常量，直接内联为参数默认值、局部变量或类属性（同步更新本次 diff 内的测试引用）；
+    - **留待用户确认**：确实需要跨对象/跨模块共享的可变进程级全局状态（如全局锁、限频时间戳、缓存单例），或涉及对外公开契约/需与相邻模块既有公开常量对齐的顶层常量。
 
 ```python
 # 避免：模块顶层新增未要求的全局常数或可变缓存
@@ -108,7 +112,7 @@ def process_items(items: list[int], block_size: int = 128) -> None:
 - **来源**：[开发约定 D-05](../../contribute-code/SKILL_ZH.md)
 - **适用范围**：新写的文件、类和代码块。
 - **检查要点**：
-  - 文件中对外的函数、类、常量放在前面，只给本文件用的函数和常量放在后面。
+  - 文件中对外的函数、类、常量放在前面，只给本文件用的函数和常量放在后面（涉及常量时仅适用于按 `D-04` 确需保留的顶层常量，不鼓励新增顶层常量）。
   - 类中同样保持公开方法在前、私有方法在后。
   - 强内聚的代码块可以放在一起并用块注释与其他代码分开，但块内仍须保持公开在前、私有在后。
   - 修改旧代码时，不要为了调整顺序去搬动本次没碰到的声明。
@@ -417,4 +421,75 @@ def get_pd_master_tokenizer_threads() -> int:
     if threads <= 0:
         raise ValueError("LIGHTLLM_PD_MASTER_TOKENIZER_THREADS must be a positive integer")
     return threads
+```
+
+## D-13：类成员初始化禁止用 `max`/`min` 强行钳制参数范围
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的类 `__init__` 等成员初始化逻辑（不对未改动的老代码执行检查或修改）。
+- **检查要点**：
+  - 在类成员初始化时，不要使用 `max(0, int(x))`、`max(1, x)`、`min(limit, x)` 等方式默默将参数强制钳制到看似合理的范围，避免掩盖调用方的传参错误。
+  - 直接赋值给成员属性；如果参数存在取值范围限制，直接用 `assert` 断言明确暴露问题。
+  - 仅在需求或外部契约明确规定必须做饱和截断/钳制（并在注释或文档中写明）时例外。
+
+```python
+# 避免：初始化时用 max 强行钳制参数范围，掩盖非法输入
+class ShmPageManager:
+    def __init__(self, num_pages: int):
+        self.num_pages = max(0, int(num_pages))
+
+
+# 推荐：有范围限制时直接 assert 断言，再直接赋值
+class ShmPageManager:
+    def __init__(self, num_pages: int):
+        assert num_pages >= 0, f"num_pages must be non-negative, got {num_pages}"
+        self.num_pages = int(num_pages)
+```
+
+## D-14：RPyC 输入输出优先按值传递，禁止在远程 `netref` 上做业务操作
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的 RPyC `@rpyc.exposed` 服务端方法及客户端 RPC 调用（不对未改动的老代码执行检查或修改）。
+- **检查要点**：
+  - 在进入核心业务逻辑前，对 RPyC 接口的**输入参数与返回值**统一确保为本地值对象（不要直接持有或在远程 `netref` 代理对象上做遍历、修改、比较等操作，避免隐藏的跨进程往返与并发问题）。
+  - 接口契约优先使用 RPyC brine 可直接按值序列化的不可变类型（`str`、`int`、`float`、`bool`、`bytes`、`None` 以及由它们组成的 `tuple`），并在启用 `pickle` 的通道或存在代理风险时在边界处显式调用 `obtain(...)`。
+  - **注意 `allow_pickle=False` 边界**：`rpyc.utils.classic.obtain` 底层依赖 `pickle.loads(pickle.dumps(proxy))`；若两端配置了 `allow_pickle=False`，严禁传递 `list`/`dict` 等可变对象（会变成 `netref` 并在 `obtain(...)` 时抛 `ValueError: pickling is disabled`），必须改为 `tuple` 等值类型。
+
+```python
+# 避免：在 allow_pickle=False 下传入 list 等可变对象，或直接操作可能为 netref 的入参/返回值
+@rpyc.exposed
+def release_pages(self, page_indexes):
+    for p in page_indexes:  # 若为 netref，逐元素访问会触发远程 RPC
+        ...
+
+
+# 推荐：契约使用不可变值类型（tuple/int/str 等），并在 RPC 边界统一先 obtain
+@rpyc.exposed
+def release_pages(self, page_indexes) -> None:
+    pages = tuple(int(p) for p in obtain(page_indexes))
+    ...
+```
+
+## D-15：如非必要，禁止使用 `getattr` 读取 `args` 等参数对象的属性
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的代码（不对未改动的老代码执行检查或修改）。
+- **检查要点**：
+  - 如非必要，不要使用 `getattr(args, "foo", default)` 读取 `args`、`config`、参数对象或内部对象的已知属性；优先直接用 `args.foo` 访问。
+  - 直接访问能尽早暴露字段拼写错误、契约缺失或未初始化问题，避免被默认值静默掩盖。
+  - 仅在属性名确实是运行时动态字符串，或对象契约明确为可选/多态（且无统一接口）时才允许使用 `getattr`。
+
+```python
+# 避免：对已知参数对象使用 getattr 加默认值兜底，掩盖拼写错误或缺失字段
+if getattr(args, "output_constraint_mode", None) == "xgrammar" and getattr(args, "run_mode", None) in (
+    "normal",
+    "prefill",
+    "decode",
+):
+    ...
+
+
+# 推荐：直接通过属性访问
+if args.output_constraint_mode == "xgrammar" and args.run_mode in ("normal", "prefill", "decode"):
+    ...
 ```

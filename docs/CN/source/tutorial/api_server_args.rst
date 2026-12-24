@@ -444,6 +444,13 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
     HTTP 侧 grammar 编译等待超时，默认 ``30.0`` 秒，必须大于 0。
     非法语法、编译失败或超时会在推理和流式响应开始前返回 HTTP 400。
 
+    XGrammar 共享缓存池内存限制可通过以下环境变量配置（均为重启生效，非法值或越界值会记录警告并回退默认值）：
+
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES``: 节点级共享预分配 4 KiB 分页 POSIX SHM 池容量上限（默认 ``536870912``，即 512 MiB，至少 ``4096`` 字节，向下按 4 KiB 页对齐）。服务端启动时预分配单块 SHM 池，客户端提供 ``query`` / ``read`` / ``write`` 接口直接读写并在读后向服务端复核单调递增 ``alloc_mark_id``；复核未通过时回退本地编译，空闲页不足时先按 LRU 淘汰常驻条目，仍不足则跳过写入共享缓存，命中后写入当前请求槽 ``shm_grammar_{index}``（随请求槽复用）。
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: 节点级共享池单条可缓存序列化语法字节上限，默认 ``33554432``（32 MiB，正整数，实际生效值不超过总池容量）。超限语法跳过共享池，直接返回给当前请求写入请求槽 SHM。
+    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES``: 推理进程侧按 ``CompiledGrammar.memory_size_bytes`` 计量的语法缓存总字节上限，默认 ``268435456``（256 MiB，非负整数；设为 ``0`` 关闭缓存）。
+    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: 推理进程侧允许缓存的单条语法 payload 字节上限，默认 ``33554432``（32 MiB，非负整数；低于 ``4096`` 字节的语法直接加载不入缓存，设为 ``0`` 不缓存任何条目，实际生效值不超过总字节上限）。
+
 多模态参数
 ----------
 
