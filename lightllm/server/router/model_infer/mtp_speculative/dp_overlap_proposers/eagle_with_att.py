@@ -48,7 +48,7 @@ class DpOverlapEagleWithAttProposer(BaseDpOverlapProposer):
             )
             draft_inputs.append(draft_input)
 
-        self.backend.draft_models[0]._run_prefill(list(draft_inputs))
+        self.backend.draft_models[0]._run_prefill(draft_inputs)
 
     def propose_next_overlap(
         self,
@@ -122,7 +122,7 @@ class DpOverlapEagleWithAttProposer(BaseDpOverlapProposer):
         )
 
         draft_model = self.backend.draft_models[0]
-        extend_outputs = draft_model._run_decode(list(model_inputs))
+        extend_outputs = draft_model._run_decode(model_inputs)
         draft_token_ids_by_batch = []
         draft_hiddens_by_batch = []
         draft_seq_lens_by_batch = []
@@ -196,7 +196,7 @@ class DpOverlapEagleWithAttProposer(BaseDpOverlapProposer):
                 model_input.max_kv_seq_len = max_kv_seq_lens_by_batch[batch_index] + step
                 model_input.total_token_num = model_input.batch_size * model_input.max_kv_seq_len
 
-            draft_outputs = draft_model._run_decode(list(model_inputs))
+            draft_outputs = draft_model._run_decode(model_inputs)
             for batch_index, draft_output in enumerate(draft_outputs):
                 if self.enable_dynmaic_mtp:
                     draft_token_ids, draft_token_probs = self._gen_argmax_token_ids_and_prob(draft_output)

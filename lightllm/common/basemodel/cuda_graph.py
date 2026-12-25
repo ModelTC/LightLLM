@@ -4,6 +4,7 @@ import torch.distributed as dist
 import copy
 import bisect
 import math
+from typing import Callable
 import triton
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_env_start_args
@@ -100,29 +101,9 @@ class CudaGraph:
         else:
             return None
 
-    def _measure_replay_cost(self, graph_obj: torch.cuda.CUDAGraph, batch_size: int) -> None:
-        if not self.capture_infer_cost:
-            return
-
-        dist.barrier(group=dist.group.WORLD)
-        start_event = torch.cuda.Event(enable_timing=True)
-        end_event = torch.cuda.Event(enable_timing=True)
-        graph_obj.replay()
-        start_event.record()
-        graph_obj.replay()
-        end_event.record()
-        end_event.synchronize()
-        infer_cost_ms_tensor = torch.tensor(
-            [start_event.elapsed_time(end_event)],
-            dtype=torch.float32,
-            device="cuda",
-        )
-        dist.all_reduce(infer_cost_ms_tensor, op=dist.ReduceOp.MIN, group=dist.group.WORLD)
-        self.infer_cost_ms_by_batch_size[batch_size] = float(infer_cost_ms_tensor.item())
-
     def capture_decode(
         self,
-        decode_func,
+        decode_func: Callable[[tuple[InferStateInfo, ...]], tuple[ModelOutput, ...]],
         infer_states: tuple[InferStateInfo, ...],
     ) -> tuple[ModelOutput, ...]:
         """Capture the CUDA Graph for one or two decode microbatches."""
@@ -277,3 +258,23 @@ class CudaGraph:
             f"Capture overlap cudagraph success, batch_size <={self.max_batch_size} "
             f"and max_len_in_batch <= {self.graph_max_len_in_batch} will infer with cudagraph."
         )
+
+    def _measure_replay_cost(self, graph_obj: torch.cuda.CUDAGraph, batch_size: int) -> None:
+        if not self.capture_infer_cost:
+            return
+
+        dist.barrier(group=dist.group.WORLD)
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+        graph_obj.replay()
+        start_event.record()
+        graph_obj.replay()
+        end_event.record()
+        end_event.synchronize()
+        infer_cost_ms_tensor = torch.tensor(
+            [start_event.elapsed_time(end_event)],
+            dtype=torch.float32,
+            device="cuda",
+        )
+        dist.all_reduce(infer_cost_ms_tensor, op=dist.ReduceOp.MIN, group=dist.group.WORLD)
+        self.infer_cost_ms_by_batch_size[batch_size] = float(infer_cost_ms_tensor.item())

@@ -12,8 +12,8 @@ Output = TypeVar("Output")
 
 
 def is_microbatch_overlap_active() -> bool:
-    """Return True only while running inside a microbatch greenlet."""
-    return greenlet is not None and greenlet.getcurrent().parent is not None
+    """Return True only while running inside a microbatch greenlet created by run_microbatches()."""
+    return greenlet is not None and isinstance(greenlet.getcurrent(), _MicrobatchGreenlet)
 
 
 def yield_microbatch() -> None:
@@ -21,7 +21,7 @@ def yield_microbatch() -> None:
     if greenlet is None:
         return
     current = greenlet.getcurrent()
-    if current.parent is not None:
+    if isinstance(current, _MicrobatchGreenlet) and current.parent is not None:
         current.parent.switch()
 
 
@@ -33,7 +33,7 @@ def run_microbatches(fn: Callable[[Item], Output], items: Iterable[Item]) -> tup
     if greenlet is None:
         raise ModuleNotFoundError("Microbatch overlap requires greenlet (`pip install greenlet`).")
 
-    pending: list[greenlet.greenlet | None] = [greenlet.greenlet(fn) for _ in item_list]
+    pending: list[greenlet.greenlet | None] = [_MicrobatchGreenlet(fn) for _ in item_list]
     started = [False] * len(pending)
     outputs: list[Any] = [None] * len(pending)
     try:
@@ -51,7 +51,25 @@ def run_microbatches(fn: Callable[[Item], Output], items: Iterable[Item]) -> tup
                     pending[i] = None
         return tuple(outputs)
     finally:
-        # Unwind suspended greenlets before releasing the outer cache lifetime.
-        for runner in pending:
-            if runner is not None and not runner.dead:
-                runner.throw(greenlet.GreenletExit)
+        # Unwind suspended microbatch greenlets before releasing the outer cache lifetime.
+        cleanup_error: BaseException | None = None
+        for runner, was_started in zip(pending, started):
+            if runner is not None and was_started and not runner.dead:
+                try:
+                    runner.throw(greenlet.GreenletExit)
+                except BaseException as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+if greenlet is not None:
+
+    class _MicrobatchGreenlet(greenlet.greenlet):
+        pass
+
+else:
+
+    class _MicrobatchGreenlet:
+        pass

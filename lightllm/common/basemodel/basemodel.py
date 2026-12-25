@@ -8,7 +8,7 @@ import json
 import torch
 import torch.nn.functional as F
 import triton
-from typing import final, TYPE_CHECKING
+from typing import Sequence, final, TYPE_CHECKING
 from tqdm import tqdm
 
 from lightllm.common.basemodel.layer_weights.hf_load_utils import load_hf_weights
@@ -385,8 +385,9 @@ class TpPartBaseModel:
         self.hidden_collector_prototype = self.mtp_manager.create_hidden_collector(model=self)
 
     @torch.no_grad()
-    def forward(self, model_inputs: list[ModelInput]) -> list[ModelOutput]:
+    def forward(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
         assert len(model_inputs) in (1, 2)
+        assert all(model_input.is_prefill == model_inputs[0].is_prefill for model_input in model_inputs)
         for model_input in model_inputs:
             model_input.to_cuda()
         if model_inputs[0].is_prefill:
@@ -395,8 +396,8 @@ class TpPartBaseModel:
             return self._run_decode(model_inputs)
 
     # --- Step runners ---
-    def _run_prefill(self, model_inputs: list[ModelInput]) -> list[ModelOutput]:
-        assert len(model_inputs) == 1 or self.args.enable_tpsp_mix_mode
+    def _run_prefill(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
+        assert len(model_inputs) == 1 or (len(model_inputs) == 2 and self.args.enable_tpsp_mix_mode)
 
         # 1. Gather mixed decode token ids and pad each microbatch independently.
         origin_token_nums = []
@@ -458,8 +459,8 @@ class TpPartBaseModel:
             outputs.append(output)
         return outputs
 
-    def _run_decode(self, model_inputs: list[ModelInput]) -> list[ModelOutput]:
-        assert len(model_inputs) == 1 or self.args.enable_tpsp_mix_mode
+    def _run_decode(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
+        assert len(model_inputs) == 1 or (len(model_inputs) == 2 and self.args.enable_tpsp_mix_mode)
 
         # 1. Gather decode token ids when not provided by the caller.
         origin_batch_sizes = []
@@ -498,7 +499,10 @@ class TpPartBaseModel:
         # 3. Build InferStateInfo and shared attention metadata for the step.
         infer_states = tuple(
             self._create_inferstate(
-                self._create_padded_decode_model_input(model_input=model_input, new_batch_size=infer_batch_size),
+                model_input=self._create_padded_decode_model_input(
+                    model_input=model_input,
+                    new_batch_size=infer_batch_size,
+                ),
                 microbatch_index=index,
                 graph_mode=graph_mode,
             )
@@ -569,11 +573,12 @@ class TpPartBaseModel:
         infer_state.hidden_collector.add_final_hidden(hidden)
         return self._create_model_output(post_output, infer_state)
 
-    def _prefill_layers(self, hidden, infer_state: InferStateInfo) -> torch.Tensor | tuple:
+    def _prefill_layers(self, hidden: torch.Tensor, infer_state: InferStateInfo) -> torch.Tensor | tuple:
+        layer_hidden: torch.Tensor | tuple = hidden
         for i in range(self.layers_num):
-            hidden = self.layers_infer[i].context_forward(hidden, infer_state, self.trans_layers_weight[i])
-            infer_state.hidden_collector.add(layer_index=i, hidden=hidden)
-        return hidden
+            layer_hidden = self.layers_infer[i].context_forward(layer_hidden, infer_state, self.trans_layers_weight[i])
+            infer_state.hidden_collector.add(layer_index=i, hidden=layer_hidden)
+        return layer_hidden
 
     def _decode_forward(self, infer_states: tuple[InferStateInfo, ...]) -> tuple[ModelOutput, ...]:
         outputs = run_microbatches(self._decode_one, infer_states)

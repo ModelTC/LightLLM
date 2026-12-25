@@ -273,7 +273,7 @@ def test_deepep_schedule_waits_before_collecting_and_crosses_layer_boundary(monk
         last = copy.copy(layer)
         last.is_last_layer = True
     else:
-        monkeypatch.setattr(LlamaTransformerLayerInfer, "_ffn_tp", lambda self, x, *_: shared(x))
+        monkeypatch.setattr(LlamaTransformerLayerInfer, "_ffn_tp", lambda self, input, *_, **__: shared(input))
         layer = ds2.Deepseek2TransformerLayerInfer.__new__(ds2.Deepseek2TransformerLayerInfer)
         layer.n_shared_experts = layer.num_experts_per_tok = layer.n_group = layer.topk_group = 1
         layer.norm_topk_prob = True
@@ -381,6 +381,42 @@ def test_single_microbatch_runs_inline_without_greenlet(monkeypatch):
     assert run_microbatches(lambda x: x + 1, ()) == ()
     with pytest.raises(ModuleNotFoundError, match="greenlet"):
         run_microbatches(lambda x: x + 1, (1, 2))
+
+
+def test_unrelated_outer_greenlet_does_not_activate_tbo():
+    greenlet = pytest.importorskip("greenlet")
+    observed = []
+
+    def outer():
+        observed.append(tbo.is_microbatch_overlap_active())
+        yield_microbatch()
+
+        def single(value):
+            observed.append(tbo.is_microbatch_overlap_active())
+            yield_microbatch()
+            return value + 1
+
+        return run_microbatches(single, (10,))
+
+    assert greenlet.greenlet(outer).switch() == (11,)
+    assert observed == [False, False]
+
+
+def test_first_runner_error_before_peer_starts_skips_unstarted_peer():
+    events = []
+
+    def forward(batch):
+        events.append(("start", batch))
+        try:
+            if batch == 0:
+                raise RuntimeError("early failure")
+            return batch
+        finally:
+            events.append(("finally", batch))
+
+    with pytest.raises(RuntimeError, match="early failure"):
+        run_microbatches(forward, (0, 1))
+    assert events == [("start", 0), ("finally", 0)]
 
 
 @pytest.mark.parametrize("draft", [False, True])

@@ -417,6 +417,14 @@ def test_overlap_metadata_cuts_the_second_microbatch_after_the_first(monkeypatch
     assert cuts[1].data_ptr() - cuts[0].data_ptr() == 256
     with pytest.raises(AssertionError, match="must be unique"):
         manager.create_att_metadata((state(index=0), state(index=0)))
+    with pytest.raises(AssertionError, match="share one role"):
+        manager.create_att_metadata(
+            (state(index=0), SimpleNamespace(att_state_role="draft0", is_prefill=True, microbatch_index=1))
+        )
+    with pytest.raises(AssertionError, match="share one phase"):
+        manager.create_att_metadata(
+            (state(index=0), SimpleNamespace(att_state_role="main", is_prefill=False, microbatch_index=1))
+        )
 
 
 @pytest.mark.parametrize("backend", [FA3GQAPrefillBackend, FA3GQADecodeBackend])

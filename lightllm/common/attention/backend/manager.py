@@ -228,10 +228,21 @@ class AttentionBackendManager:
             configs for phase_groups in self.group_backends[model_role].values() for configs in phase_groups.values()
         )
 
-    # --- Per step ---
+    # --- 每步 ---
     def create_att_metadata(self, infer_states: tuple[InferStateInfo, ...]) -> tuple[dict[Any, Any], ...]:
-        """Reset the reused cursor once and build attention metadata for one step."""
+        """重置 reused 游标，并在同一周期内为本步的 microbatch 构造所属角色与阶段各 AttConfig 组的 metadata。"""
         self._require_backend_registration()
+        if len(infer_states) > 1:
+            first = infer_states[0]
+            assert all(
+                state.att_state_role == first.att_state_role for state in infer_states[1:]
+            ), "overlap microbatches must share one role"
+            assert all(
+                state.is_prefill == first.is_prefill for state in infer_states[1:]
+            ), "overlap microbatches must share one phase"
+            assert len({state.microbatch_index for state in infer_states}) == len(
+                infer_states
+            ), "overlap microbatch indexes must be unique"
         self._reset_reused_bytes()
         return tuple(self._create_att_metadata(infer_state) for infer_state in infer_states)
 

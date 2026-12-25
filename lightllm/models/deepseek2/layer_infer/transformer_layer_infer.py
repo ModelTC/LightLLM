@@ -272,7 +272,10 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         shared_expert_func = None
         if self.n_shared_experts is not None:
             shared_expert_func = lambda: LlamaTransformerLayerInfer._ffn_tp(
-                self, hidden_states, infer_state, layer_weight
+                self,
+                input=hidden_states,
+                infer_state=infer_state,
+                layer_weight=layer_weight,
             )
         ep_output = layer_weight.experts.experts(
             hidden_states,

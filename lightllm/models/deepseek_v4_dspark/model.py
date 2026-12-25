@@ -1,6 +1,6 @@
 import gc
 import os
-from typing import List
+from typing import List, Sequence
 
 import torch
 from safetensors import safe_open
@@ -145,7 +145,7 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         self.mask_token_id = self.config["dspark_noise_token_id"]
         self.layers_infer[0].context_wkv_weight = self.context_wkv_weight
 
-    def _run_decode(self, model_inputs: list[ModelInput]) -> list[ModelOutput]:
+    def _run_decode(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
         assert len(model_inputs) == 1
         model_input = model_inputs[0]
         if model_input.mtp_draft_input_hiddens is None:

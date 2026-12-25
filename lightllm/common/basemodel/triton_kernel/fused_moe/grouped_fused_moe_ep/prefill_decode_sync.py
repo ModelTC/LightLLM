@@ -37,14 +37,14 @@ def fused_experts(
     topk_idx: torch.Tensor,
     num_experts: int,
     quant_method: Any,
-    is_prefill: Optional[bool],
+    is_prefill: bool,
     previous_event: Optional[Any] = None,
     alpha: Optional[float] = None,
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
     num_routed_experts: Optional[int] = None,
-):
+) -> torch.Tensor:
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
     check_ep_expert_dtype(quant_method)
     if use_sm100_mega_moe(quant_method):
@@ -100,7 +100,7 @@ def fused_experts_impl(
     block_size_k: int = 128,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
     num_routed_experts: Optional[int] = None,
-):
+) -> torch.Tensor:
     """Run routed EP MoE, yielding inside DeepEP only while multiple microbatches interleave."""
     assert hidden_states.shape[1] == w1.shape[2], "Hidden size mismatch"
     assert topk_weights.shape == topk_idx.shape, "topk shape mismatch"
@@ -116,8 +116,27 @@ def fused_experts_impl(
     use_full_sms = previous_event is None and not (
         args.enable_prefill_microbatch_overlap or args.enable_decode_microbatch_overlap
     )
-    experts_fn = _prefill_experts if is_prefill else _decode_experts
-    return experts_fn(
+    if is_prefill:
+        return _prefill_experts(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_idx=topk_idx,
+            num_experts=num_experts,
+            buffer=buffer,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            previous_event=previous_event,
+            alpha=alpha,
+            limit=limit,
+            clamp_up_add_one=clamp_up_add_one,
+            block_size_k=block_size_k,
+            shared_expert_func=shared_expert_func,
+            microbatch_overlap=microbatch_overlap,
+            use_full_sms=use_full_sms,
+        )
+    return _decode_experts(
         hidden_states=hidden_states,
         w1=w1,
         w2=w2,
@@ -127,7 +146,6 @@ def fused_experts_impl(
         buffer=buffer,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
-        previous_event=previous_event,
         alpha=alpha,
         limit=limit,
         clamp_up_add_one=clamp_up_add_one,
@@ -156,10 +174,9 @@ def _prefill_experts(
     clamp_up_add_one: bool,
     block_size_k: int,
     shared_expert_func: Optional[Callable[[], torch.Tensor]],
-    num_routed_experts: Optional[int],
     microbatch_overlap: bool,
     use_full_sms: bool,
-):
+) -> torch.Tensor:
     # 1. Quantize inputs and yield so peer attention overlaps host-blocking dispatch.
     qinput_tensor, input_scale = per_token_group_quant_fp8(
         hidden_states, block_size_k, dtype=w1.dtype, use_ue8m0_scales=get_env_use_ue8m0_scales()
@@ -296,8 +313,8 @@ def _run_prefill_gemm(
         _gemm_out_a = torch.zeros((1, N), device=hidden_states.device, dtype=hidden_states.dtype)
         _silu_out = torch.zeros((1, N // 2), device=hidden_states.device, dtype=hidden_states.dtype)
         silu_and_mul_fwd(
-            _gemm_out_a.view(-1, N),
-            _silu_out,
+            input=_gemm_out_a.view(-1, N),
+            output=_silu_out,
             alpha=alpha,
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
@@ -315,7 +332,6 @@ def _decode_experts(
     buffer: Any,
     w1_scale: Optional[torch.Tensor],
     w2_scale: Optional[torch.Tensor],
-    previous_event: Optional[Any],
     alpha: Optional[float],
     limit: Optional[float],
     clamp_up_add_one: bool,
@@ -324,7 +340,7 @@ def _decode_experts(
     num_routed_experts: Optional[int],
     microbatch_overlap: bool,
     use_full_sms: bool,
-):
+) -> torch.Tensor:
     # 1. In TBO mode, run shared expert before quantizing dispatch inputs.
     shared = None
     if microbatch_overlap and shared_expert_func is not None:
@@ -406,7 +422,7 @@ def _combine(
     microbatch_overlap: bool,
     shared: Optional[torch.Tensor] = None,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
-):
+) -> torch.Tensor:
     """Launch combine, yielding to the peer in TBO or overlapping the shared expert in single-batch."""
     # 1. Configure async combine and launch transfer.
     overlap_shared = not microbatch_overlap and shared_expert_func is not None
