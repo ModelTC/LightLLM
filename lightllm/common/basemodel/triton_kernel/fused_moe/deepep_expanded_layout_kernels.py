@@ -59,6 +59,8 @@ def ep_build_m_indices(
     """
     assert expert_alignment >= 8, "expert_alignment must be at least the zero-padding BLOCK_M (8)"
     assert triton.next_power_of_2(expert_alignment) == expert_alignment, "expert_alignment must be a power of two"
+    if num_unaligned_recv_tokens_per_expert.numel() == 0 or m_indices.numel() == 0 or padding_mask.numel() == 0:
+        return
     num_experts = num_unaligned_recv_tokens_per_expert.shape[0]
     assert m_indices.shape[0] % expert_alignment == 0
     assert padding_mask.dtype == torch.int32 and padding_mask.shape == m_indices.shape
@@ -124,6 +126,8 @@ def ep_zero_padding(
     use a column-major physical layout; its logical shape remains
     ``[num_expanded_tokens, scale_hidden_size]``.
     """
+    if recv_x.numel() == 0 or recv_x_scale.numel() == 0 or recv_topk_weights.numel() == 0 or padding_mask.numel() == 0:
+        return
     assert padding_mask.dtype == torch.int32 and padding_mask.shape == recv_topk_weights.shape
     block_m = 8
     block_k = 256
@@ -226,6 +230,12 @@ def ep_gather_chunk(
     With ``init_output`` the first chunk writes all rows, including rows with
     no contribution, from a zero accumulator without reading ``output``.
     """
+    if output.numel() == 0:
+        return
+    if chunk.numel() == 0 or weights.numel() == 0 or recv_src_metadata.numel() == 0 or recv_src_metadata.shape[1] <= 2:
+        if init_output:
+            output.zero_()
+        return
     topk = recv_src_metadata.shape[1] - 2
     block_d = 1024
     hidden_size = output.shape[1]
@@ -354,6 +364,22 @@ def ep_reduce_decode_output(
     """将 expanded expert 行加权归约，并构造 dense combine metadata。"""
     num_recv_tokens = recv_src_metadata.shape[0]
     hidden_size = expert_output.shape[1]
+    if (
+        num_recv_tokens == 0
+        or hidden_size == 0
+        or recv_src_metadata.numel() == 0
+        or recv_src_metadata.shape[1] <= 2
+        or num_valid_recv_tokens.numel() == 0
+        or expert_output.numel() == 0
+        or route_weights.numel() == 0
+    ):
+        dense_output = torch.zeros(
+            (num_recv_tokens, hidden_size),
+            dtype=expert_output.dtype,
+            device=expert_output.device,
+        )
+        compact_metadata = recv_src_metadata.clone()
+        return dense_output, compact_metadata
     dense_output = torch.empty(
         (num_recv_tokens, hidden_size),
         dtype=expert_output.dtype,
@@ -426,9 +452,9 @@ def ep_compact_metadata(
     final ``topk`` columns in-place to ``[recv_token_id, -1, ...]``. DeepEP
     combine can then read each already-reduced dense row exactly once.
     """
-    topk = recv_src_metadata.shape[1] - 2
-    if recv_src_metadata.shape[0] == 0:
+    if recv_src_metadata.numel() == 0 or recv_src_metadata.shape[1] <= 2:
         return
+    topk = recv_src_metadata.shape[1] - 2
     block_token = 128
     grid = (triton.cdiv(recv_src_metadata.shape[0], block_token),)
     _ep_compact_metadata_kernel[grid](

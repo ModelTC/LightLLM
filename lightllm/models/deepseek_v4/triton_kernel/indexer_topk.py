@@ -110,7 +110,18 @@ def indexer_topk(scores, valid_lengths, page_table, compressed_kv_indices, page_
     FlashInfer. For long rows vLLM selects each valid prefix and Triton
     translates its int32 output in place. Output ordering is unspecified and padding is -1.
     """
-    if scores.shape[0] == 0:
+    if (
+        scores.numel() == 0
+        or valid_lengths.numel() == 0
+        or page_table.numel() == 0
+        or compressed_kv_indices.numel() == 0
+        or (out_logical_indices is not None and out_logical_indices.numel() == 0)
+    ):
+        if scores.shape[0] > 0 and scores.shape[1] == 0:
+            if compressed_kv_indices.numel() > 0:
+                compressed_kv_indices.fill_(-1)
+            if out_logical_indices is not None and out_logical_indices.numel() > 0:
+                out_logical_indices.fill_(-1)
         return
     topk = compressed_kv_indices.shape[1]
     logical_indices = compressed_kv_indices if out_logical_indices is None else out_logical_indices
