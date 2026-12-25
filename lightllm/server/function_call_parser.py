@@ -137,6 +137,8 @@ class BaseFormatDetector(ABC):
         self.bot_token = ""
         self.eot_token = ""
         self.tool_call_separator = ", "
+        # True from a completed tool call until the next normal text, which may open with eot_token.
+        self._eot_pending = False
 
     def _get_tool_indices(self, tools: List[Tool]) -> Dict[str, int]:
         """
@@ -226,12 +228,19 @@ class BaseFormatDetector(ABC):
             self.has_tool_call(current_text)
             or (self.current_tool_id > 0 and current_text.startswith(self.tool_call_separator))
         ):
+            # A separator split across deltas, e.g. "," then " {", may still start the next call.
+            if self.current_tool_id > 0 and current_text and self.tool_call_separator.startswith(current_text):
+                return StreamingParseResult()
             # Only clear buffer if we're sure no tool call is starting
             if not self._ends_with_partial_token(self._buffer, self.bot_token):
                 normal_text = self._buffer
                 self._buffer = ""
-                if self.eot_token in normal_text:
-                    normal_text = normal_text.replace(self.eot_token, "")
+                # Only the end token right after the last call closes the tool calls. Elsewhere it is
+                # ordinary text, e.g. Mistral's eot_token "]".
+                if self._eot_pending and normal_text.strip():
+                    self._eot_pending = False
+                    if self.eot_token and normal_text.lstrip().startswith(self.eot_token):
+                        normal_text = normal_text.lstrip()[len(self.eot_token) :]
                 return StreamingParseResult(normal_text=normal_text)
             else:
                 # Might be partial bot_token, keep buffering
@@ -342,6 +351,7 @@ class BaseFormatDetector(ABC):
                         self.current_tool_name_sent = False
                         self.streamed_args_for_tool[self.current_tool_id] = ""
                         self.current_tool_id += 1
+                        self._eot_pending = True
 
                     # If the tool is still being parsed, send incremental changes
                     elif prev_arguments:
@@ -491,13 +501,19 @@ class MistralDetector(BaseFormatDetector):
         """
         super().__init__()
         self.bot_token = "[TOOL_CALLS] ["
+        # Models with the Tekken tokenizer (e.g. Mistral-Nemo) write no space before the array.
+        self.bot_token_without_space = "[TOOL_CALLS]["
         self.eot_token = "]"
         self.tool_call_regex = re.compile(r"\[{.*}\]", re.DOTALL)
         self.tool_call_separator = ", "
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a Mistral format tool call."""
-        return self.bot_token in text
+        return self.bot_token in text or self.bot_token_without_space in text
+
+    def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
+        self._buffer = (self._buffer + new_text).replace(self.bot_token_without_space, self.bot_token)
+        return super().parse_streaming_increment("", tools)
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """
@@ -507,6 +523,7 @@ class MistralDetector(BaseFormatDetector):
         :param tools: List of available tools.
         :return: ParseResult indicating success or failure, consumed text, leftover text, and parsed calls.
         """
+        text = text.replace(self.bot_token_without_space, self.bot_token)
         idx = text.find(self.bot_token)
         normal_text = text[:idx].strip() if idx != -1 else text
 
