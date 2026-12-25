@@ -163,11 +163,9 @@ def _process_tool_call_id(
         # Therefore, the index must be corrected by using
         # `history_tool_calls_cnt + call_item.tool_index` to ensure globally unique and properly ordered.
         tool_call_id = f"functions.{call_item.name}:{history_tool_calls_cnt + call_item.tool_index}"
-        logger.debug(
-            f"Process tool call idx, parser: {tool_call_parser}, \
+        logger.debug(f"Process tool call idx, parser: {tool_call_parser}, \
             tool_call_id: {tool_call_id}, \
-            history_cnt: {history_tool_calls_cnt}"
-        )
+            history_cnt: {history_tool_calls_cnt}")
         return tool_call_id
 
 
@@ -997,6 +995,7 @@ async def completions_impl(request: CompletionRequest, raw_request: Request) -> 
         "add_special_tokens": False,
         "seed": request.seed,
         "include_stop_str_in_output": request.include_stop_str_in_output,
+        "output_top_logprobs": request.logprobs if request.logprobs is not None else -1,
     }
     if request.max_completion_tokens is not None:
         sampling_params_dict["max_new_tokens"] = request.max_completion_tokens
@@ -1103,6 +1102,7 @@ async def _handle_streaming_completion(
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
+        text_offsets: Dict[int, int] = collections.defaultdict(int)
 
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
@@ -1116,17 +1116,44 @@ async def _handle_streaming_completion(
                 current_finish_reason = finish_status.get_finish_reason()
 
             output_text = request_output
-            if request.echo and metadata.get("is_first_token", False):
+            prompt_str = None
+            is_echo_first = bool(request.echo and metadata.get("is_first_token", False))
+            if is_echo_first:
                 prompt_str = prompt
                 if isinstance(prompt, list):
                     prompt_str = g_objs.httpserver_manager.tokenizer.decode(prompt, skip_special_tokens=False)
                 output_text = prompt_str + output_text
 
+            stream_logprobs = None
+            if request.logprobs is not None:
+                chunk_result = {
+                    "prompt_text": prompt_str or "",
+                    "prompt_logprobs": metadata.get("prompt_logprobs") if is_echo_first else None,
+                    "prompt_token_ids": metadata.get("prompt_token_ids") if is_echo_first else None,
+                    "token_infos": [
+                        {
+                            "text": request_output,
+                            "logprob": metadata.get("logprob"),
+                            "id": metadata.get("id"),
+                            "output_top_logprobs": metadata.get("output_top_logprobs"),
+                        }
+                    ],
+                }
+                logprobs_dict = _build_logprobs_data(
+                    chunk_result,
+                    request,
+                    g_objs.httpserver_manager.tokenizer,
+                    initial_offset=text_offsets[choice_index],
+                    include_echo=is_echo_first,
+                )
+                text_offsets[choice_index] += len(output_text)
+                stream_logprobs = CompletionLogprobs(**logprobs_dict) if logprobs_dict is not None else None
+
             stream_choice = CompletionStreamChoice(
                 index=choice_index,
                 text=output_text,
                 finish_reason=current_finish_reason,
-                logprobs=None if request.logprobs is None else {},
+                logprobs=stream_logprobs,
             )
             stream_resp = CompletionStreamResponse(
                 id=group_request_id,
@@ -1184,6 +1211,7 @@ async def _collect_generation_results(generator, request: CompletionRequest, pro
                     "text": request_output,
                     "logprob": metadata.get("logprob"),
                     "id": metadata.get("id"),
+                    "output_top_logprobs": metadata.get("output_top_logprobs"),
                 }
             )
 
@@ -1264,20 +1292,91 @@ def _build_completion_response(
     )
 
 
-def _build_logprobs_data(result: Dict, request: CompletionRequest, tokenizer) -> Dict:
+def _format_completion_top_logprobs(
+    token_text: str,
+    logprob: Optional[float],
+    raw_top_logprobs: Any,
+    num_logprobs: int,
+    tokenizer: Any,
+    sampled_token_id: Optional[int] = None,
+) -> Optional[Dict[str, float]]:
+    if logprob is None:
+        return None
+    if num_logprobs <= 0:
+        return {}
+
+    top_dict: Dict[str, float] = {}
+    sampled_included = False
+    if isinstance(raw_top_logprobs, dict):
+        for cand_tok, cand_lp in raw_top_logprobs.items():
+            key = str(cand_tok)
+            if key == token_text:
+                sampled_included = True
+            top_dict[key] = float(cand_lp)
+            if len(top_dict) >= num_logprobs:
+                break
+    elif raw_top_logprobs:
+        for cand_id, cand_lp in raw_top_logprobs:
+            if isinstance(cand_id, str):
+                cand_tok = cand_id
+            else:
+                if sampled_token_id is not None and int(cand_id) == int(sampled_token_id):
+                    sampled_included = True
+                if tokenizer is not None:
+                    cand_tok = tokenizer.decode([int(cand_id)], skip_special_tokens=False)
+                else:
+                    cand_tok = str(cand_id)
+            if cand_tok == token_text:
+                sampled_included = True
+            if cand_tok not in top_dict:
+                top_dict[cand_tok] = float(cand_lp)
+            if len(top_dict) >= num_logprobs:
+                break
+
+    if not top_dict or (not sampled_included and token_text not in top_dict):
+        top_dict[token_text] = float(logprob)
+    return top_dict
+
+
+def _build_logprobs_data(
+    result: Dict,
+    request: CompletionRequest,
+    tokenizer,
+    initial_offset: int = 0,
+    include_echo: Optional[bool] = None,
+) -> Dict:
     if request.logprobs is None:
         return None
 
+    if include_echo is None:
+        include_echo = bool(request.echo)
+
     all_tokens = []
     all_token_logprobs = []
+    top_logprobs_list = []
     all_text_offsets = []
-    offset = 0
+    offset = initial_offset
 
     def add_tokens_to_logprobs(token_ids=None, token_infos=None, logprob_map=None):
-        def add_single_token(token_text: str, logprob: float):
+        def add_single_token(
+            token_text: str,
+            logprob: Optional[float],
+            raw_top_logprobs: Any = None,
+            sampled_token_id: Optional[int] = None,
+        ):
             nonlocal offset
             all_tokens.append(token_text)
             all_token_logprobs.append(logprob)
+            top_logprobs_list.append(
+                _format_completion_top_logprobs(
+                    token_text=token_text,
+                    logprob=logprob,
+                    raw_top_logprobs=raw_top_logprobs,
+                    num_logprobs=request.logprobs,
+                    tokenizer=tokenizer,
+                    sampled_token_id=sampled_token_id,
+                )
+            )
             all_text_offsets.append(offset)
             offset += len(token_text)
 
@@ -1285,13 +1384,21 @@ def _build_logprobs_data(result: Dict, request: CompletionRequest, tokenizer) ->
             for token_id in token_ids:
                 token_text = tokenizer.decode([token_id], skip_special_tokens=False)
                 logprob = logprob_map.get(token_id, None) if logprob_map else None
-                add_single_token(token_text, logprob)
+                add_single_token(token_text, logprob, sampled_token_id=token_id)
         elif token_infos is not None:
             for token_info in token_infos:
-                add_single_token(token_info["text"], token_info["logprob"])
+                raw_top = token_info.get("output_top_logprobs")
+                if raw_top is None:
+                    raw_top = token_info.get("top_logprobs")
+                add_single_token(
+                    token_info["text"],
+                    token_info["logprob"],
+                    raw_top_logprobs=raw_top,
+                    sampled_token_id=token_info.get("id"),
+                )
 
     # 处理 echo 模式下的 prompt tokens
-    if request.echo and result.get("prompt_logprobs") is not None:
+    if include_echo and result.get("prompt_logprobs") is not None:
         prompt_logprobs = result["prompt_logprobs"]
         prompt_token_ids = result.get("prompt_token_ids")
 
@@ -1305,7 +1412,7 @@ def _build_logprobs_data(result: Dict, request: CompletionRequest, tokenizer) ->
         if prompt_token_ids is not None:
             add_tokens_to_logprobs(token_ids=prompt_token_ids, logprob_map=logprob_map)
 
-    elif request.echo:
+    elif include_echo:
         # echo=True 但没有 prompt logprobs
         prompt_token_ids = result.get("prompt_token_ids")
         if prompt_token_ids is not None:
@@ -1318,15 +1425,6 @@ def _build_logprobs_data(result: Dict, request: CompletionRequest, tokenizer) ->
     # 添加生成的 tokens 和 logprobs
     if result.get("token_infos"):
         add_tokens_to_logprobs(token_infos=result["token_infos"])
-
-    top_logprobs_list = []
-    for i, (token, logprob) in enumerate(zip(all_tokens, all_token_logprobs)):
-        if logprob is not None:
-            # TODO: 标准实现需要从后端获取top-k个logprobs数据
-            # 目前后端不支持，只能获取所选token的logprobs
-            top_logprobs_list.append({token: logprob})
-        else:
-            top_logprobs_list.append(None)
 
     return {
         "tokens": all_tokens,

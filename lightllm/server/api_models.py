@@ -67,7 +67,7 @@ class ThinkingConfig(BaseModel):
     # 可选的思考 token 预算上限（严格整数，范围 [0, 2147483647]）；仅在启用思考且未显式传入
     # thinking_token_budget 时，由 ChatCompletionRequest.sync_thinking_chat_template_kwargs
     # 转发给 thinking_token_budget，并由后续预算校验与采样约束消费；禁用思考时仅校验取值。
-    budget_tokens: Optional[int] = Field(default=None, ge=0, le=2 ** 31 - 1, strict=True)
+    budget_tokens: Optional[int] = Field(default=None, ge=0, le=2**31 - 1, strict=True)
 
 
 class JsonSchemaResponseFormat(BaseModel):
@@ -154,7 +154,7 @@ class CompletionRequest(BaseModel):
     n: Optional[int] = 1
     stream: Optional[bool] = False
     stream_options: Optional[StreamOptions] = None
-    logprobs: Optional[int] = None
+    logprobs: Optional[int] = Field(default=None, ge=0, le=20, strict=True)
     echo: Optional[bool] = False
     stop: Optional[Union[str, List[str]]] = None
     include_stop_str_in_output: bool = False
@@ -257,7 +257,7 @@ class ChatCompletionRequest(BaseModel):
             Annotated[int, Field(strict=True, ge=1, le=100)],
         ]
     ] = None
-    thinking_token_budget: Optional[int] = Field(default=None, ge=-1, le=2 ** 31 - 1, strict=True)
+    thinking_token_budget: Optional[int] = Field(default=None, ge=-1, le=2**31 - 1, strict=True)
     chat_template_kwargs: Optional[Dict] = None
     separate_reasoning: Optional[bool] = True
     stream_reasoning: Optional[bool] = False
@@ -459,7 +459,7 @@ class CompletionResponse(BaseModel):
 class CompletionStreamChoice(BaseModel):
     text: str
     index: int
-    logprobs: Optional[Dict] = None
+    logprobs: Optional[Union[CompletionLogprobs, Dict]] = None
     finish_reason: Optional[Literal["stop", "length"]] = None
 
 
