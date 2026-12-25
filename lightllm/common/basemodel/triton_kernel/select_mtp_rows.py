@@ -106,8 +106,7 @@ def select_accepted_tail_rows(
 
     req_num = b_req_mtp_start_loc.shape[0]
     assert input_ids.is_cuda
-    assert hidden.ndim == 2 and hidden.shape[0] == input_ids.shape[0]
-    assert hidden.shape[1] > 0
+    assert hidden.ndim == 2
     tensors = (
         b_req_mtp_start_loc,
         accept_len,
@@ -121,6 +120,21 @@ def select_accepted_tail_rows(
     )
     assert all(tensor.is_cuda and tensor.device == input_ids.device for tensor in tensors)
 
+    if req_num == 0 or input_ids.numel() == 0 or any(tensor.numel() == 0 for tensor in tensors):
+        return SelectedMtpRows(
+            input_ids=input_ids.new_zeros((req_num,)),
+            hidden=hidden.new_zeros((req_num, hidden.shape[1])),
+            b_req_idx=b_req_idx.new_zeros((req_num,)),
+            b_mtp_index=b_mtp_index.new_zeros((req_num,)),
+            b_seq_len=b_seq_len.new_zeros((req_num,)),
+            b_shared_seq_len=b_shared_seq_len.new_zeros((req_num,)),
+            b_shared_radix_node_id=b_shared_radix_node_id.new_zeros((req_num,)),
+            b_position_delta=b_position_delta.new_zeros((req_num,)),
+        )
+
+    assert hidden.shape[0] == input_ids.shape[0]
+    assert hidden.shape[1] > 0
+
     selected = SelectedMtpRows(
         input_ids=input_ids.new_empty((req_num,)),
         hidden=hidden.new_empty((req_num, hidden.shape[1])),
@@ -131,8 +145,6 @@ def select_accepted_tail_rows(
         b_shared_radix_node_id=b_shared_radix_node_id.new_empty((req_num,)),
         b_position_delta=b_position_delta.new_empty((req_num,)),
     )
-    if req_num == 0:
-        return selected
 
     block_hidden = 1024
     pipeline_stages = 3

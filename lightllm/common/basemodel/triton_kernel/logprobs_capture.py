@@ -45,6 +45,14 @@ def scatter_prompt_logprobs_to_cpu(
     kv_cache_size: int,
     max_topk: int,
 ) -> None:
+    if (
+        mem_indexes.numel() == 0
+        or top_token_ids.numel() == 0
+        or top_logprobs.numel() == 0
+        or top_token_ids_buffer_ptr.numel() == 0
+        or top_logprobs_buffer_ptr.numel() == 0
+    ):
+        return
     token_count, topk = top_token_ids.shape
     assert mem_indexes.is_cuda and mem_indexes.is_contiguous()
     assert mem_indexes.dtype in (torch.int32, torch.int64)
@@ -163,6 +171,10 @@ def capture_output_logprobs(
     第 r 行的候选是两个数组的 [起点, 起点 + K)。至少 20 个 token 的 logit
     严格高于采样 token 时，把 sampled_logprobs 里对应位置写成 -9999。K=0 也判断。
     """
+    if logits.numel() == 0 or sampled_ids.numel() == 0 or sampled_logprobs.numel() == 0 or rows.numel() == 0:
+        token_ids = torch.full((output_count,), -1, dtype=torch.int64, device=logits.device)
+        logprobs = torch.zeros((output_count,), dtype=torch.float32, device=logits.device)
+        return token_ids, logprobs
     block = 1024
     # 先按词表分段留下局部 top-k，再逐行合并成最终候选。
     tiles = triton.cdiv(logits.shape[1], block)
