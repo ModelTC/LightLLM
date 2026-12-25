@@ -28,6 +28,7 @@ from lightllm.utils.start_utils import process_manager
 logger = init_logger(__name__)
 
 MAX_PROXY_THREADS = 64
+DEFAULT_HTTP_KEEP_ALIVE_SECONDS = 120
 
 
 def validate_multiprocess_pd_master_args(args: StartArgs) -> str:
@@ -101,6 +102,16 @@ def _min_healthy_workers(worker_count: int) -> int:
     return int(value)
 
 
+def _http_keep_alive_seconds() -> int:
+    # Keep frontend idle sockets open longer than typical upstream gateways (Nginx 60s / Go 90s)
+    # so the gateway closes idle connections first instead of racing a backend FIN with a new POST.
+    name = "LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_SECONDS"
+    value = os.environ.get(name, str(DEFAULT_HTTP_KEEP_ALIVE_SECONDS))
+    if not value.isascii() or not value.isdecimal() or int(value) < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return int(value)
+
+
 def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state_path: Path) -> str:
     """生成 PD master 多 worker 的 HAProxy 配置。"""
     # A wildcard server address enables HAProxy's original-destination forwarding.
@@ -111,7 +122,13 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
     ]
     worker_count = len(worker_ports)
     minimum = _min_healthy_workers(worker_count)
-    logger.info("PD master HAProxy minimum healthy workers: %d/%d", minimum, worker_count)
+    keep_alive_seconds = _http_keep_alive_seconds()
+    logger.info(
+        "PD master HAProxy minimum healthy workers: %d/%d, http-keep-alive: %ds",
+        minimum,
+        worker_count,
+        keep_alive_seconds,
+    )
 
     def tracked_servers(probe):
         return [f"{server} track pd_master_{probe}/worker_{i}" for i, server in enumerate(worker_servers)]
@@ -142,7 +159,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         "    timeout client 3600s",
         "    timeout server 3600s",
         "    timeout http-request 3600s",
-        "    timeout http-keep-alive 10s",
+        f"    timeout http-keep-alive {keep_alive_seconds}s",
         "",
         # 对外入口：拒绝内部 P/D 通道，健康接口进入聚合 backend。
         "frontend pd_master_public",

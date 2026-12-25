@@ -162,6 +162,17 @@ def test_pd_master_min_healthy_workers_override(monkeypatch):
     assert multiprocess._min_healthy_workers(16) == 16
 
 
+def test_pd_master_http_keep_alive_override(monkeypatch):
+    for bad in ("0", "-1", "1.5", "", "abc"):
+        monkeypatch.setenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_SECONDS", bad)
+        with pytest.raises(ValueError, match="LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_SECONDS"):
+            multiprocess._http_keep_alive_seconds()
+    monkeypatch.setenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_SECONDS", "180")
+    assert multiprocess._http_keep_alive_seconds() == 180
+    config = multiprocess._build_haproxy_config(_args(), _worker_ports(), Path("/tmp/lightllm-test-health.state"))
+    assert "timeout http-keep-alive 180s" in config
+
+
 def test_haproxy_config_streams_without_request_replay():
     state_path = Path("/tmp/lightllm-test-health.state")
     config = multiprocess._build_haproxy_config(_args(), _worker_ports(), state_path)
@@ -181,6 +192,7 @@ def test_haproxy_config_streams_without_request_replay():
     assert "retry-on none" in config
     assert "timeout client 3600s" in config
     assert "timeout server 3600s" in config
+    assert "timeout http-keep-alive 120s" in config
     assert "acl private_pd_channel path -i /pd_register /kv_move_status" in config
     assert "http-request return status 426 if private_pd_channel" in config
     assert "option forwardfor" in config

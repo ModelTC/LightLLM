@@ -17,7 +17,7 @@ def test_hypercorn_config_is_parsed():
 def test_hypercorn_args_use_default_keep_alive_without_config():
     args = make_argument_parser().parse_args([])
 
-    assert _hypercorn_config_args(args) == ["--keep-alive", "10"]
+    assert _hypercorn_config_args(args) == ["--keep-alive", "120"]
 
 
 def test_hypercorn_args_do_not_set_keep_alive_with_config():
