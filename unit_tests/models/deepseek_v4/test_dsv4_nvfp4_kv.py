@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.state.bounded_att import NVFP4SlidingWindowState, PackedSlidingWindowState
 from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttInputs, NVFP4CxSWAAttConfig
@@ -73,7 +72,6 @@ def make_backend(
     backend_type: type[NVFP4CxSWAPrefillBackend] | type[NVFP4CxSWADecodeBackend],
     microbatch: int = 0,
 ):
-    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
     config = NVFP4CxSWAAttConfig(
         num_heads=heads,
         v_head_dim=512,
@@ -81,7 +79,6 @@ def make_backend(
         dtype=torch.bfloat16,
         compress_ratio=ratio,
         has_sinks=True,
-        layout=layout,
     )
     return backend_type(
         role="main", microbatch_index=microbatch, att_config=config, build_info=build_info(page_size=256)
@@ -131,7 +128,6 @@ def inputs(
 
 
 def pack_reference(raw: torch.Tensor, page_tokens: int, padding: int = 0):
-    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
     count = raw.shape[0]
     values = raw[:, :448].float().reshape(count, 28, 16)
     amax = values.abs().amax(-1)
@@ -143,9 +139,8 @@ def pack_reference(raw: torch.Tensor, page_tokens: int, padding: int = 0):
     scale_bytes = torch.zeros(count, 32, dtype=torch.uint8, device=raw.device)
     scale_bytes[:, :28] = scales.view(torch.uint8)
     pages = count // page_tokens
-    packed = torch.full(
-        (pages, layout.packed_bytes(tokens=page_tokens) + padding), 171, dtype=torch.uint8, device=raw.device
-    )
+    page_bytes = page_tokens * 384
+    packed = torch.full((pages, page_bytes + padding), 171, dtype=torch.uint8, device=raw.device)
     packed[:, : page_tokens * 352].view(pages, page_tokens, 352).copy_(data.view(pages, page_tokens, 352))
     packed[:, page_tokens * 352 : page_tokens * 384].view(pages, page_tokens, 32).copy_(
         scale_bytes.view(pages, page_tokens, 32)
@@ -157,7 +152,7 @@ def pack_reference(raw: torch.Tensor, page_tokens: int, padding: int = 0):
         ),
         -1,
     ).bfloat16()
-    return packed[:, : layout.packed_bytes(tokens=page_tokens)], decoded
+    return packed[:, :page_bytes], decoded
 
 
 @CUDA
@@ -166,8 +161,7 @@ def test_compressor_packing_matches_independent_bytes(ratio: int):
     from lightllm.models.deepseek_v4.triton_kernel.compressor import _compress_norm_rope_pack_kernel
 
     page = 256 // ratio
-    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
-    stride = layout.packed_bytes(tokens=page) + 64
+    stride = page * 384 + 64
     slots = torch.tensor([0, page - 1, -1, page + 1, 2 * page - 1], device="cuda", dtype=torch.int64)
     scratch = torch.ones(5, 512, device="cuda") * (2.0 ** torch.arange(5, device="cuda"))[:, None]
     weight = torch.linspace(-3, 3, 512, device="cuda").bfloat16()
@@ -210,10 +204,10 @@ def test_compressor_packing_matches_independent_bytes(ratio: int):
         if slot < 0:
             continue
         block, token = divmod(slot, page)
-        data = token * layout.data_bytes
-        scale = page * layout.data_bytes + token * layout.scale_bytes
-        expected[block, data : data + layout.data_bytes] = packed[block, data : data + layout.data_bytes]
-        expected[block, scale : scale + layout.scale_bytes] = packed[block, scale : scale + layout.scale_bytes]
+        data = token * 352
+        scale = page * 352 + token * 32
+        expected[block, data : data + 352] = packed[block, data : data + 352]
+        expected[block, scale : scale + 32] = packed[block, scale : scale + 32]
     assert torch.equal(actual, expected)
 
 
@@ -490,7 +484,7 @@ def test_reject_layout_incompatible_with_fused_qkv(dim: int, rope: int):
             dtype=torch.bfloat16,
             compress_ratio=4,
             has_sinks=True,
-            layout=PackedKVLayout(kv_dim=dim, rope_dim=rope, format="nvfp4_block16"),
+            rope_dim=rope,
         )
 
 
@@ -504,7 +498,6 @@ def test_nvfp4_cx_swa_backends_follow_phase_base_contract_and_checks(monkeypatch
     assert NVFP4CxSWAPrefillBackend.__bases__ == (PrefillAttentionBackend,)
     assert NVFP4CxSWADecodeBackend.__bases__ == (DecodeAttentionBackend,)
 
-    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
     c128_config = NVFP4CxSWAAttConfig(
         num_heads=16,
         v_head_dim=512,
@@ -512,7 +505,6 @@ def test_nvfp4_cx_swa_backends_follow_phase_base_contract_and_checks(monkeypatch
         dtype=torch.bfloat16,
         compress_ratio=128,
         has_sinks=True,
-        layout=layout,
     )
     NVFP4CxSWAPrefillBackend.check_att_config_supported(
         role="main", att_config=c128_config, build_info=build_info(page_size=256, max_seq_len=1048576)
@@ -541,7 +533,6 @@ def test_nvfp4_cx_swa_backends_follow_phase_base_contract_and_checks(monkeypatch
 @pytest.mark.parametrize(argnames="ratio", argvalues=[0, 4, 128])
 def test_inplace_strided_out_and_no_sink_match_reference(ratio: int):
     q, pool, decoded, extra_decoded, params = attention_case(heads=16, ratio=ratio, rows=9)
-    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
     config = NVFP4CxSWAAttConfig(
         num_heads=16,
         v_head_dim=512,
@@ -549,7 +540,6 @@ def test_inplace_strided_out_and_no_sink_match_reference(ratio: int):
         dtype=torch.bfloat16,
         compress_ratio=ratio,
         has_sinks=False,
-        layout=layout,
     )
     backend = NVFP4CxSWAPrefillBackend(
         role="main", microbatch_index=0, att_config=config, build_info=build_info(page_size=256)

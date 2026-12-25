@@ -6,7 +6,6 @@ from lightllm.common.attention.backend.backends.cx_swa import (
     CxSWAAttInputs,
     NVFP4CxSWAAttConfig,
 )
-from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, hc_pre_norm
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import use_sm100_mega_moe
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
@@ -20,7 +19,7 @@ from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.common.basemodel.prefill_cuda_graph import eager_on_prefill_graph
 from .compressor import CompressorInfer
 from .indexer import DeepseekV4IndexInfer
-from ..config import attention_query_heads, select_rope_params, swa_config_type
+from ..config import attention_query_heads, dsv4_kv_format, select_rope_params
 from ..triton_kernel.rotary_emb import inverse_rotary_emb
 from ..infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.triton_kernel.topk_softplus_sqrt import topk_softplus_sqrt
@@ -71,9 +70,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self._init_compress_and_index()
 
     def attention_config(self, model) -> LayerAttentionConfig:
-        kv_format = swa_config_type(kv_type=model.args.llm_kv_type).kv_format
-        if kv_format == "nvfp4_block16":
-            layout = PackedKVLayout(kv_dim=self.head_dim_, rope_dim=self.qk_rope_head_dim, format=kv_format)
+        if dsv4_kv_format(kv_type=model.args.llm_kv_type) == "nvfp4_block16":
             config = NVFP4CxSWAAttConfig(
                 num_heads=self.flashmla_q_head_num_,
                 v_head_dim=self.v_head_dim,
@@ -81,7 +78,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
                 dtype=model.data_type,
                 compress_ratio=self.compress_ratio,
                 has_sinks=True,
-                layout=layout,
+                rope_dim=self.qk_rope_head_dim,
             )
         else:
             config = CxSWAAttConfig(

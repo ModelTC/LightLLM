@@ -1,8 +1,8 @@
-"""Packed shared-KV sliding-window storage, snapshots and transfers."""
+"""单个共享 KV head 的 packed 滑动窗口运行态，不依赖模型或 compressor。"""
 
 from __future__ import annotations
 
-from functools import cached_property, lru_cache
+from functools import lru_cache
 
 from dataclasses import dataclass
 from math import prod
@@ -16,7 +16,6 @@ from ..copy_kernel import copy_bounded_att_tensors
 from ..transfer_utils import bounded_att_buffer_copies
 from ..window_pages_pool import WindowPagesPool
 from .packed_swa_transfer import copy_swa_window
-from ...packed_kv_layout import PackedKVLayout
 
 
 @dataclass(frozen=True)
@@ -35,23 +34,27 @@ class PackedSlidingWindowConfig:
     tp_rank: int = 0
     # 当前 TP 组的 rank 总数，仅描述复制关系并用于校验 tp_rank 合法性。
     tp_world_size: int = 1
-    # 滑窗和压缩页共用的非 RoPE 编码格式。
+    # 滑窗和压缩页共用的非 RoPE 编码格式，仅支持 fp8_group64_e8m0 或 nvfp4_block16。
     kv_format: str = "fp8_group64_e8m0"
-
-    @cached_property
-    def kv_layout(self) -> PackedKVLayout:
-        return PackedKVLayout(kv_dim=self.kv_dim, rope_dim=self.rope_dim, format=self.kv_format)
 
     @property
     def kv_data_bytes(self) -> int:
-        return self.kv_layout.data_bytes
+        nope_dim = self.kv_dim - self.rope_dim
+        if self.kv_format == "nvfp4_block16":
+            return nope_dim // 2 + self.rope_dim * 2
+        return self.kv_dim + self.rope_dim
 
     @property
     def kv_bytes(self) -> int:
-        return self.kv_layout.entry_bytes
+        quant_group_size = 16 if self.kv_format == "nvfp4_block16" else 64
+        scales = (self.kv_dim - self.rope_dim) // quant_group_size
+        return self.kv_data_bytes + (scales + 7) // 8 * 8
 
     def get_packed_kv_bytes(self, token_count: int) -> int:
-        return self.kv_layout.packed_bytes(tokens=token_count)
+        """返回 packed 页字节数，包含对齐 padding。"""
+        # FP8 FlashMLA 要求整数据行对齐；NVFP4 消费端按字节寻址，只需保留 16 字节向量对齐。
+        alignment = 16 if self.kv_format == "nvfp4_block16" else self.kv_data_bytes
+        return (token_count * self.kv_bytes + alignment - 1) // alignment * alignment
 
     def get_attention_view(self, packed_kv: torch.Tensor) -> torch.Tensor:
         """将运行态或 workspace 解释为 [page, token, head, byte]，不复制或重排数据。"""
@@ -59,7 +62,10 @@ class PackedSlidingWindowConfig:
         return pages[:, : self.page_token_size * self.kv_bytes].view(-1, self.page_token_size, 1, self.kv_bytes)
 
     def __post_init__(self) -> None:
+        assert self.kv_format in ("fp8_group64_e8m0", "nvfp4_block16")
+        quant_group_size = 16 if self.kv_format == "nvfp4_block16" else 64
         assert self.window_size > 0 and self.page_token_size > 0
+        assert self.kv_dim > self.rope_dim >= 0 and (self.kv_dim - self.rope_dim) % quant_group_size == 0
         assert self.logical_layer_ids and len(set(self.logical_layer_ids)) == len(self.logical_layer_ids)
         assert 0 <= self.tp_rank < self.tp_world_size
         assert self.get_packed_kv_bytes(token_count=self.page_token_size) % self.page_token_size == 0

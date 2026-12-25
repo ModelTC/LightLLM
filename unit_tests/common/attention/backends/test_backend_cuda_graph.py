@@ -131,7 +131,6 @@ def flashinfer_gqa():
 def nvfp4_cx_swa():
     from lightllm.common.attention.backend.backends.cx_swa import NVFP4CxSWAAttConfig
     from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_decode import NVFP4CxSWADecodeBackend
-    from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
 
     if torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("NVFP4 CxSWA requires Hopper FA3")
@@ -142,7 +141,6 @@ def nvfp4_cx_swa():
         dtype=torch.bfloat16,
         compress_ratio=4,
         has_sinks=True,
-        layout=PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16"),
     )
     return ready(backend_cls=NVFP4CxSWADecodeBackend, att_config=config)
 

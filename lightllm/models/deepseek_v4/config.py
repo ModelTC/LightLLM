@@ -32,10 +32,8 @@ class DSV4AttentionConfig:
     compressed_kv_token_alignment: ClassVar[int] = 256
 
     def __post_init__(self) -> None:
-        if self.kv_format == "nvfp4_block16":
-            from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
-
-            PackedKVLayout.check_nvfp4_dimensions(kv_dim=self.head_dim, rope_dim=self.rope_head_dim)
+        if self.kv_format == "nvfp4_block16" and (self.head_dim, self.rope_head_dim) != (512, 64):
+            raise ValueError("V4 NVFP4 requires 512 KV channels including 64 RoPE channels")
         assert self.logical_layer_ids and len(set(self.logical_layer_ids)) == len(self.logical_layer_ids)
         assert len(self.logical_layer_ids) == len(self.compress_ratios)
         assert all(ratio in (0, 4, 128) for ratio in self.compress_ratios)
@@ -62,11 +60,12 @@ class DSV4AttentionConfig:
         )
 
 
-def swa_config_type(kv_type: str) -> type[FP8E8M0SlidingWindowConfig] | type[NVFP4SlidingWindowConfig]:
+def dsv4_kv_format(kv_type: str) -> str:
+    """将启动参数 --llm_kv_type 映射为 DeepSeek-V4 内部 packed KV 编码格式。"""
     formats = {
-        "None": FP8E8M0SlidingWindowConfig,
-        "fp8kv_dsa": FP8E8M0SlidingWindowConfig,
-        "nvfp4kv": NVFP4SlidingWindowConfig,
+        "None": "fp8_group64_e8m0",
+        "fp8kv_dsa": "fp8_group64_e8m0",
+        "nvfp4kv": "nvfp4_block16",
     }
     if kv_type not in formats:
         raise ValueError(f"unsupported V4 KV encoding: {kv_type}")
@@ -74,8 +73,8 @@ def swa_config_type(kv_type: str) -> type[FP8E8M0SlidingWindowConfig] | type[NVF
 
 
 def attention_query_heads(local_heads: int, kv_type: str) -> int:
-    """Return the query width used by the selected CxSWA implementation."""
-    if swa_config_type(kv_type=kv_type) is NVFP4SlidingWindowConfig:
+    """返回当前 CxSWA 实现要求的 query 头数（FlashMLA 补齐 64，NVFP4 用实际头数）。"""
+    if dsv4_kv_format(kv_type=kv_type) == "nvfp4_block16":
         return local_heads
     return ((local_heads + 63) // 64) * 64
 
@@ -87,7 +86,9 @@ def create_swa_config(
     tp_world_size: int = 1,
     kv_type: str = "fp8kv_dsa",
 ) -> FP8E8M0SlidingWindowConfig | NVFP4SlidingWindowConfig:
-    config_class = swa_config_type(kv_type=kv_type)
+    config_class = (
+        NVFP4SlidingWindowConfig if dsv4_kv_format(kv_type=kv_type) == "nvfp4_block16" else FP8E8M0SlidingWindowConfig
+    )
     return config_class(
         logical_layer_ids=model_logical_layer_ids,
         window_size=model_config["sliding_window"],
@@ -105,7 +106,7 @@ def create_attention_config(
     tp_world_size: int = 1,
     kv_type: str = "fp8kv_dsa",
 ) -> DSV4AttentionConfig:
-    kv_format = swa_config_type(kv_type=kv_type).kv_format
+    kv_format = dsv4_kv_format(kv_type=kv_type)
     ratios = model_config["compress_ratios"]
     return DSV4AttentionConfig(
         logical_layer_ids=model_logical_layer_ids,

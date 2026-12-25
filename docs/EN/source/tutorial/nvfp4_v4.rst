@@ -2,7 +2,7 @@ DeepSeek-V4 NVFP4 KV
 ====================
 
 DeepSeek-V4 supports ``--llm_kv_type nvfp4kv`` with BF16 computation, a Hopper GPU,
-and a compatible FA3 installation (``sgl-kernel==0.4.5`` with ``only_qv`` support, as pinned in
+and a compatible FA3 installation (``sglang-kernel==0.4.5`` with ``only_qv`` support, as pinned in
 ``requirements.txt``). See the installation guide for dependencies. The repository
 Dockerfile pins a compatible FlashMLA revision. This example uses FP8 weights. Weight and KV
 quantization are configured separately:

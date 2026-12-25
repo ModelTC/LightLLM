@@ -10,7 +10,6 @@ from typing import Optional
 
 import torch
 
-from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
 from .. import require_positive
 
 
@@ -39,21 +38,19 @@ class CxSWAAttConfig:
 
 @dataclass(frozen=True)
 class NVFP4CxSWAAttConfig(CxSWAAttConfig):
-    """NVFP4 CxSWA 的静态配置，约束非 RoPE 为 block16 NVFP4 且 RoPE 保留 BF16。"""
+    """NVFP4 CxSWA 的静态配置，固定 512 维共享 KV（448 维 block16 NVFP4 + 64 维 BF16 RoPE）。"""
 
-    # 滑窗与压缩页共用的 KV 字节布局，由 NVFP4 prefill/decode 后端消费以确定通道数、RoPE 宽度和页字节布局。
-    # 因父类字段带有默认值，这里声明为可选并在 __post_init__ 中强制校验非空且为 nvfp4_block16。
-    layout: Optional[PackedKVLayout] = None
+    # 末尾保留 BF16 精度的 RoPE 通道数；当前融合写入与稀疏反量化内核固定要求 (512, 64)。
+    rope_dim: int = 64
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.layout is None or self.layout.format != "nvfp4_block16":
-            raise ValueError("NVFP4 CxSWA requires an NVFP4 page layout")
-        self.layout.check_nvfp4_dimensions(kv_dim=self.layout.kv_dim, rope_dim=self.layout.rope_dim)
+        if (self.v_head_dim, self.rope_dim) != (512, 64):
+            raise ValueError("V4 NVFP4 requires 512 KV channels including 64 RoPE channels")
         if self.compress_ratio not in (0, 4, 128):
             raise ValueError("V4 NVFP4 supports only SWA, C4 and C128")
-        if self.dtype != torch.bfloat16 or self.layout.kv_dim != self.v_head_dim:
-            raise ValueError("NVFP4 CxSWA requires BF16 computation with matching KV and value dimensions")
+        if self.dtype != torch.bfloat16:
+            raise ValueError("NVFP4 CxSWA requires BF16 computation")
 
 
 @dataclass(frozen=True)

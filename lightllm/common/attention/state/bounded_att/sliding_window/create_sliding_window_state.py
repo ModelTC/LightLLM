@@ -1,4 +1,4 @@
-"""Construct the packed sliding-window State selected by its encoding config."""
+"""按编码配置创建对应的 packed 滑动窗口 State。"""
 
 import torch
 

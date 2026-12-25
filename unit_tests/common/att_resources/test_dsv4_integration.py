@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from lightllm.common.attention.state import AttentionStateManager
-from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
 from lightllm.common.attention.state.bounded_att import PackedSlidingWindowState
 from lightllm.common.attention.backend.manager import AttentionBackendManager
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
@@ -106,17 +105,18 @@ def make_infer(manager, window, infer_class=DeepseekV4InferStateInfo):
     return infer
 
 
-def read_packed_rows(buffer: torch.Tensor, slots: torch.Tensor, page_tokens: int, layout: PackedKVLayout | None = None):
+def read_packed_rows(
+    buffer: torch.Tensor,
+    slots: torch.Tensor,
+    page_tokens: int,
+    data_bytes: int = 576,
+    scale_bytes: int = 8,
+):
     """独立参考读取 packed 数据/scale 分区，不复用 State 搬运算子。"""
 
-    layout = layout or PackedKVLayout(kv_dim=512, rope_dim=64)
     page_ids, rows = slots // page_tokens, slots % page_tokens
-    data = rows[:, None] * layout.data_bytes + torch.arange(layout.data_bytes, device=slots.device)
-    scale = (
-        page_tokens * layout.data_bytes
-        + rows[:, None] * layout.scale_bytes
-        + torch.arange(layout.scale_bytes, device=slots.device)
-    )
+    data = rows[:, None] * data_bytes + torch.arange(data_bytes, device=slots.device)
+    scale = page_tokens * data_bytes + rows[:, None] * scale_bytes + torch.arange(scale_bytes, device=slots.device)
     return torch.cat((buffer[page_ids[:, None], data], buffer[page_ids[:, None], scale]), dim=-1)
 
 
@@ -198,11 +198,23 @@ def test_real_compressor_continues_after_checkpoint_restore(cache, ratio, layer,
         actual = make_infer(manager, window).get_compressed_kv_view(layer).kv
         source = slots[0][boundary + ratio - 1 : length : ratio].long() // ratio
         target = slots[1][boundary + ratio - 1 : length : ratio].long() // ratio
+        data_bytes = window.config.kv_data_bytes
+        scale_bytes = window.config.kv_bytes - data_bytes
         torch.testing.assert_close(
             read_packed_rows(
-                buffer=reference_kv, slots=source, page_tokens=256 // ratio, layout=window.config.kv_layout
+                buffer=reference_kv,
+                slots=source,
+                page_tokens=256 // ratio,
+                data_bytes=data_bytes,
+                scale_bytes=scale_bytes,
             ),
-            read_packed_rows(buffer=actual, slots=target, page_tokens=256 // ratio, layout=window.config.kv_layout),
+            read_packed_rows(
+                buffer=actual,
+                slots=target,
+                page_tokens=256 // ratio,
+                data_bytes=data_bytes,
+                scale_bytes=scale_bytes,
+            ),
             rtol=0,
             atol=0,
         )
@@ -218,7 +230,8 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
     from lightllm.models.deepseek_v41.layer_infer.transformer_layer_infer import DeepseekV41TransformerLayerInfer
 
     manager, window, model = cache
-    layout = window.config.kv_layout
+    data_bytes = window.config.kv_data_bytes
+    scale_bytes = window.config.kv_bytes - data_bytes
     page_bytes = window.config.get_packed_kv_bytes(token_count=128)
     reference = torch.zeros((17, page_bytes), dtype=torch.uint8, device="cuda")
     kv = torch.randn((2048, 512), dtype=torch.bfloat16, device="cuda")
@@ -259,11 +272,17 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
         visible = torch.arange(max(0, start - 127), end, device="cuda")
         offset = prefill.swa_prefill_workspace_offsets[0] + visible - max(0, start - 127) // 128 * 128
         actual = read_packed_rows(
-            buffer=prefill.swa_buffer[2].view(-1, page_bytes), slots=offset.long(), page_tokens=128, layout=layout
+            buffer=prefill.swa_buffer[2].view(-1, page_bytes),
+            slots=offset.long(),
+            page_tokens=128,
+            data_bytes=data_bytes,
+            scale_bytes=scale_bytes,
         )
         torch.testing.assert_close(
             actual=actual[:, :-1],
-            expected=read_packed_rows(buffer=reference, slots=visible, page_tokens=128, layout=layout)[:, :-1],
+            expected=read_packed_rows(
+                buffer=reference, slots=visible, page_tokens=128, data_bytes=data_bytes, scale_bytes=scale_bytes
+            )[:, :-1],
             rtol=0,
             atol=0,
         )
@@ -272,11 +291,14 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
             buffer=window.swa_buffer[2, 0].view(-1, page_bytes),
             slots=tail % window.swa_capacity_tokens,
             page_tokens=128,
-            layout=layout,
+            data_bytes=data_bytes,
+            scale_bytes=scale_bytes,
         )
         torch.testing.assert_close(
             actual=actual[:, :-1],
-            expected=read_packed_rows(buffer=reference, slots=tail, page_tokens=128, layout=layout)[:, :-1],
+            expected=read_packed_rows(
+                buffer=reference, slots=tail, page_tokens=128, data_bytes=data_bytes, scale_bytes=scale_bytes
+            )[:, :-1],
             rtol=0,
             atol=0,
         )

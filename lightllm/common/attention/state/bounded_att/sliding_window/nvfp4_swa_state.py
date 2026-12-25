@@ -1,4 +1,4 @@
-"""NVFP4 shared-KV sliding window; RoPE retains BF16 precision."""
+"""NVFP4 编码的 packed 滑动窗口状态，末尾 RoPE 保留 BF16 精度。"""
 
 from dataclasses import dataclass, field
 from .packed_swa_state import PackedSlidingWindowConfig, PackedSlidingWindowState

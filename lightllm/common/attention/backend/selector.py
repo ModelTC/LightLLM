@@ -234,8 +234,15 @@ _REGISTRY: dict[type, Family] = {
     ),
     # CxSWA：x 是 compress_ratio。命令行用 cx_swa.prefill / cx_swa.decode。
     NVFP4CxSWAAttConfig: Family(
-        name="cx_swa",
-        backend_paths={"prefill": {"fa3": (NVFP4CxSWAPrefillBackend,)}, "decode": {"fa3": (NVFP4CxSWADecodeBackend,)}},
+        "cx_swa",
+        {
+            "prefill": {
+                "fa3": (NVFP4CxSWAPrefillBackend,),
+            },
+            "decode": {
+                "fa3": (NVFP4CxSWADecodeBackend,),
+            },
+        },
         prefill_auto_priority=("fa3",),
         decode_auto_priority=("fa3",),
     ),

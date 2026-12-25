@@ -11,6 +11,7 @@ import torch
 from lightllm.common.attention.backend.backend import AttentionBuildInfo, DecodeAttentionBackend
 from . import CxSWAAttInputs, NVFP4CxSWAAttConfig
 from .utils import (
+    NVFP4_STAGED_BYTES,
     build_nvfp4_cx_swa_workspace,
     check_nvfp4_cx_swa_config,
     check_nvfp4_cx_swa_runtime,
@@ -49,8 +50,8 @@ class NVFP4CxSWADecodeBackend(DecodeAttentionBackend[NVFP4CxSWAAttConfig, NVFP4C
             att_config=att_config,
             build_info=build_info,
         )
-        self.staged_bytes = 64 * 1024 * 1024
-        self.capacity = self.staged_bytes // (att_config.layout.kv_dim * torch.bfloat16.itemsize)
+        self.staged_bytes = NVFP4_STAGED_BYTES
+        self.capacity = self.staged_bytes // (att_config.v_head_dim * torch.bfloat16.itemsize)
         self.workspace: Optional[dict[str, torch.Tensor]] = None
         self.query_tile = 32
         device = torch.cuda.current_device()
@@ -76,7 +77,7 @@ class NVFP4CxSWADecodeBackend(DecodeAttentionBackend[NVFP4CxSWAAttConfig, NVFP4C
                 scratch_buffer=packed,
                 staged_bytes=self.staged_bytes,
                 capacity=self.capacity,
-                kv_dim=self.att_config.layout.kv_dim,
+                kv_dim=self.att_config.v_head_dim,
                 pages=self.pages,
                 cu_q=self.cu_q,
             )
@@ -109,7 +110,6 @@ class NVFP4CxSWADecodeBackend(DecodeAttentionBackend[NVFP4CxSWAAttConfig, NVFP4C
             lengths=att_inputs.swa_lengths,
             extra_indices=att_inputs.compressed_indices,
             extra_lengths=att_inputs.compressed_lengths,
-            layout=config.layout,
             first_page=first.shape[1],
             extra_page=extra.shape[1] if extra is not None else 1,
             scale=config.softmax_scale,
@@ -127,7 +127,7 @@ class NVFP4CxSWADecodeBackend(DecodeAttentionBackend[NVFP4CxSWAAttConfig, NVFP4C
         att_config: NVFP4CxSWAAttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
-        check_nvfp4_cx_swa_config(att_config=att_config, build_info=build_info, staged_bytes=64 * 1024 * 1024)
+        check_nvfp4_cx_swa_config(att_config=att_config, build_info=build_info, staged_bytes=NVFP4_STAGED_BYTES)
 
     # --- 机器检查 ---
     @classmethod

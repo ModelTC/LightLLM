@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from functools import cached_property, lru_cache
+from functools import lru_cache
 
 from typing import TYPE_CHECKING, List
 from dataclasses import dataclass
@@ -17,7 +17,6 @@ from ...types import AxisMapping, TransferRegion
 from ..base_state import FullAttentionState
 from ..packed_mla.packed_transfer import transfer_packed_pages
 from ..dp_transfer import copy_packed_tokens
-from ...packed_kv_layout import PackedKVLayout
 
 if TYPE_CHECKING:
     from lightllm.common.attention.state.types import StateTransferLayout
@@ -44,23 +43,28 @@ class CompressedAttentionConfig:
     tp_rank: int = 0
     # 当前模型 TP 组的 rank 数，只描述复制关系，不影响单个 rank 的存储字节数。
     tp_world_size: int = 1
-    # 滑窗和压缩页共用的非 RoPE 编码格式。
+    # 滑窗和压缩页共用的非 RoPE 编码格式，仅支持 fp8_group64_e8m0 或 nvfp4_block16。
     kv_format: str = "fp8_group64_e8m0"
-
-    @cached_property
-    def kv_layout(self) -> PackedKVLayout:
-        return PackedKVLayout(kv_dim=self.kv_dim, rope_dim=self.rope_dim, format=self.kv_format)
 
     @property
     def kv_entry_bytes(self) -> int:
         """单条压缩 KV 的数据与 scale 字节数，不包含块末尾 padding 或 indexer。"""
-        return self.kv_layout.entry_bytes
+        nope_dim = self.kv_dim - self.rope_dim
+        if self.kv_format == "nvfp4_block16":
+            data_bytes = nope_dim // 2 + self.rope_dim * 2
+            scale_count = nope_dim // 16
+        else:
+            data_bytes = self.kv_dim + self.rope_dim
+            scale_count = nope_dim // 64
+        return data_bytes + (scale_count + 7) // 8 * 8
 
     @property
     def kv_block_bytes(self) -> int:
         """块内 KV 数据及 scale 区的字节跨度，包含对齐，不包含 indexer。"""
         entries = self.block_token_size // self.compress_ratio
-        return self.kv_layout.packed_bytes(tokens=entries)
+        # FP8 FlashMLA 要求整数据行对齐；NVFP4 消费端按字节寻址，只需保留 16 字节向量对齐。
+        alignment = 16 if self.kv_format == "nvfp4_block16" else self.kv_dim + self.rope_dim
+        return (entries * self.kv_entry_bytes + alignment - 1) // alignment * alignment
 
     @property
     def token_slot_bytes(self) -> int:
@@ -69,8 +73,9 @@ class CompressedAttentionConfig:
         if self.indexer_dim:
             entries = self.block_token_size // self.compress_ratio
             block_bytes += entries * (self.indexer_dim + torch.float32.itemsize)
-        # 块既要能均摊到原始 token 索引域，也要保留 packed KV 数据行的对齐。
-        alignment = lcm(self.block_token_size, self.kv_layout.alignment_bytes)
+        # 块既要能均摊到原始 token 索引域，也要保留 packed KV 所需的对齐。
+        kv_alignment = 16 if self.kv_format == "nvfp4_block16" else self.kv_dim + self.rope_dim
+        alignment = lcm(self.block_token_size, kv_alignment)
         return (block_bytes + alignment - 1) // alignment * alignment // self.block_token_size
 
     def get_attention_view(self, packed_kv: torch.Tensor) -> torch.Tensor:
@@ -79,10 +84,12 @@ class CompressedAttentionConfig:
         return packed_kv[:, : entries * self.kv_entry_bytes].view(-1, entries, 1, self.kv_entry_bytes)
 
     def __post_init__(self) -> None:
+        assert self.kv_format in ("fp8_group64_e8m0", "nvfp4_block16")
+        quant_group_size = 16 if self.kv_format == "nvfp4_block16" else 64
         assert (
             self.compress_ratio > 0 and self.block_token_size > 0 and self.block_token_size % self.compress_ratio == 0
         )
-        self.kv_layout  # Validate the immutable layout before allocating any storage.
+        assert self.kv_dim > self.rope_dim >= 0 and (self.kv_dim - self.rope_dim) % quant_group_size == 0
         assert self.indexer_dim >= 0 and 0 <= self.tp_rank < self.tp_world_size
         assert self.logical_layer_groups and all(self.logical_layer_groups), "storage layer groups must be nonempty"
         logical_layer_ids = [layer for group in self.logical_layer_groups for layer in group]

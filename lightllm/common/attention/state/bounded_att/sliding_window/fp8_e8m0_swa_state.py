@@ -1,4 +1,4 @@
-"""FP8/E8M0 specialization of packed sliding-window storage."""
+"""FP8/E8M0 编码的 packed 滑动窗口状态。"""
 
 from dataclasses import dataclass, field
 from .packed_swa_state import PackedSlidingWindowConfig, PackedSlidingWindowState
