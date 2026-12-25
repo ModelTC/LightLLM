@@ -19,22 +19,27 @@ def fused_gdn_gating_kernel(
     b,
     dt_bias,
     stride_a_row,
+    stride_a_col,
     stride_b_row,
+    stride_b_col,
+    stride_A_log,
+    stride_dt_bias,
     NUM_HEADS: tl.constexpr,
     beta: tl.constexpr,
     threshold: tl.constexpr,
     BLK_HEADS: tl.constexpr,
 ):
-    i_b, i_d = tl.program_id(0), tl.program_id(1)
-    head_off = i_d * BLK_HEADS + tl.arange(0, BLK_HEADS)
+    i_b = tl.program_id(0).to(tl.int64)
+    i_d = tl.program_id(1).to(tl.int64)
+    head_off = i_d * BLK_HEADS + tl.arange(0, BLK_HEADS).to(tl.int64)
     off = i_b * NUM_HEADS + head_off
-    off_a = i_b * stride_a_row + head_off
-    off_b = i_b * stride_b_row + head_off
+    off_a = i_b * stride_a_row + head_off * stride_a_col
+    off_b = i_b * stride_b_row + head_off * stride_b_col
     mask = head_off < NUM_HEADS
-    blk_A_log = tl.load(A_log + head_off, mask=mask)
+    blk_A_log = tl.load(A_log + head_off * stride_A_log, mask=mask)
     blk_a = tl.load(a + off_a, mask=mask)
     blk_b = tl.load(b + off_b, mask=mask)
-    blk_bias = tl.load(dt_bias + head_off, mask=mask)
+    blk_bias = tl.load(dt_bias + head_off * stride_dt_bias, mask=mask)
     x = blk_a.to(tl.float32) + blk_bias.to(tl.float32)
     softplus_x = tl.where(beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x)
     blk_g = -tl.exp(blk_A_log.to(tl.float32)) * softplus_x
@@ -49,14 +54,14 @@ def _get_fused_gdn_gating_configs():
 
 def _get_fused_gdn_gating_static_key(a: torch.Tensor):
     # group by head size and input dtype
-    return {"NUM_HEADS": a.shape[1], "a_dtype": str(a.dtype)}
+    return {"NUM_HEADS": a.shape[1] if a.ndim >= 2 else 0, "a_dtype": str(a.dtype)}
 
 
 @autotune(
     kernel_name="fused_gdn_gating:v1",
     configs_gen_func=_get_fused_gdn_gating_configs,
     static_key_func=_get_fused_gdn_gating_static_key,
-    run_key_func=lambda a: a.shape[0],
+    run_key_func=lambda a: a.shape[0] if a.ndim >= 1 else 0,
 )
 def fused_gdn_gating(
     A_log: torch.Tensor,
@@ -67,14 +72,23 @@ def fused_gdn_gating(
     threshold: float = 20.0,
     run_config: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if a.ndim != 2 or b.shape != a.shape:
+        raise ValueError(f"Expected matching 2D shapes for a and b, got {tuple(a.shape)} and {tuple(b.shape)}")
+    batch, num_heads = a.shape
+    if A_log.ndim != 1 or A_log.shape[0] != num_heads:
+        raise ValueError(f"Expected 1D A_log of shape ({num_heads},), got {tuple(A_log.shape)}")
+    if dt_bias.ndim != 1 or dt_bias.shape[0] != num_heads:
+        raise ValueError(f"Expected 1D dt_bias of shape ({num_heads},), got {tuple(dt_bias.shape)}")
+
+    g = torch.empty(batch, num_heads, dtype=torch.float32, device=a.device)
+    beta_output = torch.empty(batch, num_heads, dtype=torch.float32, device=a.device)
+    if batch == 0 or num_heads == 0:
+        return g, beta_output
 
     if run_config is None:
         run_config = {"BLK_HEADS": 8, "num_warps": 1}
 
-    batch, num_heads = a.shape
     grid = (batch, triton.cdiv(num_heads, run_config["BLK_HEADS"]))
-    g = torch.empty(batch, num_heads, dtype=torch.float32, device=a.device)
-    beta_output = torch.empty(batch, num_heads, dtype=torch.float32, device=a.device)
     fused_gdn_gating_kernel[grid](
         g,
         beta_output,
@@ -83,7 +97,11 @@ def fused_gdn_gating(
         b,
         dt_bias,
         a.stride(0),
+        a.stride(1),
         b.stride(0),
+        b.stride(1),
+        A_log.stride(0),
+        dt_bias.stride(0),
         num_heads,
         beta,
         threshold,
