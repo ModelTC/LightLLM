@@ -1,4 +1,4 @@
-# Adaptive from SGlang [https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/function_call_parser.py]
+# Adaptive from SGlang [https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/function_call/function_call_parser.py]
 # Copyright 2025 ModelTC Team
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1228,7 +1228,7 @@ class Glm47Detector(BaseFormatDetector):
     - Function Name: Appears on the first line after `<tool_call>`
     - Arguments: Pairs of `<arg_key>name</arg_key>` and `<arg_value>value</arg_value>`
 
-    Reference: https://github.com/vllm-project/vllm/blob/main/vllm/tool_parsers/glm4_moe_tool_parser.py
+    Reference: https://github.com/vllm-project/vllm/blob/main/vllm/tool_parsers/glm47_moe_tool_parser.py
     """
 
     def __init__(self):
