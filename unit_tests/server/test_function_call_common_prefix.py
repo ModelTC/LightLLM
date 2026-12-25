@@ -65,3 +65,37 @@ def test_qwen25_streams_long_arguments_in_small_deltas():
 
     assert names == ["write_file"]
     assert json.loads(streamed) == arguments
+
+
+def test_qwen25_streams_consecutive_empty_argument_calls():
+    tools = [
+        Tool.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        )
+    ]
+    deltas = [
+        '<tool_call>\n{"name": "ping", "arguments": {}}',
+        "\n</tool_call>\n",
+        '<tool_call>\n{"name": "ping", "arguments": {}}',
+        "\n</tool_call>",
+    ]
+
+    parser = FunctionCallParser(tools, "qwen25")
+    events = []
+    for delta in deltas:
+        _, calls = parser.parse_stream_chunk(delta)
+        for call in calls:
+            events.append((call.tool_index, call.name, call.parameters))
+
+    assert events == [
+        (0, "ping", ""),
+        (0, None, "{}"),
+        (1, "ping", ""),
+        (1, None, "{}"),
+    ]
