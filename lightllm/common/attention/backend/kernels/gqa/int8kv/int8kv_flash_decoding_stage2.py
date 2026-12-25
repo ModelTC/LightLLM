@@ -6,6 +6,7 @@ import triton.language as tl
 @triton.jit
 def _fwd_kernel_flash_normal_decode_stage2(
     B_Seqlen,
+    stride_b_seqlen,
     Mid_O,  # [batch, head, seq_block_num, head_dim]
     Mid_O_LogExpSum,  # [batch, head, seq_block_num]
     O,  # [batch, head, head_dim]
@@ -27,7 +28,7 @@ def _fwd_kernel_flash_normal_decode_stage2(
     cur_head = tl.program_id(1)
 
     offs_d = tl.arange(0, BLOCK_DMODEL)
-    cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
+    cur_batch_seq_len = tl.load(B_Seqlen + cur_batch * stride_b_seqlen)
 
     block_num = tl.minimum(tl.cdiv(cur_batch_seq_len, BLOCK_SEQ), block_num)
 
@@ -35,11 +36,11 @@ def _fwd_kernel_flash_normal_decode_stage2(
     max_logic = -float("inf")
     acc = tl.zeros([BLOCK_DMODEL], dtype=tl.float32)
 
-    offs_v = cur_batch * stride_mid_ob + cur_head * stride_mid_oh + offs_d
+    offs_v = cur_batch * stride_mid_ob + cur_head * stride_mid_oh + offs_d * stride_mid_od
     offs_logic = cur_batch * stride_mid_o_eb + cur_head * stride_mid_o_eh
     for block_index in range(0, block_num, 1):
         tv = tl.load(Mid_O + offs_v + block_index * stride_mid_os)
-        tlogic = tl.load(Mid_O_LogExpSum + offs_logic + block_index)
+        tlogic = tl.load(Mid_O_LogExpSum + offs_logic + block_index * stride_mid_o_es)
         new_max_logic = tl.maximum(tlogic, max_logic)
 
         old_scale = tl.exp(max_logic - new_max_logic)
@@ -49,7 +50,7 @@ def _fwd_kernel_flash_normal_decode_stage2(
         sum_exp = sum_exp * old_scale + exp_logic
         max_logic = new_max_logic
 
-    tl.store(O + cur_batch * stride_obs + cur_head * stride_oh + offs_d, acc / sum_exp)
+    tl.store(O + cur_batch * stride_obs + cur_head * stride_oh + offs_d * stride_od, acc / sum_exp)
     return
 
 
@@ -61,14 +62,22 @@ def flash_decode_stage2(
     O: torch.Tensor,
     block_seq: int,
 ):
-    Lk = mid_out.shape[-1]
+    assert mid_out.ndim == 4 and mid_out_logexpsum.ndim == 3 and O.ndim == 3 and B_Seqlen.ndim == 1
+    batch, head_num, block_num, Lk = mid_out.shape
     assert Lk in {16, 32, 64, 128, 256}
-    batch, head_num = mid_out.shape[0], mid_out.shape[1]
+    assert mid_out_logexpsum.shape[0] >= batch and mid_out_logexpsum.shape[1] >= head_num
+    assert (
+        mid_out_logexpsum.shape[2] >= block_num
+    ), f"mid_out_logexpsum block extent ({mid_out_logexpsum.shape[2]}) must be >= mid_out block_num ({block_num})"
+    assert O.shape == (batch, head_num, Lk), f"O shape ({O.shape}) must match ({batch}, {head_num}, {Lk})"
+    assert B_Seqlen.shape[0] >= batch, f"B_Seqlen length ({B_Seqlen.shape[0]}) must be >= batch ({batch})"
+    if batch == 0 or head_num == 0:
+        return
     grid = (batch, head_num)
-    block_num = mid_out.shape[2]
 
     _fwd_kernel_flash_normal_decode_stage2[grid](
         B_Seqlen=B_Seqlen,
+        stride_b_seqlen=B_Seqlen.stride(0),
         Mid_O=mid_out,
         Mid_O_LogExpSum=mid_out_logexpsum,
         O=O,
