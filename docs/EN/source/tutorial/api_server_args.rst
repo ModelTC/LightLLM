@@ -805,6 +805,16 @@ Quantization Parameters
     * ``fp4``: SM100 GPUs only
     * ``None`` (default)
 
+    On SM100/SM103 GPUs, the following environment variables control quantization and router fast paths
+    (both follow ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1``, case-insensitive;
+    changes require a service restart):
+
+    * ``LIGHTLLM_DISABLE_DEEPGEMM_PDL`` (default ``False``): disables DeepGEMM PDL overlapped launch on
+      SM100+ GPUs; enabled by default.
+    * ``LIGHTLLM_CUDNN_ROUTER`` (default ``False``): enables FlashInfer cuDNN BF16->FP32 GEMM for the
+      DeepSeek-V4 decode MoE gate router projection to lower small-batch router latency; falls back
+      automatically otherwise.
+
 .. option:: --vit_quant_type
 
     ViT quantization method, optional values:

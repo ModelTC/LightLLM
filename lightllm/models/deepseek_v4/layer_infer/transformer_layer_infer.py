@@ -1,6 +1,7 @@
 import torch
 import triton
 from lightllm.common.basemodel import TransformerLayerInferTpl
+from lightllm.utils.envs_utils import enable_env_vars
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttConfig, CxSWAAttInputs
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, hc_pre_norm
@@ -706,7 +707,29 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
     def _select_experts(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
         num_tokens = x.shape[0]
         logits = self.alloc_tensor((num_tokens, layer_weight.n_routed_experts), dtype=torch.float32, device=x.device)
-        layer_weight.gate_weight_.mm(x, out=logits)
+        # 环境变量 LIGHTLLM_CUDNN_ROUTER（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1）：
+        # 作用：在 decode 阶段启用 FlashInfer cuDNN BF16->FP32 GEMM 执行 MoE gate router 投影。
+        # 价值：SM103 B300 微基准下 router GEMM 从 12.58 us 降至 5.48 us（约 2.3x 加速，40 层省 ~0.28 ms/step）。
+        # 约束：仅作用于非 prefill 的 BF16 输入，且需在非 CUDA Graph 捕获阶段首次缓存连续权重视图；其余情况自动回退默认 mm。
+        used_cudnn_router = False
+        if (
+            enable_env_vars("LIGHTLLM_CUDNN_ROUTER")
+            and x.dtype == torch.bfloat16
+            and not infer_state.is_prefill
+        ):
+            w_nk = getattr(layer_weight.gate_weight_, "_cudnn_w_nk", None)
+            if w_nk is None and not torch.cuda.is_current_stream_capturing():
+                gw = getattr(getattr(layer_weight.gate_weight_, "mm_param", None), "weight", None)
+                if gw is not None and gw.dtype == torch.bfloat16 and gw.ndim == 2:
+                    w_nk = (gw.t() if gw.shape[0] == x.shape[1] else gw).contiguous()
+                    layer_weight.gate_weight_._cudnn_w_nk = w_nk
+            if w_nk is not None and w_nk.shape == (layer_weight.n_routed_experts, x.shape[1]):
+                import flashinfer
+
+                flashinfer.mm_bf16(x, w_nk.t(), out=logits, out_dtype=torch.float32, backend="cudnn")
+                used_cudnn_router = True
+        if not used_cudnn_router:
+            layer_weight.gate_weight_.mm(x, out=logits)
         correction_bias = None
         bias_vl = None
         input_ids = None
