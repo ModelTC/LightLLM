@@ -12,9 +12,10 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from contextvars import copy_context
+from functools import partial
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-from typing import Union, List, Tuple, Dict, Optional
+from typing import Any, Callable, Union, List, Tuple, Dict, Optional
 from lightllm.server.core.objs import FinishStatus
 from ..pd_io_struct import PD_Client_Obj, PDUpKVStatus, ObjType
 from lightllm.server.core.objs import SamplingParams, StartArgs
@@ -27,7 +28,7 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.server.metrics.manager import MetricClient
 from lightllm.server.router.dynamic_prompt.shared_arr import SharedArray
 from lightllm.utils.statics_utils import MovingAverage
-from lightllm.server.httpserver.manager import AsyncQueue
+from lightllm.server.httpserver.manager import AsyncQueue, HttpServerManager
 from lightllm.server.httpserver.stop_seq_match import wrap_stop_match_stream
 from lightllm.server.httpserver.grammar import create_output_grammar_compiler
 from lightllm.utils.error_utils import ClientDisconnected, InvalidRequestError, RequestStopped, ServerBusyError
@@ -149,6 +150,16 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def _async_count_tokens(
         self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
     ) -> int:
+        return await self._run_tokenizer(
+            partial(
+                self.tokens,
+                prompt=prompt,
+                multimodal_params=multimodal_params,
+                sampling_params=sampling_params,
+            )
+        )
+
+    async def _run_tokenizer(self, func: Callable[[], Any]) -> Any:
         pool = getattr(self, "_tokenizer_pool", None)
         if pool is None:
             # 每个 PD Master worker 独立限制分词并行度，避免长输入占满事件循环的默认线程池。
@@ -157,9 +168,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 thread_name_prefix="pd-tokenizer",
             )
             self._tokenizer_pool = pool
-        return await asyncio.get_running_loop().run_in_executor(
-            pool, copy_context().run, self.tokens, prompt, multimodal_params, sampling_params
-        )
+        return await asyncio.get_running_loop().run_in_executor(pool, copy_context().run, func)
 
     def tokens(
         self,
@@ -238,6 +247,37 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         finally:
             self.running_request_count -= 1
 
+    async def _prepare_prompt(
+        self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
+    ) -> tuple[int, Optional[np.ndarray]]:
+        if (
+            not hasattr(self.tokenizer, "can_reuse_pd_text_ids")
+            or self.args.pd_prefill_first
+            or multimodal_params.images
+            or multimodal_params.audios
+        ):
+            return (
+                await self._async_count_tokens(
+                    prompt=prompt,
+                    multimodal_params=multimodal_params,
+                    sampling_params=sampling_params,
+                ),
+                None,
+            )
+        HttpServerManager.validate_prompt_char_limit(prompt, self.max_req_total_len)
+        token_ids = await self._run_tokenizer(
+            partial(
+                encode_to_numpy,
+                tokenizer=self.tokenizer,
+                prompt=prompt,
+                add_special_tokens=sampling_params.add_special_tokens,
+            )
+        )
+        count = len(token_ids)
+        if not 0 < count < self.max_req_total_len or not self.tokenizer.can_reuse_pd_text_ids(token_ids):
+            return count, None
+        return count, token_ids
+
     async def _generate_choices(
         self,
         prompt: Union[str, List[int]],
@@ -248,12 +288,13 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         assert isinstance(prompt, str), "prompt must be str"
         start_time = time.time()
         await multimodal_params.verify_and_preload(request)
-        # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
-        # sampling_params 的参数进行修正。
-        input_token_num = await self._async_count_tokens(prompt, multimodal_params, sampling_params)
+        input_token_num, prompt_ids = await self._prepare_prompt(
+            prompt=prompt,
+            multimodal_params=multimodal_params,
+            sampling_params=sampling_params,
+        )
         # Length validation only checks emptiness and len(); no token list is needed.
         fake_prompt_ids = range(input_token_num)
-        from lightllm.server.httpserver.manager import HttpServerManager
 
         await HttpServerManager._check_and_repair_length(
             self, prompt_ids=fake_prompt_ids, sampling_params=sampling_params
@@ -275,8 +316,19 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             choice_sampling_params = SamplingParams.from_buffer_copy(origin_sampling_params)
             choice_sampling_params.n = 1
             choice_sampling_params.best_of = 1
-            generators.append(
-                self._generate_one(
+            if prompt_ids is not None:
+                gen = self._generate_one(
+                    prompt,
+                    choice_sampling_params,
+                    multimodal_params,
+                    request,
+                    start_time,
+                    origin_group_request_id + choice_index,
+                    input_token_num,
+                    prefill_prompt_ids=prompt_ids,
+                )
+            else:
+                gen = self._generate_one(
                     prompt,
                     choice_sampling_params,
                     multimodal_params,
@@ -285,7 +337,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     origin_group_request_id + choice_index,
                     input_token_num,
                 )
-            )
+            generators.append(gen)
 
         request_finished_successfully = True
         async with aclosing(self._merge_choice_generators(generators)) as generator:
@@ -307,6 +359,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         start_time: float,
         origin_request_id: int,
         input_token_num: int,
+        prefill_prompt_ids: Optional[np.ndarray] = None,
     ):
         """处理节点繁忙错误；配置正数探测周期时重新选择 P/D 节点并重试。"""
         retry_start_time = time.monotonic()
@@ -314,15 +367,27 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
         while True:
             try:
-                generator = self._generate_one_attempt(
-                    prompt,
-                    origin_sampling_params,
-                    multimodal_params,
-                    request,
-                    start_time,
-                    origin_request_id,
-                    input_token_num,
-                )
+                if prefill_prompt_ids is not None:
+                    generator = self._generate_one_attempt(
+                        prompt,
+                        origin_sampling_params,
+                        multimodal_params,
+                        request,
+                        start_time,
+                        origin_request_id,
+                        input_token_num,
+                        prefill_prompt_ids=prefill_prompt_ids,
+                    )
+                else:
+                    generator = self._generate_one_attempt(
+                        prompt,
+                        origin_sampling_params,
+                        multimodal_params,
+                        request,
+                        start_time,
+                        origin_request_id,
+                        input_token_num,
+                    )
                 async with aclosing(generator):
                     async for result in generator:
                         has_yielded_result = True
@@ -361,6 +426,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         start_time: float,
         origin_request_id: int,
         input_token_num: int,
+        prefill_prompt_ids: Optional[np.ndarray] = None,
     ):
         """执行一次完整的单 choice 生成尝试。
 
@@ -462,16 +528,29 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     sampling_params.constraint_out_params.pd_previous_output_len = max(
                         0, block_token_num - input_token_num
                     )
-                results_generator = self._wait_to_token_package(
-                    p_node,
-                    d_node,
-                    start_time,
-                    block_prompt,
-                    sampling_params,
-                    multimodal_params,
-                    request,
-                    origin_request_id,
-                )
+                if segment_index == 0 and prefill_prompt_ids is not None:
+                    results_generator = self._wait_to_token_package(
+                        p_node,
+                        d_node,
+                        start_time,
+                        block_prompt,
+                        sampling_params,
+                        multimodal_params,
+                        request,
+                        origin_request_id,
+                        prefill_prompt_ids=prefill_prompt_ids,
+                    )
+                else:
+                    results_generator = self._wait_to_token_package(
+                        p_node,
+                        d_node,
+                        start_time,
+                        block_prompt,
+                        sampling_params,
+                        multimodal_params,
+                        request,
+                        origin_request_id,
+                    )
                 raw_finish_status = FinishStatus()
                 async for sub_req_id, request_output, metadata, raw_finish_status in results_generator:
                     # 应用侧匹配到 stop 后，stop_request 会移除该子请求 ID。
@@ -641,6 +720,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         multimodal_params: MultimodalParams,
         request: Request,
         origin_request_id: int,
+        prefill_prompt_ids: Optional[np.ndarray] = None,
     ):
         if sampling_params.disable_prompt_cache:
             assert False, "pd mode dont support set disable_prompt_cache to True"
@@ -663,6 +743,17 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     multimodal_params=multimodal_params,
                     request=request,
                     origin_request_id=origin_request_id,
+                )
+            elif prefill_prompt_ids is not None:
+                token_stream = self.fetch_pd_stream(
+                    p_node=p_node,
+                    d_node=d_node,
+                    prompt=prompt,
+                    sampling_params=sampling_params,
+                    multimodal_params=multimodal_params,
+                    request=request,
+                    origin_request_id=origin_request_id,
+                    prefill_prompt_ids=prefill_prompt_ids,
                 )
             else:
                 token_stream = self.fetch_pd_stream(

@@ -1,5 +1,6 @@
 import asyncio
 import pickle
+import numpy as np
 import websockets
 import ujson as json
 import socket
@@ -324,7 +325,7 @@ async def _get_pd_master_objs(args: StartArgs) -> Optional[Dict[int, PD_Master_O
 # 触发推理的task
 async def _pd_process_generate(
     manager: HttpServerManager,
-    prompt: Union[str, List[int]],
+    prompt: Union[str, List[int], np.ndarray],
     sampling_params: SamplingParams,
     multimodal_params: Dict,
     forwarding_queue: AsyncQueue,

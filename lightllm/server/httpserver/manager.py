@@ -674,6 +674,15 @@ class HttpServerManager(HttpRlManagerHelper, object):
         )
         return
 
+    @staticmethod
+    def validate_prompt_char_limit(prompt: str, max_req_total_len: int) -> None:
+        max_prompt_chars = max_req_total_len * 8
+        if len(prompt) > max_prompt_chars:
+            raise InvalidRequestError(
+                f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
+                "the request is rejected before tokenization."
+            )
+
     async def _encode(
         self,
         prompt: Union[str, np.ndarray],
@@ -691,14 +700,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         # 阶段 1：统一获取一维 int64 文本 token 数组
         if isinstance(prompt, str):
-            # 预先校验字符长度，单 token 平均字符数通常小于 8
-            # TODO: 根据词表自动估算平均每 token 字符数
-            max_prompt_chars = self.max_req_total_len * 8
-            if len(prompt) > max_prompt_chars:
-                raise InvalidRequestError(
-                    f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
-                    f"the request is rejected before tokenization."
-                )
+            HttpServerManager.validate_prompt_char_limit(prompt, self.max_req_total_len)
             prompt_ids = await asyncio.to_thread(
                 encode_to_numpy,
                 tokenizer=self.tokenizer,
