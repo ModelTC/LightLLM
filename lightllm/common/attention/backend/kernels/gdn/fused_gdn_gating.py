@@ -1,4 +1,4 @@
-# Adapted from https://github.com/sgl-project/sglang/python/sglang/srt/layers/attention/fla/fused_gdn_gating.py
+# Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/linear/fused_gdn_gating.py
 from typing import Optional, Tuple
 
 import torch

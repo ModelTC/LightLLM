@@ -1,4 +1,4 @@
-# Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/router/radix_cache.py
+# Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/radix_cache.py
 import torch
 import numpy as np
 import collections
