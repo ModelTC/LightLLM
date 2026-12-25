@@ -238,6 +238,35 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         finally:
             self.running_request_count -= 1
 
+    def _prompt_load_chars(self, prompt: Union[str, List[int]]) -> int:
+        if isinstance(prompt, str):
+            return len(prompt)
+        tokenizer = getattr(self, "tokenizer", None)
+        if tokenizer is not None:
+            try:
+                decoded = tokenizer.decode(prompt)
+                if isinstance(decoded, str):
+                    return len(decoded)
+            except Exception:
+                pass
+        return len(prompt)
+
+    def _build_block_prompt(
+        self, prompt: Union[str, List[int]], history_gen_token_strs: List[str]
+    ) -> Union[str, List[int]]:
+        continuation_text = "".join(history_gen_token_strs)
+        if isinstance(prompt, str):
+            return prompt + continuation_text
+        if not continuation_text:
+            return list(prompt)
+        try:
+            encoded = self.tokenizer.encode(continuation_text, add_special_tokens=False)
+        except TypeError:
+            encoded = self.tokenizer.encode(continuation_text)
+        if isinstance(encoded, np.ndarray):
+            encoded = encoded.tolist()
+        return list(prompt) + [int(x) for x in encoded]
+
     async def _generate_choices(
         self,
         prompt: Union[str, List[int]],
@@ -245,7 +274,15 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         multimodal_params: MultimodalParams,
         request: Request,
     ):
-        assert isinstance(prompt, str), "prompt must be str"
+        if isinstance(prompt, np.ndarray):
+            prompt = prompt.tolist()
+        assert isinstance(prompt, (str, list)), "prompt must be str or list[int]"
+        if isinstance(prompt, list):
+            if not prompt:
+                raise InvalidRequestError("Prompt token ID list cannot be empty.")
+            if not all(isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in prompt):
+                raise InvalidRequestError("Token IDs must be integers.")
+            prompt = [int(x) for x in prompt]
         start_time = time.time()
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
@@ -387,7 +424,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     logger.error(f"{origin_request_id}: No p_node or d_node found")
                     raise Exception(f"{origin_request_id}: No p_node or d_node found")
 
-                pending_prefill_load_chars = len(prompt)
+                pending_prefill_load_chars = self._prompt_load_chars(prompt)
                 await self.pd_node_stats.add_dispatched_info(p_node=p_node, chars=pending_prefill_load_chars, req_num=1)
 
             cache_age_seconds = None
@@ -441,9 +478,9 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
                 # 分段请求始终复用循环外选定的 P 节点；这里只按每段实际发送的
                 # prompt 更新该节点的在途 prefill 负载，不会重新选点。
-                block_prompt = prompt + "".join(history_gen_token_strs)
+                block_prompt = self._build_block_prompt(prompt, history_gen_token_strs)
                 if segment_index > 0:
-                    pending_prefill_load_chars = len(block_prompt)
+                    pending_prefill_load_chars = self._prompt_load_chars(block_prompt)
                     await self.pd_node_stats.add_dispatched_info(
                         p_node=p_node, chars=pending_prefill_load_chars, req_num=1
                     )
