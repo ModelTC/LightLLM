@@ -137,6 +137,80 @@ def test_parallel_function_calls_share_one_assistant_message():
     ]
 
 
+@pytest.mark.parametrize("reasoning", [None, "Look up both forecasts."])
+def test_responses_replay_keeps_assistant_text_and_calls_in_one_turn(reasoning):
+    text = "I'll check both forecasts."
+    tool_calls = [
+        {
+            "id": f"call_{city.lower()}",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+        }
+        for city in ("Paris", "Tokyo")
+    ]
+    response = _chat_response_to_responses(
+        {
+            "choices": [
+                {
+                    "message": {"content": text, "tool_calls": tool_calls, "reasoning_content": reasoning},
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        },
+        {"input": "What are the forecasts for Paris and Tokyo?"},
+    )
+    request = _responses_to_chat_request(
+        {
+            "input": [
+                {"role": "user", "content": "What are the forecasts for Paris and Tokyo?"},
+                *response["output"],
+                {"type": "function_call_output", "call_id": "call_paris", "output": "sunny"},
+                {"type": "function_call_output", "call_id": "call_tokyo", "output": "rainy"},
+            ]
+        }
+    )
+
+    assistant = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "tool_calls": tool_calls,
+    }
+    if reasoning:
+        assistant["reasoning_content"] = reasoning
+    assert request["messages"] == [
+        {"role": "user", "content": "What are the forecasts for Paris and Tokyo?"},
+        assistant,
+        {"role": "tool", "tool_call_id": "call_paris", "content": "sunny"},
+        {"role": "tool", "tool_call_id": "call_tokyo", "content": "rainy"},
+    ]
+
+
+def test_responses_replay_preserves_separate_assistant_messages():
+    request = _responses_to_chat_request(
+        {
+            "input": [
+                {"role": "assistant", "content": "Here is the first report."},
+                {"role": "assistant", "content": "Here is the other report."},
+                {"role": "user", "content": "Please check again."},
+                {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+            ]
+        }
+    )
+
+    assert request["messages"] == [
+        {"role": "assistant", "content": "Here is the first report."},
+        {"role": "assistant", "content": "Here is the other report."},
+        {"role": "user", "content": "Please check again."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+            ],
+        },
+    ]
+
+
 @pytest.mark.parametrize(
     ("field", "part_type"),
     [("content", "reasoning_text"), ("summary", "summary_text")],
