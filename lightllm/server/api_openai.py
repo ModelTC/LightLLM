@@ -547,6 +547,8 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
                     parser = FunctionCallParser(tools, tool_parser)
                     text, call_info_list = parser.parse_non_stream(text)
+                    if request.parallel_tool_calls is False:
+                        call_info_list = call_info_list[:1]
                     tool_calls = []
                     history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
                     for call_info in call_info_list:
@@ -704,6 +706,9 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 history_tool_calls_cnt = _get_history_tool_calls_cnt(request)
                 fc_parser = parser_dict[choice_index]
                 for call_item in calls:
+                    # Keep every argument delta of the first call in each choice.
+                    if request.parallel_tool_calls is False and call_item.tool_index > 0:
+                        continue
                     has_emitted_tool_calls[sub_req_id] = True
                     # transform call_item -> FunctionResponse + ToolCall
                     if current_finish_reason == "stop":
