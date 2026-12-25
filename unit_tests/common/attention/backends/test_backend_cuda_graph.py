@@ -129,7 +129,8 @@ def flashinfer_gqa():
 
 
 def nvfp4_cx_swa():
-    from lightllm.common.attention.backend.backends.cx_swa.nvfp4 import NVFP4CxSWAAttConfig, NVFP4CxSWADecodeBackend
+    from lightllm.common.attention.backend.backends.cx_swa import NVFP4CxSWAAttConfig
+    from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_decode import NVFP4CxSWADecodeBackend
     from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
 
     if torch.cuda.get_device_capability() != (9, 0):

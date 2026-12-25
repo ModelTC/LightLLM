@@ -1,11 +1,10 @@
 """Attention state and RoPE configurations for DeepSeek V4."""
 
 from dataclasses import dataclass
-
-from lightllm.common.attention.state.bounded_att.sliding_window.nvfp4_swa_state import NVFP4SlidingWindowConfig
 from typing import ClassVar
 
 from lightllm.common.attention.state.bounded_att.sliding_window.fp8_e8m0_swa_state import FP8E8M0SlidingWindowConfig
+from lightllm.common.attention.state.bounded_att.sliding_window.nvfp4_swa_state import NVFP4SlidingWindowConfig
 from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import CompressedAttentionConfig
 
 

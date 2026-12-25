@@ -9,7 +9,7 @@ import torch
 
 from lightllm.common.attention.state import AttentionStateManager
 from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
-from lightllm.common.attention.state.bounded_att import FP8E8M0SlidingWindowState, PackedSlidingWindowState
+from lightllm.common.attention.state.bounded_att import PackedSlidingWindowState
 from lightllm.common.attention.backend.manager import AttentionBackendManager
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
@@ -141,7 +141,7 @@ def test_real_compressor_continues_after_checkpoint_restore(cache, ratio, layer,
     from lightllm.models.deepseek_v4.layer_infer.compressor import fused_compress
     from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
 
-    manager, window, backend = cache
+    manager, window, _ = cache
     length, boundary = 1024, 512
     head_dim = 128 if is_indexer else 512
     workspace = DeepseekV4Workspace(SimpleNamespace(tp_world_size_=1, batch_max_tokens=length))

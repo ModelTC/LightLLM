@@ -31,8 +31,9 @@ class PackedSlidingWindowConfig:
     rope_dim: int
     # packed 物理页内的 token 数；页内 KV 数据与 scale 分区存放。
     page_token_size: int = 128
-    # 各 TP rank 完整复制 KV；仅 rank 0 写出共享 CPU/PD 区域。
+    # 当前 TP rank 编号；各 TP rank 完整复制 KV，仅 rank 0 写出共享 CPU/PD 区域。
     tp_rank: int = 0
+    # 当前 TP 组的 rank 总数，仅描述复制关系并用于校验 tp_rank 合法性。
     tp_world_size: int = 1
     # 滑窗和压缩页共用的非 RoPE 编码格式。
     kv_format: str = "fp8_group64_e8m0"

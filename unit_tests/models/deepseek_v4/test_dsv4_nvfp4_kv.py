@@ -8,12 +8,9 @@ import torch
 from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.state.bounded_att import NVFP4SlidingWindowState, PackedSlidingWindowState
-from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttInputs
-from lightllm.common.attention.backend.backends.cx_swa.nvfp4 import (
-    NVFP4CxSWAAttConfig,
-    NVFP4CxSWADecodeBackend,
-    NVFP4CxSWAPrefillBackend,
-)
+from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttInputs, NVFP4CxSWAAttConfig
+from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_decode import NVFP4CxSWADecodeBackend
+from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_prefill import NVFP4CxSWAPrefillBackend
 from lightllm.common.attention.backend.manager import AttentionBackendManager
 from unit_tests.common.attention.build_info import build_info
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
@@ -495,3 +492,228 @@ def test_reject_layout_incompatible_with_fused_qkv(dim: int, rope: int):
             has_sinks=True,
             layout=PackedKVLayout(kv_dim=dim, rope_dim=rope, format="nvfp4_block16"),
         )
+
+
+def test_nvfp4_cx_swa_backends_follow_phase_base_contract_and_checks(monkeypatch: pytest.MonkeyPatch):
+    from lightllm.common.attention.backend.backend import DecodeAttentionBackend, PrefillAttentionBackend
+    from lightllm.common.attention.backend.backends.cx_swa.utils import (
+        check_nvfp4_cx_swa_runtime,
+        require_nvfp4_cx_swa_device,
+    )
+
+    assert NVFP4CxSWAPrefillBackend.__bases__ == (PrefillAttentionBackend,)
+    assert NVFP4CxSWADecodeBackend.__bases__ == (DecodeAttentionBackend,)
+
+    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
+    c128_config = NVFP4CxSWAAttConfig(
+        num_heads=16,
+        v_head_dim=512,
+        softmax_scale=512 ** -0.5,
+        dtype=torch.bfloat16,
+        compress_ratio=128,
+        has_sinks=True,
+        layout=layout,
+    )
+    NVFP4CxSWAPrefillBackend.check_att_config_supported(
+        role="main", att_config=c128_config, build_info=build_info(page_size=256, max_seq_len=1048576)
+    )
+    with pytest.raises(NotImplementedError, match="staged capacity"):
+        NVFP4CxSWADecodeBackend.check_att_config_supported(
+            role="main", att_config=c128_config, build_info=build_info(page_size=256, max_seq_len=16 * 1024 * 1024)
+        )
+
+    monkeypatch.setattr(torch.version, "hip", "6.0.0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    with pytest.raises(NotImplementedError, match="Hopper FA3"):
+        require_nvfp4_cx_swa_device()
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    sgl_fa3 = pytest.importorskip("sgl_kernel.flash_attn")
+    monkeypatch.setattr(sgl_fa3, "is_fa3_supported", lambda: True)
+    monkeypatch.setattr(sgl_fa3, "flash_attn_with_kvcache", lambda q, k_cache, v_cache: None)
+    with pytest.raises(NotImplementedError, match="only_qv"):
+        check_nvfp4_cx_swa_runtime(backend=SimpleNamespace(att_config=c128_config))
+
+
+@CUDA
+@HOPPER
+@pytest.mark.parametrize(argnames="ratio", argvalues=[0, 4, 128])
+def test_inplace_strided_out_and_no_sink_match_reference(ratio: int):
+    q, pool, decoded, extra_decoded, params = attention_case(heads=16, ratio=ratio, rows=9)
+    layout = PackedKVLayout(kv_dim=512, rope_dim=64, format="nvfp4_block16")
+    config = NVFP4CxSWAAttConfig(
+        num_heads=16,
+        v_head_dim=512,
+        softmax_scale=512 ** -0.5,
+        dtype=torch.bfloat16,
+        compress_ratio=ratio,
+        has_sinks=False,
+        layout=layout,
+    )
+    backend = NVFP4CxSWAPrefillBackend(
+        role="main", microbatch_index=0, att_config=config, build_info=build_info(page_size=256)
+    )
+    infer = make_runtime(backend=backend)
+    params_no_sink = dict(params, attn_sink=None)
+    metadata = metadata_for(backend=backend, infer=infer, params=params_no_sink)
+    padded_out = torch.full((q.shape[0], 64, 512), 123.0, dtype=torch.bfloat16, device="cuda")
+    out_view = padded_out[:, :16]
+    returned = backend.forward(
+        infer_state=infer,
+        att_metadata=metadata,
+        att_inputs=inputs(q=q, pool=pool, params=params_no_sink),
+        out=out_view,
+    )
+    assert returned is out_view
+    # Unused padded head columns must remain untouched.
+    assert (padded_out[:, 16:] == 123.0).all()
+    # Reference without sink: empty rows stay 0, nonempty rows use standard softmax.
+    expected = []
+    for row in range(q.shape[0]):
+        chosen = []
+        for source, name, length_name in [
+            (decoded, "swa_indices", "swa_lengths"),
+            (extra_decoded, "extra_indices", "extra_lengths"),
+        ]:
+            if source is None:
+                continue
+            index = params[name][row, 0, : int(params[length_name][row])].long()
+            chosen.append(source[index[index >= 0]])
+        kv = torch.cat(chosen).float()
+        if kv.shape[0] == 0:
+            expected.append(torch.zeros(16, 512, dtype=q.dtype, device="cuda"))
+        else:
+            scores = q[row].float() @ kv.T * params["softmax_scale"]
+            expected.append((scores.softmax(-1) @ kv).to(q.dtype))
+    torch.testing.assert_close(actual=out_view, expected=torch.stack(expected), rtol=0.02, atol=0.002)
+
+
+@CUDA
+def test_nvfp4_large_byte_offsets_above_int32_max():
+    from lightllm.common.attention.backend.kernels.mla.packed_sparse import stage_selected_kv
+    from lightllm.models.deepseek_v4.triton_kernel.norm_rope import fused_kv_norm_rope_to_swa
+
+    free_bytes, _ = torch.cuda.mem_get_info()
+    # Need ~2.3 GiB for a > 2 GiB backing buffer plus working overhead.
+    if free_bytes < 4 * 1024 ** 3:
+        pytest.skip("requires at least 4 GiB free GPU memory for >2 GiB int64 offset test")
+    page_tokens = 128
+    page_bytes = page_tokens * 384  # 49152
+    # 45000 pages * 49152 bytes = 2,211,840,000 > INT32_MAX (2,147,483,647).
+    num_pages = 45000
+    target_page = num_pages - 1
+    target_slot = target_page * page_tokens + 7
+    buf = torch.zeros((num_pages, page_bytes), dtype=torch.uint8, device="cuda")
+    kv = torch.randn(1, 512, dtype=torch.bfloat16, device="cuda") * 0.5
+    weight = torch.ones(512, dtype=torch.bfloat16, device="cuda")
+    cos = torch.ones(8, 32, device="cuda")
+    sin = torch.zeros(8, 32, device="cuda")
+    pos = torch.tensor([3], dtype=torch.int32, device="cuda")
+    slots = torch.tensor([target_slot], dtype=torch.int32, device="cuda")
+    fused_kv_norm_rope_to_swa(
+        kv=kv,
+        kv_norm_weight=weight,
+        eps=1e-6,
+        cos_table=cos,
+        sin_table=sin,
+        position_ids=pos,
+        swa_write_slots=slots,
+        swa_kv_buffer=buf,
+        swa_page_token_num=page_tokens,
+        kv_format="nvfp4_block16",
+    )
+    # Reference encoded on a 1-page buffer at slot 7 must match byte-for-byte.
+    ref_buf = torch.zeros((1, page_bytes), dtype=torch.uint8, device="cuda")
+    fused_kv_norm_rope_to_swa(
+        kv=kv,
+        kv_norm_weight=weight,
+        eps=1e-6,
+        cos_table=cos,
+        sin_table=sin,
+        position_ids=pos,
+        swa_write_slots=torch.tensor([7], dtype=torch.int32, device="cuda"),
+        swa_kv_buffer=ref_buf,
+        swa_page_token_num=page_tokens,
+        kv_format="nvfp4_block16",
+    )
+    assert torch.equal(buf[target_page], ref_buf[0])
+    # Now gather back from >2 GiB offset via stage_selected_kv and compare to 1-page gather.
+    staged_hi = torch.empty((1, 1, 512), dtype=torch.bfloat16, device="cuda")
+    staged_lo = torch.empty((1, 1, 512), dtype=torch.bfloat16, device="cuda")
+    counts = torch.tensor([1], dtype=torch.int32, device="cuda")
+    stage_selected_kv(
+        first=buf,
+        extra=None,
+        indices=slots.view(1, 1),
+        extra_indices=None,
+        lengths=counts,
+        extra_lengths=None,
+        selected=None,
+        counts=counts,
+        staged=staged_hi,
+        begin=0,
+        count=1,
+        first_page=page_tokens,
+        extra_page=1,
+        rope_dim=64,
+    )
+    stage_selected_kv(
+        first=ref_buf,
+        extra=None,
+        indices=torch.tensor([[7]], dtype=torch.int32, device="cuda"),
+        extra_indices=None,
+        lengths=counts,
+        extra_lengths=None,
+        selected=None,
+        counts=counts,
+        staged=staged_lo,
+        begin=0,
+        count=1,
+        first_page=page_tokens,
+        extra_page=1,
+        rope_dim=64,
+    )
+    assert torch.equal(staged_hi, staged_lo)
+    del buf
+
+
+@CUDA
+def test_packed_sparse_dynamic_pool_sizes_do_not_recompile(monkeypatch: pytest.MonkeyPatch):
+    import triton
+    from lightllm.common.attention.backend.kernels.mla import packed_sparse
+
+    def run_stage(num_first_pages: int, num_extra_pages: int) -> None:
+        first = torch.zeros((num_first_pages, 128 * 384), dtype=torch.uint8, device="cuda")
+        extra = torch.zeros((num_extra_pages, 64 * 384), dtype=torch.uint8, device="cuda")
+        indices = torch.zeros((4, 128), dtype=torch.int32, device="cuda")
+        extra_indices = torch.zeros((4, 512), dtype=torch.int32, device="cuda")
+        lengths = torch.full((4,), 16, dtype=torch.int32, device="cuda")
+        extra_lengths = torch.full((4,), 32, dtype=torch.int32, device="cuda")
+        selected = torch.empty(4 * 640, dtype=torch.int32, device="cuda")
+        counts = torch.empty(4, dtype=torch.int32, device="cuda")
+        staged = torch.empty((4 * 640, 1, 512), dtype=torch.bfloat16, device="cuda")
+        packed_sparse.stage_selected_kv(
+            first=first,
+            extra=extra,
+            indices=indices,
+            extra_indices=extra_indices,
+            lengths=lengths,
+            extra_lengths=extra_lengths,
+            selected=selected,
+            counts=counts,
+            staged=staged,
+            begin=0,
+            count=4,
+            first_page=128,
+            extra_page=64,
+            rope_dim=64,
+        )
+
+    # Warm up once, then verify varying pool sizes trigger zero JIT cache misses.
+    run_stage(num_first_pages=4, num_extra_pages=6)
+    misses: list[str] = []
+    monkeypatch.setattr(triton.knobs.runtime, "jit_cache_hook", lambda *args, **kwargs: misses.append(kwargs["repr"]))
+    for num_first_pages, num_extra_pages in [(11, 19), (23, 37), (16, 32)]:
+        run_stage(num_first_pages=num_first_pages, num_extra_pages=num_extra_pages)
+    assert not misses, f"unexpected Triton recompilations for varying pool sizes: {misses}"

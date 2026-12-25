@@ -10,6 +10,7 @@ from typing import Optional
 
 import torch
 
+from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
 from .. import require_positive
 
 
@@ -34,6 +35,25 @@ class CxSWAAttConfig:
         require_positive(self, "num_heads", "v_head_dim")
         if self.compress_ratio < 0:
             raise ValueError(f"compress_ratio must be >= 0, got {self.compress_ratio}")
+
+
+@dataclass(frozen=True)
+class NVFP4CxSWAAttConfig(CxSWAAttConfig):
+    """NVFP4 CxSWA 的静态配置，约束非 RoPE 为 block16 NVFP4 且 RoPE 保留 BF16。"""
+
+    # 滑窗与压缩页共用的 KV 字节布局，由 NVFP4 prefill/decode 后端消费以确定通道数、RoPE 宽度和页字节布局。
+    # 因父类字段带有默认值，这里声明为可选并在 __post_init__ 中强制校验非空且为 nvfp4_block16。
+    layout: Optional[PackedKVLayout] = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.layout is None or self.layout.format != "nvfp4_block16":
+            raise ValueError("NVFP4 CxSWA requires an NVFP4 page layout")
+        self.layout.check_nvfp4_dimensions(kv_dim=self.layout.kv_dim, rope_dim=self.layout.rope_dim)
+        if self.compress_ratio not in (0, 4, 128):
+            raise ValueError("V4 NVFP4 supports only SWA, C4 and C128")
+        if self.dtype != torch.bfloat16 or self.layout.kv_dim != self.v_head_dim:
+            raise ValueError("NVFP4 CxSWA requires BF16 computation with matching KV and value dimensions")
 
 
 @dataclass(frozen=True)

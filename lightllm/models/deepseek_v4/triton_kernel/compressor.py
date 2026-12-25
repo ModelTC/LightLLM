@@ -211,12 +211,12 @@ def _fused_compress_norm_rope_kernel(
             value=normed.to(tl.bfloat16).to(tl.float32),
             rotated=rotated,
             out=out_buffer,
+            page_bytes=BYTES_PER_PAGE,
             slot=out_slot,
             valid=True,
             DIM=HEAD_DIM,
             ROPE=ROPE_HEAD_DIM,
             PAGE_TOKENS=PAGE_SIZE,
-            PAGE_BYTES=BYTES_PER_PAGE,
             BLOCK=BLOCK,
         )
     else:
@@ -414,12 +414,12 @@ def _compress_norm_rope_pack_kernel(
             value=normed.to(tl.bfloat16).to(tl.float32),
             rotated=rotated,
             out=out_buffer,
+            page_bytes=BYTES_PER_PAGE,
             slot=out_slot,
             valid=True,
             DIM=HEAD_DIM,
             ROPE=ROPE_HEAD_DIM,
             PAGE_TOKENS=PAGE_SIZE,
-            PAGE_BYTES=BYTES_PER_PAGE,
             BLOCK=BLOCK,
         )
     else:

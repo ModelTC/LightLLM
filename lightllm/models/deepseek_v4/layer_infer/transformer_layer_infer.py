@@ -1,8 +1,11 @@
 import torch
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
-from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttConfig, CxSWAAttInputs
-from lightllm.common.attention.backend.backends.cx_swa.nvfp4 import NVFP4CxSWAAttConfig
+from lightllm.common.attention.backend.backends.cx_swa import (
+    CxSWAAttConfig,
+    CxSWAAttInputs,
+    NVFP4CxSWAAttConfig,
+)
 from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, hc_pre_norm
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import use_sm100_mega_moe
@@ -58,7 +61,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.swiglu_limit = float(network_config["swiglu_limit"])
         self.softmax_scale = (self.qk_nope_head_dim + self.qk_rope_head_dim) ** (-0.5)
         self.tp_q_head_num_ = self.num_heads // self.tp_world_size_
-        # 与 prefill Q 缓冲同一条 64 头分块规则，见 DeepseekV4Workspace.init_flashmla_prefill_q。
+        # 与 prefill Q 缓冲保持一致的头数规则（FlashMLA 按 64 头分块，NVFP4 使用实际头数），见 DeepseekV4Workspace.init_flashmla_prefill_q。
         self.flashmla_q_head_num_ = attention_query_heads(
             local_heads=self.tp_q_head_num_, kv_type=get_env_start_args().llm_kv_type
         )

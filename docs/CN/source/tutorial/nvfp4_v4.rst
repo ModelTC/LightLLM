@@ -2,7 +2,8 @@ DeepSeek-V4 NVFP4 KV
 ====================
 
 DeepSeek-V4 可以使用 ``--llm_kv_type nvfp4kv``，需要 BF16 计算、Hopper GPU
-及兼容的 FA3。依赖安装方式见安装指南。仓库 Dockerfile 固定了兼容的 FlashMLA 版本。
+及兼容的 FA3（``requirements.txt`` 固定了支持 ``only_qv`` 的 ``sgl-kernel==0.4.5``）。
+依赖安装方式见安装指南。仓库 Dockerfile 固定了兼容的 FlashMLA 版本。
 以下示例使用 FP8 权重。权重量化与 KV 量化分别配置：
 
 .. code-block:: console

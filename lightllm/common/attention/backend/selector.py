@@ -57,10 +57,11 @@ from .backends.sparse_mla.rope import RopeSparseMLAAttConfig
 from .backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeBackend
 from .backends.sparse_mla.rope.flashmla_decode import RopeFP8SparseMLADecodeBackend
 from .backends.sparse_mla.rope.flashmla_prefill import RopeFlashMLASparsePrefillBackend
-from .backends.cx_swa import CxSWAAttConfig
-from .backends.cx_swa.nvfp4 import NVFP4CxSWAAttConfig, NVFP4CxSWADecodeBackend, NVFP4CxSWAPrefillBackend
+from .backends.cx_swa import CxSWAAttConfig, NVFP4CxSWAAttConfig
 from .backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from .backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
+from .backends.cx_swa.nvfp4_fa3_decode import NVFP4CxSWADecodeBackend
+from .backends.cx_swa.nvfp4_fa3_prefill import NVFP4CxSWAPrefillBackend
 from .backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
 from .backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
 from .backends.gdn.native.triton_decode import TritonGDNDecodeBackend

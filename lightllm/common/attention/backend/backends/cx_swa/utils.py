@@ -5,8 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import lru_cache
 from inspect import signature
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from lightllm.common.attention.backend.backend import (
+        AttentionBackend,
+        AttentionBuildInfo,
+    )
+    from lightllm.common.attention.state.packed_kv_layout import PackedKVLayout
+    from . import NVFP4CxSWAAttConfig
 
 
 def write_flashmla_swa(
@@ -163,3 +173,177 @@ def _flashmla_scheduler_batch_limit(device_index: int) -> int:
 def _supports_flashmla_out(kernel: Callable[..., tuple[torch.Tensor, torch.Tensor]]) -> bool:
     """这个 FlashMLA kernel 是否把结果写进调用方的 out。旧版本会自己返回一块输出。"""
     return "out" in signature(kernel).parameters
+
+
+# --- NVFP4 CxSWA 共用无状态辅助函数 ---
+
+
+def require_nvfp4_cx_swa_device() -> None:
+    """确认当前运行在支持 Hopper FA3 的 NVIDIA SM90 GPU 上（排除 ROCm 与非 Hopper 设备）。"""
+    if torch.version.hip is not None or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        raise NotImplementedError("NVFP4 CxSWA requires Hopper FA3")
+
+
+def check_nvfp4_cx_swa_config(
+    att_config: NVFP4CxSWAAttConfig,
+    build_info: AttentionBuildInfo,
+    staged_bytes: int,
+) -> None:
+    """纯 CPU 静态校验：确认有界临时区至少能容纳单条 query 的滑窗与最宽压缩索引。"""
+    staged_capacity = staged_bytes // (att_config.layout.kv_dim * torch.bfloat16.itemsize)
+    if att_config.compress_ratio == 128:
+        c128_entries = max(1, build_info.max_seq_len // 128)
+        c128_cap = ((c128_entries + 63) // 64) * 64
+        # 滑窗宽度至少 128，需确保 128 + c128_cap 不超过临时区单行上限。
+        if c128_cap + 128 > staged_capacity:
+            raise NotImplementedError(
+                f"NVFP4 CxSWA staged capacity {staged_capacity} cannot fit SWA + C128 width {128 + c128_cap} "
+                f"for max_seq_len={build_info.max_seq_len}"
+            )
+
+
+def build_nvfp4_cx_swa_workspace(
+    scratch_buffer: torch.Tensor,
+    staged_bytes: int,
+    capacity: int,
+    kv_dim: int,
+    pages: torch.Tensor,
+    cu_q: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    """将共享 scratch buffer 切分为反量化 KV 区与紧凑选择缓冲视图。"""
+    temporary = scratch_buffer[staged_bytes:].view(torch.int32)
+    return dict(
+        kv=scratch_buffer[:staged_bytes].view(torch.bfloat16).view(-1, 1, kv_dim),
+        selected=temporary[:capacity],
+        lengths=temporary[capacity:],
+        pages=pages,
+        cu_q=cu_q,
+    )
+
+
+def packed_sparse_attention(
+    q: torch.Tensor,
+    first: torch.Tensor,
+    extra: torch.Tensor | None,
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    extra_indices: torch.Tensor | None,
+    extra_lengths: torch.Tensor | None,
+    layout: PackedKVLayout,
+    first_page: int,
+    extra_page: int,
+    scale: float,
+    sink: torch.Tensor | None,
+    workspace: dict[str, torch.Tensor],
+    shared_lengths: torch.Tensor | None,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """在有界临时区解码选中的 NVFP4 KV 并用 Hopper FA3 only_qv 计算稀疏注意力，原地写回 out。"""
+    from lightllm.common.attention.backend.kernels.mla.packed_sparse import apply_sink, stage_selected_kv
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+
+    rows, _, dim = q.shape
+    assert q.dtype == torch.bfloat16 and layout.format == "nvfp4_block16"
+    assert layout.kv_dim == dim and out.shape == q.shape
+    assert first.dtype == torch.uint8 and first.ndim == 2 and first.stride(1) == 1
+    assert first.shape[1] == first_page * layout.entry_bytes
+    indices = indices[:, 0] if indices.ndim == 3 else indices
+    width = indices.shape[1]
+    extra_width = 0
+    if extra is not None:
+        assert extra.shape[1] == extra_page * layout.entry_bytes
+        assert extra.dtype == torch.uint8 and extra.ndim == 2 and extra.stride(1) == 1
+        extra_indices = extra_indices[:, 0] if extra_indices.ndim == 3 else extra_indices
+        extra_width = extra_indices.shape[1]
+    total_width = width + extra_width
+    capacity = min(workspace["lengths"].numel(), workspace["kv"].shape[0] // total_width)
+    assert capacity > 0, "Reserved selected-KV workspace must fit at least one query"
+    staged = workspace["kv"][: capacity * total_width]
+    selected = workspace["selected"][: capacity * total_width]
+    page_table = workspace["pages"][: capacity * total_width].view(capacity, total_width)
+    for begin in range(0, rows, capacity):
+        count = min(capacity, rows - begin)
+        counts = workspace["lengths"][:count] if shared_lengths is None else shared_lengths[begin : begin + count]
+        stage_selected_kv(
+            first=first,
+            extra=extra,
+            indices=indices,
+            extra_indices=extra_indices,
+            lengths=lengths,
+            extra_lengths=extra_lengths,
+            selected=selected if shared_lengths is None else None,
+            counts=counts,
+            staged=staged,
+            begin=begin,
+            count=count,
+            first_page=first_page,
+            extra_page=extra_page,
+            rope_dim=layout.rope_dim,
+        )
+        # only_qv 忽略 Q/K。传入已有切片视图避免 FA3 额外分配占位张量，结果直接写入 out_tile。
+        query = q[begin : begin + count]
+        out_tile = out[begin : begin + count]
+        values = staged.view(-1, 1, 1, dim)
+        _, lse, *_ = flash_attn_with_kvcache(
+            q=query[..., :64],
+            qv=query,
+            k_cache=values[..., :64],
+            v_cache=values,
+            page_table=page_table[:count],
+            cache_seqlens=counts,
+            cu_seqlens_q=workspace["cu_q"][: count + 1],
+            max_seqlen_q=1,
+            softmax_scale=scale,
+            causal=False,
+            only_qv=True,
+            num_splits=1,
+            return_softmax_lse=True,
+            out=out_tile,
+        )
+        apply_sink(out=out_tile, lse=lse, sink=sink, counts=counts)
+    return out
+
+
+def check_nvfp4_cx_swa_runtime(backend: AttentionBackend) -> None:
+    """在子进程内检查 Hopper FA3 only_qv 支持并用 1 行全零 query 验证端到端探针。"""
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache, is_fa3_supported
+    from . import CxSWAAttInputs
+
+    require_nvfp4_cx_swa_device()
+    if not is_fa3_supported():
+        raise NotImplementedError("NVFP4 CxSWA requires Hopper FA3")
+    if "only_qv" not in signature(flash_attn_with_kvcache).parameters:
+        raise NotImplementedError("NVFP4 CxSWA requires sgl_kernel FA3 with only_qv support")
+
+    att_config = backend.att_config
+    scratch = torch.empty(backend.get_scratch_buffer_bytes(), dtype=torch.uint8, device="cuda")
+    infer = SimpleNamespace(attention_backend_manager=SimpleNamespace(scratch_tensor=lambda nbytes: scratch[:nbytes]))
+    layout = att_config.layout
+    q = torch.zeros(1, att_config.num_heads, layout.kv_dim, dtype=att_config.dtype, device="cuda")
+    pages = torch.zeros(1, 1, 1, layout.entry_bytes, dtype=torch.uint8, device="cuda")
+    indices = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+    lengths = torch.ones(1, dtype=torch.int32, device="cuda")
+    infer.dsv4_swa_lengths = lengths
+    infer.dsv4_c128_indices = indices
+    infer.dsv4_c128_lengths = lengths
+    inputs = CxSWAAttInputs(
+        q=q,
+        swa_cache=pages,
+        swa_indices=indices,
+        swa_lengths=lengths,
+        compressed_cache=pages if att_config.compress_ratio else None,
+        compressed_indices=indices if att_config.compress_ratio else None,
+        compressed_lengths=lengths if att_config.compress_ratio else None,
+        sink_logits=(
+            torch.zeros(att_config.num_heads, dtype=torch.float32, device="cuda") if att_config.has_sinks else None
+        ),
+    )
+    out = backend.forward(
+        infer_state=infer,
+        att_metadata=backend.create_att_metadata(infer_state=infer),
+        att_inputs=inputs,
+        out=torch.empty_like(q),
+    )
+    torch.cuda.synchronize()
+    if not torch.isfinite(out).all() or torch.count_nonzero(out).item():
+        raise RuntimeError(f"{type(backend).__name__} runtime probe returned invalid output")
