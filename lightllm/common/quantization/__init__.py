@@ -81,20 +81,52 @@ class Quantcfg:
             "priority is startup arguments > quant_cfg > model config."
         )
 
+    def _has_custom_layer_quant_cfg(self):
+        return any(
+            any(layer_quant_type != "none" for layer_quant_type in layer_cfg.values())
+            for layer_cfg in self.quant_cfg.values()
+        )
+
     def _mapping_quant_method(self):
         if self.hf_quantization_method == "fp8":
             block_size = self.hf_quantization_config.get("weight_block_size", None)
-            if block_size == [32, 32]:
-                self.quant_type = "fp8w8a8-b32-triton"
-            elif block_size == [128, 128]:
-                from lightllm.common.quantization.deepgemm import HAS_DEEPGEMM
+            normalized_block_size = list(block_size) if isinstance(block_size, (list, tuple)) else block_size
+            if block_size is not None and normalized_block_size not in ([32, 32], [128, 128]):
+                self.quantized_weight = False
+                raise ValueError(
+                    f"Unsupported fp8 weight_block_size `{block_size}` in quantization_config; "
+                    "expected [32, 32] or [128, 128]."
+                )
 
-                if HAS_DEEPGEMM:
-                    self.quant_type = "fp8w8a8-b128-deepgemm"
-                else:
-                    self.quant_type = "fp8w8a8-b128-vllm"
-                logger.info(f"select fp8w8a8-b128 quant way: {self.quant_type}")
+            if self.quant_type == "none":
+                if normalized_block_size == [32, 32]:
+                    self.quant_type = "fp8w8a8-b32-triton"
+                    logger.info(f"select fp8w8a8-b32 quant way: {self.quant_type}")
+                elif normalized_block_size == [128, 128]:
+                    from lightllm.common.quantization.deepgemm import HAS_DEEPGEMM
+
+                    if HAS_DEEPGEMM:
+                        self.quant_type = "fp8w8a8-b128-deepgemm"
+                    else:
+                        self.quant_type = "fp8w8a8-b128-vllm"
+                    logger.info(f"select fp8w8a8-b128 quant way: {self.quant_type}")
+            elif normalized_block_size is not None:
+                quant_method = QUANTMETHODS.get(self.quant_type)
+                method_block_size = getattr(quant_method, "block_size", None)
+                if method_block_size is None or [method_block_size, method_block_size] != normalized_block_size:
+                    self.quantized_weight = False
+                    raise ValueError(
+                        f"Explicit quant_type `{self.quant_type}` is incompatible with fp8 "
+                        f"weight_block_size `{block_size}` in quantization_config."
+                    )
+
             self._mapping_expert_quant_method()
+            if self.quant_type == "none" and not self._has_custom_layer_quant_cfg():
+                self.quantized_weight = False
+                raise ValueError(
+                    "Missing `weight_block_size` in fp8 quantization_config; expected [32, 32] or [128, 128], "
+                    "or specify a compatible --quant_type / --quant_cfg explicitly."
+                )
 
         elif self.hf_quantization_method == "awq":
             self.quant_type = "awq"
@@ -102,8 +134,13 @@ class Quantcfg:
                 self.quant_type = "awq_marlin"
             logger.info(f"select awq quant way: {self.quant_type}")
         else:
-            # TODO: more quant method
-            pass
+            self._mapping_expert_quant_method()
+            if self.quant_type == "none" and not self._has_custom_layer_quant_cfg():
+                self.quantized_weight = False
+                raise NotImplementedError(
+                    f"Unsupported quant_method `{self.hf_quantization_method}` in quantization_config "
+                    "without an explicit --quant_type / --quant_cfg override."
+                )
 
     def _parse_custom_cfg(self, custom_cfg_path):
         self.quant_cfg = collections.defaultdict(dict)
