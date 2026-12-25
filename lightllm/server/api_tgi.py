@@ -1,6 +1,6 @@
 import os
 import collections
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 from fastapi import BackgroundTasks, Request
 from fastapi.responses import Response, JSONResponse
 from fastapi.encoders import jsonable_encoder
@@ -13,7 +13,7 @@ import json
 RETURN_LIST = os.getenv("RETURN_LIST", "FALSE").upper() in ["ON", "TRUE", "1"]
 
 
-def format_tgi_params(params, num_beam: int = 1):
+def format_tgi_params(params, num_beam: Optional[int] = None):
     """
     tgi params format -> lightllm server params format
     pub(crate) struct GenerateParameters {
@@ -43,8 +43,11 @@ def format_tgi_params(params, num_beam: int = 1):
         params["return_details"] = params.pop("details", False)
     if "stop_sequences" not in params:
         params["stop_sequences"] = params.pop("stop", None)
+    if params.get("best_of") is None:
+        params["best_of"] = num_beam if num_beam is not None else 1
+    elif num_beam is not None and num_beam != params["best_of"]:
+        raise ValueError("num_beam and parameters.best_of must agree")
     # remove keys lightllm not used
-    params["best_of"] = num_beam
     params.pop("typical_p", 0.0)
     params.pop("return_full_text", False)
     params.pop("stop", None)
@@ -60,8 +63,7 @@ async def tgi_generate_impl(request: Request, httpserver_manager: HttpServerMana
 
     request_dict = await request.json()
     prompt = request_dict.pop("inputs")
-    num_beam = request_dict.get("num_beam", 1)
-    sample_params_dict = format_tgi_params(request_dict["parameters"], num_beam)
+    sample_params_dict = format_tgi_params(params=request_dict["parameters"], num_beam=request_dict.get("num_beam"))
     return_details = sample_params_dict.pop("return_details", False)
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=httpserver_manager.tokenizer, **sample_params_dict)
@@ -146,12 +148,12 @@ async def tgi_generate_stream_impl(request: Request, httpserver_manager: HttpSer
 
     request_dict = await request.json()
     prompt = request_dict.pop("inputs")
-    sample_params_dict = format_tgi_params(request_dict["parameters"])
+    sample_params_dict = format_tgi_params(params=request_dict["parameters"], num_beam=request_dict.get("num_beam"))
     return_details = sample_params_dict.pop("return_details", False)
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=httpserver_manager.tokenizer, **sample_params_dict)
     if sampling_params.best_of != 1:
-        raise Exception("stream api only support best_of == 1")
+        raise ValueError("stream api only supports best_of == 1")
     multimodal_params_dict = request_dict.get("multimodal_params", {})
     multimodal_params = MultimodalParams(**multimodal_params_dict)
 
