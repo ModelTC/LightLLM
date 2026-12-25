@@ -147,6 +147,13 @@ class Gemma3TpPartModel(LlamaTpPartModel):
 
     infer_state_class = Gemma3InferStateInfo
 
+    def _verify_params(self):
+        # Gemma3TransformerLayerInfer slices k_proj/v_proj via ROWMMWeight without KV-head replication.
+        assert self.load_way in ["HF", "DS"], "gemma3 only supports HF and DS format to load Now!"
+        assert self.config["num_key_value_heads"] % self.tp_world_size_ == 0
+        assert self.config["num_attention_heads"] % self.tp_world_size_ == 0
+        return
+
     @classmethod
     def normalize_model_config(cls, model_config: dict[str, object]) -> dict[str, object]:
         config = super().normalize_model_config(model_config)
