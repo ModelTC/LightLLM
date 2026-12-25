@@ -11,19 +11,21 @@ def _add_ape_to_kv_score_kernel(
     kv_score_stride1,
     ape,
     ape_stride0,
+    ape_stride1,
     position_ids,
+    position_stride0,
     CANDIDATE_DIM: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    token_idx = tl.program_id(0)
+    token_idx = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
     mask = offs < CANDIDATE_DIM
 
-    position = tl.load(position_ids + token_idx)
-    ape_row = position % COMPRESS_RATIO
+    position = tl.load(position_ids + token_idx * position_stride0).to(tl.int64)
+    ape_row = ((position % COMPRESS_RATIO) + COMPRESS_RATIO) % COMPRESS_RATIO
     score = tl.load(kv_score + token_idx * kv_score_stride0 + (CANDIDATE_DIM + offs) * kv_score_stride1, mask=mask)
-    ape_value = tl.load(ape + ape_row * ape_stride0 + offs, mask=mask)
+    ape_value = tl.load(ape + ape_row * ape_stride0 + offs * ape_stride1, mask=mask)
     tl.store(
         kv_score + token_idx * kv_score_stride0 + (CANDIDATE_DIM + offs) * kv_score_stride1,
         score + ape_value,
@@ -429,14 +431,27 @@ def apply_ape(
     ape: torch.Tensor,
     compress_ratio: int,
 ):
-    candidate_dim = kv_score.shape[-1] // 2
+    assert compress_ratio > 0, f"compress_ratio must be positive, got {compress_ratio}"
+    assert kv_score.ndim == 2 and kv_score.shape[1] % 2 == 0, f"invalid kv_score shape {tuple(kv_score.shape)}"
+    candidate_dim = kv_score.shape[1] // 2
+    assert ape.ndim == 2 and ape.shape == (
+        compress_ratio,
+        candidate_dim,
+    ), f"ape shape mismatch: {tuple(ape.shape)} != {(compress_ratio, candidate_dim)}"
+    assert (
+        position_ids.ndim == 1 and position_ids.shape[0] >= kv_score.shape[0]
+    ), f"position_ids shape {tuple(position_ids.shape)} insufficient for {kv_score.shape[0]} tokens"
+    if kv_score.shape[0] == 0 or candidate_dim == 0:
+        return
     _add_ape_to_kv_score_kernel[(kv_score.shape[0],)](
         kv_score,
         kv_score.stride(0),
         kv_score.stride(1),
         ape,
         ape.stride(0),
+        ape.stride(1),
         position_ids,
+        position_ids.stride(0),
         CANDIDATE_DIM=candidate_dim,
         COMPRESS_RATIO=compress_ratio,
         BLOCK=triton.next_power_of_2(candidate_dim),

@@ -91,7 +91,7 @@ def _compress_pools(
         pooled_k = tl.sum(pool_k * pool_weights, 0).to(tl.bfloat16).to(tl.float32).reshape(1, 128)
         for step in tl.static_range(7):
             pooled_k = _butterfly_stage(pooled_k, 64 >> step, 1 << step, 1, 128)
-        pooled_k = (pooled_k * (128 ** -0.5)).to(tl.bfloat16).to(tl.float32)
+        pooled_k = (pooled_k * (128**-0.5)).to(tl.bfloat16).to(tl.float32)
         k_scale = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.max(tl.abs(pooled_k), 1), 1e-4) / 448.0)))
         pooled_k = tl.minimum(tl.maximum(pooled_k / k_scale[:, None], -448.0), 448.0).to(tl.float8e4nv)
         # A completed pool lives at its closing token, which is a current query row.
@@ -285,14 +285,22 @@ def gather_pools(indexer_k, req_to_token_indexs, b_req_idx, b_seq_len, max_pools
 
     b_seq_len counts tokens; max_pools is the pool capacity per row.
     """
+    if max_pools < 0:
+        raise ValueError(f"max_pools must be non-negative, got {max_pools}")
+    assert indexer_k.ndim >= 2 and indexer_k.shape[-1] * indexer_k.element_size() >= 132
+    assert req_to_token_indexs.ndim == 2
+    assert b_req_idx.ndim == 1 and b_seq_len.ndim == 1 and b_seq_len.numel() >= b_req_idx.numel()
+    batch_size = b_req_idx.numel()
     k_fp8 = torch.empty(
-        (b_req_idx.numel() * max_pools, 128),
+        (batch_size * max_pools, 128),
         device=indexer_k.device,
         dtype=torch.float8_e4m3fn,
     )
     k_scale = torch.empty((k_fp8.shape[0],), device=k_fp8.device, dtype=torch.float32)
+    if batch_size == 0 or max_pools == 0:
+        return k_fp8, k_scale
     # Use grid X for pools because grid Y is limited to 65535 blocks.
-    _gather_pools[(triton.cdiv(max_pools, 32), b_req_idx.numel())](
+    _gather_pools[(triton.cdiv(max_pools, 32), batch_size)](
         indexer_k,
         req_to_token_indexs,
         b_req_idx,
@@ -308,7 +316,15 @@ def gather_pools(indexer_k, req_to_token_indexs, b_req_idx, b_seq_len, max_pools
     return k_fp8, k_scale
 
 
-@triton.jit(do_not_specialize=["max_pages_per_row"])
+@triton.jit(
+    do_not_specialize=[
+        "max_pages_per_row",
+        "max_pools",
+        "num_reqs",
+        "max_req_tokens",
+        "num_pool_slots",
+    ]
+)
 def _gather_paged_pools(
     indexer_k,
     req_to_token_indexs,
@@ -318,21 +334,30 @@ def _gather_paged_pools(
     block_table,
     indexer_k_stride: tl.constexpr,
     req_to_token_indexs_stride_b: tl.constexpr,
+    req_to_token_indexs_stride_s: tl.constexpr,
+    b_req_idx_stride: tl.constexpr,
+    q_pool_seq_len_stride: tl.constexpr,
     max_pages_per_row,
+    max_pools,
+    num_reqs,
+    max_req_tokens,
+    num_pool_slots,
     REUSE_GROUP_SIZE: tl.constexpr,
 ):
     batch_row = tl.program_id(1)
     # Avoid compiling a separate kernel for each batch size.
     num_batch_rows = tl.num_programs(1)
-    cur_req_idx = tl.load(b_req_idx + batch_row)
-    gather_pool_count = tl.load(q_pool_seq_len + batch_row)
+    cur_req_idx = tl.load(b_req_idx + batch_row * b_req_idx_stride).to(tl.int64)
+    gather_pool_count = tl.load(q_pool_seq_len + batch_row * q_pool_seq_len_stride)
+    gather_pool_count = tl.minimum(tl.maximum(gather_pool_count, 0), max_pools)
     # The first row copies shared pages; other rows only update the page table.
     owner_row = batch_row
     if REUSE_GROUP_SIZE > 1:
         group_start_row = batch_row // REUSE_GROUP_SIZE * REUSE_GROUP_SIZE
         group_rows = group_start_row + tl.arange(0, REUSE_GROUP_SIZE)
-        group_req_idx = tl.load(b_req_idx + group_rows, group_rows < num_batch_rows, -1)
-        group_pool_counts = tl.load(q_pool_seq_len + group_rows, group_rows < num_batch_rows, 0)
+        group_req_idx = tl.load(b_req_idx + group_rows * b_req_idx_stride, group_rows < num_batch_rows, -1)
+        group_pool_counts = tl.load(q_pool_seq_len + group_rows * q_pool_seq_len_stride, group_rows < num_batch_rows, 0)
+        group_pool_counts = tl.minimum(tl.maximum(group_pool_counts, 0), max_pools)
         can_share_pages = (
             (group_start_row + REUSE_GROUP_SIZE <= num_batch_rows)
             & (tl.min(group_req_idx, 0) == tl.max(group_req_idx, 0))
@@ -342,6 +367,7 @@ def _gather_paged_pools(
         gather_pool_count = tl.where(can_share_pages, tl.max(group_pool_counts, 0), gather_pool_count)
     pool_offsets = tl.arange(0, 64)
     key_offsets = tl.arange(0, 128)
+    valid_req = (cur_req_idx >= 0) & (cur_req_idx < num_reqs)
     # Empty rows need one initialized page.
     for logical_page in range(tl.program_id(0), tl.cdiv(tl.maximum(gather_pool_count, 1), 64), tl.num_programs(0)):
         if batch_row != owner_row:
@@ -351,18 +377,24 @@ def _gather_paged_pools(
             )
         else:
             pool_indices = logical_page * 64 + pool_offsets
-            valid_pools = pool_indices < gather_pool_count
+            token_cols = pool_indices.to(tl.int64) * 4 + 3
+            valid_pt = (pool_indices < gather_pool_count) & valid_req & (token_cols < max_req_tokens)
             token_slots = tl.load(
-                req_to_token_indexs + cur_req_idx * req_to_token_indexs_stride_b + pool_indices * 4 + 3, valid_pools, 0
+                req_to_token_indexs
+                + cur_req_idx * req_to_token_indexs_stride_b
+                + token_cols * req_to_token_indexs_stride_s,
+                valid_pt,
+                -1,
             ).to(tl.int64)
+            valid_slots = valid_pt & (token_slots >= 0) & (token_slots < num_pool_slots)
             key_bytes = tl.load(
                 indexer_k + token_slots[:, None] * indexer_k_stride + key_offsets[None, :],
-                valid_pools[:, None],
+                valid_slots[:, None],
                 0,
             )
             pool_scales = tl.load(
                 (indexer_k + token_slots * indexer_k_stride + 128).to(tl.pointer_type(tl.float32)),
-                valid_pools,
+                valid_slots,
                 1.0,
             )
             output_page_ptr = indexer_k_pages + (batch_row.to(tl.int64) * max_pages_per_row + logical_page) * (64 * 132)
@@ -378,7 +410,13 @@ def gather_paged_pools(indexer_k, req_to_token_indexs, b_req_idx, q_pool_seq_len
     """
     if reuse_group not in (1, 2, 4, 8):
         raise ValueError("reuse_group must be 1, 2, 4 or 8")
+    if max_pools < 0:
+        raise ValueError(f"max_pools must be non-negative, got {max_pools}")
+    assert indexer_k.ndim >= 2 and indexer_k.shape[-1] * indexer_k.element_size() >= 132
+    assert req_to_token_indexs.ndim == 2
+    assert b_req_idx.ndim == 1 and q_pool_seq_len.ndim == 1
     batch_size = b_req_idx.numel()
+    assert q_pool_seq_len.numel() >= batch_size
     max_pages_per_row = triton.cdiv(max_pools, 64)
     # Reserve each row's capacity so sharing can change on graph replay.
     indexer_k_pages = torch.empty(
@@ -387,6 +425,8 @@ def gather_paged_pools(indexer_k, req_to_token_indexs, b_req_idx, q_pool_seq_len
     block_table = torch.arange(batch_size * max_pages_per_row, device=indexer_k_pages.device, dtype=torch.int32).view(
         batch_size, max_pages_per_row
     )
+    if batch_size == 0 or max_pools == 0:
+        return indexer_k_pages, block_table
     estimated_copy_groups = max(1, triton.cdiv(batch_size, reuse_group)) if max_pools >= 4096 else batch_size
     page_blocks_per_row = min(max_pages_per_row, triton.cdiv(get_device_sm_count() * 4, estimated_copy_groups))
     _gather_paged_pools[(page_blocks_per_row, batch_size)](
@@ -398,7 +438,14 @@ def gather_paged_pools(indexer_k, req_to_token_indexs, b_req_idx, q_pool_seq_len
         block_table,
         indexer_k.stride(0),
         req_to_token_indexs.stride(0),
+        req_to_token_indexs.stride(1),
+        b_req_idx.stride(0),
+        q_pool_seq_len.stride(0),
         max_pages_per_row,
+        max_pools,
+        req_to_token_indexs.shape[0],
+        req_to_token_indexs.shape[1],
+        indexer_k.shape[0],
         REUSE_GROUP_SIZE=reuse_group if batch_size >= reuse_group else 1,
         num_warps=4,
     )
