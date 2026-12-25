@@ -14,11 +14,6 @@ def decode_token(
 
     flush = decode_req.should_flush()
     hide_eos = not decode_req.req.sample_params.print_eos_token
-    # 未结束时遇隐藏 EOS 直接返回空；该 token 仍留在共享内存中，后续步骤由下方 filter_tokens() 统一过滤。
-    # 结束时（flush=True）不能早退，需要继续向下走，以便把 EOS 之前积压的残缺 UTF-8 字节刷出。
-    if hide_eos and new_token_id in eos_id and not flush:
-        return ""
-
     prefix_tokens, read_tokens = decode_req.get_decode_tokens()
 
     # 增量反分词会分别解码“已读前缀”和“前缀 + 新 token”，通过两者的文本差提取新增内容。
