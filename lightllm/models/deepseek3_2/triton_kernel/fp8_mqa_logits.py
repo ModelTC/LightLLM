@@ -105,6 +105,20 @@ def fp8_paged_mqa_logits(
     else:
         output = out
 
+    if (
+        output.numel() == 0
+        or q.numel() == 0
+        or kv.numel() == 0
+        or kv_scale.numel() == 0
+        or weights.numel() == 0
+        or mem_index.numel() == 0
+        or cu_seqlen_ks.numel() == 0
+        or cu_seqlen_ke.numel() == 0
+    ):
+        if output.numel() > 0:
+            output.fill_(float("-inf"))
+        return output
+
     BLOCK_SIZE_M = 16
     BLOCK_SIZE_N = 64
     BLOCK_SIZE_D = 128

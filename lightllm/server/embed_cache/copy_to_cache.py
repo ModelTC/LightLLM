@@ -56,6 +56,8 @@ def offload_embed_tensor_to_cache(
     cache_tensor: torch.Tensor,
     start_index_in_cache: int,
 ):
+    if embed_tensor.numel() == 0 or cache_tensor.numel() == 0:
+        return
     if len(embed_tensor.shape) == 2:
         embed_tensor = embed_tensor.reshape(embed_tensor.shape[0], 1, embed_tensor.shape[1])
 
