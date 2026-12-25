@@ -88,6 +88,9 @@ class LlamaTpPartModel(TpPartBaseModel):
 
     def _verify_params(self):
         assert self.load_way in ["HF", "DS"], "llama only supports HF and DS format to load Now!"
-        assert self.config["num_key_value_heads"] % self.tp_world_size_ == 0
+        num_kv_heads = self.config["num_key_value_heads"]
+        assert num_kv_heads > 0 and (
+            num_kv_heads % self.tp_world_size_ == 0 or self.tp_world_size_ % num_kv_heads == 0
+        ), f"num_key_value_heads ({num_kv_heads}) and tp_world_size ({self.tp_world_size_}) must be divisible"
         assert self.config["num_attention_heads"] % self.tp_world_size_ == 0
         return
