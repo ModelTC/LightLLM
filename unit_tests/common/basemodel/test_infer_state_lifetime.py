@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.cuda_graph import CudaGraph
+from lightllm.common.basemodel.ep_decode_graph import EPDecodeGraphs
 from lightllm.common.attention.backend.manager import AttentionBackendManager
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
@@ -136,6 +137,7 @@ def test_decode_graph_replay_preserves_capture_buffers_and_owner_lifetime(no_cyc
     replay_calls = []
 
     graph = CudaGraph.__new__(CudaGraph)
+    graph.ep_decode_graphs = EPDecodeGraphs()
     output = object()
     graph.graph = {4: (SimpleNamespace(replay=lambda: replay_calls.append(True)), captured, output)}
     del captured

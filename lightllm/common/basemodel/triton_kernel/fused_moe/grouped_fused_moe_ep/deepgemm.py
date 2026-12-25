@@ -1,7 +1,8 @@
 import torch
 import triton
-from contextlib import contextmanager
-from typing import List, Optional, Tuple
+from contextlib import contextmanager, nullcontext
+from functools import lru_cache
+from typing import Any, List, Optional, Tuple
 
 from lightllm.utils.log_utils import init_logger
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
@@ -25,6 +26,8 @@ from lightllm.utils.envs_utils import get_env_use_ue8m0_scales
 from lightllm.utils.device_utils import is_hopper
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
 
+from .decode_fp8 import CompactDecodeGemm
+
 logger = init_logger(__name__)
 
 deep_gemm = None
@@ -40,24 +43,25 @@ except Exception:
 # ==================== Prefill / Decode 公共接口 ====================
 
 
-@contextmanager
-def use_full_deepgemm_sms(device: torch.device, *, enabled: bool = True):
-    """Scope the worker's DeepGEMM launch budget to a serial compute stage."""
-    if not enabled or not (hasattr(deep_gemm, "get_num_sms") and hasattr(deep_gemm, "set_num_sms")):
-        yield
-        return
-
-    previous = deep_gemm.get_num_sms()
-    full = torch.cuda.get_device_properties(device).multi_processor_count
-    if previous == full:
-        yield
-        return
-
-    deep_gemm.set_num_sms(full)
-    try:
-        yield
-    finally:
-        deep_gemm.set_num_sms(previous)
+def use_full_deepgemm_sms(
+    device: torch.device,
+    *,
+    previous_event: Optional[Any] = None,
+    prefill_overlap: bool = False,
+    decode_overlap: bool = False,
+    compact_decode: bool = False,
+):
+    """Only serial DeepGEMM projections may borrow the communication SM budget."""
+    if (
+        compact_decode
+        or previous_event is not None
+        or prefill_overlap
+        or decode_overlap
+        or not hasattr(deep_gemm, "get_num_sms")
+        or not hasattr(deep_gemm, "set_num_sms")
+    ):
+        return nullcontext()
+    return _full_deepgemm_sms(device=device)
 
 
 def get_mk_alignment_for_contiguous_layout() -> int:
@@ -144,6 +148,15 @@ def deepgemm_grouped_fp8_fp4_nt_contiguous(
 # ==================== Decode 接口 ====================
 
 
+def decode_requires_zero_padding(*, device: torch.device) -> bool:
+    """Hopper 同步 decode 可省去 DeepEP 对 expert 间隙的清零。
+
+    两次 GEMM 的各行独立。SwiGLU 按 psum 跳过填充行，最终归约也只
+    读取路由元数据指向的有效行。其他架构保留原来的清零行为。
+    """
+    return _device_properties(device=device).major != 9
+
+
 def decode_masked_group_gemm(
     recv_x: Tuple[torch.Tensor, torch.Tensor],
     expert_token_psum: torch.Tensor,
@@ -157,6 +170,7 @@ def decode_masked_group_gemm(
     alpha: Optional[float] = None,
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
+    compact_decode: bool = False,
 ):
     """在 ElasticBuffer 的 expert 连续布局上执行两次 decode grouped GEMM。
 
@@ -169,24 +183,35 @@ def decode_masked_group_gemm(
     intermediate_twice = w1.shape[1]
     intermediate_size = intermediate_twice // 2
     block_size = 128
+    device = recv_x[0].device
 
-    gemm_out_a = torch.empty((max_rows, intermediate_twice), device=recv_x[0].device, dtype=dtype)
-    deepgemm_grouped_fp8_nt_contiguous(
-        recv_x,
-        (w1, w1_scale),
-        gemm_out_a,
-        expert_token_psum,
-        use_psum_layout=True,
-        expected_m_for_psum_layout=expected_m,
-    )
+    gemm_out_a = torch.empty((max_rows, intermediate_twice), device=device, dtype=dtype)
+    if compact_decode:
+        CompactDecodeGemm.run(
+            inputs=recv_x,
+            weights=(w1, w1_scale),
+            out=gemm_out_a,
+            expert_ends=expert_token_psum,
+            alignment=expert_alignment,
+        )
+    else:
+        deepgemm_grouped_fp8_nt_contiguous(
+            recv_x,
+            (w1, w1_scale),
+            gemm_out_a,
+            expert_token_psum,
+            use_psum_layout=True,
+            expected_m_for_psum_layout=expected_m,
+        )
 
-    qsilu_out = torch.empty((max_rows, intermediate_size), dtype=w1.dtype, device=recv_x[0].device)
-    scale_storage = torch.empty(
-        (intermediate_size // block_size, triton.cdiv(max_rows, 4) * 4),
+    qsilu_out = torch.empty((max_rows, intermediate_size), dtype=w1.dtype, device=device)
+    # Allocate the column-major scale view directly, with a 16-byte TMA stride.
+    qsilu_out_scale = torch.empty_strided(
+        size=(max_rows, intermediate_size // block_size),
+        stride=(1, triton.cdiv(max_rows, 4) * 4),
         dtype=torch.float32,
-        device=recv_x[0].device,
+        device=device,
     )
-    qsilu_out_scale = scale_storage[:, :max_rows].T
     silu_and_mul_psum_post_quant_fwd(
         input=gemm_out_a,
         output=qsilu_out,
@@ -200,15 +225,24 @@ def decode_masked_group_gemm(
     )
     del gemm_out_a
 
-    gemm_out_b = torch.empty((max_rows, hidden_size), device=recv_x[0].device, dtype=dtype)
-    deepgemm_grouped_fp8_nt_contiguous(
-        (qsilu_out, qsilu_out_scale),
-        (w2, w2_scale),
-        gemm_out_b,
-        expert_token_psum,
-        use_psum_layout=True,
-        expected_m_for_psum_layout=expected_m,
-    )
+    gemm_out_b = torch.empty((max_rows, hidden_size), device=device, dtype=dtype)
+    if compact_decode:
+        CompactDecodeGemm.run(
+            inputs=(qsilu_out, qsilu_out_scale),
+            weights=(w2, w2_scale),
+            out=gemm_out_b,
+            expert_ends=expert_token_psum,
+            alignment=expert_alignment,
+        )
+    else:
+        deepgemm_grouped_fp8_nt_contiguous(
+            (qsilu_out, qsilu_out_scale),
+            (w2, w2_scale),
+            gemm_out_b,
+            expert_token_psum,
+            use_psum_layout=True,
+            expected_m_for_psum_layout=expected_m,
+        )
     return gemm_out_b
 
 
@@ -368,3 +402,25 @@ def chunked_expanded_moe_forward(
 
     ep_compact_metadata(recv_src_metadata)
     return gather_out
+
+
+@lru_cache(maxsize=None)
+def _device_properties(*, device: torch.device):
+    # 调用方传入张量的具体设备。清零策略和 SM 配额共用硬件属性，
+    # DeepGEMM 的可变 SM 配额仍须在每次进入作用域时读取。
+    return torch.cuda.get_device_properties(device=device)
+
+
+@contextmanager
+def _full_deepgemm_sms(*, device: torch.device):
+    previous = deep_gemm.get_num_sms()
+    full = _device_properties(device=device).multi_processor_count
+    if previous == full:
+        yield
+        return
+
+    deep_gemm.set_num_sms(full)
+    try:
+        yield
+    finally:
+        deep_gemm.set_num_sms(previous)

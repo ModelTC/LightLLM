@@ -243,6 +243,7 @@ class DPChunkedPrefillBackend(ModeBackend):
     def decode_normal(self, event_pack: OverlapEventPack, decode_reqs: List[InferReq]):
         model_input, run_reqs = prepare_decode_inputs(req_objs=decode_reqs)
         model_input: ModelInput = model_input
+        model_input.dp_max_decode_requests = self.control_state_machine.max_decode_requests
         run_reqs_num = len(run_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
             model_output = self.model.forward(model_input)

@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 import pytest
 import torch
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
@@ -72,10 +73,12 @@ def test_decode_runs_shared_expert_between_combine_send_and_recv(monkeypatch, ru
     monkeypatch.setattr(sync, "per_token_group_quant_fp8", lambda *args, **kwargs: (hidden, hidden))
     monkeypatch.setattr(sync, "get_mk_alignment_for_contiguous_layout", lambda: 128)
     monkeypatch.setattr(sync, "get_deepep_num_max_dispatch_tokens_per_rank_decode", lambda: 16)
+    monkeypatch.setattr(target=sync, name="decode_requires_zero_padding", value=Mock(return_value=False))
     monkeypatch.setattr(sync, "get_ep_num_sms", lambda overlap_with_compute: 8)
     monkeypatch.setattr(sync, "use_full_deepgemm_sms", lambda *args, **kwargs: nullcontext())
 
     def dispatch(*args, **kwargs):
+        assert kwargs["do_zero_padding"] is False
         events.append("dispatch")
         handle = SimpleNamespace(
             psum_num_recv_tokens_per_expert=torch.tensor([3, 3]),
