@@ -540,6 +540,9 @@ class SamplingParams(ctypes.Structure):
                 raise ValueError("guided_grammar and regular_constraint can not be used in same time")
             if self.constraint_out_params.guided_json.length != 0:
                 raise ValueError("guided_grammar and guided_json can not be used in same time")
+        elif self.constraint_out_params.regular_constraint.length != 0:
+            if self.constraint_out_params.guided_json.length != 0:
+                raise ValueError("regular_constraint and guided_json can not be used in same time")
         return
 
     async def verify_cpu_async(self, compiler) -> Optional[bytes]:
