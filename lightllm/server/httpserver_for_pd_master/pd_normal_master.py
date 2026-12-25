@@ -206,3 +206,8 @@ class HttpPdNormalManagerHelper:
                     new_tokens.insert(0, new_tokens.pop(index))
                     await req_status.put_tokens_to_front(new_tokens)
                     return prompt_cache_len
+
+            # Decode can fail or abort without a prefill token. Let the stream consume the terminal error/abort token.
+            if any(finish_status.is_error_finished() for _, _, _, finish_status in new_tokens):
+                await req_status.put_tokens_to_front(new_tokens)
+                return ready_kv_len
