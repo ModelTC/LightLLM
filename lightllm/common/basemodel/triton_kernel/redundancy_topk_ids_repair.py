@@ -22,7 +22,7 @@ def _redundancy_topk_ids_repair_kernel(
 
     if ENABLE_COUNTER:
         tl.atomic_add(expert_counter_ptr + current_topk_ids, 1, mask=mask)
-    
+
     # Remap original expert IDs to a new space that accounts for redundant expert slots.
     new_current_topk_ids = (current_topk_ids // ep_expert_num) * redundancy_expert_num + current_topk_ids
 
@@ -53,6 +53,10 @@ def redundancy_topk_ids_repair(
     assert topk_ids.is_contiguous()
     assert len(topk_ids.shape) == 2
     assert redundancy_expert_ids is not None
+    if topk_ids.numel() == 0:
+        return
+    if enable_counter and (expert_counter is None or expert_counter.numel() == 0):
+        enable_counter = False
     redundancy_expert_num = redundancy_expert_ids.shape[0]
     BLOCK_SIZE = 512
     grid = (triton.cdiv(topk_ids.numel(), BLOCK_SIZE),)
@@ -96,6 +100,8 @@ def expert_id_counter(
 ):
     assert topk_ids.is_contiguous()
     assert len(topk_ids.shape) == 2
+    if topk_ids.numel() == 0 or expert_counter.numel() == 0:
+        return
     BLOCK_SIZE = 512
     grid = (triton.cdiv(topk_ids.numel(), BLOCK_SIZE),)
     num_warps = 4

@@ -44,25 +44,27 @@ def _copy_kda_state(
 def gather_kda_state(states, indices):
     _, heads, key_dim, value_dim = states.shape
     assert key_dim == value_dim == 128
+    if indices.numel() == 0 or states.numel() == 0:
+        return torch.zeros((indices.numel(), heads, value_dim, key_dim), device=states.device, dtype=states.dtype)
     packed = torch.empty((indices.numel(), heads, value_dim, key_dim), device=states.device, dtype=states.dtype)
-    if indices.numel():
-        _copy_kda_state[(indices.numel(), heads, 16)](
-            states, packed, indices, None, states.shape[0], heads, key_dim, *states.stride(), STORE=False, BLOCK=32
-        )
+    _copy_kda_state[(indices.numel(), heads, 16)](
+        states, packed, indices, None, states.shape[0], heads, key_dim, *states.stride(), STORE=False, BLOCK=32
+    )
     return packed
 
 
 def scatter_kda_state(packed, states, indices, cu_seqlens):
-    if indices.numel():
-        _copy_kda_state[(indices.numel(), states.shape[1], 16)](
-            states,
-            packed,
-            indices,
-            cu_seqlens,
-            states.shape[0],
-            states.shape[1],
-            states.shape[2],
-            *states.stride(),
-            STORE=True,
-            BLOCK=32,
-        )
+    if indices.numel() == 0 or packed.numel() == 0 or states.numel() == 0 or cu_seqlens.numel() <= 1:
+        return
+    _copy_kda_state[(indices.numel(), states.shape[1], 16)](
+        states,
+        packed,
+        indices,
+        cu_seqlens,
+        states.shape[0],
+        states.shape[1],
+        states.shape[2],
+        *states.stride(),
+        STORE=True,
+        BLOCK=32,
+    )
