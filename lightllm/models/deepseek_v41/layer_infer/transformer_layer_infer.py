@@ -56,6 +56,112 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
     def _init_compress_and_index(self):
         self.index_infer = DeepseekV41IndexInfer(self.layer_num_, self.network_config_)
 
+    @staticmethod
+    def _use_sm103_fused_attn_woa(layer_weight) -> bool:
+        return (
+            getattr(layer_weight, "_sm103_wo_a_fp8", None) is not None
+            and getattr(layer_weight, "_sm103_wqb_permuted", False)
+        )
+
+    def _sm103_fused_attn_woa_forward(
+        self,
+        q: torch.Tensor,
+        q_lora: torch.Tensor,
+        full_x: torch.Tensor,
+        infer_state: DeepseekV41InferStateInfo,
+        layer_weight: DeepseekV41TransformerLayerWeight,
+        *,
+        is_prefill: bool,
+    ) -> torch.Tensor:
+        import deep_gemm
+        from flash_mla import fused_norm_rope_attn_rope_cast as fnr
+
+        meta = self._compress_and_index(q_lora, full_x, infer_state, layer_weight)
+        T = q.shape[0]
+        if T == 0:
+            return self.alloc_tensor((0, self.embed_dim_), dtype=q.dtype)
+
+        att_state = infer_state.prefill_att_state if is_prefill else infer_state.decode_att_state
+        backend = att_state.backend
+        swa_packed, compressed_packed = backend.get_att_input_params(infer_state, self.layer_num_)
+        swa_cache = backend.swa_config.get_attention_view(packed_kv=swa_packed)
+        compressed_cache = (
+            backend.compressed_configs[self.compress_ratio].get_attention_view(packed_kv=compressed_packed)
+            if compressed_packed is not None
+            else None
+        )
+        swa_indices = meta["swa_indices"]
+        if swa_indices.ndim == 3:
+            swa_indices = swa_indices[:, 0]
+        extra_indices = meta.get("extra_indices")
+        if extra_indices is not None and extra_indices.ndim == 3:
+            extra_indices = extra_indices[:, 0]
+        pos_i32 = (
+            infer_state.position_ids
+            if infer_state.position_ids.dtype == torch.int32
+            else infer_state.position_ids.to(torch.int32)
+        )
+        cos_sin_cache = getattr(self, "_sm103_cos_sin_cache", None)
+        if cos_sin_cache is None:
+            cos_sin_cache = torch.cat([self.freqs_cis.real, self.freqs_cis.imag], dim=-1).contiguous()
+            self._sm103_cos_sin_cache = cos_sin_cache
+
+        out_fp8 = self.alloc_tensor((T, 8, 4096), dtype=torch.float8_e4m3fn)
+        t_pad = ((T + 3) // 4) * 4
+        out_sf = self.alloc_tensor((8, 32, t_pad), dtype=torch.int32).permute(2, 0, 1)[:T]
+        fnr.decode(
+            False,
+            self.eps_,
+            pos_i32,
+            False,
+            self.qk_rope_head_dim,
+            cos_sin_cache,
+            8,
+            32,
+            True,
+            True,
+            True,
+            q,
+            swa_cache,
+            swa_indices,
+            self.softmax_scale,
+            self.v_head_dim,
+            layer_weight.attn_sink_.weight,
+            meta["swa_lengths"],
+            compressed_cache,
+            extra_indices,
+            meta.get("extra_lengths"),
+            out=(out_fp8, out_sf),
+        )
+        o_out = self.alloc_tensor((T, 8, 1024), dtype=q.dtype)
+        deep_gemm.fp8_einsum(
+            "bhr,hdr->bhd",
+            (out_fp8, out_sf),
+            (layer_weight._sm103_wo_a_fp8, layer_weight._sm103_wo_a_sf),
+            o_out,
+            recipe=(1, 1, 32),
+        )
+        o = layer_weight.wo_b_.mm(o_out.view(T, 8192))
+        if getattr(self, "attn_tp_world_size_", None) == 1 and getattr(self, "tp_world_size_", 1) > 1:
+            return o
+        return self._tpsp_reduce(input=o, infer_state=infer_state)
+
+    def context_attention_forward(
+        self, x, infer_state: DeepseekV41InferStateInfo, layer_weight: DeepseekV41TransformerLayerWeight
+    ):
+        if self._use_sm103_fused_attn_woa(layer_weight) and not torch.cuda.is_current_stream_capturing():
+            q, q_lora, full_x = self._get_qkv(x, infer_state, layer_weight)
+            return self._sm103_fused_attn_woa_forward(q, q_lora, full_x, infer_state, layer_weight, is_prefill=True)
+        return super().context_attention_forward(x, infer_state, layer_weight)
+
+    def token_attention_forward(
+        self, x, infer_state: DeepseekV41InferStateInfo, layer_weight: DeepseekV41TransformerLayerWeight
+    ):
+        if self._use_sm103_fused_attn_woa(layer_weight):
+            q, q_lora, full_x = self._get_qkv(x, infer_state, layer_weight)
+            return self._sm103_fused_attn_woa_forward(q, q_lora, full_x, infer_state, layer_weight, is_prefill=False)
+        return super().token_attention_forward(x, infer_state, layer_weight)
+
     def _get_qkv(
         self,
         input: torch.Tensor,
@@ -91,7 +197,8 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
                 self.eps_,
             )
             q = q_flat.view(input.shape[0], self.tp_q_head_num_, self.head_dim_)
-            apply_attention_query_rope(q, q, self.freqs_cis, infer_state.position_ids)
+            if not self._use_sm103_fused_attn_woa(layer_weight):
+                apply_attention_query_rope(q, q, self.freqs_cis, infer_state.position_ids)
         else:
             q_lora = layer_weight.q_norm_(qkv[:, : -self.head_dim_], eps=self.eps_)
             q = self._project_q(q_lora, infer_state, layer_weight)
@@ -147,7 +254,8 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             q_in = wq_b.mm(q_lora).view(shape)
             q = self._alloc_q(tokens, infer_state, q_in)
             q_heads = q[:, : self.tp_q_head_num_, :]
-        apply_attention_query_rope(q_in, q_heads, self.freqs_cis, infer_state.position_ids)
+        if not self._use_sm103_fused_attn_woa(layer_weight):
+            apply_attention_query_rope(q_in, q_heads, self.freqs_cis, infer_state.position_ids)
         return q
 
     def _hc_attn_in(self, input_embdings, infer_state, layer_weight):
