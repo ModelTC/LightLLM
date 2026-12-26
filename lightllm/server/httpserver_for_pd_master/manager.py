@@ -10,7 +10,10 @@ import ujson as json
 import pickle
 import anyio
 import httpx
+import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
+from contextvars import copy_context
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 from typing import Union, List, Tuple, Dict, Optional
@@ -24,6 +27,7 @@ from ..httpserver.req_id_generator_server import convert_sub_id_to_group_id
 from fastapi import Request
 from lightllm.utils.log_utils import LogThrottle, init_logger
 from lightllm.server.metrics.manager import MetricClient
+from lightllm.server.router.dynamic_prompt.shared_arr import SharedArray
 from lightllm.utils.statics_utils import MovingAverage
 from lightllm.server.httpserver.manager import (
     AsyncQueue,
@@ -37,6 +41,7 @@ from lightllm.utils.envs_utils import (
     get_lightllm_websocket_max_message_size,
     get_pd_cache_high_priority_max_age_seconds,
     get_pd_cache_high_priority_min_prompt_tokens,
+    get_pd_master_tokenizer_threads,
     get_pd_node_busy_retry_timeout_seconds,
     get_pd_node_continuation_resource_wait_timeout_seconds,
     get_pd_node_resource_wait_timeout_seconds,
@@ -82,7 +87,13 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         self.active_req_ids: set[int] = set()
         self.infos_queues = None  # 这个需要延迟初始化，否则使用的loop不对
         self.health_timeout = int(os.getenv("HEALTH_TIMEOUT", "200"))
-        self.latest_success_infer_time = time.time()
+        # 本 worker 最近一次从空闲进入忙碌状态的单调时间戳，用于计算新请求到达后的健康检查宽限期。
+        # 仅保存在本地进程，避免其他空闲 worker 刚接收请求就刷新共享的全局推理进度，掩盖已卡死 worker 的超时。
+        self._busy_since = time.monotonic()
+        # 同一服务的 worker 共享 P/D。每个进程只写自己的槽，探活时再取最大值，
+        # 避免逐 token 加锁或多个 worker 用旧时间覆盖新进度；单 worker 也统一走共享数组。
+        self._worker_index = int(os.environ["LIGHTLLM_PD_MASTER_WORKER_INDEX"]) if args.httpserver_workers > 1 else 0
+        self._worker_success_times = SharedArray("pd_master_success_times", (args.httpserver_workers,), np.float64)
         self.running_request_count = 0
         # 限流开关只在 PD Master 生效；P/D 节点不读取本地开关或超时配置，只执行 Master 下发的值。
         self.enable_pd_node_self_request_limit = not args.disable_pd_node_self_request_limit
@@ -128,8 +139,19 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         # PD master 无本地 token 池 shm 计数；上限与启动参数及子节点对齐的 max_req_total_len 一致。
         return self.max_req_total_len
 
+    @property
+    def latest_success_infer_time(self) -> float:
+        return float(self._worker_success_times.arr.max())
+
+    def _record_inference_progress(self, finish_status: FinishStatus) -> None:
+        # 失败、取消和 Decode 容量不足的分段标记都不代表实际产出了 token。
+        if finish_status.is_error_finished() or finish_status.is_finished_pd_decode_capacity():
+            return
+        self._worker_success_times.arr[self._worker_index] = time.monotonic()
+
     def is_healthy(self):
-        time_since_last_success = time.time() - self.latest_success_infer_time
+        # 只要本地从空闲转忙的宽限期或全局最近产出 token 时间仍在 health_timeout 内，即判定健康。
+        time_since_last_success = time.monotonic() - max(self._busy_since, self.latest_success_infer_time)
         if time_since_last_success <= self.health_timeout:
             return True
         if self.running_request_count == 0 and len(self.req_id_to_out_inf) == 0:
@@ -162,6 +184,23 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         except:
             pass
         return
+
+    def _get_tokenizer_pool(self) -> ThreadPoolExecutor:
+        pool = getattr(self, "_tokenizer_pool", None)
+        if pool is None:
+            pool = ThreadPoolExecutor(
+                max_workers=get_pd_master_tokenizer_threads(),
+                thread_name_prefix="pd-tokenizer",
+            )
+            self._tokenizer_pool = pool
+        return pool
+
+    async def _async_count_tokens(
+        self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
+    ) -> int:
+        return await asyncio.get_running_loop().run_in_executor(
+            self._get_tokenizer_pool(), copy_context().run, self.tokens, prompt, multimodal_params, sampling_params
+        )
 
     def _encode_prompt_with_ids(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
         """Tokenize once on PD Master and return (total_token_num, pretokenized_ids_or_None).
@@ -277,7 +316,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         was_idle = self.running_request_count == 0
         self.running_request_count += 1
         if was_idle:
-            self.latest_success_infer_time = time.time()
+            # 空闲后首个请求的宽限期只对本 worker 生效，接收请求本身不能算全局推理进度。
+            self._busy_since = time.monotonic()
         try:
             generator = self._generate_choices(prompt, sampling_params, multimodal_params, request)
             async with aclosing(generator):
@@ -301,8 +341,13 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
         # sampling_params 的参数进行修正。同时复用本次分词结果，避免 Prefill 侧重复 BPE 分词。
-        input_token_num, pretokenized_prompt_ids = await asyncio.to_thread(
-            self._encode_prompt_with_ids, prompt, multimodal_params, sampling_params
+        input_token_num, pretokenized_prompt_ids = await asyncio.get_running_loop().run_in_executor(
+            self._get_tokenizer_pool(),
+            copy_context().run,
+            self._encode_prompt_with_ids,
+            prompt,
+            multimodal_params,
+            sampling_params,
         )
         # Length validation only checks emptiness and len(); no token list is needed.
         fake_prompt_ids = range(input_token_num)
@@ -669,9 +714,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     )
                 sampling_params.constraint_out_params.pd_previous_output_len = 0
                 if history_gen_token_strs and sampling_params.constraint_out_params.has_constraint():
-                    block_token_num = await asyncio.to_thread(
-                        self.tokens, block_prompt, multimodal_params, sampling_params
-                    )
+                    block_token_num = await self._async_count_tokens(block_prompt, multimodal_params, sampling_params)
                     # 原始输入长度已在准入时计算；长度差作为重新编码后的历史输出长度。
                     # TODO: 暂不处理 PD 分段续跑时的跨边界分词合并；该问题主要出现在 /generate
                     # 原始字符串 prompt 的极少数边界，例如末尾空格与历史 JSON 开头 {" 合并。
@@ -1251,7 +1294,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     elif t1_to_t2_ms is None and first_token_perf_t is not None:
                         t1_to_t2_ms = (time.perf_counter() - first_token_perf_t) * 1000.0
 
-                    self.latest_success_infer_time = time.time()
+                    self._record_inference_progress(finish_status)
                     yield sub_req_id, out_str, metadata, finish_status
                     if finish_status.is_finished():
                         get_reason = getattr(finish_status, "get_finish_reason", None)
@@ -1720,7 +1763,7 @@ class PDManager:
             api_key = api_key.strip()
         health_headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
 
-        async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
             results = await asyncio.gather(
                 *(
                     (
