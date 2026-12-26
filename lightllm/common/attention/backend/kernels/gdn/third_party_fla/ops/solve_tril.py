@@ -478,10 +478,15 @@ def solve_tril(
     output_dtype = A.dtype if output_dtype is None else output_dtype
 
     B, T, H, BT = A.shape
+    if cu_seqlens is not None:
+        from .index import validate_cu_seqlens
+
+        cu_seqlens = validate_cu_seqlens(cu_seqlens, T, batch_size=B)
+    Ai = torch.zeros_like(A, dtype=output_dtype, memory_format=torch.contiguous_format)
+    if B == 0 or T == 0 or H == 0:
+        return Ai
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
-
-    Ai = torch.zeros_like(A, dtype=output_dtype)
     # Ensure Triton allocator is set for TMA kernels that require scratch memory
     if is_tma_supported:
         _ensure_triton_allocator()

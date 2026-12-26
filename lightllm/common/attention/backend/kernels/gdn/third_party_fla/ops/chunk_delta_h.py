@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .index import prepare_chunk_indices, prepare_chunk_offsets
+from .index import prepare_chunk_indices, prepare_chunk_offsets, validate_cu_seqlens
 from .op import exp, safe_exp
 from lightllm.common.triton_utils.autotuner import autotune
 
@@ -300,6 +300,24 @@ def chunk_gated_delta_rule_fwd_h(
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
+    assert w.shape == (B, T, H, K), f"w shape {tuple(w.shape)} must be {(B, T, H, K)}"
+    assert u.shape[:2] == (B, T), f"u shape {tuple(u.shape)} must have leading dims {(B, T)}"
+    if g is not None:
+        assert g.shape == (B, T, H), f"g shape {tuple(g.shape)} must be {(B, T, H)}"
+    if gk is not None:
+        assert gk.shape == (B, T, H, K), f"gk shape {tuple(gk.shape)} must be {(B, T, H, K)}"
+    if cu_seqlens is not None:
+        cu_seqlens = validate_cu_seqlens(cu_seqlens, T, batch_size=B)
+
+    k = k.contiguous()
+    w = w.contiguous()
+    u = u.contiguous()
+    if g is not None:
+        g = g.contiguous()
+    if gk is not None:
+        gk = gk.contiguous()
+    if initial_state is not None:
+        initial_state = initial_state.contiguous()
 
     chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size) if cu_seqlens is not None else None
     # N: the actual number of sequences in the batch with either equal or variable lengths
@@ -311,12 +329,25 @@ def chunk_gated_delta_rule_fwd_h(
             len(chunk_indices),
             prepare_chunk_offsets(cu_seqlens, BT),
         )
+    if initial_state is not None:
+        assert initial_state.shape == (
+            N,
+            H,
+            K,
+            V,
+        ), f"initial_state shape {tuple(initial_state.shape)} must be {(N, H, K, V)}"
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
     h = k.new_empty(B, NT, H, K, V)
-    final_state = k.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else None
+    final_state = k.new_zeros(N, H, K, V, dtype=torch.float32) if output_final_state else None
 
-    v_new = torch.empty_like(u) if save_new_value else None
+    v_new = torch.empty_like(u, memory_format=torch.contiguous_format) if save_new_value else None
+    if B == 0 or N == 0 or H == 0 or V == 0:
+        return h, v_new, final_state
+    if T == 0:
+        if output_final_state and initial_state is not None:
+            final_state.copy_(initial_state)
+        return h, v_new, final_state
 
     # Extract config parameters
     if run_config is None:

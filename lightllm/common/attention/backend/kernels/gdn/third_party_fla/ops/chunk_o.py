@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .index import prepare_chunk_indices
+from .index import prepare_chunk_indices, validate_cu_seqlens
 from .op import exp, safe_exp
 from .utils import FLA_GDN_FIX_BT, check_shared_mem, is_nvidia_hopper
 from lightllm.common.triton_utils.autotuner import autotune
@@ -162,13 +162,29 @@ def chunk_fwd_o(
 ) -> torch.Tensor:
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
+    assert k.shape == (B, T, Hg, K), f"k shape {tuple(k.shape)} must match q shape {(B, T, Hg, K)}"
+    assert v.shape[:2] == (B, T), f"v shape {tuple(v.shape)} must have leading dims {(B, T)}"
+    if g is not None:
+        assert g.shape == (B, T, H), f"g shape {tuple(g.shape)} must be {(B, T, H)}"
+    if cu_seqlens is not None:
+        cu_seqlens = validate_cu_seqlens(cu_seqlens, T, batch_size=B)
+
+    q = q.contiguous()
+    k = k.contiguous()
+    v = v.contiguous()
+    h = h.contiguous()
+    if g is not None:
+        g = g.contiguous()
+
+    o = torch.empty_like(v, memory_format=torch.contiguous_format)
+    if B == 0 or T == 0 or H == 0 or V == 0:
+        return o
+
     BT = 64 if FLA_GDN_FIX_BT else min(chunk_size, max(16, triton.next_power_of_2(T)))
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     if scale is None:
         scale = k.shape[-1] ** -0.5
-
-    o = torch.empty_like(v)
 
     # Extract config parameters
     if run_config is None:
