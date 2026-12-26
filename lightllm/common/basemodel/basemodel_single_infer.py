@@ -31,15 +31,15 @@ class SingleBatchInferHelper:
                 state.hidden_collector.add(layer_index=i, hidden=layer_hidden)
             return layer_hidden
 
+        if Autotuner.is_autotune_warmup():
+            infer_state.hidden_collector = NoopHiddenCollector()
+        hidden = self.pre_infer.context_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
+        hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
+
         graph = self.prefill_graph
         if graph is not None and graph.can_run(handle_token_num=infer_state.input_ids.shape[0]):
             # Single-batch prefill graph captures/replays only the transformer layers.
             handle_token_num = infer_state.input_ids.shape[0]
-            if Autotuner.is_autotune_warmup():
-                infer_state.hidden_collector = NoopHiddenCollector()
-            hidden = self.pre_infer.context_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
-            hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
-            # Layer loop runs inside the graph; pre/post stay eager.
             assert graph.find_closest_graph_handle_token_num(handle_token_num=handle_token_num) == handle_token_num
             if graph.need_capture(handle_token_num=handle_token_num):
                 hidden = graph.capture_prefill(
@@ -49,24 +49,19 @@ class SingleBatchInferHelper:
                 )[0]
             else:
                 hidden = graph.replay(input_tensors=[hidden], infer_state=infer_state)[0]
-            hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
-            post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
-            infer_state.hidden_collector.add_final_hidden(hidden)
-            output = self._create_model_output(post_output=post_output, infer_state=infer_state)
         else:
+            # 仅在 transformer 层循环内启用 g_cache_manager，退出层循环后立即释放层间缓存，
+            # 避免 post_infer 分配 logits / prompt_logics 时与整套层间临时显存叠加抬高峰值显存。
             g_cache_manager.cache_env_in()
             try:
-                if Autotuner.is_autotune_warmup():
-                    infer_state.hidden_collector = NoopHiddenCollector()
-                hidden = self.pre_infer.context_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
-                hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
                 hidden = run_prefill_layers(hidden=hidden, state=infer_state)
-                hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
-                post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
-                infer_state.hidden_collector.add_final_hidden(hidden)
-                output = self._create_model_output(post_output=post_output, infer_state=infer_state)
             finally:
                 g_cache_manager.cache_env_out()
+
+        hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
+        post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
+        infer_state.hidden_collector.add_final_hidden(hidden)
+        output = self._create_model_output(post_output=post_output, infer_state=infer_state)
         dist_group_manager.clear_deepep_buffer()
         return output
 
