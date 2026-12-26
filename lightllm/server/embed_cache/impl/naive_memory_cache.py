@@ -6,7 +6,8 @@ import requests
 from typing import Union, Optional
 import torch
 import time
-from collections import deque
+import os
+from collections import OrderedDict, deque
 from typing import List, Dict
 import multiprocessing.shared_memory as shm
 from ..utils import MULTIMODAL_TOKEN_ID_START, get_shm_name_data, free_shm
@@ -41,6 +42,9 @@ class InMemoryCache:
         self.args = args
         self._id_to_records = dict()
         self._md5_to_record = dict()
+        self._stable_token_id_enabled = os.getenv("LIGHTLLM_MM_STABLE_TOKEN_ID", "0").strip() == "1"
+        self._stable_token_id_max = max(10000, int(os.getenv("LIGHTLLM_MM_STABLE_TOKEN_ID_MAX", "500000") or "500000"))
+        self._md5_to_token_id: OrderedDict = OrderedDict()
         self._sorted_records = SortedSet(key=lambda x: (x.ref, x.visittime, x.id))
         self.capacity = max(1, args.cache_capacity)
         self.occupied = 0
@@ -208,7 +212,21 @@ class InMemoryCache:
                 for md5sum, mem_block in alloc_md5_dict.items():
                     token_num = new_md5_dict[md5sum]
                     uid_int = uuid.uuid1().int
-                    self._check_and_set_new_id_range(token_num)
+                    stable_key = (md5sum, int(token_num))
+                    reused_tid = None
+                    if self._stable_token_id_enabled and stable_key in self._md5_to_token_id:
+                        reused_tid = self._md5_to_token_id[stable_key]
+                        self._md5_to_token_id.move_to_end(stable_key)
+                    if reused_tid is not None:
+                        alloc_token_id = reused_tid
+                    else:
+                        self._check_and_set_new_id_range(token_num)
+                        alloc_token_id = self.token_id_range_start
+                        self.token_id_range_start += token_num
+                        if self._stable_token_id_enabled:
+                            self._md5_to_token_id[stable_key] = alloc_token_id
+                            if len(self._md5_to_token_id) > self._stable_token_id_max:
+                                self._md5_to_token_id.popitem(last=False)
                     rec = Record(
                         id=uid_int,
                         md5sum=md5sum,
@@ -217,11 +235,10 @@ class InMemoryCache:
                         embed=False,
                         createtime=now,
                         visittime=now,
-                        token_id=self.token_id_range_start,
+                        token_id=alloc_token_id,
                         token_num=token_num,
                         mem_block=mem_block,
                     )
-                    self.token_id_range_start += token_num
                     self._id_to_records[uid_int] = rec
                     self._md5_to_record[md5sum] = rec
                     self._sorted_records.add(rec)
