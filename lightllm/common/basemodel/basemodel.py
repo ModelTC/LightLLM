@@ -21,8 +21,8 @@ from lightllm.common.basemodel.triton_kernel.copy_kv_index_to_req import (
 )
 from lightllm.common.basemodel.cuda_graph import CudaGraph
 from lightllm.common.basemodel.prefill_cuda_graph import PrefillCudaGraph
-from lightllm.common.basemodel.single_batch_infer import SingleBatchInferHelper
-from lightllm.common.basemodel.tbo_infer import TboInferHelper
+from lightllm.common.basemodel.basemodel_single_infer import SingleBatchInferHelper
+from lightllm.common.basemodel.basemodel_tbo_infer import TboInferHelper
 from lightllm.common.quantization import Quantcfg
 from lightllm.common.basemodel.triton_kernel.gather_token_id import gather_token, gather_token_prefill_decode_mixed
 from lightllm.utils.log_utils import init_logger

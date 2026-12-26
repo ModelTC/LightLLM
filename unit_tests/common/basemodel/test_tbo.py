@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.basemodel import TpPartBaseModel, tbo_infer
+from lightllm.common.basemodel import TpPartBaseModel, basemodel_tbo_infer
 from lightllm.common.basemodel.batch_objs import PostLayerOutput
 from lightllm.common.basemodel.hidden_collector import NoopHiddenCollector
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
@@ -135,8 +135,8 @@ def _model(layers, weights):
 
 def test_prefill_error_closes_suspended_peer_before_leaving_cache(monkeypatch):
     events = []
-    monkeypatch.setattr(tbo_infer.g_cache_manager, "cache_env_in", lambda: events.append("enter"))
-    monkeypatch.setattr(tbo_infer.g_cache_manager, "cache_env_out", lambda: events.append("exit"))
+    monkeypatch.setattr(basemodel_tbo_infer.g_cache_manager, "cache_env_in", lambda: events.append("enter"))
+    monkeypatch.setattr(basemodel_tbo_infer.g_cache_manager, "cache_env_out", lambda: events.append("exit"))
 
     def fail(hidden, state, weight):
         if state.microbatch_index:

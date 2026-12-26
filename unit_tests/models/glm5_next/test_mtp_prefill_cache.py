@@ -80,7 +80,7 @@ def test_cache_only_capability_does_not_depend_on_kv_format_or_tp(kv_type, tp_wo
 @pytest.mark.parametrize("tokens", [0, 1, 8192])
 @pytest.mark.parametrize("mode", ["eagle_with_att", "vanilla_with_att"])
 def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
-    from lightllm.common.basemodel import basemodel, single_batch_infer
+    from lightllm.common.basemodel import basemodel, basemodel_single_infer
 
     model = make_model()
     model.args.mtp_mode = mode
@@ -142,7 +142,7 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
     layer._post_cache_kv = writer
     model.layers_infer = [layer]
     allocator = SimpleNamespace(cache_env_in=Mock(), cache_env_out=Mock())
-    monkeypatch.setattr(single_batch_infer, "g_cache_manager", allocator)
+    monkeypatch.setattr(basemodel_single_infer, "g_cache_manager", allocator)
     monkeypatch.setattr(basemodel.dist_group_manager, "get_group", Mock())
     monkeypatch.setattr(basemodel.dist_group_manager, "clear_deepep_buffer", Mock())
     monkeypatch.setattr(ModelInput, "to_cuda", lambda self: self.check_input())
