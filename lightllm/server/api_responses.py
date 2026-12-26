@@ -67,6 +67,7 @@ def _reasoning_item_text(item: Dict[str, Any]) -> str:
 def _input_items_to_messages(items: List[Any]) -> List[Dict[str, Any]]:
     messages: List[Dict[str, Any]] = []
     assistant_message: Optional[Dict[str, Any]] = None
+    seen_call_ids: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("input items must be objects")
@@ -86,21 +87,27 @@ def _input_items_to_messages(items: List[Any]) -> List[Dict[str, Any]]:
                 )
             else:
                 arguments = item.get("arguments") or ""
+            call_id = item.get("call_id") or item.get("id")
+            if isinstance(call_id, str) and call_id:
+                seen_call_ids.add(call_id)
             assistant_message.setdefault("tool_calls", []).append(
                 {
-                    "id": item.get("call_id") or item.get("id"),
+                    "id": call_id,
                     "type": "function",
                     "function": {"name": item.get("name"), "arguments": arguments},
                 }
             )
         elif itype in ("function_call_output", "custom_tool_call_output"):
+            call_id = item.get("call_id")
+            if not isinstance(call_id, str) or call_id not in seen_call_ids:
+                raise ValueError(f"{itype} requires a call_id matching a preceding tool call")
             assistant_message = None
             output = item.get("output")
             if isinstance(output, list):
                 output = _content_parts_to_chat(output)
             elif not isinstance(output, str):
                 output = json.dumps(output, ensure_ascii=False)
-            messages.append({"role": "tool", "tool_call_id": item.get("call_id"), "content": output})
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
         elif itype == "reasoning":
             reasoning_text = _reasoning_item_text(item)
             if reasoning_text:
