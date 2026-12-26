@@ -37,6 +37,7 @@ TOOLS_TAG_LIST = [
     "<function=",
     "<tool_call>",
     "<|python_tag|>",
+    "<|tool_calls_section_begin|>",
     "[TOOL_CALLS]",
     "<｜tool▁calls▁begin｜>",
     "<｜DSML｜function_calls>",
