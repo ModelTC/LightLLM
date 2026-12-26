@@ -34,7 +34,6 @@ from .l2norm import l2norm_fwd
 from triton.language import exp2, log
 from .solve_tril import solve_tril
 
-
 FLA_CHUNK_SIZE = 64
 RCP_LN2 = 1.4426950216293335
 
@@ -94,8 +93,15 @@ def chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter(
     Accumulate [subchunk_size, head_block_size] @ [head_block_size, subchunk_size] over head_dim.
     All chunks/heads/tiles are independent.
     """
-    global_chunk_id, subtile_id, head_id = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    row_subtile_id, col_subtile_id = subtile_id // subchunk_num, subtile_id % subchunk_num
+    global_chunk_id, subtile_id, head_id = (
+        tl.program_id(0),
+        tl.program_id(1),
+        tl.program_id(2),
+    )
+    row_subtile_id, col_subtile_id = (
+        subtile_id // subchunk_num,
+        subtile_id % subchunk_num,
+    )
     if row_subtile_id <= col_subtile_id:
         return
 
@@ -241,7 +247,11 @@ def chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra(
     for all subchunk_size rows. Akk uses i>j because E_i reads the state before its own write;
     Aqk uses i>=j because o_i reads the state after that write. Only Akk has beta_i.
     """
-    global_chunk_id, subtile_id, head_id = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    global_chunk_id, subtile_id, head_id = (
+        tl.program_id(0),
+        tl.program_id(1),
+        tl.program_id(2),
+    )
     seq_id = tl.load(chunk_indices + global_chunk_id * 2).to(tl.int32)
     chunk_id_in_seq = tl.load(chunk_indices + global_chunk_id * 2 + 1).to(tl.int32)
     seq_start = tl.load(cu_seqlens + seq_id).to(tl.int32)
@@ -313,7 +323,11 @@ def chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra(
 
 def _get_kda_kkt_sub_inter_configs():
     return [
-        {"head_block_size": head_block_size, "num_warps": num_warps, "num_stages": num_stages}
+        {
+            "head_block_size": head_block_size,
+            "num_warps": num_warps,
+            "num_stages": num_stages,
+        }
         for head_block_size in [32, 64]
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
@@ -706,7 +720,11 @@ def chunk_gla_fwd_kernel_o(
     The local term is [chunk_size, chunk_size] @ [chunk_size, value_block_size].
     All chunks can run independently after h/E are saved.
     """
-    value_block_id, global_chunk_id, head_id = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    value_block_id, global_chunk_id, head_id = (
+        tl.program_id(0),
+        tl.program_id(1),
+        tl.program_id(2),
+    )
     seq_id = tl.load(chunk_indices + global_chunk_id * 2).to(tl.int32)
     chunk_id_in_seq = tl.load(chunk_indices + global_chunk_id * 2 + 1).to(tl.int32)
     seq_start = tl.load(cu_seqlens + seq_id).to(tl.int32)
@@ -850,12 +868,31 @@ def chunk_gla_fwd_o_gk(
     head_num, head_dim = q.shape[-2:]
     value_head_dim = v.shape[-1]
 
+    if (
+        o.numel() == 0
+        or q.numel() == 0
+        or v.numel() == 0
+        or g.numel() == 0
+        or Aqk.numel() == 0
+        or h.numel() == 0
+        or cu_seqlens.numel() <= 1
+        or (chunk_indices is not None and chunk_indices.numel() == 0)
+    ):
+        return o
+
     if chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     chunk_num = len(chunk_indices)
+    if chunk_num == 0:
+        return o
 
     if run_config is None:
-        run_config = {"head_block_size": 64, "value_block_size": 64, "num_warps": 4, "num_stages": 2}
+        run_config = {
+            "head_block_size": 64,
+            "value_block_size": 64,
+            "num_warps": 4,
+            "num_stages": 2,
+        }
     head_block_size = run_config.get("head_block_size", 64)
     value_block_size = run_config.get("value_block_size", 64)
 
@@ -916,7 +953,11 @@ def kda_gate_cumsum_fwd_kernel(
     scalar softplus parameter, not the per-token KDA update strength.
     """
     # One program handles one [chunk_size, head_block_size] tile for one request/head.
-    head_block_id, global_chunk_id, head_id = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    head_block_id, global_chunk_id, head_id = (
+        tl.program_id(0),
+        tl.program_id(1),
+        tl.program_id(2),
+    )
     # chunk_indices[global_chunk_id] = (seq_id, chunk_id_in_seq).
     seq_id = tl.load(chunk_indices + global_chunk_id * 2).to(tl.int32)
     chunk_id_in_seq = tl.load(chunk_indices + global_chunk_id * 2 + 1).to(tl.int32)
@@ -952,7 +993,9 @@ def kda_gate_cumsum_fwd_kernel(
     if HAS_BIAS:
         head_dim_indices = head_dim_start + tl.arange(0, head_block_size)
         b_bias = tl.load(
-            g_bias + head_id * head_dim + head_dim_indices, mask=head_dim_indices < head_dim, other=0.0
+            g_bias + head_id * head_dim + head_dim_indices,
+            mask=head_dim_indices < head_dim,
+            other=0.0,
         ).to(tl.float32)
         b_g = b_g + b_bias[None, :]
 
@@ -1293,7 +1336,7 @@ def chunk_kda(
     assert cu_seqlens is not None, "cu_seqlens is required for packed KDA prefill"
     if scale is None:
         head_dim = k.shape[-1]
-        scale = head_dim ** -0.5
+        scale = head_dim**-0.5
 
     if use_qk_l2norm_in_kernel:
         q = l2norm_fwd(q.contiguous())
@@ -1408,7 +1451,7 @@ def chunk_kda_with_fused_gate(
         assert out.shape == v.shape and out.dtype == v.dtype and out.device == v.device and out.is_contiguous()
     if scale is None:
         head_dim = k.shape[-1]
-        scale = head_dim ** -0.5
+        scale = head_dim**-0.5
 
     if use_qk_l2norm_in_kernel:
         q = l2norm_fwd(q.contiguous())
