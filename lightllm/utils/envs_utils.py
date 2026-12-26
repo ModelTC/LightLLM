@@ -1,6 +1,8 @@
 import os
 import json
+import math
 import uuid
+from typing import Optional, Tuple
 from easydict import EasyDict
 from functools import lru_cache
 from lightllm.utils.log_utils import init_logger
@@ -554,6 +556,50 @@ def get_model_grammar_cache_max_entry_bytes() -> int:
 @lru_cache(maxsize=None)
 def get_lightllm_url_pool_maxsize() -> int:
     return int(os.getenv("LIGHTLLM_URL_POOL_MAXSIZE", 512))
+
+
+def get_dspark_min_survival_prob() -> float:
+    """DSpark 验证批量的静态草稿生存概率剪枝阈值（默认 0.0 关闭，范围 [0.0, 1.0)，重启生效）。
+
+    作用：过滤累积生存概率低于该阈值的草稿 token，限制 ``DSparkPlanner`` 规划的最大验证行数。
+    价值：在高并发 Decode 下跳过低接受率尾部草稿，避免触发大验证批量的非线性延迟悬崖并提升系统总吞吐。
+    约束：无量纲概率值，需满足有限且 ``0.0 <= p < 1.0``；空串返回 0.0，非法值抛出 ``ValueError``；
+    若同时配置 ``LIGHTLLM_DSPARK_ADAPTIVE_MIN_SURV``，由自适应规则覆盖本阈值。
+    """
+    raw = os.getenv("LIGHTLLM_DSPARK_MIN_SURVIVAL_PROB", "0.0").strip()
+    if not raw:
+        return 0.0
+    value = float(raw)
+    if not (0.0 <= value < 1.0) or not math.isfinite(value):
+        raise ValueError(f"LIGHTLLM_DSPARK_MIN_SURVIVAL_PROB must be in [0.0, 1.0), got {raw!r}")
+    return value
+
+
+def get_dspark_adaptive_min_survival_prob() -> Optional[Tuple[float, int, float, int]]:
+    """DSpark 按当前请求并发数分段线性插值的草稿生存概率剪枝配置（默认关闭，重启生效）。
+
+    作用：按 ``p_lo:r_lo:p_hi:r_hi`` 格式根据 Decode 并发请求数 ``req_num`` 动态计算剪枝阈值：
+    ``req_num <= r_lo`` 时取 ``p_lo``，``req_num >= r_hi`` 时取 ``p_hi``，区间内线性插值。
+    价值：在低并发下保持 0 剪枝以最大化单请求 OTPS，在高并发下自动提高剪枝阈值以避开大 verify batch 延迟拐点。
+    约束：``p_lo, p_hi`` 为有限浮点数且满足 ``0.0 <= p < 1.0``，``r_lo, r_hi`` 为请求数且满足 ``0 <= r_lo <= r_hi``；
+    空串返回 ``None``，格式或范围非法时抛出 ``ValueError``。
+    """
+    raw = os.getenv("LIGHTLLM_DSPARK_ADAPTIVE_MIN_SURV", "").strip()
+    if not raw:
+        return None
+    parts = raw.split(":")
+    if len(parts) != 4:
+        raise ValueError(f"LIGHTLLM_DSPARK_ADAPTIVE_MIN_SURV must be p_lo:r_lo:p_hi:r_hi, got {raw!r}")
+    p_lo, r_lo, p_hi, r_hi = float(parts[0]), int(parts[1]), float(parts[2]), int(parts[3])
+    if not (
+        math.isfinite(p_lo)
+        and math.isfinite(p_hi)
+        and 0.0 <= p_lo < 1.0
+        and 0.0 <= p_hi < 1.0
+        and r_hi >= r_lo >= 0
+    ):
+        raise ValueError(f"Invalid LIGHTLLM_DSPARK_ADAPTIVE_MIN_SURV: {raw!r}")
+    return (p_lo, r_lo, p_hi, r_hi)
 
 
 def _parse_int_env(name: str, default: int, min_value: int) -> int:
