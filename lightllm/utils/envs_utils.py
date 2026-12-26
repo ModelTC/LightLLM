@@ -556,6 +556,26 @@ def get_lightllm_url_pool_maxsize() -> int:
     return int(os.getenv("LIGHTLLM_URL_POOL_MAXSIZE", 512))
 
 
+def is_mm_stable_token_id_enabled() -> bool:
+    """是否开启多模态虚拟 token_id 跨淘汰稳定复用（默认关闭，重启生效）。
+
+    作用：控制 ``InMemoryCache`` 在图片/音频 embedding 因容量不足被淘汰并重新入池时，是否按 ``(md5sum, token_num)`` 复用原虚拟 ``token_id``。
+    价值：防止同一多模态输入被分配全新虚拟 ``token_id``，避免下游 HBM RadixTree、Host L2 与 PD Master 前缀缓存整段失效。
+    约束：布尔开关（``1/TRUE/ON`` 开启，默认 ``False``）；仅在 ``InMemoryCache`` 初始化时读取；开启后仅保留轻量级内存 LRU 映射表。
+    """
+    return enable_env_vars("LIGHTLLM_MM_STABLE_TOKEN_ID")
+
+
+def get_mm_stable_token_id_max() -> int:
+    """多模态稳定虚拟 token_id LRU 映射表的最大条目数（默认 500000，正整数，重启生效）。
+
+    作用：限制 ``InMemoryCache`` 中 ``(md5sum, token_num) -> token_id`` 历史映射的上限，超出时按 LRU 淘汰最久未复用的键。
+    价值：在几十万级多模态会话长期运行下同时保住前缀缓存命中率与进程常驻内存上界（50 万条约 ~40 MiB）。
+    约束：单位为条目数，最小值为 1；非整数或小于 1 时记录警告并回退默认值 500000；仅在开启 ``LIGHTLLM_MM_STABLE_TOKEN_ID`` 时生效。
+    """
+    return _parse_int_env(name="LIGHTLLM_MM_STABLE_TOKEN_ID_MAX", default=500000, min_value=1)
+
+
 def _parse_int_env(name: str, default: int, min_value: int) -> int:
     raw = os.getenv(name, "").strip()
     if not raw:
