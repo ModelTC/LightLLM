@@ -483,10 +483,10 @@ class TpPartBaseModel(SingleBatchInferHelper, TboInferHelper, object):
 
         # 2. Align all microbatches to one CUDA Graph shape.
         # Empty DP ranks still need a full dummy verify group so TP/SP never splits MTP groups.
-        infer_batch_size = self._align_decode_batch_size(max(1, *origin_batch_sizes))
+        infer_batch_size = self._align_decode_batch_size(max(1, max(origin_batch_sizes)))
 
         # Account for seq_len=2 dummy requests added by CUDA Graph rounding before padding once.
-        infer_max_kv_seq_len = max(2, *(model_input.max_kv_seq_len for model_input in model_inputs))
+        infer_max_kv_seq_len = max(2, max(model_input.max_kv_seq_len for model_input in model_inputs))
         use_cuda_graph = self.graph is not None and self.graph.can_run(
             batch_size=infer_batch_size,
             max_len_in_batch=infer_max_kv_seq_len,
