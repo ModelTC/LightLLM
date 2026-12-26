@@ -10,28 +10,42 @@ def _copy_buffer_kernel(
     dst_ptr,
     src_idx_ptr,
     dst_idx_ptr,
-    stride_layer,
-    stride_slot,
+    src_idx_stride,
+    dst_idx_stride,
+    src_stride_layer,
+    src_stride_slot,
+    src_stride_d,
+    dst_stride_layer,
+    dst_stride_slot,
+    dst_stride_d,
+    num_slots,
     d_size,
     BLOCK_D: tl.constexpr,
 ):
-    pair_idx = tl.program_id(0)
-    layer_idx = tl.program_id(1)
-    block_d = tl.program_id(2)
+    pair_idx = tl.program_id(0).to(tl.int64)
+    layer_idx = tl.program_id(1).to(tl.int64)
+    block_d = tl.program_id(2).to(tl.int64)
 
-    stride_layer = stride_layer.to(tl.int64)
-    stride_slot = stride_slot.to(tl.int64)
+    src_stride_layer = tl.cast(src_stride_layer, dtype=tl.int64)
+    src_stride_slot = tl.cast(src_stride_slot, dtype=tl.int64)
+    src_stride_d = tl.cast(src_stride_d, dtype=tl.int64)
+    dst_stride_layer = tl.cast(dst_stride_layer, dtype=tl.int64)
+    dst_stride_slot = tl.cast(dst_stride_slot, dtype=tl.int64)
+    dst_stride_d = tl.cast(dst_stride_d, dtype=tl.int64)
 
-    src_slot = tl.load(src_idx_ptr + pair_idx).to(tl.int64)
-    dst_slot = tl.load(dst_idx_ptr + pair_idx).to(tl.int64)
+    src_slot = tl.load(src_idx_ptr + pair_idx * src_idx_stride).to(tl.int64)
+    dst_slot = tl.load(dst_idx_ptr + pair_idx * dst_idx_stride).to(tl.int64)
+    if src_slot < 0 or src_slot >= num_slots or dst_slot < 0 or dst_slot >= num_slots:
+        return
 
-    offs = block_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    offs = block_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < d_size
 
-    base = layer_idx * stride_layer
+    src_base = layer_idx * src_stride_layer + src_slot * src_stride_slot
+    dst_base = layer_idx * dst_stride_layer + dst_slot * dst_stride_slot
     tl.store(
-        dst_ptr + base + dst_slot * stride_slot + offs,
-        tl.load(src_ptr + base + src_slot * stride_slot + offs, mask=mask),
+        dst_ptr + dst_base + offs * dst_stride_d,
+        tl.load(src_ptr + src_base + offs * src_stride_d, mask=mask),
         mask=mask,
     )
 
@@ -42,31 +56,44 @@ def _fork_buffer_kernel(
     dst_ptr,
     src_idx_ptr,
     dst_idx_ptr,
-    stride_layer,
-    stride_slot,
+    src_idx_stride,
+    src_stride_layer,
+    src_stride_slot,
+    src_stride_d,
+    dst_stride_layer,
+    dst_stride_slot,
+    dst_stride_d,
+    num_slots,
     d_size,
     num_dst_per_src,
     BLOCK_D: tl.constexpr,
 ):
-    flat_pair = tl.program_id(0)
-    layer_idx = tl.program_id(1)
-    block_d = tl.program_id(2)
+    flat_pair = tl.program_id(0).to(tl.int64)
+    layer_idx = tl.program_id(1).to(tl.int64)
+    block_d = tl.program_id(2).to(tl.int64)
 
     src_chunk = flat_pair // num_dst_per_src
 
-    stride_layer = stride_layer.to(tl.int64)
-    stride_slot = stride_slot.to(tl.int64)
+    src_stride_layer = tl.cast(src_stride_layer, dtype=tl.int64)
+    src_stride_slot = tl.cast(src_stride_slot, dtype=tl.int64)
+    src_stride_d = tl.cast(src_stride_d, dtype=tl.int64)
+    dst_stride_layer = tl.cast(dst_stride_layer, dtype=tl.int64)
+    dst_stride_slot = tl.cast(dst_stride_slot, dtype=tl.int64)
+    dst_stride_d = tl.cast(dst_stride_d, dtype=tl.int64)
 
-    src_slot = tl.load(src_idx_ptr + src_chunk).to(tl.int64)
+    src_slot = tl.load(src_idx_ptr + src_chunk * src_idx_stride).to(tl.int64)
     dst_slot = tl.load(dst_idx_ptr + flat_pair).to(tl.int64)
+    if src_slot < 0 or src_slot >= num_slots or dst_slot < 0 or dst_slot >= num_slots:
+        return
 
-    offs = block_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    offs = block_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < d_size
 
-    base = layer_idx * stride_layer
+    src_base = layer_idx * src_stride_layer + src_slot * src_stride_slot
+    dst_base = layer_idx * dst_stride_layer + dst_slot * dst_stride_slot
     tl.store(
-        dst_ptr + base + dst_slot * stride_slot + offs,
-        tl.load(src_ptr + base + src_slot * stride_slot + offs, mask=mask),
+        dst_ptr + dst_base + offs * dst_stride_d,
+        tl.load(src_ptr + src_base + offs * src_stride_d, mask=mask),
         mask=mask,
     )
 
@@ -138,17 +165,20 @@ def _copy_mamba_buffer_autotuned(
     dst_indexes: torch.Tensor,
     run_config: dict = None,
 ):
+    num_pairs = src_indexes.shape[0]
+    layer_num = src_buffer.shape[0]
+    num_slots = src_buffer.shape[1]
+    d_size = src_buffer.shape[2]
+    if num_pairs == 0 or layer_num == 0 or num_slots == 0 or d_size == 0:
+        return
+
     if not run_config:
-        d_size = src_buffer.shape[2]
         BLOCK_D = min(4096, triton.next_power_of_2(d_size))
         num_warps = 4 if BLOCK_D >= 1024 else 2
         run_config = {"BLOCK_D": BLOCK_D, "num_warps": num_warps, "num_stages": 1}
 
     config = run_config
     BLOCK_D = config["BLOCK_D"]
-    num_pairs = src_indexes.shape[0]
-    layer_num = src_buffer.shape[0]
-    d_size = src_buffer.shape[2]
 
     num_blocks_d = triton.cdiv(d_size, BLOCK_D)
 
@@ -158,8 +188,15 @@ def _copy_mamba_buffer_autotuned(
         dst_buffer,
         src_indexes,
         dst_indexes,
+        src_indexes.stride(0),
+        dst_indexes.stride(0),
         src_buffer.stride(0),
         src_buffer.stride(1),
+        src_buffer.stride(2),
+        dst_buffer.stride(0),
+        dst_buffer.stride(1),
+        dst_buffer.stride(2),
+        num_slots,
         d_size,
         BLOCK_D=BLOCK_D,
         num_warps=config["num_warps"],
@@ -181,20 +218,23 @@ def _fork_mamba_buffer_autotuned(
     num_dst_per_src: int,
     run_config: dict = None,
 ):
+    num_src = src_indexes.shape[0]
+    layer_num = src_buffer.shape[0]
+    num_slots = src_buffer.shape[1]
+    d_size = src_buffer.shape[2]
+    total_pairs = num_src * num_dst_per_src
+    if total_pairs == 0 or layer_num == 0 or num_slots == 0 or d_size == 0:
+        return
+
     if not run_config:
-        d_size = src_buffer.shape[2]
         BLOCK_D = min(4096, triton.next_power_of_2(d_size))
         num_warps = 4 if BLOCK_D >= 1024 else 2
         run_config = {"BLOCK_D": BLOCK_D, "num_warps": num_warps, "num_stages": 1}
 
     config = run_config
     BLOCK_D = config["BLOCK_D"]
-    num_src = src_indexes.shape[0]
-    layer_num = src_buffer.shape[0]
-    d_size = src_buffer.shape[2]
 
     num_blocks_d = triton.cdiv(d_size, BLOCK_D)
-    total_pairs = num_src * num_dst_per_src
 
     grid = (total_pairs, layer_num, num_blocks_d)
     _fork_buffer_kernel[grid](
@@ -202,8 +242,14 @@ def _fork_mamba_buffer_autotuned(
         dst_buffer,
         src_indexes,
         dst_indexes_flat,
+        src_indexes.stride(0),
         src_buffer.stride(0),
         src_buffer.stride(1),
+        src_buffer.stride(2),
+        dst_buffer.stride(0),
+        dst_buffer.stride(1),
+        dst_buffer.stride(2),
+        num_slots,
         d_size,
         num_dst_per_src,
         BLOCK_D=BLOCK_D,

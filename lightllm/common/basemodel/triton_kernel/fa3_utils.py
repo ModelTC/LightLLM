@@ -2,7 +2,6 @@ import torch
 import triton
 import triton.language as tl
 
-
 _DYNAMIC_SPEC_FA3_FAST_PATH_MAX_BATCH_SIZE = 1024
 _DYNAMIC_SPEC_FA3_COMPACT_BLOCK_SIZE = 256
 
@@ -13,6 +12,8 @@ def page_table_copy_kernel(
     req_to_token_indexs_ptr,
     b_req_idx,
     max_page_num,
+    max_req_num,
+    max_token_num,
     b_req_idx_stride_0,
     page_table_stride_0,
     page_table_stride_1,
@@ -21,21 +22,25 @@ def page_table_copy_kernel(
     PAGE_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    cur_batch = tl.program_id(axis=0)
-    cur_block = tl.program_id(axis=1)
-    cur_req_idx = tl.load(b_req_idx + cur_batch * b_req_idx_stride_0)
+    cur_batch = tl.program_id(axis=0).to(tl.int64)
+    cur_block = tl.program_id(axis=1).to(tl.int64)
+    cur_req_idx = tl.load(b_req_idx + cur_batch * b_req_idx_stride_0).to(tl.int64)
+    req_valid = (cur_req_idx >= 0) & (cur_req_idx < max_req_num)
+    safe_req_idx = tl.where(req_valid, cur_req_idx, 0)
 
-    page_offsets = cur_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    page_offsets = cur_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     page_mask = page_offsets < max_page_num
+    token_cols = page_offsets * PAGE_SIZE
+    src_mask = page_mask & req_valid & (token_cols < max_token_num)
 
     # 源表按 token 索引，每个逻辑页只读取页首 token（page_offsets * PAGE_SIZE）。
-    token_index_offsets = cur_req_idx * req_to_token_stride_0 + page_offsets * PAGE_SIZE * req_to_token_stride_1
+    token_index_offsets = safe_req_idx * req_to_token_stride_0 + token_cols * req_to_token_stride_1
     page_table_offsets = cur_batch * page_table_stride_0 + page_offsets * page_table_stride_1
 
     # 物理页首按 PAGE_SIZE 对齐，物理 token 索引除以页大小即为物理页号。
-    physical_token_index = tl.load(req_to_token_indexs_ptr + token_index_offsets, mask=page_mask)
+    physical_token_index = tl.load(req_to_token_indexs_ptr + token_index_offsets, mask=src_mask, other=0)
     physical_page_index = physical_token_index // PAGE_SIZE
-    tl.store(page_table_ptr + page_table_offsets, physical_page_index, mask=page_mask)
+    tl.store(page_table_ptr + page_table_offsets, physical_page_index, mask=src_mask)
 
 
 def page_table_copy(
@@ -46,10 +51,15 @@ def page_table_copy(
 ):
     assert page_table.dim() == 2, "page_table should be 2D"
     assert req_to_token_indexs.dim() == 2, "req_to_token_indexs should be 2D"
+    assert b_req_idx.dim() == 1, "b_req_idx should be 1D"
+    assert page_size > 0, f"page_size must be positive, got {page_size}"
 
     # 页表宽度以页为单位。
     max_page_num = page_table.shape[1]
     batch_size = page_table.size(0)
+    assert b_req_idx.shape[0] >= batch_size, "b_req_idx length must be >= batch_size"
+    if batch_size == 0 or max_page_num == 0:
+        return
     BLOCK_SIZE = 128
 
     grid = (batch_size, triton.cdiv(max_page_num, BLOCK_SIZE))
@@ -59,6 +69,8 @@ def page_table_copy(
         req_to_token_indexs_ptr=req_to_token_indexs,
         b_req_idx=b_req_idx,
         max_page_num=max_page_num,
+        max_req_num=req_to_token_indexs.shape[0],
+        max_token_num=req_to_token_indexs.shape[1],
         b_req_idx_stride_0=b_req_idx.stride(0),
         page_table_stride_0=page_table.stride(0),
         page_table_stride_1=page_table.stride(1),
