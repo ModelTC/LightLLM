@@ -16,7 +16,11 @@ from lightllm.common.basemodel.hidden_collector import NoopHiddenCollector
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe import fused_moe_weight
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl import deepgemm_impl
-from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import fp4_mega, prefill_decode_sync as ep
+from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
+    fp4_mega,
+    prefill_decode_overlap as ep_overlap,
+    prefill_decode_sync as ep,
+)
 from lightllm.models.deepseek2.layer_infer import transformer_layer_infer as ds2
 from lightllm.models.deepseek_v4.layer_infer import transformer_layer_infer as v4
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
@@ -171,18 +175,11 @@ def _mock_experts(monkeypatch, events, prefill, is_v4):
     impl._prepare_expert_execution = lambda topk_weights, topk_ids, **_: (topk_weights, topk_ids + 1)
     captured = []
     monkeypatch.setattr(fused_moe_weight, "get_moe_capture_callback", lambda *_: captured.append)
-    monkeypatch.setattr(
-        ep,
-        "get_env_start_args",
-        lambda: SimpleNamespace(
-            enable_prefill_microbatch_overlap=prefill,
-            enable_decode_microbatch_overlap=not prefill,
-        ),
-    )
-    monkeypatch.setattr(ep, "per_token_group_quant_fp8", lambda x, *args, **kw: (x, None))
-    monkeypatch.setattr(ep, "get_mk_alignment_for_contiguous_layout", lambda: 128)
-    monkeypatch.setattr(ep, "get_deepep_num_max_dispatch_tokens_per_rank_prefill", lambda: 128)
-    monkeypatch.setattr(ep, "get_deepep_num_max_dispatch_tokens_per_rank_decode", lambda: 16)
+    monkeypatch.setattr(ep_overlap, "per_token_group_quant_fp8", lambda x, *args, **kw: (x, None))
+    monkeypatch.setattr(ep_overlap, "get_mk_alignment_for_contiguous_layout", lambda: 128)
+    monkeypatch.setattr(ep_overlap, "get_deepep_num_max_dispatch_tokens_per_rank_prefill", lambda: 128)
+    monkeypatch.setattr(ep_overlap, "get_deepep_num_max_dispatch_tokens_per_rank_decode", lambda: 16)
+    monkeypatch.setattr(ep_overlap, "use_full_deepgemm_sms", lambda *args, **kw: nullcontext())
     captures = iter(range(8))
     monkeypatch.setitem(
         sys.modules, "deep_ep", SimpleNamespace(ElasticBuffer=SimpleNamespace(capture=captures.__next__))
@@ -245,9 +242,9 @@ def _mock_experts(monkeypatch, events, prefill, is_v4):
 
     buffer = SimpleNamespace(dispatch=dispatch, combine=combine, num_ranks=4)
     monkeypatch.setattr(ep.dist_group_manager, "ep_buffer", buffer, raising=False)
-    monkeypatch.setattr(ep, "decode_masked_group_gemm", gemm)
-    monkeypatch.setattr(ep, "chunked_expanded_moe_forward", gemm)
-    monkeypatch.setattr(ep, "ep_reduce_decode_output", lambda **kw: (kw["expert_output"], None))
+    monkeypatch.setattr(ep_overlap, "decode_masked_group_gemm", gemm)
+    monkeypatch.setattr(ep_overlap, "chunked_expanded_moe_forward", gemm)
+    monkeypatch.setattr(ep_overlap, "ep_reduce_decode_output", lambda **kw: (kw["expert_output"], None))
     return experts
 
 
@@ -318,11 +315,11 @@ def test_deepep_schedule_waits_before_collecting_and_crosses_layer_boundary(monk
     if not prefill:
         layer_order = "attn0 shared0 dispatch0 attn1 shared1 dispatch1 ready0 gemm0 combine0 ready1 gemm1 combine1"
     else:
-        layer_order = "attn0 attn1 dispatch0 dispatch1 ready0 gemm0 combine0 ready1 gemm1 combine1"
+        layer_order = "attn0 attn1 dispatch0 shared0 ready0 gemm0 dispatch1 shared1 ready1 gemm1 combine0 combine1"
     order = layer_order.split()
     switch = order.index("attn1")
-    finish0 = ["shared0", "done0", "collect0"] if prefill else ["done0", "collect0"]
-    finish1 = ["shared1", "done1", "collect1"] if prefill else ["done1", "collect1"]
+    finish0 = ["done0", "collect0"]
+    finish1 = ["done1", "collect1"]
     # The second combine remains in flight through the first batch's next attention.
     assert events == [
         *order,
@@ -576,12 +573,15 @@ def test_single_batch_decode_uses_logical_expert_count_for_expected_m(monkeypatc
 
 def test_fused_experts_impl_exposes_explicit_signature():
     assert not hasattr(fused_moe_weight.FusedMoeWeight, "forward")
-    impl_params = inspect.signature(ep.fused_experts_impl).parameters
-    assert "hidden_states" in impl_params and "num_routed_experts" in impl_params
-    assert all(
-        param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-        for param in impl_params.values()
-    )
+    for fn in (ep.fused_experts_impl, ep_overlap.fused_experts_overlap_impl):
+        impl_params = inspect.signature(fn).parameters
+        assert "hidden_states" in impl_params and "num_routed_experts" in impl_params
+        assert all(
+            param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            for param in impl_params.values()
+        )
+    assert "yield_microbatch_fn" not in inspect.signature(ep.fused_experts_impl).parameters
+    assert "yield_microbatch_fn" in inspect.signature(ep_overlap.fused_experts_overlap_impl).parameters
 
 
 @pytest.mark.parametrize("prefill", [False, True])

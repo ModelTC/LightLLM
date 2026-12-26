@@ -22,19 +22,19 @@
 
 DeepSeek-V2/V3 和 Qwen3 MoE 的 EP 路径调用 `experts()` 从路由 logits 选择专家。DeepSeek-V4 调用 `experts_with_topk()`，传入自定义 TopK 结果。两条路径都先采集逻辑专家 ID，再映射到实际执行布局。
 
-`grouped_fused_moe_ep/prefill_decode_sync.py` 负责 DeepEP 的量化、dispatch、专家计算和 combine。双批次时（`yield_microbatch_fn is not None`），直接调用 `yield_microbatch_fn()` 把执行权交给对端微批，恢复后由计算流等待对应 CUDA Event 再使用通信结果。密集层、TP 和 SM100 Mega MoE 不经过这些切换点。
+`grouped_fused_moe_ep/prefill_decode_sync.py` 与 `grouped_fused_moe_ep/prefill_decode_overlap.py` 分别实现单微批同步与双微批交错两套独立的 DeepEP 量化、dispatch、专家计算和 combine 流程，由 `fused_experts()` 按 `yield_microbatch_fn` 是否为 `None` 分发。双批次进入 `prefill_decode_overlap.py` 后，无条件在切换点调用 `yield_microbatch_fn()` 把执行权交给对端微批，恢复后由计算流等待对应 CUDA Event 再使用通信结果。密集层、TP 和 SM100 Mega MoE 不经过这些切换点。
 
-DeepSeek-V2/V3 和 DeepSeek-V4 在 DeepEP 路径上都传入共享专家的计算函数。单批次和双批次 prefill 都在异步 combine 期间执行它，双批次 decode 在量化前执行。
+DeepSeek-V2/V3 和 DeepSeek-V4 在 DeepEP 路径上都传入共享专家的计算函数。单批次在异步 combine 期间执行它；双批次 decode 在量化前执行；双批次 prefill 在 dispatch 后、等待接收前执行以掩盖 dispatch 尾延迟并与对端 dispatch/combine 重叠。
 
 | 阶段 | 切换点 | 恢复后 |
 | --- | --- | --- |
-| Decode 1 | dispatch 提交后 | 计算流等待接收完成，执行专家 GEMM 和归约 |
-| Decode 2 | combine 提交后 | 计算流等待 combine，返回路由结果 |
-| Prefill 1 | dispatch 输入就绪后 | 发起需要 CPU 读取专家行数的 dispatch |
-| Prefill 2 | dispatch 提交后 | 计算流等待接收完成，执行专家 GEMM 和异步 combine |
-| Prefill 3 | combine 提交后 | 计算共享专家（若有），等待 combine，返回路由结果 |
+| Decode 1 | dispatch 提交并释放输入后 | 计算流等待接收完成，执行专家 GEMM 和归约 |
+| Decode 2 | combine 提交并释放输入后 | 计算流等待 combine，加上共享专家结果并返回 |
+| Prefill 1 | dispatch 输入就绪并记录事件后 | 发起需要 CPU 读取专家行数的 dispatch，执行共享专家、专家 GEMM 并释放 `recv_x` |
+| Prefill 2 | 专家 GEMM 提交、释放 `recv_x` 并记录事件后 | 发起异步 combine 并释放 `gather_out`/`handle` |
+| Prefill 3 | combine 提交并释放输入后 | 等待 combine，加上共享专家结果并返回 |
 
-Prefill 在发起 dispatch 和 combine 前各自记录事件。第一次切换让对方先提交 attention，第二次切换保证两路 dispatch 都先进入通信流，同时让批次 0 的 combine 与批次 1 的专家 GEMM 重叠。两种阶段的最后一次切换都允许批次 0 在批次 1 的 combine 期间进入下一层。每层返回后才收集 hidden。DeepSeek-V4 跨层传递的张量只供融合 mHC post/pre 算子使用。
+Prefill 在发起 dispatch 和 combine 前各自记录事件：第一次切换让对方先提交 attention 与我方 `dispatch0` 重叠；第二次切换在我方 `gemm0` 发射并释放 `recv_x0` 后切给对端，使对端 `dispatch1` 与我方 `shared0 + gemm0` 重叠、同时避免双份 `recv_x` 共存，且随后我方 `combine0` 与对端 `shared1 + gemm1` 重叠；最后一次切换允许批次 0 在批次 1 的 combine 期间进入下一层。每层返回后才收集 hidden。DeepSeek-V4 跨层传递的张量只供融合 mHC post/pre 算子使用。
 
 ## CUDA Graph 和回归验证
 
