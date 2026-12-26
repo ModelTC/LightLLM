@@ -12,7 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .index import prepare_chunk_indices
+from .index import prepare_chunk_indices, validate_cu_seqlens
 from .utils import check_shared_mem, input_guard
 from lightllm.common.triton_utils.autotuner import autotune
 
@@ -180,10 +180,15 @@ def chunk_local_cumsum_scalar(
     else:
         B, T, H = g.shape
     assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
+    if cu_seqlens is not None:
+        cu_seqlens = validate_cu_seqlens(cu_seqlens, T, batch_size=B)
+    g_org = g.contiguous()
+    g = torch.empty_like(g_org, dtype=output_dtype or g_org.dtype, memory_format=torch.contiguous_format)
+    if B == 0 or T == 0 or H == 0:
+        return g
     BT = chunk_size
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    g_org, g = g, torch.empty_like(g, dtype=output_dtype or g.dtype)
 
     # Extract config parameters
     if run_config is None:
@@ -245,12 +250,16 @@ def chunk_local_cumsum_vector(
         B, H, T, S = g.shape
     else:
         B, T, H, S = g.shape
+    assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
+    if cu_seqlens is not None:
+        cu_seqlens = validate_cu_seqlens(cu_seqlens, T, batch_size=B)
+    g_org = g.contiguous()
+    g = torch.empty_like(g_org, dtype=output_dtype or g_org.dtype, memory_format=torch.contiguous_format)
+    if B == 0 or T == 0 or H == 0 or S == 0:
+        return g
     BT = chunk_size
     chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
-
-    g_org, g = g, torch.empty_like(g, dtype=output_dtype or g.dtype)
 
     # Extract config parameters
     if run_config is None:

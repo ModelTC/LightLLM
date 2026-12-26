@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .index import prepare_chunk_indices
+from .index import prepare_chunk_indices, validate_cu_seqlens
 from .op import safe_exp
 from lightllm.common.triton_utils.autotuner import autotune
 
@@ -149,6 +149,21 @@ def chunk_scaled_dot_kkt_fwd(
     B, T, Hg, K = k.shape
     H = beta.shape[-1]
     BT = chunk_size
+    assert beta.shape == (B, T, H), f"beta shape {tuple(beta.shape)} must be {(B, T, H)}"
+    if g is not None:
+        assert g.shape == (B, T, H), f"g shape {tuple(g.shape)} must be {(B, T, H)}"
+    if cu_seqlens is not None:
+        cu_seqlens = validate_cu_seqlens(cu_seqlens, T, batch_size=B)
+
+    k = k.contiguous()
+    beta = beta.contiguous()
+    if g is not None:
+        g = g.contiguous()
+
+    A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
+    if B == 0 or T == 0 or H == 0:
+        return A
+
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
@@ -159,8 +174,6 @@ def chunk_scaled_dot_kkt_fwd(
     BK = run_config.get("BK", 64)
     num_warps = run_config.get("num_warps", 2)
     num_stages = run_config.get("num_stages", 2)
-
-    A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
     chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
         k=k,
         g=g,
