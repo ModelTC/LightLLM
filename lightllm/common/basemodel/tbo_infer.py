@@ -8,8 +8,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from lightllm.common.basemodel.batch_objs import ModelOutput
+from lightllm.common.basemodel.hidden_collector import NoopHiddenCollector
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.layer_infer.cache_tensor_manager import g_cache_manager
+from lightllm.common.triton_utils.autotuner import Autotuner
 from lightllm.distributed.communication_op import dist_group_manager
 
 if TYPE_CHECKING:
@@ -26,9 +28,23 @@ class TboInferHelper:
         infer_states: tuple[InferStateInfo, ...],
     ) -> tuple[ModelOutput, ...]:
         assert len(infer_states) == 2
+
+        def prefill_microbatch(infer_state: InferStateInfo) -> ModelOutput:
+            if Autotuner.is_autotune_warmup():
+                infer_state.hidden_collector = NoopHiddenCollector()
+            hidden = self.pre_infer.context_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
+            hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
+            for i in range(self.layers_num):
+                hidden = self.layers_infer[i].context_forward(hidden, infer_state, self.trans_layers_weight[i])
+                infer_state.hidden_collector.add(layer_index=i, hidden=hidden)
+            hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
+            post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
+            infer_state.hidden_collector.add_final_hidden(hidden)
+            return self._create_model_output(post_output=post_output, infer_state=infer_state)
+
         g_cache_manager.cache_env_in()
         try:
-            outputs = self._run_tbo_microbatches(fn=self._prefill_one, infer_states=infer_states)
+            outputs = self._run_tbo_microbatches(fn=prefill_microbatch, infer_states=infer_states)
         finally:
             g_cache_manager.cache_env_out()
         dist_group_manager.clear_deepep_buffer()
@@ -39,7 +55,20 @@ class TboInferHelper:
         infer_states: tuple[InferStateInfo, ...],
     ) -> tuple[ModelOutput, ...]:
         assert len(infer_states) == 2
-        outputs = self._run_tbo_microbatches(fn=self._decode_one, infer_states=infer_states)
+
+        def decode_microbatch(infer_state: InferStateInfo) -> ModelOutput:
+            infer_state.prepare_decode()
+            hidden = self.pre_infer.token_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
+            hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
+            for i in range(self.layers_num):
+                hidden = self.layers_infer[i].token_forward(hidden, infer_state, self.trans_layers_weight[i])
+                infer_state.hidden_collector.add(layer_index=i, hidden=hidden)
+            hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
+            post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
+            infer_state.hidden_collector.add_final_hidden(hidden)
+            return self._create_model_output(post_output=post_output, infer_state=infer_state)
+
+        outputs = self._run_tbo_microbatches(fn=decode_microbatch, infer_states=infer_states)
         # Keep outputs live through the last allocation in the captured forward.
         if infer_states[0].graph_mode is GraphMode.CAPTURE:
             for output in outputs:

@@ -160,6 +160,30 @@ class InferStateInfo:
                 if isinstance(kept, torch.Tensor) and kept.data_ptr() != value.data_ptr():
                     kept.copy_(value, non_blocking=True)
 
+    @classmethod
+    def get_tbo_stream(cls) -> torch.cuda.Stream:
+        """按需申请并复用绑定在 cls 类对象上的 TBO 专用 CUDA 流（当前仅预留接口，尚未接入调用点）。
+
+        功能说明：
+            用于普通（非 DeepEP）TBO 模式下承载 NCCL 集合通信操作（如 BaseLayerInfer 中的
+            all_gather / reduce_scatter / all_reduce），将其放到独立于默认计算流的通信流中
+            异步执行，再配合 yield_microbatch() 与对端微批的计算流重叠。
+
+        TODO:
+            - 在普通模式 TBO 的 NCCL 通信路径（如 `_tpsp_allgather`、`_tpsp_reduce` 等）中接入该流：
+              1. 通信流等待计算流完成前置依赖（`tbo_stream.wait_stream(compute_stream)`）；
+              2. 在 `with torch.cuda.stream(tbo_stream):` 内发起 NCCL 通信，并对相关张量执行
+                 `record_stream(tbo_stream)` 防止提前复用释放；
+              3. 退出流上下文后调用 `infer_state.yield_microbatch()` 切换对端微批并发执行计算；
+              4. 恢复后在计算流上等待通信完成（`compute_stream.wait_stream(tbo_stream)`）。
+            - 验证该流在 decode CUDA Graph capture / replay 及 main / draft 多子类场景下的同步与复用行为。
+        """
+        stream: Optional[torch.cuda.Stream] = getattr(cls, "_tbo_stream", None)
+        if stream is None:
+            stream = torch.cuda.Stream()
+            cls._tbo_stream = stream
+        return stream
+
     def yield_microbatch(self) -> None:
         """在 TBO 模式下直接切换到对端 microbatch；非 TBO 或对端已结束时为空操作。"""
         if self.is_microbatch_overlap and self.peer_greenlet is not None and not self.peer_greenlet.dead:
