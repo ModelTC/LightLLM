@@ -123,9 +123,22 @@ def _prefill_overlap(
     shared_expert_func: Optional[Callable[[], torch.Tensor]],
     yield_microbatch_fn: Callable[[], None],
 ) -> torch.Tensor:
+    """Prefill TBO 交错路径（与 Decode 的核心差异：先 capture+yield，再发起 dispatch）。
+
+    Prefill 的 grouped GEMM 需要 CPU 侧先拿到每个本地专家实际接收的 token 数，因此
+    ``buffer.dispatch(..., do_cpu_sync=True)`` 会同步阻塞当前 CPU 线程：
+    - 若像 Decode 一样先发 dispatch 再 yield，CPU 会卡在 dispatch 内，对端微批无法提交
+      计算 kernel，导致计算流空转、无法重叠。
+    - 因此这里在 Quant 后先用 ``ElasticBuffer.capture()`` 在计算流打桩并立刻 yield，
+      让对端先把 Attention+Quant 异步排进计算流；切回后再以 ``previous_event`` 发起
+      dispatch——通信流只需等打桩点（不等待对端计算），从而在 CPU 阻塞等待 dispatch
+      期间，GPU 计算流与通信流真正并行重叠。
+    - 同理，本方 GEMM 异步排进计算流并释放 ``recv_x`` 后再次 capture+yield，使对端的
+      阻塞 dispatch1 与本方 shared0+gemm0 重叠，同时避免两路 ``recv_x`` 并存占显存。
+    """
     from deep_ep import ElasticBuffer
 
-    # 1. Quantize inputs, capture compute event, and yield so peer attention overlaps dispatch.
+    # 1. 量化并在计算流打桩，立刻 yield 让对端先异步提交 Attention+Quant，供后续阻塞 dispatch 重叠。
     qinput_tensor, input_scale = per_token_group_quant_fp8(
         hidden_states,
         block_size_k,
@@ -135,7 +148,7 @@ def _prefill_overlap(
     previous_event = ElasticBuffer.capture()
     yield_microbatch_fn()
 
-    # 2. Dispatch tokens across EP ranks (do_cpu_sync blocks on recv counts).
+    # 2. 发起跨卡 dispatch（do_cpu_sync=True 会阻塞 CPU 等待接收计数；期间 GPU 计算流并行跑对端已排入的计算）。
     recv_x, recv_idx, recv_topk_weights, handle, event = buffer.dispatch(
         (qinput_tensor, input_scale),
         topk_idx=topk_idx,
@@ -190,11 +203,12 @@ def _prefill_overlap(
     )
     del recv_x, recv_topk_weights
 
-    # 4. Yield before combine so peer dispatch1 overlaps our GEMM and peer GEMM overlaps combine0.
+    # 4. 在 combine 前先打桩并 yield：对端切过来跑阻塞 dispatch1（与我方 shared0+gemm0 重叠）
+    #    并排入 gemm1，切回后再发 combine0 与对端 gemm1 重叠。
     previous_event = ElasticBuffer.capture()
     yield_microbatch_fn()
 
-    # 5. Launch combine, release gather_out/handle before yielding, then wait and add shared.
+    # 5. 发射异步 combine，在 yield 前释放 gather_out/handle 便于分配器及时复用，恢复后等待并累加 shared。
     combined_x, combine_event = _launch_overlap_combine(
         buffer=buffer,
         expert_output=gather_out,
@@ -227,12 +241,20 @@ def _decode_overlap(
     origin_num_routed_experts: Optional[int],
     yield_microbatch_fn: Callable[[], None],
 ) -> torch.Tensor:
+    """Decode TBO 交错路径（与 Prefill 的核心差异：直接先异步发射 dispatch，再 yield）。
+
+    Decode 使用静态最大接收容量并在设备侧用 masked GEMM 消费计数，无需将专家行数拷回主机，
+    因此 ``buffer.dispatch(..., do_cpu_sync=False)`` 是纯异步发射、CPU 立即返回：
+    - 可以直接在 dispatch 提交后 yield 给对端提交 Attention+Shared+Quant+dispatch1，
+      通信流与计算流自然重叠，不需要像 Prefill 那样提前 capture+yield 延迟发射。
+    - 只需两次 yield（dispatch 后与 combine 后），同时支持整段被 Decode CUDA Graph 捕获。
+    """
     num_tokens = hidden_states.shape[0]
     hidden_dtype = hidden_states.dtype
     hidden_device = hidden_states.device
     top_k = topk_idx.shape[1]
 
-    # 1. Run shared expert before quantizing dispatch inputs.
+    # 1. 先算共享专家再量化 dispatch 输入（不占用后续异步通信等待窗口）。
     shared = shared_expert_func() if shared_expert_func is not None else None
     qinput_tensor, input_scale = per_token_group_quant_fp8(
         hidden_states,
@@ -241,8 +263,8 @@ def _decode_overlap(
         use_ue8m0_scales=get_env_use_ue8m0_scales(),
     )
 
-    # 2. Async dispatch (counts stay on device), drop inputs before yielding so CUDA Graph
-    #    graph_capture_record_stream_reuse can reuse them once dispatch completes.
+    # 2. 纯异步 dispatch（do_cpu_sync=False 不阻塞 CPU）：提交后立即释放输入引用再 yield，
+    #    便于 CUDA Graph（graph_capture_record_stream_reuse）在通信结束后立刻复用显存。
     recv_x, _, recv_topk_weights, ep_handle, event = buffer.dispatch(
         (qinput_tensor, input_scale),
         topk_idx=topk_idx,
