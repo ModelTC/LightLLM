@@ -55,7 +55,7 @@ def fused_experts_overlap_impl(
     clamp_up_add_one: bool = True,
     block_size_k: int = 128,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
-    num_routed_experts: Optional[int] = None,
+    origin_num_routed_experts: Optional[int] = None,
 ) -> torch.Tensor:
     """运行 DeepEP TBO 交错 MoE，通过 yield_microbatch_fn 与对端微批交替推进。"""
     assert hidden_states.shape[1] == w1.shape[2], "Hidden size mismatch"
@@ -101,7 +101,7 @@ def fused_experts_overlap_impl(
         clamp_up_add_one=clamp_up_add_one,
         block_size_k=block_size_k,
         shared_expert_func=shared_expert_func,
-        num_routed_experts=num_routed_experts,
+        origin_num_routed_experts=origin_num_routed_experts,
         yield_microbatch_fn=yield_microbatch_fn,
     )
 
@@ -224,7 +224,7 @@ def _decode_overlap(
     clamp_up_add_one: bool,
     block_size_k: int,
     shared_expert_func: Optional[Callable[[], torch.Tensor]],
-    num_routed_experts: Optional[int],
+    origin_num_routed_experts: Optional[int],
     yield_microbatch_fn: Callable[[], None],
 ) -> torch.Tensor:
     num_tokens = hidden_states.shape[0]
@@ -264,7 +264,7 @@ def _decode_overlap(
     event.current_stream_wait()
 
     # 3. Run masked grouped GEMM and reduce expanded rows back to unique tokens.
-    logical_experts = num_routed_experts or num_experts
+    logical_experts = origin_num_routed_experts or num_experts
     expected_m = triton.cdiv(num_tokens * buffer.num_ranks * top_k, logical_experts)
     with use_full_deepgemm_sms(hidden_device, enabled=False):
         expert_output = decode_masked_group_gemm(

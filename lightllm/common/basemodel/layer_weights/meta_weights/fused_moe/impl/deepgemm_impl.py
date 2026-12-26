@@ -117,7 +117,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             topk_weights=topk_weights,
             topk_idx=topk_ids.to(torch.long),
             num_experts=self.total_expert_num_contain_redundancy,  # number of all experts contain redundancy
-            num_routed_experts=self.n_routed_experts,
+            origin_num_routed_experts=self.n_routed_experts,
             quant_method=self.quant_method,
             is_prefill=is_prefill,
             alpha=alpha,

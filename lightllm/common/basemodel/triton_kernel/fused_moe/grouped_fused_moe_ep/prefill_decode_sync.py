@@ -2,7 +2,6 @@ import torch
 import triton
 from typing import Any, Callable, Optional
 
-from lightllm.distributed import dist_group_manager
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
     per_token_group_quant_fp8,
@@ -18,90 +17,13 @@ from lightllm.utils.envs_utils import (
 )
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
 
-from .common import check_ep_expert_dtype, get_ep_num_sms
+from .common import get_ep_num_sms
 from .deepgemm import (
     chunked_expanded_moe_forward,
     decode_masked_group_gemm,
     get_mk_alignment_for_contiguous_layout,
     use_full_deepgemm_sms,
 )
-from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
-from .prefill_decode_overlap import fused_experts_overlap_impl
-
-
-def fused_experts(
-    hidden_states: torch.Tensor,
-    w13: Any,
-    w2: Any,
-    topk_weights: torch.Tensor,
-    topk_idx: torch.Tensor,
-    num_experts: int,
-    quant_method: Any,
-    is_prefill: Optional[bool],
-    previous_event: Optional[Any] = None,
-    alpha: Optional[float] = None,
-    limit: Optional[float] = None,
-    clamp_up_add_one: bool = True,
-    shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
-    num_routed_experts: Optional[int] = None,
-    yield_microbatch_fn: Optional[Callable[[], None]] = None,
-):
-    assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
-    check_ep_expert_dtype(quant_method)
-    if use_sm100_mega_moe(quant_method):
-        if limit is not None:
-            raise NotImplementedError("FP4 Mega MoE does not support clamped SwiGLU")
-        # Mega MoE has no split combine, so the shared expert cannot overlap it.
-        shared = shared_expert_func() if shared_expert_func is not None else None
-        routed = mega_moe_impl(hidden_states, w13, w2, topk_weights, topk_idx, quant_method)
-        return routed if shared is None else routed + shared
-
-    if yield_microbatch_fn is not None:
-        return fused_experts_overlap_impl(
-            hidden_states=hidden_states,
-            w1=w13.weight,
-            w2=w2.weight,
-            topk_weights=topk_weights,
-            topk_idx=topk_idx,
-            num_experts=num_experts,
-            num_routed_experts=num_routed_experts,
-            block_size_k=quant_method.block_size,
-            buffer=dist_group_manager.ep_buffer,
-            is_prefill=bool(is_prefill),
-            yield_microbatch_fn=yield_microbatch_fn,
-            use_fp8_w8a8=True,
-            use_fp8_all2all=True,
-            use_int8_w8a16=False,
-            w1_scale=w13.weight_scale,
-            w2_scale=w2.weight_scale,
-            alpha=alpha,
-            limit=limit,
-            clamp_up_add_one=clamp_up_add_one,
-            shared_expert_func=shared_expert_func,
-        )
-
-    return fused_experts_impl(
-        hidden_states=hidden_states,
-        w1=w13.weight,
-        w2=w2.weight,
-        topk_weights=topk_weights,
-        topk_idx=topk_idx,
-        num_experts=num_experts,
-        num_routed_experts=num_routed_experts,
-        block_size_k=quant_method.block_size,
-        buffer=dist_group_manager.ep_buffer,
-        is_prefill=is_prefill,
-        use_fp8_w8a8=True,
-        use_fp8_all2all=True,
-        use_int8_w8a16=False,
-        w1_scale=w13.weight_scale,
-        w2_scale=w2.weight_scale,
-        previous_event=previous_event,
-        alpha=alpha,
-        limit=limit,
-        clamp_up_add_one=clamp_up_add_one,
-        shared_expert_func=shared_expert_func,
-    )
 
 
 def fused_experts_impl(
@@ -124,7 +46,7 @@ def fused_experts_impl(
     clamp_up_add_one: bool = True,
     block_size_k: int = 128,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
-    num_routed_experts: Optional[int] = None,
+    origin_num_routed_experts: Optional[int] = None,
 ):
     # Check constraints.
     assert hidden_states.shape[1] == w1.shape[2], "Hidden size mismatch"
@@ -265,7 +187,7 @@ def fused_experts_impl(
     )
     del qinput_tensor, input_scale
 
-    logical_experts = num_routed_experts or num_experts
+    logical_experts = origin_num_routed_experts or num_experts
     expected_m = triton.cdiv(hidden_states.shape[0] * buffer.num_ranks * topk_idx.shape[1], logical_experts)
     with use_full_deepgemm_sms(hidden_states.device, enabled=use_full_sms):
         expert_output = decode_masked_group_gemm(

@@ -22,7 +22,7 @@
 
 DeepSeek-V2/V3 和 Qwen3 MoE 的 EP 路径调用 `experts()` 从路由 logits 选择专家。DeepSeek-V4 调用 `experts_with_topk()`，传入自定义 TopK 结果。两条路径都先采集逻辑专家 ID，再映射到实际执行布局。
 
-`grouped_fused_moe_ep/prefill_decode_sync.py` 与 `grouped_fused_moe_ep/prefill_decode_overlap.py` 分别实现单微批同步与双微批交错两套独立的 DeepEP 量化、dispatch、专家计算和 combine 流程，由 `fused_experts()` 按 `yield_microbatch_fn` 是否为 `None` 分发。双批次进入 `prefill_decode_overlap.py` 后，无条件在切换点调用 `yield_microbatch_fn()` 把执行权交给对端微批，恢复后由计算流等待对应 CUDA Event 再使用通信结果。密集层、TP 和 SM100 Mega MoE 不经过这些切换点。
+`grouped_fused_moe_ep/entry.py` 作为统一入口，按 `yield_microbatch_fn` 是否为 `None` 分发到 `grouped_fused_moe_ep/prefill_decode_sync.py`（单微批同步）或 `grouped_fused_moe_ep/prefill_decode_overlap.py`（双微批交错）。双批次进入 `prefill_decode_overlap.py` 后，无条件在切换点调用 `yield_microbatch_fn()` 把执行权交给对端微批，恢复后由计算流等待对应 CUDA Event 再使用通信结果。密集层、TP 和 SM100 Mega MoE 不经过这些切换点。
 
 DeepSeek-V2/V3 和 DeepSeek-V4 在 DeepEP 路径上都传入共享专家的计算函数。单批次在异步 combine 期间执行它；双批次 decode 在量化前执行；双批次 prefill 在 dispatch 后、等待接收前执行以掩盖 dispatch 尾延迟并与对端 dispatch/combine 重叠。
 

@@ -17,6 +17,7 @@ from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe import fused_moe_weight
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl import deepgemm_impl
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
+    entry as ep_entry,
     fp4_mega,
     prefill_decode_overlap as ep_overlap,
     prefill_decode_sync as ep,
@@ -241,7 +242,7 @@ def _mock_experts(monkeypatch, events, prefill, is_v4):
         return result, None, SimpleNamespace(current_stream_wait=wait)
 
     buffer = SimpleNamespace(dispatch=dispatch, combine=combine, num_ranks=4)
-    monkeypatch.setattr(ep.dist_group_manager, "ep_buffer", buffer, raising=False)
+    monkeypatch.setattr(ep_entry.dist_group_manager, "ep_buffer", buffer, raising=False)
     monkeypatch.setattr(ep_overlap, "decode_masked_group_gemm", gemm)
     monkeypatch.setattr(ep_overlap, "chunked_expanded_moe_forward", gemm)
     monkeypatch.setattr(ep_overlap, "ep_reduce_decode_output", lambda **kw: (kw["expert_output"], None))
@@ -483,8 +484,8 @@ def test_mega_moe_bypasses_split_dispatch_and_returns_a_tensor(monkeypatch):
     weight = SimpleNamespace(moe_gate=SimpleNamespace(mm=lambda x: x, data_type_=torch.float32), experts=experts)
     model = _model([layer], [weight])
     states = [_state(i, False) for i in range(2)]
-    monkeypatch.setattr(ep, "use_sm100_mega_moe", lambda _: True)
-    monkeypatch.setattr(ep, "mega_moe_impl", lambda x, *_: events.append(len(x)) or x * 2)
+    monkeypatch.setattr(ep_entry, "use_sm100_mega_moe", lambda _: True)
+    monkeypatch.setattr(ep_entry, "mega_moe_impl", lambda x, *_: events.append(len(x)) or x * 2)
     results = model._decode_forward(tuple(states))
     assert events == [1, 2]
     for result, state in zip(results, states):
@@ -561,7 +562,7 @@ def test_single_batch_decode_uses_logical_expert_count_for_expected_m(monkeypatc
         topk_weights,
         topk_idx,
         num_experts=8,
-        num_routed_experts=4,
+        origin_num_routed_experts=4,
         buffer=buffer,
         is_prefill=False,
         use_fp8_w8a8=True,
@@ -575,7 +576,7 @@ def test_fused_experts_impl_exposes_explicit_signature():
     assert not hasattr(fused_moe_weight.FusedMoeWeight, "forward")
     for fn in (ep.fused_experts_impl, ep_overlap.fused_experts_overlap_impl):
         impl_params = inspect.signature(fn).parameters
-        assert "hidden_states" in impl_params and "num_routed_experts" in impl_params
+        assert "hidden_states" in impl_params and "origin_num_routed_experts" in impl_params
         assert all(
             param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
             for param in impl_params.values()
