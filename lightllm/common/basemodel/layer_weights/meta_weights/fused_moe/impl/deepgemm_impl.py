@@ -1,5 +1,5 @@
 import torch
-from typing import Optional
+from typing import Callable, Optional
 
 from .base_impl import FuseMoeBaseImpl
 from lightllm.common.quantization.quantize_method import WeightPack
@@ -108,6 +108,7 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
         limit: Optional[float] = None,
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
+        yield_microbatch_fn: Optional[Callable[[], None]] = None,
     ):
         return fused_experts(
             hidden_states=input_tensor,
@@ -123,4 +124,5 @@ class FuseMoeDeepGEMM(FuseMoeBaseImpl):
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
             shared_expert_func=shared_expert_func,
+            yield_microbatch_fn=yield_microbatch_fn,
         )

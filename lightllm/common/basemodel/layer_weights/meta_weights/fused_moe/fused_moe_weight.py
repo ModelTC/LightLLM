@@ -135,6 +135,9 @@ class FusedMoeWeight(BaseWeightTpl):
         assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
         # Captures MoE topk expert ids for routed-experts metadata when enabled.
         moe_capture_callback = get_moe_capture_callback(infer_state, self.layer_num_)
+        yield_microbatch_fn = (
+            infer_state.yield_microbatch if (infer_state is not None and infer_state.is_microbatch_overlap) else None
+        )
         return self.fuse_moe_impl(
             input_tensor=input_tensor,
             router_logits=router_logits,
@@ -156,6 +159,7 @@ class FusedMoeWeight(BaseWeightTpl):
             clamp_up_add_one=clamp_up_add_one,
             token_mask=token_mask,
             shared_expert_func=shared_expert_func,
+            yield_microbatch_fn=yield_microbatch_fn,
         )
 
     def experts_with_topk(
@@ -185,6 +189,9 @@ class FusedMoeWeight(BaseWeightTpl):
             topk_ids=topk_ids,
         )
         # The shared-expert callback is only implemented on the DeepGEMM path.
+        yield_microbatch_fn = (
+            infer_state.yield_microbatch if (infer_state is not None and infer_state.is_microbatch_overlap) else None
+        )
         return self.fuse_moe_impl._fused_experts(
             input_tensor=input_tensor,
             w13=self.w13,
@@ -196,6 +203,7 @@ class FusedMoeWeight(BaseWeightTpl):
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
             shared_expert_func=shared_expert_func,
+            yield_microbatch_fn=yield_microbatch_fn,
         )
 
     def load_hf_weights(self, weights):

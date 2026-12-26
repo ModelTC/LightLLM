@@ -2,7 +2,6 @@ import torch
 import triton
 from typing import Any, Callable, Optional
 
-from lightllm.common.tbo import is_microbatch_overlap_active, yield_microbatch
 from lightllm.distributed import dist_group_manager
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import silu_and_mul_fwd
 from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
@@ -44,6 +43,7 @@ def fused_experts(
     clamp_up_add_one: bool = True,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
     num_routed_experts: Optional[int] = None,
+    yield_microbatch_fn: Optional[Callable[[], None]] = None,
 ) -> torch.Tensor:
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
     check_ep_expert_dtype(quant_method)
@@ -76,6 +76,7 @@ def fused_experts(
         limit=limit,
         clamp_up_add_one=clamp_up_add_one,
         shared_expert_func=shared_expert_func,
+        yield_microbatch_fn=yield_microbatch_fn,
     )
 
 
@@ -100,6 +101,7 @@ def fused_experts_impl(
     block_size_k: int = 128,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
     num_routed_experts: Optional[int] = None,
+    yield_microbatch_fn: Optional[Callable[[], None]] = None,
 ) -> torch.Tensor:
     """Run routed EP MoE, yielding inside DeepEP only while multiple microbatches interleave."""
     assert hidden_states.shape[1] == w1.shape[2], "Hidden size mismatch"
@@ -112,7 +114,6 @@ def fused_experts_impl(
     assert block_size_k == 128, "block_size_k must be 128"
 
     args = get_env_start_args()
-    microbatch_overlap = is_microbatch_overlap_active()
     use_full_sms = previous_event is None and not (
         args.enable_prefill_microbatch_overlap or args.enable_decode_microbatch_overlap
     )
@@ -133,7 +134,7 @@ def fused_experts_impl(
             clamp_up_add_one=clamp_up_add_one,
             block_size_k=block_size_k,
             shared_expert_func=shared_expert_func,
-            microbatch_overlap=microbatch_overlap,
+            yield_microbatch_fn=yield_microbatch_fn,
             use_full_sms=use_full_sms,
         )
     return _decode_experts(
@@ -152,7 +153,7 @@ def fused_experts_impl(
         block_size_k=block_size_k,
         shared_expert_func=shared_expert_func,
         num_routed_experts=num_routed_experts,
-        microbatch_overlap=microbatch_overlap,
+        yield_microbatch_fn=yield_microbatch_fn,
         use_full_sms=use_full_sms,
     )
 
@@ -174,18 +175,19 @@ def _prefill_experts(
     clamp_up_add_one: bool,
     block_size_k: int,
     shared_expert_func: Optional[Callable[[], torch.Tensor]],
-    microbatch_overlap: bool,
+    yield_microbatch_fn: Optional[Callable[[], None]],
     use_full_sms: bool,
 ) -> torch.Tensor:
+    microbatch_overlap = yield_microbatch_fn is not None
     # 1. Quantize inputs and yield so peer attention overlaps host-blocking dispatch.
     qinput_tensor, input_scale = per_token_group_quant_fp8(
         hidden_states, block_size_k, dtype=w1.dtype, use_ue8m0_scales=get_env_use_ue8m0_scales()
     )
-    if microbatch_overlap:
+    if yield_microbatch_fn is not None:
         from deep_ep import ElasticBuffer
 
         previous_event = ElasticBuffer.capture()
-        yield_microbatch()
+        yield_microbatch_fn()
 
     # 2. Dispatch tokens across EP ranks (do_cpu_sync blocks on recv counts).
     allocate_on_comm_stream = previous_event is not None
@@ -229,9 +231,9 @@ def _prefill_experts(
                 handle.channel_linked_list,
             ]
         )
-    if microbatch_overlap:
+    if yield_microbatch_fn is not None:
         # Let both dispatches reach the communication stream before either combine.
-        yield_microbatch()
+        yield_microbatch_fn()
         event.current_stream_wait()
     del qinput_tensor, input_scale, recv_idx
 
@@ -261,7 +263,7 @@ def _prefill_experts(
         expert_output=gather_out,
         handle=handle,
         previous_event=previous_event,
-        microbatch_overlap=microbatch_overlap,
+        yield_microbatch_fn=yield_microbatch_fn,
         shared_expert_func=shared_expert_func,
     )
 
@@ -338,9 +340,10 @@ def _decode_experts(
     block_size_k: int,
     shared_expert_func: Optional[Callable[[], torch.Tensor]],
     num_routed_experts: Optional[int],
-    microbatch_overlap: bool,
+    yield_microbatch_fn: Optional[Callable[[], None]],
     use_full_sms: bool,
 ) -> torch.Tensor:
+    microbatch_overlap = yield_microbatch_fn is not None
     # 1. In TBO mode, run shared expert before quantizing dispatch inputs.
     shared = None
     if microbatch_overlap and shared_expert_func is not None:
@@ -367,8 +370,8 @@ def _decode_experts(
         do_zero_padding=True,
         use_tma_aligned_col_major_sf=True,
     )
-    if microbatch_overlap:
-        yield_microbatch()
+    if yield_microbatch_fn is not None:
+        yield_microbatch_fn()
         event.current_stream_wait()
     # Keep dispatch source buffers alive until async dispatch finishes waiting.
     del qinput_tensor, input_scale
@@ -408,7 +411,7 @@ def _decode_experts(
         expert_output=dense_output,
         handle=ep_handle,
         previous_event=None,
-        microbatch_overlap=microbatch_overlap,
+        yield_microbatch_fn=yield_microbatch_fn,
         shared=shared,
         shared_expert_func=None if microbatch_overlap else shared_expert_func,
     )
@@ -419,11 +422,12 @@ def _combine(
     expert_output: torch.Tensor,
     handle: Any,
     previous_event: Optional[Any],
-    microbatch_overlap: bool,
+    yield_microbatch_fn: Optional[Callable[[], None]],
     shared: Optional[torch.Tensor] = None,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Launch combine, yielding to the peer in TBO or overlapping the shared expert in single-batch."""
+    microbatch_overlap = yield_microbatch_fn is not None
     # 1. Configure async combine and launch transfer.
     overlap_shared = not microbatch_overlap and shared_expert_func is not None
     if overlap_shared:
@@ -446,8 +450,8 @@ def _combine(
         # Allocated on the comm stream and consumed on the compute stream; record to prevent early reuse.
         _record_compute_stream([combined_x, weights])
     # 2. Pause to let the peer run in TBO, overlap any pending shared expert, then finish combine.
-    if microbatch_overlap:
-        yield_microbatch()
+    if yield_microbatch_fn is not None:
+        yield_microbatch_fn()
     if shared_expert_func is not None:
         shared = shared_expert_func()
     if async_comm:

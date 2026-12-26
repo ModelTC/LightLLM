@@ -14,15 +14,15 @@ from tqdm import tqdm
 from lightllm.common.basemodel.layer_weights.hf_load_utils import load_hf_weights
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
 from lightllm.common.req_manager import ReqManager
-from lightllm.common.tbo import run_microbatches
 from lightllm.common.attention.state import AttentionStateManager
 from lightllm.common.basemodel.triton_kernel.copy_kv_index_to_req import (
     select_kv_index_from_req,
     select_kv_index_from_req_prefill,
 )
-from lightllm.common.basemodel.layer_infer.cache_tensor_manager import g_cache_manager
 from lightllm.common.basemodel.cuda_graph import CudaGraph
 from lightllm.common.basemodel.prefill_cuda_graph import PrefillCudaGraph
+from lightllm.common.basemodel.single_batch_infer import SingleBatchInferHelper
+from lightllm.common.basemodel.tbo_infer import TboInferHelper
 from lightllm.common.quantization import Quantcfg
 from lightllm.common.basemodel.triton_kernel.gather_token_id import gather_token, gather_token_prefill_decode_mixed
 from lightllm.utils.log_utils import init_logger
@@ -33,9 +33,6 @@ from lightllm.utils.envs_utils import (
 )
 from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput, PostLayerOutput
-from lightllm.common.basemodel.hidden_collector import (
-    NoopHiddenCollector,
-)
 from lightllm.common.basemodel.mtp_manager import MtpManager
 from lightllm.utils.custom_kernel_utis import pad2dim_tensor_to_new_batch
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
@@ -57,7 +54,7 @@ logger = init_logger(__name__)
 torch.backends.cudnn.enabled = True
 
 
-class TpPartBaseModel:
+class TpPartBaseModel(SingleBatchInferHelper, TboInferHelper, object):
     is_mtp_draft_model = False
 
     # weight class
@@ -392,8 +389,7 @@ class TpPartBaseModel:
             model_input.to_cuda()
         if model_inputs[0].is_prefill:
             return self._run_prefill(model_inputs)
-        else:
-            return self._run_decode(model_inputs)
+        return self._run_decode(model_inputs)
 
     # --- Step runners ---
     def _run_prefill(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
@@ -403,6 +399,7 @@ class TpPartBaseModel:
         origin_token_nums = []
         origin_batch_sizes = []
         padded_inputs = []
+        use_prefill_graph = len(model_inputs) == 1 and self.prefill_graph is not None
         for model_input in model_inputs:
             if self.args.enable_prefill_decode_mixed and model_input.input_ids.shape[0] > 0:
                 gather_token_prefill_decode_mixed(
@@ -422,7 +419,7 @@ class TpPartBaseModel:
             infer_token_num = max(1, origin_token_num)
             if self.args.enable_tpsp_mix_mode:
                 infer_token_num = triton.cdiv(infer_token_num, self.tp_world_size_) * self.tp_world_size_
-            if self.prefill_graph is not None and self.prefill_graph.can_run(handle_token_num=infer_token_num):
+            if use_prefill_graph and self.prefill_graph.can_run(handle_token_num=infer_token_num):
                 infer_token_num = self.prefill_graph.find_closest_graph_handle_token_num(
                     handle_token_num=infer_token_num
                 )
@@ -435,10 +432,13 @@ class TpPartBaseModel:
             )
 
         # 2. Build InferStateInfo and shared attention metadata for the step.
+        is_microbatch_overlap = len(model_inputs) == 2
         infer_states = tuple(
-            self._create_inferstate(padded_input, microbatch_index=index)
+            self._create_inferstate(model_input=padded_input, microbatch_index=index)
             for index, padded_input in enumerate(padded_inputs)
         )
+        for infer_state in infer_states:
+            infer_state.is_microbatch_overlap = is_microbatch_overlap
         for infer_state, att_metadata in zip(
             infer_states, self.attention_backend_manager.create_att_metadata(infer_states)
         ):
@@ -497,6 +497,7 @@ class TpPartBaseModel:
             graph_mode = GraphMode.CAPTURE if self.graph.need_capture(infer_batch_size) else GraphMode.REPLAY
 
         # 3. Build InferStateInfo and shared attention metadata for the step.
+        is_microbatch_overlap = len(model_inputs) == 2
         infer_states = tuple(
             self._create_inferstate(
                 model_input=self._create_padded_decode_model_input(
@@ -508,6 +509,8 @@ class TpPartBaseModel:
             )
             for index, model_input in enumerate(model_inputs)
         )
+        for infer_state in infer_states:
+            infer_state.is_microbatch_overlap = is_microbatch_overlap
         for infer_state, att_metadata in zip(
             infer_states, self.attention_backend_manager.create_att_metadata(infer_states)
         ):
@@ -521,84 +524,23 @@ class TpPartBaseModel:
         else:
             raw_outputs = self._decode_forward(infer_states)
         return [
-            self._create_unpad_decode_model_output(raw_output, origin_batch_size=origin_batch_size)
+            self._create_unpad_decode_model_output(model_output=raw_output, origin_batch_size=origin_batch_size)
             for raw_output, origin_batch_size in zip(raw_outputs, origin_batch_sizes)
         ]
 
-    # --- Forward execution ---
+    # --- Forward dispatch ---
     @final
     def _prefill_forward(self, infer_states: tuple[InferStateInfo, ...]) -> tuple[ModelOutput, ...]:
-        graph = self.prefill_graph
-        if graph is not None and graph.can_run(handle_token_num=infer_states[0].input_ids.shape[0]):
-            # Single-batch prefill graph captures/replays only the transformer layers.
-            assert len(infer_states) == 1
-            infer_state = infer_states[0]
-            handle_token_num = infer_state.input_ids.shape[0]
-            if Autotuner.is_autotune_warmup():
-                infer_state.hidden_collector = NoopHiddenCollector()
-            hidden = self.pre_infer.context_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
-            hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
-            # Layer loop runs inside the graph; pre/post stay eager.
-            assert graph.find_closest_graph_handle_token_num(handle_token_num=handle_token_num) == handle_token_num
-            if graph.need_capture(handle_token_num=handle_token_num):
-                hidden = graph.capture_prefill(
-                    prefill_func=lambda input_tensors, state: [self._prefill_layers(input_tensors[0], state)],
-                    input_tensors=[hidden],
-                    infer_state=infer_state,
-                )[0]
-            else:
-                hidden = graph.replay(input_tensors=[hidden], infer_state=infer_state)[0]
-            hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
-            post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
-            infer_state.hidden_collector.add_final_hidden(hidden)
-            outputs = (self._create_model_output(post_output, infer_state),)
-        else:
-            # Eager prefill runs here when graph is disabled, cannot run this length, or overlaps two microbatches.
-            g_cache_manager.cache_env_in()
-            try:
-                outputs = run_microbatches(self._prefill_one, infer_states)
-            finally:
-                g_cache_manager.cache_env_out()
-        dist_group_manager.clear_deepep_buffer()
-        return outputs
-
-    def _prefill_one(self, infer_state: InferStateInfo) -> ModelOutput:
-        if Autotuner.is_autotune_warmup():
-            infer_state.hidden_collector = NoopHiddenCollector()
-        hidden = self.pre_infer.context_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
-        hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
-        hidden = self._prefill_layers(hidden, infer_state)
-        hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
-        post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
-        infer_state.hidden_collector.add_final_hidden(hidden)
-        return self._create_model_output(post_output, infer_state)
-
-    def _prefill_layers(self, hidden: torch.Tensor, infer_state: InferStateInfo) -> torch.Tensor | tuple:
-        layer_hidden: torch.Tensor | tuple = hidden
-        for i in range(self.layers_num):
-            layer_hidden = self.layers_infer[i].context_forward(layer_hidden, infer_state, self.trans_layers_weight[i])
-            infer_state.hidden_collector.add(layer_index=i, hidden=layer_hidden)
-        return layer_hidden
+        assert len(infer_states) in (1, 2)
+        if len(infer_states) == 1:
+            return (self._single_prefill_forward(infer_state=infer_states[0]),)
+        return self._tbo_prefill_forward(infer_states=infer_states)
 
     def _decode_forward(self, infer_states: tuple[InferStateInfo, ...]) -> tuple[ModelOutput, ...]:
-        outputs = run_microbatches(self._decode_one, infer_states)
-        # Keep outputs live through the last allocation in the captured forward.
-        if infer_states[0].graph_mode is GraphMode.CAPTURE:
-            for output in outputs:
-                output.to_no_ref_tensor()
-        return outputs
-
-    def _decode_one(self, infer_state: InferStateInfo) -> ModelOutput:
-        infer_state.prepare_decode()
-        hidden = self.pre_infer.token_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
-        hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
-        for i in range(self.layers_num):
-            hidden = self.layers_infer[i].token_forward(hidden, infer_state, self.trans_layers_weight[i])
-            infer_state.hidden_collector.add(layer_index=i, hidden=hidden)
-        hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
-        post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
-        infer_state.hidden_collector.add_final_hidden(hidden)
-        return self._create_model_output(post_output, infer_state)
+        assert len(infer_states) in (1, 2)
+        if len(infer_states) == 1:
+            return (self._single_decode_forward(infer_state=infer_states[0]),)
+        return self._tbo_decode_forward(infer_states=infer_states)
 
     # --- Input / state / output helpers ---
     def _create_inferstate(

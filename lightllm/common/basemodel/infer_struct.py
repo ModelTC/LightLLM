@@ -64,6 +64,11 @@ class InferStateInfo:
         # 在microbatch overlap的运行模式下，用于标记当前 microbatch 的 index 序号
         # 在一些细节场景下需要有该信息区分一些资源的申请和管理。
         self.microbatch_index: int = 0
+        # 标记当前步是否处于 TBO（双微批交错）模式；仅在同时推进两个 microbatch 时为 True。
+        self.is_microbatch_overlap: bool = False
+        # TBO 模式下指向对端 microbatch 的 greenlet 对象；由 TboInferHelper 绑定并在退出时清空，
+        # 避免 CUDA Graph 长期持有已结束的 greenlet 引用。
+        self.peer_greenlet: Optional[Any] = None
 
         # 当前 forward 独占的 hidden state 收集器。普通推理使用短生命周期实例；
         # Prefill CUDA Graph 使用随 graph infer state 长期保存的实例。
@@ -154,6 +159,11 @@ class InferStateInfo:
                 kept = getattr(old_state, name, None)
                 if isinstance(kept, torch.Tensor) and kept.data_ptr() != value.data_ptr():
                     kept.copy_(value, non_blocking=True)
+
+    def yield_microbatch(self) -> None:
+        """在 TBO 模式下直接切换到对端 microbatch；非 TBO 或对端已结束时为空操作。"""
+        if self.is_microbatch_overlap and self.peer_greenlet is not None and not self.peer_greenlet.dead:
+            self.peer_greenlet.switch()
 
     # 用于 prefill cuda graph 的专用功能接口
     def prefill_cuda_graph_create_graph_obj(self):
