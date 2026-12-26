@@ -1,4 +1,3 @@
-import torch
 import torch.distributed as dist
 from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaPreAndPostLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
@@ -26,33 +25,3 @@ class LlamaPreLayerInfer(PreLayerInferTpl):
         if self.tp_world_size_ > 1:
             all_reduce(input_embdings, op=dist.ReduceOp.SUM, group=infer_state.dist_group, async_op=False)
         return input_embdings
-
-    def overlap_tpsp_token_forward(
-        self,
-        input_ids: torch.Tensor,
-        input_ids1: torch.Tensor,
-        infer_state: LlamaInferStateInfo,
-        infer_state1: LlamaInferStateInfo,
-        layer_weight: LlamaPreAndPostLayerWeight,
-    ):
-
-        input_embdings = self.token_forward(input_ids=input_ids, infer_state=infer_state, layer_weight=layer_weight)
-        input_embdings1 = self.token_forward(input_ids=input_ids1, infer_state=infer_state1, layer_weight=layer_weight)
-
-        return input_embdings, input_embdings1
-
-    def overlap_tpsp_context_forward(
-        self,
-        input_ids: torch.Tensor,
-        input_ids1: torch.Tensor,
-        infer_state: LlamaInferStateInfo,
-        infer_state1: LlamaInferStateInfo,
-        layer_weight: LlamaPreAndPostLayerWeight,
-    ):
-
-        input_embdings = self.context_forward(input_ids=input_ids, infer_state=infer_state, layer_weight=layer_weight)
-        input_embdings1 = self.context_forward(
-            input_ids=input_ids1, infer_state=infer_state1, layer_weight=layer_weight
-        )
-
-        return input_embdings, input_embdings1

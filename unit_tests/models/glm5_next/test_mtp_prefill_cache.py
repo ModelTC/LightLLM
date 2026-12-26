@@ -80,7 +80,7 @@ def test_cache_only_capability_does_not_depend_on_kv_format_or_tp(kv_type, tp_wo
 @pytest.mark.parametrize("tokens", [0, 1, 8192])
 @pytest.mark.parametrize("mode", ["eagle_with_att", "vanilla_with_att"])
 def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
-    from lightllm.common.basemodel import basemodel
+    from lightllm.common.basemodel import basemodel, basemodel_single_infer
 
     model = make_model()
     model.args.mtp_mode = mode
@@ -93,7 +93,9 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
     attention_config = object()
     query_rows = object()
     model.attention_backend_manager = SimpleNamespace(
-        create_att_metadata_by_group=lambda infer_state: {attention_config: SimpleNamespace(query_rows=query_rows)},
+        create_att_metadata=lambda states: tuple(
+            {attention_config: SimpleNamespace(query_rows=query_rows)} for _ in states
+        ),
         get_backend=lambda **kwargs: SimpleNamespace(att_config=attention_config),
     )
     model._select_mem_indexes = lambda model_input: torch.zeros_like(model_input.input_ids)
@@ -140,14 +142,14 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
     layer._post_cache_kv = writer
     model.layers_infer = [layer]
     allocator = SimpleNamespace(cache_env_in=Mock(), cache_env_out=Mock())
-    monkeypatch.setattr(basemodel, "g_cache_manager", allocator)
+    monkeypatch.setattr(basemodel_single_infer, "g_cache_manager", allocator)
     monkeypatch.setattr(basemodel.dist_group_manager, "get_group", Mock())
     monkeypatch.setattr(basemodel.dist_group_manager, "clear_deepep_buffer", Mock())
     monkeypatch.setattr(ModelInput, "to_cuda", lambda self: self.check_input())
     monkeypatch.setattr(InferStateInfo, "init_some_extra_state", Mock())
     event = Mock()
     monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=event))
-    output = model.forward(model_input)
+    output = model.forward([model_input])[0]
     assert output.prefill_mem_indexes_ready_event is event
     assert output.logits.numel() == 0
     assert output.mtp_collector.spec_hidden is None

@@ -41,7 +41,7 @@ class DFlashProposer(BaseSpecProposer):
         # 保留 draft 专用状态。
         draft_input = copy.copy(target_model_input)
         draft_input.mtp_draft_input_hiddens = target_hidden
-        self.backend.draft_models[0].forward(draft_input)
+        self.backend.draft_models[0].forward([draft_input])
 
     @torch.no_grad()
     def propose_next(
@@ -83,7 +83,7 @@ class DFlashProposer(BaseSpecProposer):
         # KV cache；浅副本保证 target_model_input 本身保持不变。
         verify_draft_input = copy.copy(target_model_input)
         verify_draft_input.mtp_draft_input_hiddens = target_model_output.mtp_collector.spec_hidden
-        draft_model.forward(verify_draft_input)
+        draft_model.forward([verify_draft_input])
 
         # 每个请求始终展开完整 block，未被本轮 proposal 返回的 block 尾部仍会
         # 参与 parallel forward；KV 位置由请求页表和序列位置确定。
@@ -135,7 +135,7 @@ class DFlashProposer(BaseSpecProposer):
             .contiguous()
         )
         draft_input.multimodal_params = [{"images": [], "audios": []} for _ in range(draft_input.batch_size)]
-        draft_output = draft_model.forward(draft_input)
+        draft_output = draft_model.forward([draft_input])[0]
 
         return self._build_proposal(
             draft_output=draft_output,

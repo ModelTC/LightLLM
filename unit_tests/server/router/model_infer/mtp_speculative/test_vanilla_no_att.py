@@ -59,14 +59,17 @@ def test_vanilla_no_att_runs_all_draft_steps_for_empty_dp_batch():
     device = "cuda"
     draft_batch_sizes = []
 
-    def draft_forward(model_input):
+    def draft_forward(model_inputs):
+        model_input = model_inputs[0]
         draft_batch_sizes.append(model_input.batch_size)
-        return SimpleNamespace(
-            token_ids=torch.empty((0,), dtype=torch.int64, device=device),
-            mtp_collector=SimpleNamespace(
-                spec_hidden=torch.empty((0, 2), dtype=torch.float32, device=device),
-            ),
-        )
+        return [
+            SimpleNamespace(
+                token_ids=torch.empty((0,), dtype=torch.int64, device=device),
+                mtp_collector=SimpleNamespace(
+                    spec_hidden=torch.empty((0, 2), dtype=torch.float32, device=device),
+                ),
+            )
+        ]
 
     backend = SimpleNamespace(
         draft_models=[SimpleNamespace(forward=draft_forward) for _ in range(2)],
@@ -121,7 +124,8 @@ def test_vanilla_no_att_proposes_from_one_accepted_tail_per_request():
     ]
 
     def build_draft_model(step):
-        def forward(model_input):
+        def forward(model_inputs):
+            model_input = model_inputs[0]
             draft_calls.append(
                 {
                     "batch_size": model_input.batch_size,
@@ -132,7 +136,7 @@ def test_vanilla_no_att_proposes_from_one_accepted_tail_per_request():
                     "b_seq_len": model_input.b_seq_len.cpu(),
                 }
             )
-            return draft_outputs[step]
+            return [draft_outputs[step]]
 
         return SimpleNamespace(forward=forward)
 

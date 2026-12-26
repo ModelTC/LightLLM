@@ -6,7 +6,7 @@ from lightllm.common.quantization.quantize_method import (
 from lightllm.common.quantization.awq import (
     AWQMARLINW4A16QuantizationMethod,
 )
-from typing import Optional
+from typing import Callable, Optional
 from lightllm.utils.config_utils import ffn_use_tanh_approximate_gelu
 
 
@@ -38,6 +38,7 @@ class FuseMoeMarlin(FuseMoeTriton):
         limit: Optional[float] = None,
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
+        yield_microbatch_fn: Optional[Callable[[], None]] = None,
     ):
         assert shared_expert_func is None, "FuseMoeMarlin does not support shared expert overlap"
         if alpha is not None or limit is not None:

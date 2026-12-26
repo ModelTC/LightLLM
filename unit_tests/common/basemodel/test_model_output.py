@@ -158,13 +158,14 @@ def test_decode_pads_only_once_after_selecting_execution_path(monkeypatch):
                 graph_mode=graph_mode,
             )
 
-        def execute(mode, infer_state):
+        def execute(mode, infer_states):
+            infer_state = infer_states[0]
             executions.append((mode, infer_state.graph_mode))
-            return ModelOutput(logits=torch.ones((infer_state.b_req_idx.shape[0], 4)))
+            return (ModelOutput(logits=torch.ones((infer_state.b_req_idx.shape[0], 4))),)
 
         model._create_inferstate = create_infer_state
-        model.attention_backend_manager = SimpleNamespace(create_att_metadata_by_group=lambda _: {})
-        model._token_forward = lambda infer_state: execute("eager", infer_state)
+        model.attention_backend_manager = SimpleNamespace(create_att_metadata=lambda states: tuple({} for _ in states))
+        model._decode_forward = lambda infer_states: execute("eager", infer_states)
 
         graph = None
         if graph_batch_size is not None:
@@ -172,11 +173,11 @@ def test_decode_pads_only_once_after_selecting_execution_path(monkeypatch):
             graph.can_run = lambda **kwargs: True
             graph.find_closest_graph_batch_size = lambda batch_size: graph_batch_size
             graph.need_capture = lambda batch_size: need_capture
-            graph.capture_decode = lambda decode_func, infer_state: execute("capture", infer_state)
-            graph.replay = lambda infer_state: execute("replay", infer_state)
+            graph.capture_decode = lambda decode_func, infer_states: execute("capture", infer_states)
+            graph.replay = lambda infer_states: execute("replay", infer_states)
         model.graph = graph
 
-        output = model._decode(_create_empty_decode_input())
+        output = model._run_decode([_create_empty_decode_input()])[0]
 
         expected_mode = "eager"
         if graph_batch_size is not None:
@@ -219,39 +220,42 @@ def test_overlap_decode_initializes_attention_for_the_selected_execution_mode(le
         state.graph_mode = graph_mode
         return state
 
-    def create_overlap_metadata(infer_state, infer_state1):
+    def create_metadata(infer_states):
         metadata = []
-        for item in (infer_state, infer_state1):
+        for item in infer_states:
             # A backend whose replay reuses graph-owned wrappers prepares none for replay steps.
             decode_wrapper = None if item.graph_mode is GraphMode.REPLAY else object()
             initializations.append((item.microbatch_index, item.graph_mode, decode_wrapper is not None))
             metadata.append({"group": SimpleNamespace(decode_wrapper=decode_wrapper)})
-        return metadata
+        return tuple(metadata)
 
-    def outputs(state, state1):
-        return tuple(ModelOutput(logits=torch.stack((s.b_req_idx, s.b_seq_len), dim=1)) for s in (state, state1))
+    def outputs(infer_states):
+        return tuple(ModelOutput(logits=torch.stack((s.b_req_idx, s.b_seq_len), dim=1)) for s in infer_states)
 
-    def forward(state, infer_state1):
+    def forward(infer_states):
+        state, infer_state1 = infer_states
         # Eager and capture execute attention using these newly prepared states.
         assert state.att_metadata["group"].decode_wrapper is not None
         assert infer_state1.att_metadata["group"].decode_wrapper is not None
         executions.append(("forward", state.graph_mode, infer_state1.graph_mode))
-        return outputs(state, infer_state1)
+        return outputs(infer_states)
 
-    def capture(func, state, infer_state1):
+    def capture(func, infer_states):
+        state, infer_state1 = infer_states
         executions.append(("capture", state.graph_mode, infer_state1.graph_mode))
-        return func(state, infer_state1)
+        return func(infer_states)
 
-    def replay(state, infer_state1):
+    def replay(infer_states):
+        state, infer_state1 = infer_states
         # Replay uses graph-owned wrappers, so temporary states need none.
         assert state.att_metadata["group"].decode_wrapper is None
         assert infer_state1.att_metadata["group"].decode_wrapper is None
         executions.append(("replay", state.graph_mode, infer_state1.graph_mode))
-        return outputs(state, infer_state1)
+        return outputs(infer_states)
 
     model._create_inferstate = create_state
-    model.attention_backend_manager = SimpleNamespace(create_microbatch_overlap_att_metadata=create_overlap_metadata)
-    model._overlap_tpsp_token_forward = forward
+    model.attention_backend_manager = SimpleNamespace(create_att_metadata=create_metadata)
+    model._decode_forward = forward
     model.graph = None
     if graph_mode is not None:
         model.graph = SimpleNamespace(
@@ -271,7 +275,7 @@ def test_overlap_decode_initializes_attention_for_the_selected_execution_mode(le
         model_input.total_token_num = rows * length
         inputs.append(model_input)
 
-    result = model._microbatch_overlap_decode_cuda(*inputs)
+    result = model._run_decode(inputs)
 
     expected_graph_mode = GraphMode(expected_mode)
     assert initializations == [(index, expected_graph_mode, expected_mode != "replay") for index in (0, 1)]
@@ -310,21 +314,17 @@ def test_mtp_decode_preserves_groups_and_real_rows(overlap, dynamic, graph_mode,
 
     model._create_inferstate = create_state
     model.attention_backend_manager = SimpleNamespace(
-        create_att_metadata_by_group=lambda _: {},
-        create_microbatch_overlap_att_metadata=lambda **_: ({}, {}),
+        create_att_metadata=lambda states: tuple({} for _ in states),
     )
-    model._token_forward = forward
-    model._overlap_tpsp_token_forward = lambda state, infer_state1: (forward(state), forward(infer_state1))
+    model._decode_forward = lambda infer_states: tuple(forward(state) for state in infer_states)
     model.graph = None
     if graph_mode != "eager":
         model.graph = SimpleNamespace(
             can_run=lambda batch_size, max_len_in_batch: batch_size <= 24,
             find_closest_graph_batch_size=lambda batch_size: ((batch_size + 7) // 8 * 8 if dynamic else 24),
             need_capture=lambda batch_size: graph_mode == "capture",
-            capture_decode=lambda func, state, **kwargs: func(state, **kwargs),
-            replay=lambda state, infer_state1=None: (
-                forward(state) if infer_state1 is None else (forward(state), forward(infer_state1))
-            ),
+            capture_decode=lambda func, infer_states: func(infer_states),
+            replay=lambda infer_states: tuple(forward(state) for state in infer_states),
         )
 
     model_input = model._create_padded_decode_model_input(_create_empty_decode_input(), rows)
@@ -338,10 +338,10 @@ def test_mtp_decode_preserves_groups_and_real_rows(overlap, dynamic, graph_mode,
         model_input.b_seq_len = 10 + model_input.b_mtp_index
     expected = torch.stack((model_input.b_req_idx, model_input.b_seq_len), dim=1)
     if overlap:
-        output, empty_output = model._microbatch_overlap_decode_cuda(model_input, _create_empty_decode_input())
+        output, empty_output = model._run_decode((model_input, _create_empty_decode_input()))
         assert empty_output.logits.shape == (0, 2)
     else:
-        output = model._decode(model_input)
+        output = model._run_decode([model_input])[0]
 
     expected_size = (max(1, rows) + 7) // 8 * 8 if dynamic else (48 if rows > 24 else 24)
     assert seen_sizes == [expected_size] * (2 if overlap else 1)

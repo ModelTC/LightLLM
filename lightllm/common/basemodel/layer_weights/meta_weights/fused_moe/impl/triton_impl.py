@@ -1,5 +1,5 @@
 import torch
-from typing import Optional
+from typing import Callable, Optional
 from lightllm.common.quantization.no_quant import WeightPack
 from .base_impl import FuseMoeBaseImpl
 
@@ -77,6 +77,7 @@ class FuseMoeTriton(FuseMoeBaseImpl):
         limit: Optional[float] = None,
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
+        yield_microbatch_fn: Optional[Callable[[], None]] = None,
     ):
         assert shared_expert_func is None, "FuseMoeTriton does not support shared expert overlap"
         w13_weight, w13_scale = w13.weight, w13.weight_scale

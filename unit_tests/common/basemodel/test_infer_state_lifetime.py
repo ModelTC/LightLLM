@@ -59,7 +59,7 @@ def _create_state(is_prefill):
     )
     phase = "prefill" if is_prefill else "decode"
     runtime = _runtime({phase: {0: {"group": backend}}})
-    owner.att_metadata = runtime.create_att_metadata_by_group(owner)
+    (owner.att_metadata,) = runtime.create_att_metadata((owner,))
     return owner
 
 
@@ -83,7 +83,7 @@ def test_att_metadata_does_not_keep_their_infer_state_alive(no_cycle_gc, is_pref
 def test_infer_state_without_attention_builds_no_att_metadata():
     owner = InferStateInfo()
     owner.is_prefill = False
-    owner.att_metadata = _runtime({}).create_att_metadata_by_group(owner)
+    (owner.att_metadata,) = _runtime({}).create_att_metadata((owner,))
     assert owner.att_metadata == {}
 
 
@@ -120,7 +120,7 @@ def test_prefill_backend_state_outlives_step(no_cycle_gc, backend_cls, config, f
         owner.b1_cu_kv_seq_len = torch.tensor([0, 4], device=device)
     backend = backend_cls(role="main", att_config=config, build_info=build_info(), microbatch_index=0)
     runtime = _runtime({"prefill": {0: {backend.att_config: backend}}})
-    owner.att_metadata = runtime.create_att_metadata_by_group(owner)
+    (owner.att_metadata,) = runtime.create_att_metadata((owner,))
     att_metadata = owner.att_metadata[backend.att_config]
     owner_ref = weakref.ref(owner)
     del owner
@@ -137,7 +137,7 @@ def test_decode_graph_replay_preserves_capture_buffers_and_owner_lifetime(no_cyc
 
     graph = CudaGraph.__new__(CudaGraph)
     output = object()
-    graph.graph = {4: (SimpleNamespace(replay=lambda: replay_calls.append(True)), captured, output)}
+    graph.graph = {4: (SimpleNamespace(replay=lambda: replay_calls.append(True)), (captured,), (output,))}
     del captured
     assert captured_ref() is not None
 
@@ -145,7 +145,7 @@ def test_decode_graph_replay_preserves_capture_buffers_and_owner_lifetime(no_cyc
     runtime.input_ids = torch.ones(4, dtype=torch.int64)
     runtime.position_ids.add_(7)
     runtime_ref = weakref.ref(runtime)
-    assert graph._replay(runtime) is output
+    assert graph.replay((runtime,)) == (output,)
     assert replay_calls == [True]
     # Replay copies the step's tensors into the captured state's, which its attention state read.
     assert captured_ref().position_ids.data_ptr() == capture_positions_ptr

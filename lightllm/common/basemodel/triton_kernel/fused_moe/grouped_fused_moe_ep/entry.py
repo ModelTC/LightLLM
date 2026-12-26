@@ -1,0 +1,92 @@
+"""DeepEP MoE 统一总入口。
+
+负责校验 EP 量化配置并按执行路径分发至：
+- SM100 FP4 Mega MoE（``fp4_mega.py``）
+- 双微批 TBO 交错实现（``prefill_decode_overlap.py``）
+- 单微批同步实现（``prefill_decode_sync.py``）
+"""
+
+from typing import Any, Callable, Optional
+
+import torch
+
+from lightllm.distributed import dist_group_manager
+
+from . import prefill_decode_overlap, prefill_decode_sync
+from .common import check_ep_expert_dtype
+from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
+
+
+def fused_experts(
+    hidden_states: torch.Tensor,
+    w13: Any,
+    w2: Any,
+    topk_weights: torch.Tensor,
+    topk_idx: torch.Tensor,
+    num_experts: int,
+    quant_method: Any,
+    is_prefill: Optional[bool],
+    previous_event: Optional[Any] = None,
+    alpha: Optional[float] = None,
+    limit: Optional[float] = None,
+    clamp_up_add_one: bool = True,
+    shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
+    origin_num_routed_experts: Optional[int] = None,
+    yield_microbatch_fn: Optional[Callable[[], None]] = None,
+) -> torch.Tensor:
+    assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
+    check_ep_expert_dtype(quant_method)
+    if use_sm100_mega_moe(quant_method):
+        if limit is not None:
+            raise NotImplementedError("FP4 Mega MoE does not support clamped SwiGLU")
+        # Mega MoE has no split combine, so the shared expert cannot overlap it.
+        shared = shared_expert_func() if shared_expert_func is not None else None
+        routed = mega_moe_impl(hidden_states, w13, w2, topk_weights, topk_idx, quant_method)
+        return routed if shared is None else routed + shared
+
+    if yield_microbatch_fn is not None:
+        return prefill_decode_overlap.fused_experts_overlap_impl(
+            hidden_states=hidden_states,
+            w1=w13.weight,
+            w2=w2.weight,
+            topk_weights=topk_weights,
+            topk_idx=topk_idx,
+            num_experts=num_experts,
+            origin_num_routed_experts=origin_num_routed_experts,
+            block_size_k=quant_method.block_size,
+            buffer=dist_group_manager.ep_buffer,
+            is_prefill=bool(is_prefill),
+            yield_microbatch_fn=yield_microbatch_fn,
+            use_fp8_w8a8=True,
+            use_fp8_all2all=True,
+            use_int8_w8a16=False,
+            w1_scale=w13.weight_scale,
+            w2_scale=w2.weight_scale,
+            alpha=alpha,
+            limit=limit,
+            clamp_up_add_one=clamp_up_add_one,
+            shared_expert_func=shared_expert_func,
+        )
+
+    return prefill_decode_sync.fused_experts_impl(
+        hidden_states=hidden_states,
+        w1=w13.weight,
+        w2=w2.weight,
+        topk_weights=topk_weights,
+        topk_idx=topk_idx,
+        num_experts=num_experts,
+        origin_num_routed_experts=origin_num_routed_experts,
+        block_size_k=quant_method.block_size,
+        buffer=dist_group_manager.ep_buffer,
+        is_prefill=is_prefill,
+        use_fp8_w8a8=True,
+        use_fp8_all2all=True,
+        use_int8_w8a16=False,
+        w1_scale=w13.weight_scale,
+        w2_scale=w2.weight_scale,
+        previous_event=previous_event,
+        alpha=alpha,
+        limit=limit,
+        clamp_up_add_one=clamp_up_add_one,
+        shared_expert_func=shared_expert_func,
+    )

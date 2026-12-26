@@ -25,7 +25,8 @@ def test_eagle_no_att_recurrently_proposes_from_accepted_tails():
         ),
     ]
 
-    def forward(model_input):
+    def forward(model_inputs):
+        model_input = model_inputs[0]
         draft_calls.append(
             {
                 "batch_size": model_input.batch_size,
@@ -35,7 +36,7 @@ def test_eagle_no_att_recurrently_proposes_from_accepted_tails():
                 "b_seq_len": model_input.b_seq_len.cpu(),
             }
         )
-        return draft_outputs[len(draft_calls) - 1]
+        return [draft_outputs[len(draft_calls) - 1]]
 
     backend = SimpleNamespace(
         draft_models=[SimpleNamespace(forward=forward)],

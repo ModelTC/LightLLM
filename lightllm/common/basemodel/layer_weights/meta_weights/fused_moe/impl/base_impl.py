@@ -74,6 +74,7 @@ class FuseMoeBaseImpl(ABC):
         clamp_up_add_one: bool = True,
         token_mask: Optional[torch.Tensor] = None,
         shared_expert_func=None,
+        yield_microbatch_fn: Optional[Callable[[], None]] = None,
     ) -> torch.Tensor:
         topk_weights, topk_ids = self._select_experts(
             input_tensor=input_tensor,
@@ -107,6 +108,7 @@ class FuseMoeBaseImpl(ABC):
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
             shared_expert_func=shared_expert_func,
+            yield_microbatch_fn=yield_microbatch_fn,
         )
 
     @abstractmethod
@@ -174,6 +176,7 @@ class FuseMoeBaseImpl(ABC):
         limit: Optional[float] = None,
         clamp_up_add_one: bool = True,
         shared_expert_func=None,
+        yield_microbatch_fn: Optional[Callable[[], None]] = None,
     ) -> torch.Tensor:
         """根据准备完成的路由结果执行融合 MoE 计算。
 

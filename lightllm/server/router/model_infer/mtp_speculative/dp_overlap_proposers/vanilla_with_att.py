@@ -54,7 +54,7 @@ class DpOverlapVanillaWithAttProposer(BaseDpOverlapProposer):
                     b_next_token_ids=draft_token_ids[batch_index],
                     mtp_draft_input_hiddens=draft_hiddens[batch_index],
                 )
-            draft_outputs = draft_model._microbatch_overlap_prefill_cuda(*model_inputs)
+            draft_outputs = draft_model._run_prefill(model_inputs)
             if draft_index + 1 == len(self.backend.draft_models):
                 break
             for batch_index, draft_output in enumerate(draft_outputs):
@@ -121,7 +121,7 @@ class DpOverlapVanillaWithAttProposer(BaseDpOverlapProposer):
                 model_input.input_ids = draft_token_ids[batch_index]
                 model_input.mtp_draft_input_hiddens = draft_hiddens[batch_index]
 
-            draft_outputs = self.backend.draft_models[step]._microbatch_overlap_decode_cuda(*model_inputs)
+            draft_outputs = self.backend.draft_models[step]._run_decode(model_inputs)
             for batch_index, draft_output in enumerate(draft_outputs):
                 draft_hiddens[batch_index] = draft_output.mtp_collector.spec_hidden
                 if self.enable_dynmaic_mtp:

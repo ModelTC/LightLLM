@@ -43,7 +43,7 @@ class DSparkProposer(BaseSpecProposer):
         # 专用 hidden 挂到后续流程仍可能读取的 target ModelInput 上。
         draft_input = copy.copy(target_model_input)
         draft_input.mtp_draft_input_hiddens = target_hidden
-        self.backend.draft_models[0].forward(draft_input)
+        self.backend.draft_models[0].forward([draft_input])
 
     @torch.no_grad()
     def propose_next(
@@ -85,7 +85,7 @@ class DSparkProposer(BaseSpecProposer):
         # DSpark KV cache；浅副本保证 target_model_input 本身不被修改。
         verify_draft_input = copy.copy(target_model_input)
         verify_draft_input.mtp_draft_input_hiddens = target_model_output.mtp_collector.spec_hidden
-        draft_model.forward(verify_draft_input)
+        draft_model.forward([verify_draft_input])
 
         # DSpark 每个请求固定展开一个完整 block。block 第一行是
         # accepted-tail anchor，其余行使用 mask token，由 parallel backbone
@@ -122,7 +122,7 @@ class DSparkProposer(BaseSpecProposer):
             dtype=target_model_input.b_mtp_index.dtype,
         )
         draft_input.multimodal_params = [{"images": [], "audios": []} for _ in range(draft_input.batch_size)]
-        draft_output = draft_model.forward(draft_input)
+        draft_output = draft_model.forward([draft_input])[0]
 
         if draft_output.mtp_collector.draft_token_ids is None:
             flat_draft_token_ids = self.backend._gen_argmax_token_ids(draft_output)

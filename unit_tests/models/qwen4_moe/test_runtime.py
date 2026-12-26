@@ -33,7 +33,7 @@ def test_qwen4_checkpoint_types():
 
 def fresh_logits(model, first, second):
     state = make_state(model, [2, 3], [len(first), len(second)], first + second, prefix=[0, 0])
-    return model._context_forward(state).logits.clone()
+    return model._prefill_forward((state,))[0].logits.clone()
 
 
 @requires_cuda
@@ -50,9 +50,9 @@ def fresh_logits(model, first, second):
 def test_cached_decode_and_interleaved_graph_match_fresh_prefill(runtime):
     (model,) = runtime
     prompts = ([7, 63, 13, 17, 19], [23, 29, 31])
-    model._context_forward(make_state(model, [0, 1], [5, 3], prompts[0] + prompts[1], prefix=[0, 0]))
+    model._prefill_forward((make_state(model, [0, 1], [5, 3], prompts[0] + prompts[1], prefix=[0, 0]),))
     eager = make_state(model, [1, 0], [4, 6], [37, 41])
-    actual = model._token_forward(eager).logits.clone()
+    actual = model._decode_forward((eager,))[0].logits.clone()
     prompts[0].append(41)
     prompts[1].append(37)
     torch.testing.assert_close(actual, fresh_logits(model, *prompts).flip(0), atol=0.025, rtol=0.025)
@@ -66,7 +66,7 @@ def test_cached_decode_and_interleaved_graph_match_fresh_prefill(runtime):
     captured = step([43, 47], GraphMode.CAPTURE)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        outputs = model._overlap_tpsp_token_forward(*captured)
+        outputs = model._decode_forward(tuple(captured))
     graph.replay()
     if model.args.offload_ngram_embedding:
         assert model.trans_layers_weight[0].ngram_embedding.weight.is_pinned()
@@ -94,11 +94,11 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
 
     (model,) = runtime
     all_tokens = [29, 31, 37, 41, 43, 47]
-    expected = model._context_forward(make_state(model, [3], [6], all_tokens, prefix=[0])).logits.clone()
+    expected = model._prefill_forward((make_state(model, [3], [6], all_tokens, prefix=[0]),))[0].logits.clone()
     model.att_state_manager.reset_bounded_att_state([3])
-    expected_split = model._context_forward(
-        make_state(model, [2, 3], [2, 2], [19, 23] + all_tokens[:2], prefix=[0, 0])
-    ).logits.clone()
+    expected_split = model._prefill_forward(
+        (make_state(model, [2, 3], [2, 2], [19, 23] + all_tokens[:2], prefix=[0, 0]),)
+    )[0].logits.clone()
     calls = []
     qsa_forward = Qwen4MoeTransformerLayerInfer._qsa_attention_forward
 
@@ -108,11 +108,11 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
 
     monkeypatch.setattr(Qwen4MoeTransformerLayerInfer, "_qsa_attention_forward", track_qsa)
     model.prefill_graph = PrefillCudaGraph(None, 1)
-    model._context_forward(make_state(model, [0], [4], [7, 11, 13, 17], prefix=[0]))
+    model._prefill_forward((make_state(model, [0], [4], [7, 11, 13, 17], prefix=[0]),))
     model.att_state_manager.reset_bounded_att_state([0])
-    replay_logits = model._context_forward(
-        make_state(model, [0, 1], [2, 2], [19, 23] + all_tokens[:2], prefix=[0, 0])
-    ).logits
+    replay_logits = model._prefill_forward(
+        (make_state(model, [0, 1], [2, 2], [19, 23] + all_tokens[:2], prefix=[0, 0]),)
+    )[0].logits
     torch.testing.assert_close(replay_logits, expected_split, atol=0.025, rtol=0.025)
     # A prefix loaded from CPU or PD can have KV and convolution history without local token IDs.
     slots = model.req_manager.req_to_token_indexs[1, :2]
@@ -141,8 +141,8 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
     state = model._create_inferstate(model_input)
     state.attention_backend_manager = model.attention_backend_manager
     state.init_some_extra_state(model)
-    state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(state)
-    actual = model._context_forward(state).logits
+    (state.att_metadata,) = model.attention_backend_manager.create_att_metadata((state,))
+    actual = model._prefill_forward((state,))[0].logits
     torch.testing.assert_close(actual, expected, atol=0.025, rtol=0.025)
     assert model.engram_hasher.token_ids_by_slot[slots].tolist() == all_tokens[:2]
     assert calls == [True, False, False, False]
@@ -184,12 +184,12 @@ def test_mtp_draft_cached_graph_matches_fresh_prefill(runtime):
             assert cache.get_q_scale(logical_layer_id=qsa_layer.layer_num_).tolist() == q_calib_scales[layer_idx]
     hidden = torch.randn(5, 64, device="cuda", dtype=torch.bfloat16)
     tokens = [7, 11, 13, 17, 19]
-    draft._context_forward(make_state(draft, [0], [4], tokens[:4], prefix=[0], hidden=hidden[:4]))
-    expected = draft._context_forward(make_state(draft, [1], [5], tokens, prefix=[0], hidden=hidden))
+    draft._prefill_forward((make_state(draft, [0], [4], tokens[:4], prefix=[0], hidden=hidden[:4]),))
+    expected = draft._prefill_forward((make_state(draft, [1], [5], tokens, prefix=[0], hidden=hidden),))[0]
     state = make_state(draft, [0], [5], tokens[-1:], hidden=hidden[-1:], mode=GraphMode.CAPTURE)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = draft._token_forward(state)
+        (actual,) = draft._decode_forward((state,))
     graph.replay()
     torch.testing.assert_close(actual.logits, expected.logits, atol=0.025, rtol=0.025)
     torch.testing.assert_close(

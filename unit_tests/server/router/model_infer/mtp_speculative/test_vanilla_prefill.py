@@ -33,7 +33,8 @@ def test_chained_prefill_advances_local_input_without_mutating_target():
     forwarded = []
 
     def draft_model(output_tokens, output_hidden):
-        def forward(model_input):
+        def forward(model_inputs):
+            model_input = model_inputs[0]
             forwarded.append(
                 (
                     model_input,
@@ -42,10 +43,12 @@ def test_chained_prefill_advances_local_input_without_mutating_target():
                     model_input.b_is_decode_req,
                 )
             )
-            return SimpleNamespace(
-                token_ids=output_tokens,
-                mtp_collector=SimpleNamespace(spec_hidden=output_hidden),
-            )
+            return [
+                SimpleNamespace(
+                    token_ids=output_tokens,
+                    mtp_collector=SimpleNamespace(spec_hidden=output_hidden),
+                )
+            ]
 
         return SimpleNamespace(forward=forward)
 
@@ -100,15 +103,16 @@ def test_overlap_chained_prefill_uses_local_microbatch_inputs(monkeypatch):
         def __init__(self, token_offset):
             self.token_offset = token_offset
 
-        def _microbatch_overlap_prefill_cuda(self, input0, input1):
+        def _run_prefill(self, inputs):
+            input0, input1 = inputs
             forwarded.append((input0, input1, input0.input_ids.clone(), input1.input_ids.clone()))
-            return tuple(
+            return [
                 SimpleNamespace(
                     token_ids=torch.full((2,), self.token_offset + index, dtype=torch.int64),
                     mtp_collector=SimpleNamespace(spec_hidden=hidden + self.token_offset),
                 )
                 for index, hidden in enumerate((target_hidden0, target_hidden1))
-            )
+            ]
 
     backend = SimpleNamespace(
         draft_models=[DraftModel(10), DraftModel(20)],
@@ -152,7 +156,8 @@ def test_chained_decode_overlays_verified_tokens_for_the_next_level():
     forwarded = []
 
     def draft_model(output_tokens, output_probs, output_hidden):
-        def forward(model_input):
+        def forward(model_inputs):
+            model_input = model_inputs[0]
             forwarded.append(
                 (
                     model_input,
@@ -160,11 +165,13 @@ def test_chained_decode_overlays_verified_tokens_for_the_next_level():
                     model_input.mtp_draft_input_hiddens,
                 )
             )
-            return SimpleNamespace(
-                token_ids=output_tokens,
-                token_probs=output_probs,
-                mtp_collector=SimpleNamespace(spec_hidden=output_hidden),
-            )
+            return [
+                SimpleNamespace(
+                    token_ids=output_tokens,
+                    token_probs=output_probs,
+                    mtp_collector=SimpleNamespace(spec_hidden=output_hidden),
+                )
+            ]
 
         return SimpleNamespace(forward=forward)
 

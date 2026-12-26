@@ -10,7 +10,7 @@ from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 
 def test_dflash_prefill_uses_a_shallow_copy_for_target_hidden():
     forwarded_inputs = []
-    draft_model = SimpleNamespace(forward=forwarded_inputs.append)
+    draft_model = SimpleNamespace(forward=forwarded_inputs.extend)
     proposer = DFlashProposer(
         backend=SimpleNamespace(draft_models=[draft_model]),
         enable_dynmaic_mtp=False,
@@ -44,9 +44,9 @@ def test_dflash_commits_verify_kv_and_builds_parallel_block(monkeypatch):
     flat_draft_token_probs = torch.tensor([0.9, 0.8, 0.7, 0.6, 0.5, 0.4], dtype=torch.float16)
     forwarded_inputs = []
 
-    def forward(model_input):
-        forwarded_inputs.append(model_input)
-        return SimpleNamespace()
+    def forward(model_inputs):
+        forwarded_inputs.append(model_inputs[0])
+        return [SimpleNamespace()]
 
     draft_model = SimpleNamespace(
         block_size=block_size,
@@ -166,13 +166,15 @@ def test_dflash_hidden_commit_uses_draft_state(device, monkeypatch):
     model.layers_infer = [SimpleNamespace(context_forward=commit)]
     model.trans_layers_weight = [None]
     hidden = torch.arange(64, dtype=torch.float32, device=device).view(2, 2, 16)
-    output = model._decode(
-        SimpleNamespace(
-            mtp_draft_input_hiddens=hidden,
-            batch_size=2,
-            b_seq_len=torch.tensor([2, 4], device=device),
-        )
-    )
+    output = model._run_decode(
+        [
+            SimpleNamespace(
+                mtp_draft_input_hiddens=hidden,
+                batch_size=2,
+                b_seq_len=torch.tensor([2, 4], device=device),
+            )
+        ]
+    )[0]
     assert output.logits.shape == (2, 1)
     torch.testing.assert_close(draft.k_storage[0, ids.long()], hidden[:, :1])
     torch.testing.assert_close(draft.v_storage[0, ids.long()], hidden[:, 1:])
