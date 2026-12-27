@@ -12,7 +12,6 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.deepep_expanded_layout_ke
 from lightllm.utils.envs_utils import (
     get_deepep_num_max_dispatch_tokens_per_rank_prefill,
     get_deepep_num_max_dispatch_tokens_per_rank_decode,
-    get_env_start_args,
     get_env_use_ue8m0_scales,
 )
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneKernelType
@@ -59,12 +58,10 @@ def fused_experts_impl(
     # qaunt hidden_states
     assert use_fp8_w8a8 and use_fp8_all2all, "use_fp8_w8a8 and use_fp8_all2all must be True"
     assert block_size_k == 128, "block_size_k must be 128"
-    # With serialized forward submissions and no microbatch overlap, routed GEMMs run
-    # after the dispatch wait and before combine, which can overlap the shared expert.
-    args = get_env_start_args()
-    use_full_sms = previous_event is None and not (
-        args.enable_prefill_microbatch_overlap or args.enable_decode_microbatch_overlap
-    )
+    # 当前文件严格为单微批同步路径（TBO 交错已完全拆分至 prefill_decode_overlap.py）：
+    # dispatch 在 GEMM 前同步完成、combine 在 GEMM 后才发射，GEMM 期间不存在并发 EP 通信，
+    # 因此即使另一阶段开启了非对称 TBO，只要没有外部 previous_event 即可放开全量 DeepGEMM SM。
+    use_full_sms = previous_event is None
     # TODO: 共享专家目前整段只和 combine 重叠。可以拆开：dispatch 期间算 up，
     # combine 期间算 down，把两段通信的空闲都盖住。
 

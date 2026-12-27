@@ -159,6 +159,61 @@ def test_prefill_error_closes_suspended_peer_before_leaving_cache(monkeypatch):
     assert all(state.peer_greenlet is None for state in states)
 
 
+def test_tbo_prefill_leaves_cache_before_post_infer(monkeypatch):
+    events = []
+    monkeypatch.setattr(basemodel_tbo_infer.g_cache_manager, "cache_env_in", lambda: events.append("enter"))
+    monkeypatch.setattr(basemodel_tbo_infer.g_cache_manager, "cache_env_out", lambda: events.append("exit"))
+    layer = SimpleNamespace(
+        context_forward=lambda hidden, state, weight: events.append(f"layer{state.microbatch_index}") or hidden
+    )
+    model = _model([layer], [None])
+    model.pre_infer = SimpleNamespace(
+        context_forward=lambda ids, state, *_: events.append(f"pre{state.microbatch_index}") or ids.clone(),
+        _tpsp_sp_split=lambda input, infer_state: input,
+    )
+    model.post_infer = SimpleNamespace(
+        _tpsp_allgather=lambda input, infer_state: input,
+        token_forward=lambda hidden, state, *_: events.append(f"post{state.microbatch_index}")
+        or PostLayerOutput(hidden),
+    )
+    states = (_state(0, True), _state(1, True))
+    model._prefill_forward(states)
+    assert events == ["pre0", "pre1", "enter", "layer0", "layer1", "exit", "post0", "post1"]
+
+
+def test_direct_run_prefill_and_decode_disable_grad():
+    seen = []
+    model = TpPartBaseModel.__new__(TpPartBaseModel)
+    model.args = SimpleNamespace(enable_prefill_decode_mixed=False, enable_tpsp_mix_mode=False)
+    model.prefill_graph = None
+    model.graph = None
+    model.tp_world_size_ = 1
+    model._align_decode_batch_size = lambda batch_size: batch_size
+    model._create_padded_prefill_model_input = lambda model_input, new_handle_token_num: model_input
+    model._create_padded_decode_model_input = lambda model_input, new_batch_size: model_input
+    model._create_inferstate = lambda model_input, microbatch_index=0, graph_mode=GraphMode.EAGER: _state(
+        microbatch_index, model_input.is_prefill
+    )
+    model.attention_backend_manager = SimpleNamespace(create_att_metadata=lambda states: tuple({} for _ in states))
+    model._create_unpad_prefill_model_output = lambda padded_model_output, **_: padded_model_output
+    model._create_unpad_decode_model_output = lambda model_output, **_: model_output
+
+    def record_forward(infer_states):
+        seen.append((infer_states[0].is_prefill, torch.is_grad_enabled()))
+        return (SimpleNamespace(logits=torch.zeros((1, 1)), mtp_collector=SimpleNamespace()),)
+
+    model._prefill_forward = record_forward
+    model._decode_forward = record_forward
+    prefill_input = SimpleNamespace(is_prefill=True, batch_size=1, input_ids=torch.zeros((1,), dtype=torch.int64))
+    decode_input = SimpleNamespace(
+        is_prefill=False, batch_size=1, input_ids=torch.zeros((1,), dtype=torch.int64), max_kv_seq_len=2
+    )
+    with torch.enable_grad():
+        model._run_prefill([prefill_input])
+        model._run_decode([decode_input])
+    assert seen == [(True, False), (False, False)]
+
+
 def _mock_experts(monkeypatch, events, prefill, is_v4):
     # Simulate the Hopper backend even when this test runs without a CUDA device.
     monkeypatch.setattr(fp4_mega, "is_sm100_gpu", lambda: False)
@@ -588,20 +643,17 @@ def test_fused_experts_impl_exposes_explicit_signature():
 @pytest.mark.parametrize("prefill", [False, True])
 def test_single_batch_moe_skips_overlap_and_greenlet(monkeypatch, prefill):
     monkeypatch.setitem(sys.modules, "greenlet", None)
-    monkeypatch.setattr(
-        ep,
-        "get_env_start_args",
-        lambda: SimpleNamespace(
-            enable_prefill_microbatch_overlap=prefill,
-            enable_decode_microbatch_overlap=not prefill,
-        ),
-    )
+    seen_full_sms = []
     monkeypatch.setattr(ep, "per_token_group_quant_fp8", lambda x, *args, **kw: (x, x))
     monkeypatch.setattr(ep, "get_mk_alignment_for_contiguous_layout", lambda: 128)
     monkeypatch.setattr(ep, "get_deepep_num_max_dispatch_tokens_per_rank_prefill", lambda: 16)
     monkeypatch.setattr(ep, "get_deepep_num_max_dispatch_tokens_per_rank_decode", lambda: 16)
     monkeypatch.setattr(ep, "get_ep_num_sms", lambda overlap_with_compute: 8)
-    monkeypatch.setattr(ep, "use_full_deepgemm_sms", lambda *args, **kw: nullcontext())
+    monkeypatch.setattr(
+        ep,
+        "use_full_deepgemm_sms",
+        lambda device, enabled=True: seen_full_sms.append(enabled) or nullcontext(),
+    )
     monkeypatch.setattr(ep, "ep_reduce_decode_output", lambda **kw: (kw["expert_output"], None))
     monkeypatch.setattr(ep, "decode_masked_group_gemm", lambda **kw: kw["recv_x"][0])
     monkeypatch.setattr(ep, "chunked_expanded_moe_forward", lambda **kw: kw["recv_x"][0])
@@ -640,6 +692,7 @@ def test_single_batch_moe_skips_overlap_and_greenlet(monkeypatch, prefill):
     )
     assert torch.equal(out, hidden)
     assert seen_async == [False, False]
+    assert seen_full_sms == [True]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph requires a GPU")

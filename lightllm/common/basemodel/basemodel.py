@@ -392,6 +392,7 @@ class TpPartBaseModel(SingleBatchInferHelper, TboInferHelper, object):
         return self._run_decode(model_inputs)
 
     # --- Step runners ---
+    @torch.no_grad()
     def _run_prefill(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
         assert len(model_inputs) == 1 or (len(model_inputs) == 2 and self.args.enable_tpsp_mix_mode)
 
@@ -459,6 +460,7 @@ class TpPartBaseModel(SingleBatchInferHelper, TboInferHelper, object):
             outputs.append(output)
         return outputs
 
+    @torch.no_grad()
     def _run_decode(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
         assert len(model_inputs) == 1 or (len(model_inputs) == 2 and self.args.enable_tpsp_mix_mode)
 

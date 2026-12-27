@@ -29,26 +29,39 @@ class TboInferHelper:
     ) -> tuple[ModelOutput, ...]:
         assert len(infer_states) == 2
 
-        def prefill_microbatch(infer_state: InferStateInfo) -> ModelOutput:
+        hiddens = []
+        for infer_state in infer_states:
             if Autotuner.is_autotune_warmup():
                 infer_state.hidden_collector = NoopHiddenCollector()
             hidden = self.pre_infer.context_forward(infer_state.input_ids, infer_state, self.pre_post_weight)
-            hidden = self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state)
+            hiddens.append(self.pre_infer._tpsp_sp_split(input=hidden, infer_state=infer_state))
+
+        def run_prefill_layers(infer_state: InferStateInfo):
+            layer_hidden = hiddens[infer_state.microbatch_index]
             for i in range(self.layers_num):
-                hidden = self.layers_infer[i].context_forward(hidden, infer_state, self.trans_layers_weight[i])
-                infer_state.hidden_collector.add(layer_index=i, hidden=hidden)
+                layer_hidden = self.layers_infer[i].context_forward(
+                    layer_hidden, infer_state, self.trans_layers_weight[i]
+                )
+                infer_state.hidden_collector.add(layer_index=i, hidden=layer_hidden)
+            return layer_hidden
+
+        # 仅在 transformer 层循环内启用 g_cache_manager，退出层循环后立即释放层间缓存，
+        # 避免 post_infer 分配 logits / prompt_logics 时与双微批层间临时显存叠加抬高峰值显存。
+        g_cache_manager.cache_env_in()
+        try:
+            layer_outputs = self._run_tbo_microbatches(fn=run_prefill_layers, infer_states=infer_states)
+        finally:
+            g_cache_manager.cache_env_out()
+
+        hiddens.clear()
+        outputs = []
+        for hidden, infer_state in zip(layer_outputs, infer_states):
             hidden = self.post_infer._tpsp_allgather(input=hidden, infer_state=infer_state)
             post_output = self.post_infer.token_forward(hidden, infer_state, self.pre_post_weight)
             infer_state.hidden_collector.add_final_hidden(hidden)
-            return self._create_model_output(post_output=post_output, infer_state=infer_state)
-
-        g_cache_manager.cache_env_in()
-        try:
-            outputs = self._run_tbo_microbatches(fn=prefill_microbatch, infer_states=infer_states)
-        finally:
-            g_cache_manager.cache_env_out()
+            outputs.append(self._create_model_output(post_output=post_output, infer_state=infer_state))
         dist_group_manager.clear_deepep_buffer()
-        return outputs
+        return tuple(outputs)
 
     def _tbo_decode_forward(
         self: TpPartBaseModel,
