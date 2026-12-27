@@ -21,6 +21,7 @@ description: 编写或修改 LightLLM 的 Python 代码、推理后端、Triton 
 - **D-13 初始化边界**　类初始化时不用 `max`/`min` 默默钳制参数范围，有范围约束直接用 `assert` 显式暴露，再直接赋值（明确约定的饱和截断除外）。
 - **D-14 RPyC 按值边界**　RPyC 契约优先传不可变值类型（`str`/`int`/`float`/`bool`/`bytes`/`None`/`tuple`）并在边界用 `obtain(...)` 转为本地值；不在远程 `netref` 上做业务操作，也不在 `allow_pickle=False` 下传 `list`/`dict`。
 - **D-15 直接属性访问**　读取 `args`、`config` 等参数对象的已知属性直接写 `args.foo`，非必要不用 `getattr(args, "foo", default)` 掩盖拼写错误或缺失字段。
+- **D-16 Prefill 图注解**　新增或修改模型的 Prefill 路径必须显式接入 `@eager_on_prefill_graph`：标准注意力在预分配 `out` 后统一调用 `TransformerLayerInferTpl._run_att_backend(...)`，带动态前置逻辑或非 attention 原地算子在无返回值辅助方法上直接标注 `@eager_on_prefill_graph`，禁止裸调 `backend.forward(...)` 或手写流捕获分支。
 
 ## 专项规则
 

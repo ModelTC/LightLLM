@@ -21,8 +21,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from functools import wraps
-from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
+from typing import TYPE_CHECKING, Generic, Optional, TypeVar
 
 import torch
 
@@ -174,46 +173,6 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
 
 class PrefillAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, AttInputs]):
     """Prefill 阶段后端基类。通过继承区分阶段，而非额外保存 phase 字段。"""
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        raw_forward = cls.__dict__.get("forward")
-        if raw_forward is None:
-            return
-
-        @wraps(raw_forward)
-        def wrapped(
-            self: "PrefillAttentionBackend",
-            infer_state: "InferStateInfo",
-            att_metadata: Any,
-            att_inputs: Any,
-            out: Optional[torch.Tensor] = None,
-            alloc_func: Any = torch.empty,
-        ) -> torch.Tensor:
-            from lightllm.common.basemodel.prefill_cuda_graph import (
-                BreakableCudaGraph,
-                break_prefill_backend_forward,
-            )
-
-            graph = BreakableCudaGraph.current
-            if graph is None:
-                return raw_forward(
-                    self,
-                    infer_state=infer_state,
-                    att_metadata=att_metadata,
-                    att_inputs=att_inputs,
-                    out=out,
-                    alloc_func=alloc_func,
-                )
-            return break_prefill_backend_forward(
-                graph=graph,
-                backend=self,
-                att_inputs=att_inputs,
-                out=out,
-                alloc_func=alloc_func,
-            )
-
-        cls.forward = wrapped
 
 
 class DecodeAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, AttInputs]):

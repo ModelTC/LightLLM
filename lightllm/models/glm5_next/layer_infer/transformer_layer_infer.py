@@ -428,13 +428,13 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             out = self.alloc_tensor(
                 (x.shape[0], self.tp_linear_num_heads, self.linear_head_dim), dtype=x.dtype, device=x.device
             )
-        return backend.forward(
-            infer_state,
-            infer_state.att_metadata[backend.att_config],
-            inputs,
+        self._run_att_backend(
+            backend=backend,
+            infer_state=infer_state,
+            att_inputs=inputs,
             out=out,
-            alloc_func=self.alloc_tensor,
         )
+        return out
 
     def _kda_post(self, core_output, raw_output_gate, infer_state, layer_weight):
         tokens = raw_output_gate.shape[0]

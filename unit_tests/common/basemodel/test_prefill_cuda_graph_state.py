@@ -8,8 +8,8 @@ import pytest
 import torch
 
 import lightllm.common.basemodel.hidden_collector as hidden_collector_module
-from lightllm.common.attention.backend.backend import DecodeAttentionBackend, PrefillAttentionBackend
-from lightllm.common.basemodel import prefill_cuda_graph as prefill_graph_mod
+from lightllm.common.attention.backend.backend import PrefillAttentionBackend
+from lightllm.common.basemodel import TransformerLayerInferTpl, prefill_cuda_graph as prefill_graph_mod
 from lightllm.common.basemodel.hidden_collector import LayerHiddenCollector
 from lightllm.common.basemodel.prefill_cuda_graph import (
     BreakableCudaGraph,
@@ -269,7 +269,13 @@ def test_capture_breakable_graph_cleans_state_on_enter_and_body_errors(monkeypat
     assert BreakableCudaGraph.current is None
 
 
-def test_prefill_backend_auto_wraps_and_refreshes_metadata(monkeypatch):
+def _make_dummy_layer() -> TransformerLayerInferTpl:
+    layer = TransformerLayerInferTpl.__new__(TransformerLayerInferTpl)
+    layer.alloc_tensor = torch.empty
+    return layer
+
+
+def test_run_att_backend_breaks_capture_and_refreshes_metadata(monkeypatch):
     events = []
     _patch_fake_cuda_graph(monkeypatch, events)
 
@@ -303,23 +309,9 @@ def test_prefill_backend_auto_wraps_and_refreshes_metadata(monkeypatch):
             out.copy_(att_inputs.q * att_inputs.nested.scale + att_metadata)
             return out
 
-    class DummyDecodeBackend(DecodeAttentionBackend):
-        def create_att_metadata(self, infer_state: SimpleNamespace):
-            return None
-
-        def forward(
-            self,
-            infer_state: SimpleNamespace,
-            att_metadata: object,
-            att_inputs: DummyInputs,
-            out: torch.Tensor,
-            alloc_func=torch.empty,
-        ) -> torch.Tensor:
-            out.copy_(att_inputs.q)
-            return out
-
+    layer = _make_dummy_layer()
     backend = DummyPrefillBackend(role="main", microbatch_index=0, att_config="cfg", build_info=None)
-    decode_backend = DummyDecodeBackend(role="main", microbatch_index=0, att_config="cfg", build_info=None)
+    assert "forward" not in backend.__dict__
     q = torch.ones((2, 3), dtype=torch.float32)
     scale = torch.full((2, 3), 2.0, dtype=torch.float32)
     inputs = DummyInputs(q=q, nested=NestedInputs(scale=scale))
@@ -330,19 +322,24 @@ def test_prefill_backend_auto_wraps_and_refreshes_metadata(monkeypatch):
     with monkeypatch.context() as ctx:
         ctx.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
         direct_out = torch.empty_like(q)
-        backend.forward(capture_state, 5.0, inputs, out=direct_out)
+        layer._run_att_backend(
+            backend=backend,
+            infer_state=SimpleNamespace(att_metadata={"cfg": 5.0}),
+            att_inputs=inputs,
+            out=direct_out,
+        )
         assert torch.equal(direct_out, torch.full_like(q, 7.0))
         assert len(calls) == 1
         calls.clear()
 
     with BreakableCudaGraph(mem_pool=object()) as graph:
-        with pytest.raises(AssertionError, match="preallocated Tensor out"):
-            backend.forward(capture_state, 10.0, inputs, out=None)
-        ret = backend.forward(capture_state, 10.0, inputs, out=out)
-        # DecodeAttentionBackend must not break prefill graph capture.
-        decode_backend.forward(capture_state, None, inputs, out=torch.empty_like(q))
+        layer._run_att_backend(
+            backend=backend,
+            infer_state=capture_state,
+            att_inputs=inputs,
+            out=out,
+        )
 
-    assert ret is out
     assert len(graph.steps) == 3
     assert calls == []
 
@@ -366,7 +363,7 @@ def test_prefill_backend_auto_wraps_and_refreshes_metadata(monkeypatch):
     assert [c[1] for c in calls] == [100.0, 200.0]
 
 
-def test_prefill_backend_supports_kwonly_out_class_patch_and_no_capture_state_pin(monkeypatch):
+def test_run_att_backend_supports_kwonly_out_and_no_capture_state_pin(monkeypatch):
     events = []
     _patch_fake_cuda_graph(monkeypatch, events)
 
@@ -386,44 +383,38 @@ def test_prefill_backend_supports_kwonly_out_class_patch_and_no_capture_state_pi
             out.copy_(att_inputs * att_metadata)
             return out
 
+    layer = _make_dummy_layer()
     backend = KwOnlyPrefillBackend(role="main", microbatch_index=0, att_config="k_cfg", build_info=None)
-    assert "forward" not in backend.__dict__
     x = torch.full((2, 3), 2.0)
     direct_out = torch.empty_like(x)
-    backend.forward(SimpleNamespace(), 3.0, x, out=direct_out)
+    layer._run_att_backend(
+        backend=backend,
+        infer_state=SimpleNamespace(att_metadata={"k_cfg": 3.0}),
+        att_inputs=x,
+        out=direct_out,
+    )
     assert torch.equal(direct_out, torch.full_like(x, 6.0))
-
-    # Class-level monkeypatch after instantiation must not be shadowed by an instance attribute.
-    class_hits = []
-    orig_cls_forward = KwOnlyPrefillBackend.forward
-
-    def class_patched_forward(self, infer_state, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
-        class_hits.append(att_metadata)
-        return orig_cls_forward(self, infer_state, att_metadata, att_inputs, out=out, alloc_func=alloc_func)
-
-    monkeypatch.setattr(KwOnlyPrefillBackend, "forward", class_patched_forward)
-    backend.forward(SimpleNamespace(), 4.0, x, out=direct_out)
-    assert class_hits == [4.0]
-    assert torch.equal(direct_out, torch.full_like(x, 8.0))
 
     # @eager_on_prefill_graph must not pin the capture-time infer_state.
     class _EphemeralState:
-        pass
+        def __init__(self, att_metadata: dict) -> None:
+            self.att_metadata = att_metadata
 
-    @eager_on_prefill_graph
-    def write_val(src: torch.Tensor, infer_state: object, dst: torch.Tensor) -> None:
-        dst.copy_(src + infer_state.bias)
-
-    capture_state = _EphemeralState()
+    capture_state = _EphemeralState(att_metadata={"k_cfg": 0.0})
     capture_ref = weakref.ref(capture_state)
     dst = torch.empty_like(x)
     with BreakableCudaGraph(mem_pool=object()) as graph:
-        write_val(src=x, infer_state=capture_state, dst=dst)
+        layer._run_att_backend(
+            backend=backend,
+            infer_state=capture_state,
+            att_inputs=x,
+            out=dst,
+        )
     del capture_state
     gc.collect()
     assert capture_ref() is None
-    graph.replay(SimpleNamespace(bias=5.0))
-    assert torch.equal(dst, torch.full_like(x, 7.0))
+    graph.replay(SimpleNamespace(att_metadata={"k_cfg": 5.0}))
+    assert torch.equal(dst, torch.full_like(x, 10.0))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -473,6 +464,7 @@ def test_cuda_zero_copy_strided_detach_and_backend_capture():
         assert not x.is_contiguous()
         x.add_(1.0)
 
+    layer = _make_dummy_layer()
     backend = StridedPrefillBackend(role="main", microbatch_index=0, att_config="s_cfg", build_info=None)
     src = torch.empty((16, 128), dtype=torch.float32, device="cuda")
     capture_state = SimpleNamespace(att_metadata={"s_cfg": 0.0})
@@ -480,9 +472,9 @@ def test_cuda_zero_copy_strided_detach_and_backend_capture():
         graph_src = torch.empty_like(src)
         a, b, c = (graph_src * 1.0).split([40, 40, 40, 8], dim=-1)[:3]
         out = torch.empty_like(a)
-        backend.forward(
+        layer._run_att_backend(
+            backend=backend,
             infer_state=capture_state,
-            att_metadata=0.0,
             att_inputs=StridedInputs(a=a, b=b, c=c),
             out=out,
         )

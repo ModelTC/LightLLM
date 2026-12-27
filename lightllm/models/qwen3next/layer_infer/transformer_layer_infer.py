@@ -109,13 +109,13 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
                 dtype=inputs.z.dtype,
                 device=inputs.z.device,
             )
-        return backend.forward(
-            infer_state,
-            infer_state.att_metadata[backend.att_config],
-            inputs,
+        self._run_att_backend(
+            backend=backend,
+            infer_state=infer_state,
+            att_inputs=inputs,
             out=out,
-            alloc_func=self.alloc_tensor,
         )
+        return out
 
     def _bind_func(self):
         self._bind_norm()

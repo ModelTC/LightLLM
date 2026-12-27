@@ -5,8 +5,9 @@ import torch
 import torch.distributed as dist
 from ..transformer_layer_infer import TransformerLayerInfer
 from ...infer_struct import InferStateInfo
+from ...prefill_cuda_graph import eager_on_prefill_graph
 from lightllm.distributed import all_reduce
-from typing import Tuple
+from typing import Any, Tuple
 
 
 class TransformerLayerInferTpl(TransformerLayerInfer):
@@ -105,3 +106,19 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
 
         input_embdings.add_(ffn_out.view(-1, self.embed_dim_))
         return input_embdings
+
+    @eager_on_prefill_graph
+    def _run_att_backend(
+        self,
+        backend: Any,
+        infer_state: InferStateInfo,
+        att_inputs: Any,
+        out: torch.Tensor,
+    ) -> None:
+        backend.forward(
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=att_inputs,
+            out=out,
+            alloc_func=self.alloc_tensor,
+        )

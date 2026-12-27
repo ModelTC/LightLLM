@@ -95,12 +95,12 @@ class LlamaTransformerLayerInfer(TransformerLayerInferTpl):
             sink_logits=None,
             alibi_slopes=None,
         )
-        output = backend.forward(
+        output = self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device)
+        self._run_att_backend(
+            backend=backend,
             infer_state=infer_state,
-            att_metadata=infer_state.att_metadata[backend.att_config],
             att_inputs=inputs,
-            out=self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device),
-            alloc_func=self.alloc_tensor,
+            out=output,
         )
         return output.view(q.shape)
 

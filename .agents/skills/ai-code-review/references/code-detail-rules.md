@@ -493,3 +493,60 @@ if getattr(args, "output_constraint_mode", None) == "xgrammar" and getattr(args,
 if args.output_constraint_mode == "xgrammar" and args.run_mode in ("normal", "prefill", "decode"):
     ...
 ```
+
+## D-16. New or modified model prefill paths must explicitly support `@eager_on_prefill_graph`
+
+- **Source.** Review-specific rule.
+- **Scope.** Newly added models or added/modified model prefill forward paths (`context_forward`, `context_attention_forward`, `_context_attention_kernel`, linear/sparse attention, multimodal feature injection, etc.; leave untouched legacy code alone).
+- **Checks**
+  - `PrefillAttentionBackend.forward` does not implicitly break graph capture; every dynamic step that cannot be captured inside Prefill CUDA Graph must explicitly go through `lightllm.common.basemodel.prefill_cuda_graph.eager_on_prefill_graph`.
+  - **Standard attention backend calls (no dynamic pre-attention logic).** Preallocate `out` inside the graph and invoke `TransformerLayerInferTpl._run_att_backend(backend=..., infer_state=..., att_inputs=..., out=...)` (which is already decorated with `@eager_on_prefill_graph`). Do **not** call `backend.forward(...)` directly on a prefill path.
+  - **Dynamic pre-attention or non-attention steps** (such as MLA KV decompression, Sparse MLA/QSA dynamic indexers, or multimodal feature injection that depend on runtime sequence lengths, cache metadata, or host sync). Encapsulate the dynamic logic in an **in-place, void (`-> None`) helper accepting an `infer_state` parameter** decorated with `@eager_on_prefill_graph`, keeping graph-capturable projections and `out` allocation in the caller.
+  - **No manual graph-capture plumbing.** Do not add `torch.cuda.is_current_stream_capturing()` branches or manual `CUDAGraph` splitting / `tensor_to_no_ref_tensor` calls inside model layers.
+  - **Exemptions.** Decode-only draft layers (`attention_config.prefill is None`) and standalone vision encoders (e.g., ViT) are exempt.
+
+```python
+# Avoid: calling backend.forward directly on a new model's prefill path breaks --enable_prefill_cudagraph.
+def _context_attention_kernel(self, q, kv, infer_state, layer_weight, out=None) -> torch.Tensor:
+    return backend.forward(
+        infer_state=infer_state,
+        att_metadata=infer_state.att_metadata[backend.att_config],
+        att_inputs=inputs,
+        out=self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device),
+        alloc_func=self.alloc_tensor,
+    )
+
+
+# Prefer 1: standard attention reuses TransformerLayerInferTpl._run_att_backend (@eager_on_prefill_graph).
+def _context_attention_kernel(self, q, kv, infer_state, layer_weight, out=None) -> torch.Tensor:
+    output = self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device)
+    self._run_att_backend(
+        backend=backend,
+        infer_state=infer_state,
+        att_inputs=inputs,
+        out=output,
+    )
+    return output
+
+
+# Prefer 2: dynamic pre-attention (indexer/decompression) or non-attention in-place ops use @eager_on_prefill_graph.
+def _context_attention_kernel(self, q, kv, infer_state, layer_weight, out=None) -> torch.Tensor:
+    if out is None:
+        out = self.alloc_tensor((q.shape[0], q.shape[1], self.v_head_dim), dtype=q.dtype, device=q.device)
+    self._custom_prefill_kernel(q=q, infer_state=infer_state, layer_weight=layer_weight, out=out)
+    return out
+
+
+@eager_on_prefill_graph
+def _custom_prefill_kernel(
+    self, q: torch.Tensor, infer_state: InferStateInfo, layer_weight: Any, out: torch.Tensor
+) -> None:
+    ...
+    backend.forward(
+        infer_state=infer_state,
+        att_metadata=infer_state.att_metadata[backend.att_config],
+        att_inputs=inputs,
+        out=out,
+        alloc_func=self.alloc_tensor,
+    )
+```

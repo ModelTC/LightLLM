@@ -1,6 +1,4 @@
-import os
 import torch
-import copy
 import bisect
 import triton
 import inspect
@@ -10,7 +8,6 @@ from typing import Any, Callable, List, Optional, Tuple
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
-from lightllm.distributed import dist_group_manager
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput
 from .infer_struct import InferStateInfo
 from .cuda_graph import CudaGraph
@@ -71,13 +68,14 @@ class BreakableCudaGraph:
 
 
 def eager_on_prefill_graph(fn: Callable) -> Callable:
-    """将带动态逻辑或非 attention 的原地算子标记为 Prefill 分段图中的 eager 步骤。
+    """将 Prefill 分段图中需在图外执行的原地算子（attention backend 调用、动态索引、多模态叠加等）标记为 eager 步骤。
 
     约定：
     1. 被装饰函数必须是原地写入（无返回值）的算子，所有输出张量由调用方在图内预分配后作为普通参数传入；
     2. 捕获期跳过函数体执行，仅将非 infer_state 入参中的 CUDA 张量转成无引用视图并注册回调；
        回放时用当步新的 infer_state 替换后直接执行原函数；
-    3. 常规 PrefillAttentionBackend 已在基类 __init_subclass__ 自动截断，本装饰器仅用于无法只在 backend.forward 处截断的特例。
+    3. 常规模型通过 TransformerLayerInferTpl._run_att_backend 统一复用本装饰器，
+       带动态前置逻辑或非 attention 的算子直接在对应方法上使用本装饰器。
     """
     sig = inspect.signature(fn)
     assert "infer_state" in sig.parameters, f"{fn.__qualname__} must accept an infer_state parameter"
@@ -102,32 +100,6 @@ def eager_on_prefill_graph(fn: Callable) -> Callable:
         graph.break_for_eager(run_eager=run_eager)
 
     return wrapped
-
-
-def break_prefill_backend_forward(
-    graph: BreakableCudaGraph,
-    backend: Any,
-    att_inputs: Any,
-    out: Optional[torch.Tensor],
-    alloc_func: Any = torch.empty,
-) -> torch.Tensor:
-    """Break CUDA graph capture for PrefillAttentionBackend.forward and run eagerly on replay."""
-    assert isinstance(out, torch.Tensor), "PrefillAttentionBackend.forward requires a preallocated Tensor out"
-    detached_inputs = _detach_value(value=att_inputs)
-    detached_out = _detach_value(value=out)
-
-    def run_eager(new_infer_state: InferStateInfo) -> None:
-        # 通过实例的 backend.forward 动态派发，保留外部对该入口的包装或覆写。
-        backend.forward(
-            infer_state=new_infer_state,
-            att_metadata=new_infer_state.att_metadata[backend.att_config],
-            att_inputs=detached_inputs,
-            out=detached_out,
-            alloc_func=alloc_func,
-        )
-
-    graph.break_for_eager(run_eager=run_eager)
-    return out
 
 
 class PrefillCudaGraph:
