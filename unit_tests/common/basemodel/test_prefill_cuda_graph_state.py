@@ -292,6 +292,53 @@ def test_capture_breakable_graph_cleans_state_on_enter_and_body_errors(monkeypat
     assert BreakableCudaGraph.current is None
 
 
+def test_qwen3_vl_deepstack_only_breaks_graph_for_active_deepstack_layers(monkeypatch):
+    from lightllm.models.qwen3_vl.triton_kernel import deepstack_multimodal_emb as ds_mod
+
+    events = []
+    _patch_fake_cuda_graph(monkeypatch, events)
+    applied = []
+    monkeypatch.setattr(
+        ds_mod,
+        "add_deepstack_embs",
+        lambda **kwargs: applied.append(
+            (kwargs["out"].data_ptr(), kwargs["deepstack_embs"].shape, kwargs["input_ids"])
+        ),
+    )
+
+    emb = torch.zeros((4, 8))
+    capture_state = SimpleNamespace(
+        cpu_embed_cache_tensor=torch.zeros((2, 4, 8)),  # 3 deepstack layers: 0, 1, 2
+        input_ids=torch.arange(4),
+        img_token_lens=torch.zeros((0,), dtype=torch.long),
+        img_start_token_ids=torch.zeros((0,), dtype=torch.long),
+        img_start_locs_in_cache=torch.zeros((0,), dtype=torch.long),
+    )
+    with BreakableCudaGraph(mem_pool=object()) as graph:
+        for layer_idx in range(6):
+            ds_mod.apply_deepstack_features(
+                input_embeddings=emb,
+                infer_state=capture_state,
+                layer_num=layer_idx,
+            )
+
+    # Only layers 0, 1, 2 break the graph -> 3 eager callbacks + 4 graph segments = 7 steps (not 13).
+    assert len(graph.steps) == 7
+    assert applied == []
+
+    replay_ids = torch.tensor([10, 11, 12, 13])
+    replay_state = SimpleNamespace(
+        cpu_embed_cache_tensor=torch.ones((2, 4, 8)),
+        input_ids=replay_ids,
+        img_token_lens=torch.tensor([2], dtype=torch.long),
+        img_start_token_ids=torch.tensor([10], dtype=torch.long),
+        img_start_locs_in_cache=torch.tensor([0], dtype=torch.long),
+    )
+    graph.replay(replay_state)
+    assert len(applied) == 3
+    assert all(ptr == emb.data_ptr() and ids is replay_ids for ptr, _, ids in applied)
+
+
 def _make_dummy_layer() -> TransformerLayerInferTpl:
     layer = TransformerLayerInferTpl.__new__(TransformerLayerInferTpl)
     layer.alloc_tensor = torch.empty

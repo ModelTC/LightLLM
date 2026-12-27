@@ -93,7 +93,6 @@ def add_deepstack_embs(
     return
 
 
-@eager_on_prefill_graph
 @torch.no_grad()
 def apply_deepstack_features(
     input_embeddings: torch.Tensor,
@@ -103,16 +102,29 @@ def apply_deepstack_features(
     """
     apply deepstack features for all images in qwen3-vl/qwen3-vl-moe
     """
-    # deepstack 层数取自 cache.shape[1]-1（Qwen3 为 3），并按 pre_layer 收集的
-    # img_*（实际含 images+audios）对对应 token 叠加 cache[:, layer_num+1, :]。
+    # deepstack 层数取自 cache.shape[1]-1（Qwen3 为 3），该维在服务启动时固定不变；
+    # 在进入 @eager_on_prefill_graph 之前先剪枝，避免无 deepstack 的深层无谓打断 prefill CUDA graph。
     # 音频本身没有 deepstack，语义上叠加量应为 0；依赖 copy_to_cache 在音频写入
     # 时将 cache[:, 1:, :] 置零，使误走此路径时数值上等价于不叠加。
-
     deepstack_num_layers = infer_state.cpu_embed_cache_tensor.shape[1] - 1
-
     if layer_num >= deepstack_num_layers:
         return
 
+    _apply_deepstack_features_eager(
+        input_embeddings=input_embeddings,
+        infer_state=infer_state,
+        layer_num=layer_num,
+    )
+    return
+
+
+@eager_on_prefill_graph
+@torch.no_grad()
+def _apply_deepstack_features_eager(
+    input_embeddings: torch.Tensor,
+    infer_state: Qwen3VLInferStateInfo,
+    layer_num: int,
+) -> None:
     add_deepstack_embs(
         out=input_embeddings,
         input_ids=infer_state.input_ids,
@@ -121,4 +133,3 @@ def apply_deepstack_features(
         img_start_token_ids=infer_state.img_start_token_ids,
         img_start_locs_in_cache=infer_state.img_start_locs_in_cache,
     )
-    return
