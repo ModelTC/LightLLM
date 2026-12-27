@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.basemodel import TpPartBaseModel, basemodel_tbo_infer
+from lightllm.common import tbo
+from lightllm.common.basemodel import TpPartBaseModel, basemodel
 from lightllm.common.basemodel.batch_objs import PostLayerOutput
 from lightllm.common.basemodel.hidden_collector import NoopHiddenCollector
 from lightllm.common.basemodel.infer_struct import GraphMode, InferStateInfo
@@ -22,6 +23,7 @@ from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep impo
     prefill_decode_overlap as ep_overlap,
     prefill_decode_sync as ep,
 )
+from lightllm.common.tbo import TboScheduler
 from lightllm.models.deepseek2.layer_infer import transformer_layer_infer as ds2
 from lightllm.models.deepseek_v4.layer_infer import transformer_layer_infer as v4
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
@@ -30,11 +32,6 @@ from lightllm.models.qwen3_moe.layer_infer import transformer_layer_infer as qwe
 from lightllm.models.qwen3_moe_mtp.layer_infer.transformer_layer_infer import Qwen3MOEMTPTransformerLayerInfer
 from lightllm.models.qwen3_vl_moe.layer_infer.transformer_layer_infer import Qwen3VLMOETransformerLayerInfer
 from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import Qwen3NextTransformerLayerInfer
-
-
-def _run_tbo(fn, states):
-    runner = TpPartBaseModel.__new__(TpPartBaseModel)
-    return runner._run_tbo_microbatches(fn=fn, infer_states=tuple(states))
 
 
 @pytest.mark.parametrize("steps", [(0, 0), (0, 3), (3, 1), (2, 2)])
@@ -47,13 +44,12 @@ def test_scheduler_preserves_order_and_drains_uneven_forwards(steps):
         batch = state.microbatch_index
         for _ in range(steps[batch]):
             events.append(batch)
-            state.yield_microbatch()
+            TboScheduler.yield_microbatch()
             assert get_ident() == caller
         return batch
 
     states = [_state(i, False) for i in range(2)]
-    assert _run_tbo(forward, states) == (0, 1)
-    assert all(state.peer_greenlet is None for state in states)
+    assert TboScheduler.run(forward, states) == (0, 1)
     assert events == [batch for step in range(max(steps)) for batch in range(2) if step < steps[batch]]
 
 
@@ -63,27 +59,25 @@ def test_only_yield_microbatch_suspends_nested_calls():
     def dense(x):
         return x + 1
 
-    def moe(x, state):
+    def moe(x):
         trace.append(("dispatch", x))
-        state.yield_microbatch()
+        TboScheduler.yield_microbatch()
         trace.append(("combine", x))
-        state.yield_microbatch()
+        TboScheduler.yield_microbatch()
         return x * 2
 
     def forward(state):
         x = state.microbatch_index
         trace.append(("attention", x))
         hidden = dense(x)
-        output = moe(hidden, state)
+        output = moe(hidden)
         return x + output
 
     single_state = _state(0, False)
-    assert forward(single_state) == 2
-    assert single_state.peer_greenlet is None
+    assert TboScheduler.run(forward, (single_state,)) == (2,)
     trace.clear()
     states = [_state(i, False) for i in range(2)]
-    assert _run_tbo(forward, states) == (2, 5)
-    assert all(state.peer_greenlet is None for state in states)
+    assert TboScheduler.run(forward, states) == (2, 5)
     assert trace == [
         ("attention", 0),
         ("dispatch", 1),
@@ -99,16 +93,15 @@ def test_error_closes_both_forwards():
 
     def forward(state):
         try:
-            state.yield_microbatch()
+            TboScheduler.yield_microbatch()
             raise RuntimeError("boom")
         finally:
             closed.append(state.microbatch_index)
 
     states = [_state(i, False) for i in range(2)]
     with pytest.raises(RuntimeError, match="boom"):
-        _run_tbo(forward, states)
+        TboScheduler.run(forward, states)
     assert closed == [0, 1]
-    assert all(state.peer_greenlet is None for state in states)
 
 
 def _state(index, prefill):
@@ -140,14 +133,14 @@ def _model(layers, weights):
 
 def test_prefill_error_closes_suspended_peer_before_leaving_cache(monkeypatch):
     events = []
-    monkeypatch.setattr(basemodel_tbo_infer.g_cache_manager, "cache_env_in", lambda: events.append("enter"))
-    monkeypatch.setattr(basemodel_tbo_infer.g_cache_manager, "cache_env_out", lambda: events.append("exit"))
+    monkeypatch.setattr(basemodel.g_cache_manager, "cache_env_in", lambda: events.append("enter"))
+    monkeypatch.setattr(basemodel.g_cache_manager, "cache_env_out", lambda: events.append("exit"))
 
     def fail(hidden, state, weight):
         if state.microbatch_index:
             raise ValueError("dispatch failed")
         try:
-            state.yield_microbatch()
+            TboScheduler.yield_microbatch()
         finally:
             events.append("release")
 
@@ -156,13 +149,13 @@ def test_prefill_error_closes_suspended_peer_before_leaving_cache(monkeypatch):
     with pytest.raises(ValueError, match="dispatch failed"):
         model._prefill_forward(states)
     assert events == ["enter", "release", "exit"]
-    assert all(state.peer_greenlet is None for state in states)
 
 
-def test_tbo_prefill_leaves_cache_before_post_infer(monkeypatch):
+@pytest.mark.parametrize("batch_count", [1, 2])
+def test_prefill_leaves_cache_before_post_infer(monkeypatch, batch_count):
     events = []
-    monkeypatch.setattr(basemodel_tbo_infer.g_cache_manager, "cache_env_in", lambda: events.append("enter"))
-    monkeypatch.setattr(basemodel_tbo_infer.g_cache_manager, "cache_env_out", lambda: events.append("exit"))
+    monkeypatch.setattr(basemodel.g_cache_manager, "cache_env_in", lambda: events.append("enter"))
+    monkeypatch.setattr(basemodel.g_cache_manager, "cache_env_out", lambda: events.append("exit"))
     layer = SimpleNamespace(
         context_forward=lambda hidden, state, weight: events.append(f"layer{state.microbatch_index}") or hidden
     )
@@ -176,9 +169,12 @@ def test_tbo_prefill_leaves_cache_before_post_infer(monkeypatch):
         token_forward=lambda hidden, state, *_: events.append(f"post{state.microbatch_index}")
         or PostLayerOutput(hidden),
     )
-    states = (_state(0, True), _state(1, True))
+    states = tuple(_state(i, True) for i in range(batch_count))
     model._prefill_forward(states)
-    assert events == ["pre0", "pre1", "enter", "layer0", "layer1", "exit", "post0", "post1"]
+    expected_pre = [f"pre{i}" for i in range(batch_count)]
+    expected_layers = [f"layer{i}" for i in range(batch_count)]
+    expected_post = [f"post{i}" for i in range(batch_count)]
+    assert events == [*expected_pre, "enter", *expected_layers, "exit", *expected_post]
 
 
 def test_direct_run_prefill_and_decode_disable_grad():
@@ -231,11 +227,14 @@ def _mock_experts(monkeypatch, events, prefill, is_v4):
     impl._prepare_expert_execution = lambda topk_weights, topk_ids, **_: (topk_weights, topk_ids + 1)
     captured = []
     monkeypatch.setattr(fused_moe_weight, "get_moe_capture_callback", lambda *_: captured.append)
-    monkeypatch.setattr(ep_overlap, "per_token_group_quant_fp8", lambda x, *args, **kw: (x, None))
+    monkeypatch.setattr(
+        ep_overlap,
+        "per_token_group_quant_fp8",
+        lambda *args, **kw: (kw.get("x", args[0] if args else None), None),
+    )
     monkeypatch.setattr(ep_overlap, "get_mk_alignment_for_contiguous_layout", lambda: 128)
     monkeypatch.setattr(ep_overlap, "get_deepep_num_max_dispatch_tokens_per_rank_prefill", lambda: 128)
     monkeypatch.setattr(ep_overlap, "get_deepep_num_max_dispatch_tokens_per_rank_decode", lambda: 16)
-    monkeypatch.setattr(ep_overlap, "use_full_deepgemm_sms", lambda *args, **kw: nullcontext())
     captures = iter(range(8))
     monkeypatch.setitem(
         sys.modules, "deep_ep", SimpleNamespace(ElasticBuffer=SimpleNamespace(capture=captures.__next__))
@@ -410,7 +409,7 @@ def test_two_batch_forward_preserves_tp_and_dense_ffn(monkeypatch, cls, is_moe):
         num_fused_shared_experts=0,
     )
     states = [_state(i, False) for i in range(2)]
-    outputs = _run_tbo(lambda state: layer._ffn(state.input_ids, state, weight), states)
+    outputs = TboScheduler.run(lambda state: layer._ffn(state.input_ids, state, weight), states)
     for output, state in zip(outputs, states):
         gathered = state.input_ids + 1
         expected = gathered * 2 if is_moe else gathered * 3
@@ -436,14 +435,14 @@ def test_routed_output_is_ready_before_ffn_postprocessing(monkeypatch, cls):
         layer._compute_shared_expert = lambda x, *_: x * 3
         scale = 5
     states = [_state(i, False) for i in range(2)]
-    results = _run_tbo(lambda state: layer._ffn(state.input_ids, state, weight), states)
+    results = TboScheduler.run(lambda state: layer._ffn(state.input_ids, state, weight), states)
     for result, state in zip(results, states):
         torch.testing.assert_close(result, state.input_ids * scale)
     assert events[-2:] == ["done0", "done1"]
 
 
 def test_single_microbatch_runs_inline_without_greenlet(monkeypatch):
-    monkeypatch.setitem(sys.modules, "greenlet", None)
+    monkeypatch.setattr(tbo, "greenlet", None)
     layer = SimpleNamespace(token_forward=lambda hidden, state, weight: hidden + 1)
     model = _model([layer], [None])
     single_state = _state(0, False)
@@ -453,7 +452,6 @@ def test_single_microbatch_runs_inline_without_greenlet(monkeypatch):
     pair = (_state(0, False), _state(1, False))
     with pytest.raises(ModuleNotFoundError, match="greenlet"):
         model._decode_forward(pair)
-    assert all(state.peer_greenlet is None for state in pair)
 
 
 def test_unrelated_outer_greenlet_does_not_activate_tbo():
@@ -461,22 +459,22 @@ def test_unrelated_outer_greenlet_does_not_activate_tbo():
     observed = []
 
     def token_forward(hidden, state, weight):
-        observed.append((state.is_microbatch_overlap, state.peer_greenlet is None))
-        state.yield_microbatch()
+        observed.append(TboScheduler.is_active())
+        TboScheduler.yield_microbatch()
         return hidden + 1
 
     model = _model([SimpleNamespace(token_forward=token_forward)], [None])
 
     def outer():
         state = _state(0, False)
-        observed.append((state.is_microbatch_overlap, state.peer_greenlet is None))
-        state.yield_microbatch()
+        observed.append(TboScheduler.is_active())
+        TboScheduler.yield_microbatch()
         (output,) = model._decode_forward((state,))
         return output.logits
 
     result = greenlet.greenlet(outer).switch()
     torch.testing.assert_close(result, torch.full((1, 4), 2.0))
-    assert observed == [(False, True), (False, True)]
+    assert observed == [False, False]
 
 
 def test_first_runner_error_before_peer_starts_skips_unstarted_peer():
@@ -494,9 +492,8 @@ def test_first_runner_error_before_peer_starts_skips_unstarted_peer():
 
     states = [_state(i, False) for i in range(2)]
     with pytest.raises(RuntimeError, match="early failure"):
-        _run_tbo(forward, states)
+        TboScheduler.run(forward, states)
     assert events == [("start", 0), ("finally", 0)]
-    assert all(state.peer_greenlet is None for state in states)
 
 
 @pytest.mark.parametrize("draft", [False, True])
@@ -507,7 +504,7 @@ def test_qwen_moe_subclass_finishes_its_own_forward_after_combine(draft):
     layer._ffn_norm = lambda x, *_: x
 
     def ffn(x, state, _):
-        state.yield_microbatch()
+        TboScheduler.yield_microbatch()
         return x * 2
 
     layer._ffn = ffn
@@ -540,7 +537,9 @@ def test_mega_moe_bypasses_split_dispatch_and_returns_a_tensor(monkeypatch):
     model = _model([layer], [weight])
     states = [_state(i, False) for i in range(2)]
     monkeypatch.setattr(ep_entry, "use_sm100_mega_moe", lambda _: True)
-    monkeypatch.setattr(ep_entry, "mega_moe_impl", lambda x, *_: events.append(len(x)) or x * 2)
+    monkeypatch.setattr(
+        ep_entry, "mega_moe_impl", lambda hidden_states, **_: events.append(len(hidden_states)) or hidden_states * 2
+    )
     results = model._decode_forward(tuple(states))
     assert events == [1, 2]
     for result, state in zip(results, states):
@@ -557,7 +556,7 @@ def test_decode_graph_replays_two_suspended_forwards_with_independent_outputs():
         comm.wait_stream(compute)
         with torch.cuda.stream(comm):
             received = hidden * 2
-        state.yield_microbatch()
+        TboScheduler.yield_microbatch()
         compute.wait_stream(comm)
         return hidden + received
 
@@ -570,7 +569,6 @@ def test_decode_graph_replays_two_suspended_forwards_with_independent_outputs():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         outputs = model._decode_forward(tuple(states))
-    assert all(state.peer_greenlet is None for state in states)
     assert outputs[0].logits.data_ptr() != outputs[1].logits.data_ptr()
     for step in (1, 2):
         for index, state in enumerate(states):
@@ -632,17 +630,16 @@ def test_fused_experts_impl_exposes_explicit_signature():
     for fn in (ep.fused_experts_impl, ep_overlap.fused_experts_overlap_impl):
         impl_params = inspect.signature(fn).parameters
         assert "hidden_states" in impl_params and "origin_num_routed_experts" in impl_params
+        assert "yield_microbatch_fn" not in impl_params
         assert all(
             param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
             for param in impl_params.values()
         )
-    assert "yield_microbatch_fn" not in inspect.signature(ep.fused_experts_impl).parameters
-    assert "yield_microbatch_fn" in inspect.signature(ep_overlap.fused_experts_overlap_impl).parameters
 
 
 @pytest.mark.parametrize("prefill", [False, True])
 def test_single_batch_moe_skips_overlap_and_greenlet(monkeypatch, prefill):
-    monkeypatch.setitem(sys.modules, "greenlet", None)
+    monkeypatch.setattr(tbo, "greenlet", None)
     seen_full_sms = []
     monkeypatch.setattr(ep, "per_token_group_quant_fp8", lambda x, *args, **kw: (x, x))
     monkeypatch.setattr(ep, "get_mk_alignment_for_contiguous_layout", lambda: 128)
@@ -710,7 +707,7 @@ def test_cuda_graph_capture_decode_and_replay_two_microbatches(monkeypatch):
         comm.wait_stream(compute)
         with torch.cuda.stream(comm):
             received = hidden * 2
-        state.yield_microbatch()
+        TboScheduler.yield_microbatch()
         compute.wait_stream(comm)
         return hidden + received
 
@@ -729,7 +726,6 @@ def test_cuda_graph_capture_decode_and_replay_two_microbatches(monkeypatch):
         max_len_in_batch=16,
     )
     captured = cuda_graph.capture_decode(model._decode_forward, captured_states)
-    assert all(state.peer_greenlet is None for state in captured_states)
     assert captured[0].logits.data_ptr() != captured[1].logits.data_ptr()
     for state, output in zip(captured_states, captured):
         torch.testing.assert_close(output.logits, state.input_ids * 9)

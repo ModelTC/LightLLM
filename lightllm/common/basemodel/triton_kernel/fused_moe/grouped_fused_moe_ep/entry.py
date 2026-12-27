@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 
 import torch
 
+from lightllm.common.tbo import TboScheduler
 from lightllm.distributed import dist_group_manager
 
 from . import prefill_decode_overlap, prefill_decode_sync
@@ -32,7 +33,6 @@ def fused_experts(
     clamp_up_add_one: bool = True,
     shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
     origin_num_routed_experts: Optional[int] = None,
-    yield_microbatch_fn: Optional[Callable[[], None]] = None,
 ) -> torch.Tensor:
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
     check_ep_expert_dtype(quant_method)
@@ -41,10 +41,17 @@ def fused_experts(
             raise NotImplementedError("FP4 Mega MoE does not support clamped SwiGLU")
         # Mega MoE has no split combine, so the shared expert cannot overlap it.
         shared = shared_expert_func() if shared_expert_func is not None else None
-        routed = mega_moe_impl(hidden_states, w13, w2, topk_weights, topk_idx, quant_method)
+        routed = mega_moe_impl(
+            hidden_states=hidden_states,
+            w13=w13,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_idx,
+            quant_method=quant_method,
+        )
         return routed if shared is None else routed + shared
 
-    if yield_microbatch_fn is not None:
+    if TboScheduler.is_active():
         return prefill_decode_overlap.fused_experts_overlap_impl(
             hidden_states=hidden_states,
             w1=w13.weight,
@@ -56,7 +63,6 @@ def fused_experts(
             block_size_k=quant_method.block_size,
             buffer=dist_group_manager.ep_buffer,
             is_prefill=bool(is_prefill),
-            yield_microbatch_fn=yield_microbatch_fn,
             use_fp8_w8a8=True,
             use_fp8_all2all=True,
             use_int8_w8a16=False,
