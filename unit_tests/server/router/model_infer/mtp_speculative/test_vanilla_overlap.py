@@ -16,9 +16,10 @@ class _DraftModel:
     def __init__(self):
         self.decode_batch_sizes = []
 
-    def _microbatch_overlap_decode_cuda(self, input0, input1):
+    def _run_decode(self, inputs):
+        input0, input1 = inputs
         self.decode_batch_sizes.append((input0.batch_size, input1.batch_size))
-        return tuple(
+        return [
             ModelOutput(
                 logits=torch.arange(
                     model_input.batch_size,
@@ -32,8 +33,8 @@ class _DraftModel:
                     )
                 ),
             )
-            for model_input in (input0, input1)
-        )
+            for model_input in inputs
+        ]
 
 
 def test_dp_vanilla_no_att_supports_zero_dynamic_draft_step():

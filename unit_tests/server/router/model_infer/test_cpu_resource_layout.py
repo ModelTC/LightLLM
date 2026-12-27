@@ -66,6 +66,7 @@ CASES = [
     ("qwen_head", "fp8kv_sph", Qwen3NextTpPartModel),
     ("qwen_tensor", "fp8kv_spt", Qwen3NextTpPartModel),
     ("glm", "None", Glm5NextTpPartModel),
+    ("dense", "nvfp4kv", LlamaTpPartModel),
 ]
 
 

@@ -6,7 +6,7 @@ from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
 from lightllm.models.deepseek2.layer_infer.transformer_layer_infer import Deepseek2TransformerLayerInfer
 from lightllm.models.deepseek3_2.layer_weights.transformer_layer_weight import Deepseek3_2TransformerLayerWeight
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_forward
-from lightllm.models.deepseek2.triton_kernel.rotary_emb import rotary_emb_fwd
+from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.common.attention.backend.backends.sparse_mla.rope import (
     RopeSparseMLADecodeAttInputs,
     RopeSparseMLAAttConfig,
@@ -15,6 +15,7 @@ from lightllm.common.attention.backend.backends.sparse_mla.rope import (
 from lightllm.models.deepseek3_2.triton_kernel.act_quant import act_quant
 from lightllm.models.deepseek3_2.triton_kernel.destindex_copy_indexer_ks import destindex_copy_indexer_ks
 from lightllm.models.deepseek3_2.triton_kernel.extract_indexer_ks import extract_indexer_ks
+from lightllm.utils import envs_utils
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.distributed import all_gather_into_tensor
 
@@ -72,11 +73,10 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             out=cache_kv[:, :, : self.kv_lora_rank],
         )
 
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q_rope,
             cache_kv[:, :, self.kv_lora_rank :],
-            infer_state.position_cos,
-            infer_state.position_sin,
         )
         return q, cache_kv
 
@@ -185,6 +185,16 @@ class NsaInfer:
         self.index_n_heads_scale = (self.index_n_heads ** -0.5) * self.softmax_scale
         self.tp_world_size_ = tp_world_size
         self.tp_index_n_heads = self.index_n_heads // self.tp_world_size_
+        self.init_rope()
+
+    def init_rope(self):
+        # The indexer (NeoX) and MLA (GPT-J) share the same cos/sin tables.
+        rope_config = RopeConfig.from_hf_config(
+            self.network_config_,
+            head_dim=self.qk_rope_head_dim,
+            max_position=self.network_config_["max_seq_length"],
+        )
+        self.rope = get_rope(rope_config, dtype=envs_utils.get_llm_data_type())
 
     def _get_indices(
         self,
@@ -197,7 +207,7 @@ class NsaInfer:
 
         if self.tp_world_size_ > 1:
             q_merge = torch.empty(
-                size=(self.tp_world_size_ * q.numel()),
+                size=(self.tp_world_size_ * q.numel(),),
                 dtype=q.dtype,
                 device=q.device,
             )
@@ -306,14 +316,10 @@ class NsaInfer:
 
         k = layer_weight.k_norm_(k, eps=self.eps)
 
-        # 为什么 indexer 和主模型用的q k 的 rotary的排布方式不一样，这不是脱裤子放屁麻。
-        from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
-
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q[:, :, : self.qk_rope_head_dim],
             k[:, None, : self.qk_rope_head_dim],
-            infer_state.position_cos,
-            infer_state.position_sin,
         )
 
         q = self._rotate_activation(q)

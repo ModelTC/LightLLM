@@ -123,6 +123,16 @@ HTTP 503。``/healthz`` 使用 ``/health`` 的聚合结果。
 普通请求使用 ``leastconn`` 转发，不依据上述探测结果摘除 worker。推理请求关闭代理
 自动重试，避免已提交的非幂等请求被重复发送。SSE 直接流式转发。
 
+HAProxy 客户端侧 HTTP keep-alive 空闲超时（``timeout http-keep-alive``）默认为 ``10s``。
+当上游客户端连接池的空闲超时高于 10 秒时，可通过环境变量
+``LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT``（主变量）或兼容回退变量
+``LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT`` 覆盖，避免 HAProxy 先发送 FIN/RST 引发
+连接复用竞态。要求值为 ``>= 1`` 的整数（单位：秒；空值或纯空白会跳过；非整数或小于 1
+会在启动时抛出 ``ValueError``，且主变量存在非法值时不会回退到备用变量；超出 HAProxy 2.8
+单项 timer 上限 ``2147483s`` 会在 ``haproxy -c`` 校验阶段失败）。修改后需重启 PD Master
+生效。由于 HAProxy 启用了 ``option http-server-close``，该超时仅作用于客户端到 HAProxy
+的连接，后端 worker 连接仍会在每次响应后关闭。
+
 部署示例
 --------
 

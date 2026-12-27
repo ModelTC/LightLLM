@@ -192,18 +192,29 @@ def test_cumprod_scores_kernel(max_draft_step: int):
         ],
     )
     scores_clone = scores.clone()
+    packed_scores = torch.empty(
+        size=(req_num * (max_draft_step + 1),),
+        dtype=scores_clone.dtype,
+        device=scores_clone.device,
+    )
     _fwd_kernel_cumprod_scores[(req_num,)](
         req_to_next_token_scores=scores_clone,
         req_to_next_token_scores_stride=scores_clone.stride(0),
         b_req_idx=b_req_idx,
         max_draft_step=max_draft_step,
+        packed_scores=packed_scores,
         BLOCK_SIZE=triton.next_power_of_2(max_draft_step + 1),
+        PACKED_ROWS_PER_REQ=max_draft_step + 1,
         num_warps=1,
         num_stages=1,
     )
     expected = _reference_cumprod_scores(scores, b_req_idx, max_draft_step)
+    assert torch.equal(input=scores_clone, other=scores)
     assert torch.allclose(
-        scores_clone[:, : max_draft_step + 1], expected[:, : max_draft_step + 1], rtol=1e-5, atol=1e-5
+        input=packed_scores,
+        other=expected[:req_num, : max_draft_step + 1].flatten(),
+        rtol=1e-5,
+        atol=1e-5,
     )
 
 
@@ -211,20 +222,28 @@ def test_cumprod_scores_clamps_invalid_values():
     max_draft_step = 2
     req_num = 1
     scores, b_req_idx = _make_batch_scores(req_num, max_draft_step, rows=[[1.0, 0.0, 1.5]])
+    raw_scores = scores.clone()
+    packed_scores = torch.empty(
+        size=(req_num * (max_draft_step + 1),),
+        dtype=scores.dtype,
+        device=scores.device,
+    )
     _fwd_kernel_cumprod_scores[(req_num,)](
         req_to_next_token_scores=scores,
         req_to_next_token_scores_stride=scores.stride(0),
         b_req_idx=b_req_idx,
         max_draft_step=max_draft_step,
+        packed_scores=packed_scores,
         BLOCK_SIZE=triton.next_power_of_2(max_draft_step + 1),
+        PACKED_ROWS_PER_REQ=max_draft_step + 1,
         num_warps=1,
         num_stages=1,
     )
-    row = scores[0, : max_draft_step + 1]
-    # Index 0 is the always-accepted target sample; clamping applies only to drafts.
-    assert row[0].item() == pytest.approx(1.0)
-    assert row[1].item() == pytest.approx(0.01, rel=1e-4)
-    assert row[2].item() == pytest.approx(0.01 * 0.99, rel=1e-4)
+    # Input scores remain untouched; clamping applies only to drafts in packed_scores.
+    assert torch.equal(input=scores, other=raw_scores)
+    assert packed_scores[0].item() == pytest.approx(1.0)
+    assert packed_scores[1].item() == pytest.approx(0.01, rel=1e-4)
+    assert packed_scores[2].item() == pytest.approx(0.01 * 0.99, rel=1e-4)
 
 
 def test_cumprod_scores_clamps_boundary_values():
@@ -232,23 +251,30 @@ def test_cumprod_scores_clamps_boundary_values():
     req_num = 1
     scores, b_req_idx = _make_batch_scores(req_num, max_draft_step, rows=[[1.0, 0.995, 0.005, 0.5]])
     raw_scores = scores.clone()
+    packed_scores = torch.empty(
+        size=(req_num * (max_draft_step + 1),),
+        dtype=scores.dtype,
+        device=scores.device,
+    )
     _fwd_kernel_cumprod_scores[(req_num,)](
         req_to_next_token_scores=scores,
         req_to_next_token_scores_stride=scores.stride(0),
         b_req_idx=b_req_idx,
         max_draft_step=max_draft_step,
+        packed_scores=packed_scores,
         BLOCK_SIZE=triton.next_power_of_2(max_draft_step + 1),
+        PACKED_ROWS_PER_REQ=max_draft_step + 1,
         num_warps=1,
         num_stages=1,
     )
     expected = _reference_cumprod_scores(raw_scores, b_req_idx, max_draft_step)
-    row = scores[0, : max_draft_step + 1]
-    assert torch.allclose(row, expected[0, : max_draft_step + 1], rtol=1e-5, atol=1e-5)
+    assert torch.equal(input=scores, other=raw_scores)
+    assert torch.allclose(input=packed_scores, other=expected[0, : max_draft_step + 1], rtol=1e-5, atol=1e-5)
     # Draft scores 0.995 and 0.005 clamp to 0.99 and 0.01.
-    assert row[0].item() == pytest.approx(1.0)
-    assert row[1].item() == pytest.approx(0.99, rel=1e-4)
-    assert row[2].item() == pytest.approx(0.99 * 0.01, rel=1e-4)
-    assert row[3].item() == pytest.approx(0.99 * 0.01 * 0.5, rel=1e-4)
+    assert packed_scores[0].item() == pytest.approx(1.0)
+    assert packed_scores[1].item() == pytest.approx(0.99, rel=1e-4)
+    assert packed_scores[2].item() == pytest.approx(0.99 * 0.01, rel=1e-4)
+    assert packed_scores[3].item() == pytest.approx(0.99 * 0.01 * 0.5, rel=1e-4)
 
 
 def test_sample_select_count():
@@ -340,6 +366,120 @@ def test_sample_picks_highest_cumprod_rows():
     # top-2 scores are both 0.99 at mtp_index==0 (req0 and req1 main rows)
     assert select[0].item() == 1
     assert select[2].item() == 1
+
+
+@pytest.mark.parametrize(
+    argnames="max_draft_step,pre_draft_step,dynamic_batch_size",
+    argvalues=[(3, 0, 2), (3, 2, 0), (3, 2, 5), (3, 3, 0), (3, 3, 6), (2, 1, 3)],
+)
+def test_packed_scores_with_reordered_slots_and_short_drafts(
+    max_draft_step: int,
+    pre_draft_step: int,
+    dynamic_batch_size: int,
+):
+    full_rows_per_req = max_draft_step + 1
+    raw_scores = torch.tensor(
+        data=[[0.0, 0.0, 0.5, 0.2], [0.0, 0.7, 0.5, 0.4], [0.0, 1.2, 0.8, 0.7]],
+        device="cuda",
+        dtype=torch.float32,
+    )[:, :full_rows_per_req].contiguous()
+    scores = raw_scores.clone()
+    req_slot_ids = torch.tensor(data=[2, 0], device="cuda", dtype=torch.int32)
+    b_req_idx = req_slot_ids.repeat_interleave(repeats=full_rows_per_req)
+    expected_scores = _reference_cumprod_scores(
+        req_to_next_token_scores=raw_scores,
+        b_req_idx=b_req_idx,
+        max_draft_step=max_draft_step,
+    )
+    packed_rows_per_req = pre_draft_step + 1
+    packed_topk_indices = (
+        expected_scores.index_select(dim=0, index=req_slot_ids.long())[:, :packed_rows_per_req]
+        .flatten()
+        .topk(k=dynamic_batch_size)
+        .indices
+    )
+    expected_mask = torch.zeros(size=(req_slot_ids.numel() * full_rows_per_req,), dtype=torch.int32, device="cuda")
+    expected_mask[
+        (packed_topk_indices // packed_rows_per_req) * full_rows_per_req + packed_topk_indices % packed_rows_per_req
+    ] = 1
+
+    actual_mask = sample_dynamic_mtp_row_mask(
+        dynamic_batch_size=dynamic_batch_size,
+        b_req_idx=b_req_idx,
+        req_to_next_token_scores=scores,
+        max_draft_step=max_draft_step,
+        pre_draft_step=pre_draft_step,
+    )
+    torch.testing.assert_close(actual=scores, expected=raw_scores)
+    assert torch.equal(input=actual_mask, other=expected_mask)
+
+
+@pytest.mark.parametrize(
+    argnames="max_draft_step,pre_draft_step,dynamic_batch_size",
+    argvalues=[(5, 2, 129), (4, 4, 129)],
+)
+def test_sample_dynamic_mtp_row_mask_multi_cta(
+    max_draft_step: int,
+    pre_draft_step: int,
+    dynamic_batch_size: int,
+):
+    req_num = 50
+    pool_size = 64
+    full_rows_per_req = max_draft_step + 1
+    packed_rows_per_req = pre_draft_step + 1
+
+    generator = torch.Generator(device="cuda")
+    generator.manual_seed(0)
+    raw_scores = (
+        torch.rand(
+            size=(pool_size, full_rows_per_req + 2),
+            generator=generator,
+            device="cuda",
+            dtype=torch.float32,
+        )
+        * 1.4
+        - 0.1
+    )
+    scores = raw_scores.clone()
+    req_slot_ids = torch.randperm(n=pool_size, generator=generator, device="cuda", dtype=torch.int32)[:req_num]
+    b_req_idx = req_slot_ids.repeat_interleave(repeats=full_rows_per_req)
+
+    expected_scores = _reference_cumprod_scores(
+        req_to_next_token_scores=raw_scores,
+        b_req_idx=b_req_idx,
+        max_draft_step=max_draft_step,
+    )
+    expected_flat_scores = expected_scores.index_select(dim=0, index=req_slot_ids.long())[
+        :, :packed_rows_per_req
+    ].flatten()
+
+    actual_mask = sample_dynamic_mtp_row_mask(
+        dynamic_batch_size=dynamic_batch_size,
+        b_req_idx=b_req_idx,
+        req_to_next_token_scores=scores,
+        max_draft_step=max_draft_step,
+        pre_draft_step=pre_draft_step,
+    )
+    actual_mask_repeat = sample_dynamic_mtp_row_mask(
+        dynamic_batch_size=dynamic_batch_size,
+        b_req_idx=b_req_idx,
+        req_to_next_token_scores=scores,
+        max_draft_step=max_draft_step,
+        pre_draft_step=pre_draft_step,
+    )
+
+    assert torch.equal(input=scores, other=raw_scores)
+    assert torch.equal(input=actual_mask, other=actual_mask_repeat)
+    assert int(actual_mask.sum().item()) == dynamic_batch_size
+    assert bool(torch.all((actual_mask == 0) | (actual_mask == 1)).item())
+    actual_mask_2d = actual_mask.view(req_num, full_rows_per_req)
+    if pre_draft_step < max_draft_step:
+        assert int(actual_mask_2d[:, packed_rows_per_req:].sum().item()) == 0
+    _assert_topk_mask(
+        select=actual_mask_2d[:, :packed_rows_per_req].flatten(),
+        flat_scores=expected_flat_scores,
+        dynamic_batch_size=dynamic_batch_size,
+    )
 
 
 def test_sample_single_request():

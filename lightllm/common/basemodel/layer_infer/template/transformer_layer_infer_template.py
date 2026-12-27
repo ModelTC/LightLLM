@@ -125,6 +125,8 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
             pre_capture_graph.__exit__(None, None, None)
 
             def get_o_shape_dtype_device():
+                import gc
+
                 # 在一个新的 graph 中尝试运行，并不是为了捕获图，是为了尝试得到 o 的形状等信息
                 with torch.cuda.graph(cuda_graph=torch.cuda.CUDAGraph()):
                     __o = self._context_attention_kernel(_q, _cache_kv, infer_state, layer_weight)
@@ -133,10 +135,9 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
                     o_device = __o.device
                     del __o
 
-                    import gc
-
-                    gc.collect()
-                    torch.cuda.empty_cache()
+                # 在退出流捕获后再回收临时对象，避免 GC 析构同步 CUDA 破坏捕获状态。
+                gc.collect()
+                torch.cuda.empty_cache()
                 return o_shape, o_dtype, o_device
 
             o_shape, o_dtype, o_device = get_o_shape_dtype_device()

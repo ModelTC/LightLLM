@@ -2,9 +2,11 @@ import copy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from lightllm.models.deepseek_v4.tokenizer import DeepSeekV4Tokenizer
+from lightllm.utils.error_utils import InvalidRequestError
 
 
 IMAGE_TOKEN = "<｜deepseek_image｜>"
@@ -46,13 +48,19 @@ def test_mixed_content_preserves_image_order_and_expands_placeholders(tokenizer,
     ]
     original = copy.deepcopy(messages)
     prompt = tokenizer.apply_chat_template(messages=messages, tokenize=tokenize)
-    if not tokenize:
-        assert f"before{IMAGE_TOKEN}between{IMAGE_TOKEN}after" in prompt
     images = [SimpleNamespace(token_id=1000, token_num=13), SimpleNamespace(token_id=2000, token_num=17)]
-    ids = tokenizer.encode(prompt, SimpleNamespace(images=images))
+    if tokenize:
+        ids = tokenizer.expand_multimodal_token_ids(np.asarray(prompt, dtype=np.int64), SimpleNamespace(images=images))
+    else:
+        assert f"before{IMAGE_TOKEN}between{IMAGE_TOKEN}after" in prompt
+        origin_ids = tokenizer.encode(prompt)
+        ids = tokenizer.expand_multimodal_token_ids(
+            prompt_ids=origin_ids, multimodal_params=SimpleNamespace(images=images)
+        )
+    assert isinstance(ids, np.ndarray) and ids.dtype == np.int64
     for image in images:
         expected = list(range(image.token_id + image.start_idx % 4, image.token_id + image.token_num))
-        assert ids[image.start_idx : image.start_idx + len(expected)] == expected
+        assert ids[image.start_idx : image.start_idx + len(expected)].tolist() == expected
     assert images[0].start_idx < images[1].start_idx
     assert 99 not in ids
     assert messages == original
@@ -135,3 +143,42 @@ def test_v4_vision_encoder_receives_structured_images(tokenizer, monkeypatch):
     assert tokenizer.apply_chat_template(messages=messages) == f"before{IMAGE_TOKEN}after"
     assert render.call_args.args[0] == [{"role": "user", "content": "onetwo"}, original[1]]
     assert messages == original
+
+
+@pytest.mark.parametrize(
+    "prompt_ids,images",
+    [
+        ([7, 99, 7], []),
+        ([7, 99, 99, 7], [SimpleNamespace(token_id=1000, token_num=6)]),
+        ([7, 99, 7], [SimpleNamespace(token_id=1000, token_num=6), SimpleNamespace(token_id=2000, token_num=6)]),
+    ],
+)
+def test_expand_multimodal_token_ids_rejects_placeholder_count_mismatch(tokenizer, prompt_ids, images):
+    with pytest.raises(InvalidRequestError, match="invalid image placeholder count"):
+        tokenizer.expand_multimodal_token_ids(
+            prompt_ids=np.array(prompt_ids, dtype=np.int64),
+            multimodal_params=SimpleNamespace(images=images),
+        )
+    assert all(not hasattr(image, "start_idx") for image in images)
+
+
+def test_expand_multimodal_token_ids_passthrough_when_params_none(tokenizer):
+    raw = np.array([7, 99, 7], dtype=np.int64)
+    assert tokenizer.expand_multimodal_token_ids(prompt_ids=raw, multimodal_params=None) is raw
+
+
+def test_expand_multimodal_token_ids_rejects_images_when_vision_disabled(tmp_path):
+    plain = np.array([7, 7], dtype=np.int64)
+    text_only_tokenizer = DeepSeekV4Tokenizer(_Tokenizer(), str(tmp_path), {"vision_n_layers": 0})
+    assert text_only_tokenizer.expand_multimodal_token_ids(prompt_ids=plain, multimodal_params=None) is plain
+    with pytest.raises(InvalidRequestError, match="vision is disabled"):
+        text_only_tokenizer.expand_multimodal_token_ids(
+            prompt_ids=plain,
+            multimodal_params=SimpleNamespace(images=[SimpleNamespace(token_id=1000, token_num=6)]),
+        )
+
+
+def test_encode_without_multimodal_params_skips_placeholder_validation(tokenizer):
+    encoded = tokenizer.encode(f"ab{IMAGE_TOKEN}c", add_special_tokens=False)
+    assert isinstance(encoded, np.ndarray) and encoded.dtype == np.int64
+    assert encoded.tolist() == [7, 7, 99, 7]

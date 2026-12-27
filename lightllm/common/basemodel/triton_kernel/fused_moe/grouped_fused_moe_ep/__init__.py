@@ -17,8 +17,10 @@ from .deepgemm import (
     get_mk_alignment_for_contiguous_layout,
     set_mk_alignment_for_contiguous_layout,
 )
+from .entry import fused_experts
 from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
-from .prefill_decode_sync import fused_experts, fused_experts_impl
+from .prefill_decode_overlap import fused_experts_overlap_impl
+from .prefill_decode_sync import fused_experts_impl
 
 __all__ = [
     "HAS_DEEPGEMM",
@@ -31,6 +33,7 @@ __all__ = [
     "dist_group_manager",
     "fused_experts",
     "fused_experts_impl",
+    "fused_experts_overlap_impl",
     "get_ep_num_sms",
     "get_mk_alignment_for_contiguous_layout",
     "mega_moe_impl",

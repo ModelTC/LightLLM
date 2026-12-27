@@ -1,5 +1,4 @@
-"""模型选择 V4 的逻辑层和压缩方案，State 配置只记录确定的几何参数。"""
-
+"""Attention state and RoPE configurations for DeepSeek V4."""
 
 from dataclasses import dataclass
 from typing import ClassVar
@@ -88,3 +87,20 @@ def create_attention_config(
         tp_rank=tp_rank,
         tp_world_size=tp_world_size,
     )
+
+
+def select_rope_params(config: dict, compress: bool) -> dict:
+    if not compress:
+        return {"rope_theta": config["rope_theta"]}
+
+    theta = config["compress_rope_theta"]
+    scaling = config.get("rope_scaling") or {}
+    rope_type = scaling.get("rope_type") or scaling.get("type")
+    if rope_type != "yarn" or scaling.get("original_max_position_embeddings", 0) <= 0:
+        return {"rope_theta": theta}
+
+    # Compression uses YaRN frequencies at unit amplitude over the full RoPE slice.
+    return {
+        "max_position_embeddings": config["max_position_embeddings"],
+        "rope_parameters": dict(scaling, rope_theta=theta, attention_factor=1.0, partial_rotary_factor=1.0),
+    }

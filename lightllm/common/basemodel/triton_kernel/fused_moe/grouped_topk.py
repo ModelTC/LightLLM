@@ -90,6 +90,67 @@ def argsort(x, x_1, ids, dim: tl.core.constexpr = None, descending: tl.core.cons
 
 
 @triton.jit
+def single_group_topk_kernel(
+    gating_output_ptr,
+    gating_output_stride_m,
+    correction_bias_ptr,
+    out_topk_weights,
+    out_topk_weights_stride_m,
+    out_topk_ids,
+    out_topk_ids_stride_m,
+    total_expert_num,
+    IS_SIGMOID: tl.constexpr,
+    HAS_CORRECTION_BIAS: tl.constexpr,
+    EXPERT_BLOCK_SIZE: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+    TOPK: tl.constexpr,
+):
+    token_index = tl.program_id(axis=0)
+    offs_n = tl.arange(0, EXPERT_BLOCK_SIZE)
+    hidden_states = tl.load(
+        gating_output_ptr + token_index * gating_output_stride_m + offs_n,
+        mask=offs_n < total_expert_num,
+        other=-float("inf"),
+    ).to(tl.float32)
+    if IS_SIGMOID:
+        old_scores = tl.sigmoid(hidden_states)
+    else:
+        old_scores = tl.softmax(hidden_states)
+    if HAS_CORRECTION_BIAS:
+        scores = old_scores + tl.load(correction_bias_ptr + offs_n, mask=offs_n < total_expert_num, other=0.0)
+    else:
+        scores = old_scores
+
+    mask_scores = tl.where(offs_n < total_expert_num, scores, -float("inf")).to(tl.float32)
+    remaining = mask_scores
+    indexes = tl.full((EXPERT_BLOCK_SIZE,), 0, tl.int32)
+    selected = tl.full((EXPERT_BLOCK_SIZE,), 0.0, tl.float32)
+    fallback = tl.min(((offs_n >= total_expert_num) | (tl.abs(mask_scores) < float("inf"))).to(tl.int32), axis=0) == 0
+    # Stop on the first tie. A non-finite input bypasses selection entirely.
+    j = 0
+    while (j < TOPK) & ~fallback:
+        match = remaining == tl.max(remaining, axis=0)
+        # With one match the sum is in [BLOCK, 2 * BLOCK). Two or more
+        # matches always overflow that interval, even if one is expert 0.
+        code = tl.sum(tl.where(match, offs_n + EXPERT_BLOCK_SIZE, 0), axis=0)
+        fallback = code >= 2 * EXPERT_BLOCK_SIZE
+        indexes = tl.where(offs_n == j, code - EXPERT_BLOCK_SIZE, indexes)
+        selected = tl.where(offs_n == j, tl.sum(tl.where(match, old_scores, 0.0), axis=0), selected)
+        remaining = tl.where(match, -float("inf"), remaining)
+        j += 1
+    if fallback:
+        # Reuse the existing bitonic sort with finite sentinel padding.
+        sort_scores = tl.where(offs_n < total_expert_num, scores, -10000000.0).to(tl.float32)
+        _, selected, indexes = argsort(sort_scores, old_scores, offs_n, descending=True)
+
+    if RENORMALIZE:
+        sum_scores = tl.sum(tl.where(offs_n < TOPK, selected, 0.0))
+        selected = selected / sum_scores
+    tl.store(out_topk_weights + token_index * out_topk_weights_stride_m + offs_n, selected, mask=offs_n < TOPK)
+    tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, indexes, mask=offs_n < TOPK)
+
+
+@triton.jit
 def grouped_topk_kernel(
     gating_output_ptr,
     gating_output_stride_m,
@@ -220,6 +281,35 @@ def triton_grouped_topk(
         has_correction_bias = False
 
     token_num, total_expert_num = gating_output.shape
+    expert_block_size = triton.next_power_of_2(total_expert_num)
+    if (
+        num_expert_group == 1
+        and 0 < topk <= min((total_expert_num - 1).bit_length(), expert_block_size // 32)
+        and gating_output.dtype == torch.float32
+        and gating_output.stride(1) == 1
+        and (not has_correction_bias or correction_bias.is_contiguous())
+    ):
+        out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device=gating_output.device)
+        out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device=gating_output.device)
+        single_group_topk_kernel[(token_num,)](
+            gating_output,
+            gating_output.stride(0),
+            correction_bias,
+            out_topk_weights,
+            out_topk_weights.stride(0),
+            out_topk_ids,
+            out_topk_ids.stride(0),
+            total_expert_num=total_expert_num,
+            IS_SIGMOID=scoring_func == "sigmoid",
+            HAS_CORRECTION_BIAS=has_correction_bias,
+            EXPERT_BLOCK_SIZE=expert_block_size,
+            RENORMALIZE=renormalize,
+            TOPK=topk,
+            num_warps=4,
+            num_stages=1,
+        )
+        return out_topk_weights, out_topk_ids
+
     if gating_output.dtype == torch.float64:
         dtype = torch.float64
     else:

@@ -12,7 +12,7 @@ from lightllm.server.httpserver.req_id_generator_server import convert_sub_id_to
 from lightllm.utils.envs_utils import get_env_start_args, cpu_cache_need_store_bounded_state
 from lightllm.utils.config_utils import is_hybrid_att_model
 from lightllm.utils.kv_cache_utils import compute_token_list_hash
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Optional, Union
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.shm_utils import create_or_link_shm
 from .logprob_utils import logprob_info
@@ -165,11 +165,13 @@ class Req(ctypes.Structure):
     def init(
         self,
         request_id: int,
-        prompt_ids: List[int],
+        prompt_ids: np.ndarray,
         sample_param: Union[dict, SamplingParams],
         tokenizer: Any,
         chunked_prefill_size: int = 0,
     ):
+        assert isinstance(prompt_ids, np.ndarray) and prompt_ids.dtype == np.int64
+        assert prompt_ids.ndim == 1 and len(prompt_ids) >= 1
         # 只是为了有更好的编码辅助类型提示
         self.index_in_shm_mem: int = self.index_in_shm_mem
         self.ref_count: int = self.ref_count
@@ -200,11 +202,11 @@ class Req(ctypes.Structure):
             self.sample_params.init(tokenizer=tokenizer, **sample_param)
         self.out_tokens_queue = CircularQueue()
         self.input_len = len(prompt_ids)
-        self.alloc_shm_numpy_len = self.input_len + self.sample_params.max_new_tokens + 1024  # + 1024 for safe
+        self.alloc_shm_numpy_len = self.input_len + self.sample_params.max_new_tokens + 1024  # + 1024 安全余量
         self.create_logprobs_shm_array()
         self.create_prompt_ids_shm_array()
         self.chunked_prefill_size = chunked_prefill_size
-        self.shm_prompt_ids.arr[0 : len(prompt_ids)] = prompt_ids
+        np.copyto(self.shm_prompt_ids.arr[0 : self.input_len], prompt_ids)
         self.mtp_accepted_token_num = 0
         self.mtp_verify_token_num = 0
         self.mtp_verify_step_num = 0

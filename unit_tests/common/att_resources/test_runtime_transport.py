@@ -22,6 +22,7 @@ import torch.multiprocessing as mp
 
 from lightllm.common.attention.state import AttentionStateManager
 from lightllm.common.attention.state.allocators import FullAttKVAllocator
+from lightllm.common.attention.state.bounded_att.copy_kernel import copy_bounded_att_tensors
 from lightllm.server.router.model_infer import shared_att_resources_utils
 from lightllm.server.router.model_infer.mode_backend.pd.resource_io import allocate_transfer_buffer, copy_page
 from unit_tests.common.att_resources.test_model_resources import make_resources
@@ -543,7 +544,8 @@ def _ipc_worker(connection: Connection, ipc_kinds: tuple[str, ...]) -> None:
                     if kind == "dp":
                         assert pool is not None
                         assert pool.conv_state.is_pinned() and pool.ssm_state.is_pinned()
-                        copied = pool.conv_state.to(device="cuda", non_blocking=True)
+                        copied = torch.empty_like(pool.conv_state, device="cuda")
+                        copy_bounded_att_tensors([(pool.conv_state, copied)])
                         torch.cuda.synchronize()
                         assert torch.equal(copied.cpu(), pool.conv_state)
                     else:

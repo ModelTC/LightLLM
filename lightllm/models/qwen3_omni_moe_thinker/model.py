@@ -1,8 +1,8 @@
 import os
 import json
 import librosa
-import copy
 from functools import lru_cache
+import numpy as np
 from io import BytesIO
 from lightllm.common.build_utils import repair_config
 from lightllm.models.qwen3_moe.model import Qwen3MOEModel
@@ -22,6 +22,7 @@ from lightllm.models.qwen3_omni_moe_thinker.infer_struct import Qwen3OmniMOEInfe
 from lightllm.models.qwen3_vl.model import QWen3VLTokenizer
 from lightllm.server.core.objs import SamplingParams
 from lightllm.server.multimodal_params import AudioItem, MultimodalParams, ImageItem
+from lightllm.utils.error_utils import InvalidRequestError
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -34,8 +35,9 @@ class QWen3OmniTokenizer(QWen3VLTokenizer):
         self.tokenizer = tokenizer
         # image
         self.image_processor = processor.image_processor
-        self.min_pixel = self.image_processor.min_pixels
-        self.max_pixel = self.image_processor.max_pixels
+        # 兼容 transformers 4.x（min_pixels/max_pixels）与 5.x（size["shortest_edge"/"longest_edge"]）
+        self.min_pixel = getattr(self.image_processor, "min_pixels", None) or self.image_processor.size["shortest_edge"]
+        self.max_pixel = getattr(self.image_processor, "max_pixels", None) or self.image_processor.size["longest_edge"]
         self.patch_size = self.image_processor.patch_size
         self.merge_size = self.image_processor.merge_size
 
@@ -82,74 +84,93 @@ class QWen3OmniTokenizer(QWen3VLTokenizer):
         output_lengths = ((feat_lengths - 1) // 2 + 1 - 1) // 2 + 1 + (_mel_len // 100) * 13
         return output_lengths
 
-    def encode(self, prompt, multimodal_params: MultimodalParams = None, **kwargs):
-        origin_ids = self._encode_prompt_text(prompt)
-        origin_ids = copy.deepcopy(origin_ids)
+    def encode(self, prompt: str, **kwargs) -> np.ndarray:
+        if not isinstance(prompt, str):
+            raise ValueError(f"Unsupported prompt type: {type(prompt)}")
+        return np.ascontiguousarray(self._encode_prompt_text(prompt), dtype=np.int64)
 
-        # <img><image_pad></img> -> <img></img>
-        origin_ids = [token for token in origin_ids if token not in (self.image_token_id, self.audio_token_id)]
+    def expand_multimodal_token_ids(
+        self, prompt_ids: np.ndarray, multimodal_params: MultimodalParams = None
+    ) -> np.ndarray:
+        """校验并将已编码文本中的音频与图像标签区间一次展开为连续的虚拟 token ID。
 
-        # audio
-        input_ids = []
-        audio_id = 0
-        start_idx = 0
-        while True:
-            try:
-                start_idx = origin_ids.index(self.audio_start_id)
-                if start_idx + 1 >= len(origin_ids):
-                    break
-                if origin_ids[start_idx + 1] == self.audio_end_id:
-                    input_ids.extend(origin_ids[: start_idx + 1])
-                    token_id = multimodal_params.audios[audio_id].token_id
-                    token_num = multimodal_params.audios[audio_id].token_num
-                    multimodal_params.audios[audio_id].start_idx = len(input_ids)
-                    input_ids.extend(range(token_id, token_id + token_num))
-                    input_ids.append(self.audio_end_id)
-                    origin_ids = origin_ids[start_idx + 2 :]
-                    audio_id += 1
-                else:
-                    raise ValueError("audio token error")
-            except ValueError:
-                break
-        if multimodal_params:
-            audio_cnt = len(multimodal_params.audios)
-            if audio_cnt != audio_id:
-                raise ValueError(audio_cnt == audio_id, f"invalid audio tag num: {audio_cnt} vs {audio_id}!")
-        input_ids.extend(origin_ids)
+        多模态 token 格式：
+        - 每段音频为 ``[audio_start_id, audio_token_id..., audio_end_id]``；
+        - 每张图像为 ``[image_start_id, image_token_id..., image_end_id]``；
+        - 展开时保留各自左右起止标签，在单次扫描中按出现顺序同步展开两类模态并直接计算最终 ``start_idx``。
 
-        # <img></img> --> <img>id,id+1...id+num</img>
-        origin_ids = input_ids
-        input_ids = []
-        image_id = 0
-        while True:
-            try:
-                start_idx = origin_ids.index(self.image_start_id)
-                if start_idx + 1 >= len(origin_ids):
-                    break
-                if origin_ids[start_idx + 1] == self.image_end_id:
-                    input_ids.extend(origin_ids[: start_idx + 1])
-                    token_id = multimodal_params.images[image_id].token_id
-                    token_num = multimodal_params.images[image_id].token_num
-                    multimodal_params.images[image_id].start_idx = len(input_ids)
-                    # Image expansion shifts the audio positions recorded in the first pass.
-                    for audio in multimodal_params.audios:
-                        if audio.start_idx >= len(input_ids):
-                            audio.start_idx += token_num
-                    input_ids.extend(range(token_id, token_id + token_num))
-                    input_ids.append(self.image_end_id)
-                    origin_ids = origin_ids[start_idx + 2 :]
-                    image_id += 1
-                else:
-                    raise ValueError("image token error")
-            except ValueError:
-                break
-        if multimodal_params:
-            image_cnt = len(multimodal_params.images)
-            if image_cnt != image_id:
-                raise ValueError(image_cnt == image_id, f"invalid image tag num: {image_cnt} vs {image_id}!")
-        input_ids.extend(origin_ids)
+        样例（假设音频标签 ``20/22/21``、图像标签 ``10/12/11``，音频 ``(200, 2)``、图像 ``(100, 3)``）：
+        - 输入 ``prompt_ids``：``[1, 20, 22, 21, 2, 10, 12, 11, 3]``
+        - 展开后：``[1, 20, 200, 201, 21, 2, 10, 100, 101, 102, 11, 3]``，
+          回填 ``audio.start_idx = 2``、``image.start_idx = 7``。
+        """
+        assert isinstance(prompt_ids, np.ndarray)
+        if multimodal_params is None:
+            return prompt_ids
+        audios = getattr(multimodal_params, "audios", ())
+        images = getattr(multimodal_params, "images", ())
 
-        return input_ids
+        # 阶段 1：分别扫描音频与图像标签区间，并在修改任何 start_idx 之前校验数量一致
+        audio_spans = self._find_tagged_spans(
+            token_ids=prompt_ids,
+            start_id=self.audio_start_id,
+            end_id=self.audio_end_id,
+            pad_id=self.audio_token_id,
+            modality="audio",
+        )
+        if len(audios) != len(audio_spans):
+            raise InvalidRequestError(f"invalid audio tag num: {len(audios)} audios vs {len(audio_spans)} tags")
+
+        image_spans = self._find_tagged_spans(
+            token_ids=prompt_ids,
+            start_id=self.image_start_id,
+            end_id=self.image_end_id,
+            pad_id=self.image_token_id,
+            modality="image",
+        )
+        if len(images) != len(image_spans):
+            raise InvalidRequestError(f"invalid image tag num: {len(images)} images vs {len(image_spans)} tags")
+
+        if not audio_spans and not image_spans:
+            return prompt_ids
+
+        # 阶段 2：将音频与图像区间按起始位置统一排序，单遍规划替换区间并直接算出最终 start_idx
+        audio_entries = [(start_pos, end_pos, audio) for (start_pos, end_pos), audio in zip(audio_spans, audios)]
+        image_entries = [(start_pos, end_pos, image) for (start_pos, end_pos), image in zip(image_spans, images)]
+        media_spans = sorted(audio_entries + image_entries, key=lambda item: item[0])
+
+        expand_plans = []
+        read_pos = 0
+        write_pos = 0
+        for start_tag_pos, end_tag_pos, media_item in media_spans:
+            replace_start = start_tag_pos + 1
+            write_pos += replace_start - read_pos
+            media_item.start_idx = write_pos
+            expand_plans.append((replace_start, end_tag_pos, media_item.token_id, media_item.token_num))
+            write_pos += media_item.token_num
+            read_pos = end_tag_pos
+
+        # 阶段 3：一次性预分配目标数组，依次拷贝文本（含起止标签）、填入虚拟 ID、拷贝末尾文本
+        total_len = write_pos + (prompt_ids.size - read_pos)
+        expanded_ids = np.empty(total_len, dtype=np.int64)
+        read_pos = 0
+        write_pos = 0
+        for replace_start, replace_end, virtual_start_id, virtual_len in expand_plans:
+            text_len = replace_start - read_pos
+            if text_len > 0:
+                expanded_ids[write_pos : write_pos + text_len] = prompt_ids[read_pos:replace_start]
+                write_pos += text_len
+            if virtual_len > 0:
+                expanded_ids[write_pos : write_pos + virtual_len] = np.arange(
+                    virtual_start_id, virtual_start_id + virtual_len, dtype=np.int64
+                )
+                write_pos += virtual_len
+            read_pos = replace_end
+
+        tail_len = prompt_ids.size - read_pos
+        if tail_len > 0:
+            expanded_ids[write_pos : write_pos + tail_len] = prompt_ids[read_pos:]
+        return expanded_ids
 
 
 class Qwen3OmniMOETpPartModel(Qwen3VLMOETpPartModel):
@@ -175,6 +196,7 @@ class Qwen3OmniMOETpPartModel(Qwen3VLMOETpPartModel):
         repair_config(self.config, same_names=["num_attention_heads", "n_head"])
         repair_config(self.config, same_names=["hidden_size", "n_embd", "n_embed"])
         repair_config(self.config, same_names=["num_hidden_layers", "n_layer"])
+        self.config["max_seq_length"] = self.get_req_manager_max_seq_len()
         if self.finetune_config:
             self.config["vocab_size"] = self.finetune_config.vocab_size
         return

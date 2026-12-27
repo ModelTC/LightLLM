@@ -30,14 +30,13 @@ class CompressorInfer(BaseLayerInfer):
         self.head_dim = network_config["index_head_dim" if is_in_indexer else "head_dim"]
         self.qk_rope_head_dim = network_config["qk_rope_head_dim"]
         self.eps = network_config["rms_norm_eps"]
+        self.rope = None
 
     def compress(
         self,
         x: torch.Tensor,
         infer_state: DeepseekV4InferStateInfo,
         layer_weight: DeepseekV4TransformerLayerWeight,
-        cos_table: torch.Tensor,
-        sin_table: torch.Tensor,
         use_custom_tensor_manager: bool = True,
         kv_score_out: torch.Tensor = None,
         out_buffer: torch.Tensor = None,
@@ -78,8 +77,8 @@ class CompressorInfer(BaseLayerInfer):
             head_dim=self.head_dim,
             qk_rope_head_dim=self.qk_rope_head_dim,
             compress_ratio=self.compress_ratio,
-            cos_table=cos_table,
-            sin_table=sin_table,
+            cos_table=self.rope.cos_cached,
+            sin_table=self.rope.sin_cached,
             is_in_indexer=self.is_in_indexer,
             out_buffer=out_buffer,
         )

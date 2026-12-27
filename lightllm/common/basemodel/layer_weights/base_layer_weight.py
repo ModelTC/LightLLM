@@ -20,12 +20,6 @@ class BaseLayerWeight:
             if isinstance(attr, BaseWeight):
                 attr.load_hf_weights(weights)
 
-    def init_static_params(self):
-        """
-        design for some static init params, many model dont need do this.
-        """
-        pass
-
     def verify_load(self):
         """
         verify all load is ok

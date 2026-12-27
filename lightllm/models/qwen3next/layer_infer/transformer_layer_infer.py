@@ -1,28 +1,28 @@
-import torch
+from functools import partial
+from typing import Optional, Tuple
 
+import torch
 import torch.distributed as dist
-from lightllm.models.qwen3next.layer_weights.transformer_layer_weight import (
-    Qwen3NextTransformerLayerWeight,
-)
-from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
-from lightllm.utils.log_utils import init_logger
-from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
+
 from lightllm.common.attention.backend.backends.gdn import GDNAttInputs, NativeGDNAttConfig, ReplayGDNAttConfig
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
-from typing import Optional, Tuple
-from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
+from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.distributed import all_reduce
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
+from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
+from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
+from lightllm.models.qwen3next.layer_weights.transformer_layer_weight import Qwen3NextTransformerLayerWeight
+from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
+from lightllm.utils import envs_utils
 from lightllm.utils.envs_utils import get_env_start_args
-from functools import partial
-
-logger = init_logger(__name__)
+from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 
 
 class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
+    is_linear_attention_layer: bool | None = None
+
     def __init__(self, layer_num, network_config):
-        self.partial_rotary_factor = network_config.get("partial_rotary_factor", 1.0)
+        if self.is_linear_attention_layer is None:
+            self.is_linear_attention_layer = (layer_num + 1) % network_config["full_attention_interval"] != 0
         self.n_routed_experts = network_config.get("num_experts", 0)
         self.is_moe = (
             network_config.get("num_experts", 0) > 0
@@ -33,13 +33,6 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         self.norm_topk_prob = network_config.get("norm_topk_prob", False)
 
         super().__init__(layer_num, network_config)
-        self.head_dim_ = network_config.get(
-            "head_dim", network_config["hidden_size"] // network_config["num_attention_heads"]
-        )
-        num_full_attention_layers = network_config["full_attention_interval"]
-        self.is_linear_attention_layer = (layer_num + 1) % num_full_attention_layers != 0
-        # Per-rank GDN dimensions for splitting the fused input projection. Set them on every layer:
-        # subclasses such as SenseNova Loop re-derive which layers are linear from layer_types.
         if "linear_num_value_heads" in network_config:
             self.tp_linear_num_v_heads = network_config["linear_num_value_heads"] // self.tp_world_size_
             self.linear_head_v_dim = network_config["linear_value_head_dim"]
@@ -47,6 +40,17 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
                 network_config["linear_num_key_heads"] * network_config["linear_key_head_dim"] // self.tp_world_size_
             )
         return
+
+    def init_rope(self):
+        if self.is_linear_attention_layer:
+            return
+        rope_config = RopeConfig.from_hf_config(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=self.network_config_["max_seq_length"],
+            layer_type="full_attention",
+        )
+        self.rope = get_rope(rope_config, dtype=envs_utils.get_llm_data_type())
 
     def attention_config(self, model) -> LayerAttentionConfig:
         if not self.is_linear_attention_layer:
@@ -114,9 +118,8 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         )
 
     def _bind_func(self):
-        super()._bind_func()
+        self._bind_norm()
         self._bind_ffn()
-        return
 
     def _bind_ffn(self):
         if self.is_moe:
@@ -227,12 +230,10 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             eps=self.eps_,
         )
         cache_kv = cache_kv.view(-1, (self.tp_k_head_num_ + self.tp_v_head_num_), self.head_dim_)
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q.view(-1, self.tp_q_head_num_, self.head_dim_),
             cache_kv[:, : self.tp_k_head_num_, :],
-            infer_state.position_cos,
-            infer_state.position_sin,
-            partial_rotary_factor=self.partial_rotary_factor,
         )
         return q, cache_kv
 

@@ -82,4 +82,8 @@ def load_hf_weights(
         for _ in iterator:
             pass
 
+    # TODO(cudaHostRegister-fragmentation): safe_open(mmap) 多线程并发读取大权重会向 Linux page cache
+    # 灌入海量文件页并引发内存碎片，导致后续大块 cudaHostRegister 失败；可在此处加载完成后
+    # （多 rank 同步后）尝试 os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED) 或 O_DIRECT 等方案
+    # 消除 page cache 碎片，从而让 cuda_host_memory 恢复整块（chunked=False）注册。
     return

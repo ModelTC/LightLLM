@@ -12,11 +12,11 @@ from lightllm.utils.custom_kernel_utis import get_pdl_launch_kwargs
 def _rotate_and_quantize_indexer_queries_kernel(
     queries,
     head_weights,
-    rope_coefficients,
+    cos_table,
+    sin_table,
     position_ids,
     query_fp8_out,
     scaled_head_weights_out,
-    num_query_rows,
     NUM_QUERY_HEADS: tl.constexpr,
     HEAD_WEIGHT_SCALE: tl.constexpr,
     QUERY_ROWS_PER_BLOCK: tl.constexpr,
@@ -28,22 +28,18 @@ def _rotate_and_quantize_indexer_queries_kernel(
     FIRST_ROPE_PAIR: tl.constexpr = (QUERY_HEAD_DIM - ROPE_DIM) // 2
 
     query_row = tl.program_id(0) * QUERY_ROWS_PER_BLOCK + tl.arange(0, QUERY_ROWS_PER_BLOCK)
-    valid_query_row = query_row < num_query_rows
     head_column = tl.arange(0, QUERY_HEAD_DIM)
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
-    query_values = tl.load(
-        queries + query_row[:, None] * QUERY_HEAD_DIM + head_column[None, :], mask=valid_query_row[:, None], other=0
-    ).to(tl.float32)
+    head_weight = tl.load(head_weights + query_row).to(tl.float32)
+    query_values = tl.load(queries + query_row[:, None] * QUERY_HEAD_DIM + head_column[None, :]).to(tl.float32)
     query_real, query_imag = tl.split(tl.reshape(query_values, (QUERY_ROWS_PER_BLOCK, NUM_COMPLEX_PAIRS, 2)))
     pair_index = tl.arange(0, NUM_COMPLEX_PAIRS)
-    token_position = tl.load(position_ids + query_row // NUM_QUERY_HEADS, mask=valid_query_row, other=0)
-    rope_frequency_ptrs = (
-        rope_coefficients + token_position[:, None] * ROPE_DIM + (pair_index[None, :] - FIRST_ROPE_PAIR) * 2
-    )
-    rope_mask = valid_query_row[:, None] & (pair_index[None, :] >= FIRST_ROPE_PAIR)
-    rope_cos = tl.load(rope_frequency_ptrs, mask=rope_mask, other=1)
-    rope_sin = tl.load(rope_frequency_ptrs + 1, mask=rope_mask, other=0)
+    token_index = tl.program_id(0) // (NUM_QUERY_HEADS // QUERY_ROWS_PER_BLOCK)
+    token_position = tl.load(position_ids + token_index)
+    rope_offsets = token_position * (ROPE_DIM // 2) + (pair_index - FIRST_ROPE_PAIR)
+    rope_cos = tl.load(cos_table + rope_offsets, mask=pair_index >= FIRST_ROPE_PAIR, other=1)[None, :]
+    rope_sin = tl.load(sin_table + rope_offsets, mask=pair_index >= FIRST_ROPE_PAIR, other=0)[None, :]
     rotated_query = tl.reshape(
         tl.join(query_real * rope_cos - query_imag * rope_sin, query_real * rope_sin + query_imag * rope_cos),
         (QUERY_ROWS_PER_BLOCK, QUERY_HEAD_DIM),
@@ -56,19 +52,20 @@ def _rotate_and_quantize_indexer_queries_kernel(
     tl.store(
         query_fp8_out + query_row[:, None] * QUERY_HEAD_DIM + head_column[None, :],
         tl.clamp(rotated_query / query_fp8_scale[:, None], -448, 448),
-        mask=valid_query_row[:, None],
     )
-    head_weight = tl.load(head_weights + query_row, mask=valid_query_row, other=0).to(tl.float32)
-    tl.store(
-        scaled_head_weights_out + query_row,
-        head_weight * HEAD_WEIGHT_SCALE * query_fp8_scale,
-        mask=valid_query_row,
-    )
+    tl.store(scaled_head_weights_out + query_row, head_weight * HEAD_WEIGHT_SCALE * query_fp8_scale)
 
 
 @torch.no_grad()
 def rotate_and_quantize_indexer_queries(
-    queries, head_weights, head_weight_scale, freqs_cis, position_ids, *, query_fp8_out, scaled_head_weights_out
+    queries,
+    head_weights,
+    head_weight_scale,
+    cos_table,
+    sin_table,
+    position_ids,
+    query_fp8_out,
+    scaled_head_weights_out,
 ):
     """Apply RoPE and FP8 quantization to contiguous BF16 queries with shape [tokens, heads, 128].
 
@@ -77,15 +74,18 @@ def rotate_and_quantize_indexer_queries(
     num_tokens, num_heads = queries.shape[:2]
     num_query_rows = num_tokens * num_heads
     if num_query_rows:
-        query_rows_per_block = min(32, triton.next_power_of_2(max(1, num_query_rows // 1024)))
-        _rotate_and_quantize_indexer_queries_kernel[(triton.cdiv(num_query_rows, query_rows_per_block),)](
+        query_rows_per_block = min(16, triton.next_power_of_2(max(1, num_query_rows // 1024)))
+        # Keep all heads in a block on the same token.
+        if num_heads % query_rows_per_block:
+            query_rows_per_block = 1
+        _rotate_and_quantize_indexer_queries_kernel[(num_query_rows // query_rows_per_block,)](
             queries,
             head_weights,
-            torch.view_as_real(freqs_cis).flatten(-2),
+            cos_table,
+            sin_table,
             position_ids,
             query_fp8_out,
             scaled_head_weights_out,
-            num_query_rows,
             NUM_QUERY_HEADS=num_heads,
             HEAD_WEIGHT_SCALE=float(head_weight_scale),
             QUERY_ROWS_PER_BLOCK=query_rows_per_block,
@@ -105,7 +105,8 @@ def _rotate_and_cache_indexer_keys_kernel(
     cached_key_scales,
     key_row_stride,
     key_column_stride,
-    rope_coefficients,
+    cos_table,
+    sin_table,
     FP8_MIN: tl.constexpr,
     FP8_MAX: tl.constexpr,
     AMAX_FLOOR: tl.constexpr,
@@ -132,9 +133,9 @@ def _rotate_and_cache_indexer_keys_kernel(
     pair_index = tl.arange(0, KEY_HEAD_DIM // 2)
     key_real, key_imag = tl.split(tl.reshape(key_values, (KEY_HEAD_DIM // 2, 2)))
     compression_group_start = token_position - COMPRESSION_RATIO + 1
-    rope_frequency_ptrs = rope_coefficients + compression_group_start * ROPE_DIM + (pair_index - FIRST_ROPE_PAIR) * 2
-    rope_cos = tl.load(rope_frequency_ptrs, pair_index >= FIRST_ROPE_PAIR, 1.0)
-    rope_sin = tl.load(rope_frequency_ptrs + 1, pair_index >= FIRST_ROPE_PAIR, 0.0)
+    rope_offsets = compression_group_start * (ROPE_DIM // 2) + (pair_index - FIRST_ROPE_PAIR)
+    rope_cos = tl.load(cos_table + rope_offsets, mask=pair_index >= FIRST_ROPE_PAIR, other=1.0)
+    rope_sin = tl.load(sin_table + rope_offsets, mask=pair_index >= FIRST_ROPE_PAIR, other=0.0)
     rotated_key = tl.reshape(
         tl.join(key_real * rope_cos - key_imag * rope_sin, key_real * rope_sin + key_imag * rope_cos),
         (KEY_HEAD_DIM,),
@@ -156,7 +157,8 @@ def _rotate_and_cache_indexer_keys_kernel(
 @torch.no_grad()
 def rotate_and_cache_indexer_keys(
     keys: torch.Tensor,
-    freqs_cis: torch.Tensor,
+    cos_table: torch.Tensor,
+    sin_table: torch.Tensor,
     full_kv_slots: torch.Tensor,
     position_ids: torch.Tensor,
     packed_key_cache: torch.Tensor,
@@ -181,7 +183,8 @@ def rotate_and_cache_indexer_keys(
         packed_key_cache.view(torch.float32),
         keys.stride(0),
         keys.stride(1),
-        torch.view_as_real(freqs_cis).flatten(-2),
+        cos_table,
+        sin_table,
         FP8_MIN=torch.finfo(torch.float8_e4m3fn).min,
         FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
         AMAX_FLOOR=1e-4,

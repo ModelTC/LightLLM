@@ -35,7 +35,9 @@ As shown above, the current model inference architecture mainly consists of two 
 
 ### Weights
 
-Under the layer_weights directory is the weight-related code. Theoretically, for a newly added model, you need to inherit and implement the PreAndPostLayerWeight and TransformerLayerWeight classes in pre_and_post_layer_weight.py and transformer_layer_weight.py to implement weight loading.
+Define both weight classes in each target or draft model’s own `layer_weights` package. Inherit directly from the framework classes `PreAndPostLayerWeight` and `TransformerLayerWeight`, and set `pre_and_post_weight_class` and `transformer_weight_class` explicitly on the model. Keep weight definitions and loading logic local even when another model has the same checkpoint layout. Use `lightllm.common.basemodel.layer_weights.meta_weights` for low-level components such as matrix and normalization weights.
+
+In the Transformer weight subclass, call `super().__init__(layer_num, data_type, network_config, quant_cfg)` in `__init__`. Create the weights in the order your model needs and store them as instance attributes. The inherited `load_hf_weights` method loads each `BaseWeight` attribute automatically.
 
 | Weight Base Class            | Responsibilities                                             |
 | ---------------------------- | ------------------------------------------------------------ |
@@ -178,11 +180,8 @@ from lightllm.common.basemodel import TransformerLayerWeight
 
 
 class BloomTransformerLayerWeight(TransformerLayerWeight):
-    def __init__(self, layer_num, tp_rank, world_size, data_type, network_config, mode):
-        super().__init__(layer_num, tp_rank, world_size, data_type, network_config, mode)
-        return
-
-    def init_static_params(self):
+    def __init__(self, layer_num, data_type, network_config, quant_cfg):
+        super().__init__(layer_num, data_type, network_config, quant_cfg)
         head_num = self.network_config_["num_attention_heads"]
         tp_head_num = head_num // self.tp_world_size_
         tmp_alibi = self._generate_alibi(head_num, dtype=torch.float32)

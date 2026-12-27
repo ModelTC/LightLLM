@@ -372,7 +372,7 @@ def test_deepgemm_load_and_apply(monkeypatch, rows, scale_fmt, env_value, prequa
     log_scales = torch.log2(weight_scales)
     assert torch.equal(log_scales, log_scales.round()) == use_ue8m0_scales
 
-    quantize_activation = deepgemm.per_token_group_quant_fp8
+    quantize_activation = method.per_token_group_quant_fp8
 
     def check_activation_scales(*args, **kwargs):
         result = quantize_activation(*args, **kwargs)
@@ -384,7 +384,7 @@ def test_deepgemm_load_and_apply(monkeypatch, rows, scale_fmt, env_value, prequa
             assert torch.equal(log_scales, log_scales.round()) == use_ue8m0_scales
         return result
 
-    monkeypatch.setattr(deepgemm, "per_token_group_quant_fp8", check_activation_scales)
+    monkeypatch.setattr(method, "per_token_group_quant_fp8", check_activation_scales)
 
     out = method.apply(x, weight_pack, use_custom_tensor_mananger=False)
     assert method.use_ue8m0_scales == use_ue8m0_scales

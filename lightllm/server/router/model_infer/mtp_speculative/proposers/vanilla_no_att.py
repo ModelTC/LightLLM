@@ -75,7 +75,7 @@ class VanillaNoAttProposer(BaseSpecProposer):
         for step in range(draft_step):
             draft_input.input_ids = draft_token_ids
             draft_input.mtp_draft_input_hiddens = draft_hidden
-            draft_output = self.backend.draft_models[step].forward(draft_input)
+            draft_output = self.backend.draft_models[step].forward([draft_input])[0]
             draft_hidden = draft_output.mtp_collector.spec_hidden
 
             if self.enable_dynmaic_mtp:

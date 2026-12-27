@@ -199,11 +199,11 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
     reference = torch.zeros((17, 74880), dtype=torch.uint8, device="cuda")
     kv = torch.randn((2048, 512), dtype=torch.bfloat16, device="cuda")
     weight, angles = torch.randn(512, dtype=torch.bfloat16, device="cuda"), torch.randn((2048, 32), device="cuda")
-    freqs = torch.complex(angles.cos(), angles.sin())
+    cos, sin = angles.cos(), angles.sin()
     layer_class = DeepseekV41TransformerLayerInfer if v41 else DeepseekV4TransformerLayerInfer
     infer_class = DeepseekV41InferStateInfo if v41 else DeepseekV4InferStateInfo
     layer = layer_class.__new__(layer_class)
-    layer.layer_num_, layer.eps_, layer.freqs_cis = 2, 1e-6, freqs
+    layer.layer_num_, layer.eps_, layer.rope = 2, 1e-6, SimpleNamespace(cos_cached=cos, sin_cached=sin)
     for start, end in ((0, 255), (255, 641), (641, 1100), (1100, 2048)):
         infer = make_infer(manager, window, infer_class)
         positions = torch.arange(start, end, device="cuda", dtype=torch.int32)
@@ -220,7 +220,16 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
         infer._init_swa_metadata(model)
         layer._norm_rope_and_cache_kv(kv[start:end], infer, SimpleNamespace(kv_norm_=SimpleNamespace(weight=weight)))
         fused_kv_norm_rope_to_swa(
-            kv[start:end], weight, 1e-6, freqs, positions, positions, reference, 128, bf16_rounding=v41
+            kv[start:end],
+            weight,
+            eps=1e-6,
+            cos_table=cos,
+            sin_table=sin,
+            position_ids=positions,
+            swa_write_slots=positions,
+            swa_kv_buffer=reference,
+            swa_page_token_num=128,
+            bf16_rounding=v41,
         )
         visible = torch.arange(max(0, start - 127), end, device="cuda")
         offset = prefill.swa_prefill_workspace_offsets[0] + visible - max(0, start - 127) // 128 * 128

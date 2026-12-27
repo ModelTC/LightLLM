@@ -28,6 +28,7 @@ from lightllm.utils.config_utils import (
     is_hybrid_att_model,
     auto_set_max_req_total_len,
     auto_set_page_size,
+    validate_kv_cache_config,
     auto_set_cpu_cache_token_page_size,
     auto_set_fused_shared_experts,
     auto_set_response_parsers,
@@ -368,6 +369,7 @@ def _launch_subprocesses(args: StartArgs):
 
         args.data_type = get_dtype(args.model_dir)
         assert args.data_type in ["fp16", "float16", "bf16", "bfloat16", "fp32", "float32"]
+    validate_kv_cache_config(args=args)
 
     set_unique_server_name(args)
 
@@ -485,6 +487,14 @@ def _launch_subprocesses(args: StartArgs):
         start_args=[(args,)],
     )
 
+    if args.output_constraint_mode == "xgrammar":
+        from .grammar_cache.server import start_grammar_cache_server
+
+        process_manager.start_submodule_processes(
+            start_funcs=[start_grammar_cache_server],
+            start_args=[(args,)],
+        )
+
     if args.run_mode in ("prefill", "decode"):
         from .pd_report.manager import start_pd_report_process
 
@@ -552,9 +562,9 @@ def pd_master_start(args: StartArgs):
     if args.run_mode != "pd_master":
         return
 
-    # PD Master 仅做单条 prompt 分词并由专用线程池控制并发；关闭 tokenizers 的 rayon 线程池，
-    # 避免按宿主机核数拉起大量多余 OS 线程。
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    # PD Master 由专用线程池控制请求级分词并发；默认关闭 tokenizers 的 rayon 线程池，
+    # 避免按宿主机核数拉起大量多余 OS 线程；保留外部显式配置入口（建议配合 RAYON_NUM_THREADS 限流）。
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
     auto_set_max_req_total_len(args)
     auto_set_response_parsers(args)

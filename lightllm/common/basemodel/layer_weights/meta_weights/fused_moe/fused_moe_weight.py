@@ -1,6 +1,6 @@
 import torch
 import threading
-from typing import Dict, Any, Optional, Tuple, List
+from typing import Dict, Any, Optional, List
 from lightllm.common.basemodel.layer_weights.meta_weights.base_weight import BaseWeightTpl
 from lightllm.common.quantization.quantize_method import WeightPack
 from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight.mm_slicer import (
@@ -174,7 +174,6 @@ class FusedMoeWeight(BaseWeightTpl):
 
         ``experts()`` 从 ``router_logits`` 做通用 grouped top-k。DeepSeek-V4 的路由在层内完成，
         使用 softplus-sqrt，并带 hash 的 ``tid2eid`` 和视觉 token bias，不能放进通用选择。
-        两路 microbatch 重叠也要先拿到 top-k，才能在一路 dispatch 时让另一路继续选专家。
         传入的是逻辑专家 id：capture 先看到它们，再做冗余修复或追加 fused shared expert。
         """
         assert is_prefill is not None, "is_prefill must be explicitly specified for fused MoE execution"
@@ -197,159 +196,6 @@ class FusedMoeWeight(BaseWeightTpl):
             limit=limit,
             clamp_up_add_one=clamp_up_add_one,
             shared_expert_func=shared_expert_func,
-        )
-
-    def select_experts_and_quant_input(
-        self,
-        hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
-    ):
-        assert self.enable_ep_moe, "select_experts_and_quant_input is only supported when enable_ep_moe is True"
-        return self.fuse_moe_impl.select_experts_and_quant_input(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            e_score_correction_bias=self.e_score_correction_bias,
-            w13=self.w13,
-            use_grouped_topk=self.use_grouped_topk,
-            num_experts_per_tok=self.num_experts_per_tok,
-            norm_topk_prob=self.norm_topk_prob,
-            topk_group=self.topk_group,
-            n_group=self.n_group,
-            scoring_func=self.scoring_func,
-        )
-
-    def quantize_dispatch_input(self, hidden_states: torch.Tensor):
-        assert self.enable_ep_moe, "quantize_dispatch_input is only supported when enable_ep_moe is True"
-        return self.fuse_moe_impl.quantize_dispatch_input(hidden_states=hidden_states, w13=self.w13)
-
-    # ==================== Decode 接口 ====================
-
-    def decode_dispatch(
-        self,
-        hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
-    ):
-        assert self.enable_ep_moe, "decode_dispatch requires enable_ep_moe"
-        return self.fuse_moe_impl.decode_dispatch(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            e_score_correction_bias=self.e_score_correction_bias,
-            w13=self.w13,
-            use_grouped_topk=self.use_grouped_topk,
-            num_experts_per_tok=self.num_experts_per_tok,
-            norm_topk_prob=self.norm_topk_prob,
-            topk_group=self.topk_group,
-            n_group=self.n_group,
-            scoring_func=self.scoring_func,
-        )
-
-    def decode_dispatch_with_topk(
-        self,
-        hidden_states: torch.Tensor,
-        topk_idx: torch.Tensor,
-        topk_weights: torch.Tensor,
-    ):
-        assert self.enable_ep_moe, "decode_dispatch_with_topk requires enable_ep_moe"
-        return self.fuse_moe_impl.decode_dispatch_with_topk(
-            hidden_states=hidden_states,
-            w13=self.w13,
-            topk_idx=topk_idx,
-            topk_weights=topk_weights,
-        )
-
-    def decode_masked_group_gemm(
-        self,
-        recv_x: Tuple[torch.Tensor],
-        ep_handle: Any,
-        dtype: torch.dtype,
-        expected_m: int,
-        alpha: Optional[float] = None,
-        limit: Optional[float] = None,
-        clamp_up_add_one: bool = True,
-    ):
-        assert self.enable_ep_moe, "decode_masked_group_gemm is only supported when enable_ep_moe is True"
-        return self.fuse_moe_impl.decode_masked_group_gemm(
-            recv_x=recv_x,
-            w13=self.w13,
-            w2=self.w2,
-            ep_handle=ep_handle,
-            dtype=dtype,
-            expected_m=expected_m,
-            alpha=alpha,
-            limit=limit,
-            clamp_up_add_one=clamp_up_add_one,
-        )
-
-    def decode_combine(
-        self,
-        expert_output: torch.Tensor,
-        ep_handle: Any,
-        recv_topk_weights: torch.Tensor,
-    ):
-        assert self.enable_ep_moe, "decode_combine is only supported when enable_ep_moe is True"
-        return self.fuse_moe_impl.decode_combine(
-            expert_output=expert_output,
-            ep_handle=ep_handle,
-            recv_topk_weights=recv_topk_weights,
-        )
-
-    # ==================== Prefill 接口 ====================
-
-    def prefill_dispatch(
-        self,
-        qinput_tensor: Tuple[torch.Tensor],
-        topk_idx: torch.Tensor,
-        topk_weights: torch.Tensor,
-        overlap_event: Optional[Any] = None,
-    ):
-        assert self.enable_ep_moe, "prefill_dispatch is only supported when enable_ep_moe is True"
-        return self.fuse_moe_impl.prefill_dispatch(
-            qinput_tensor=qinput_tensor,
-            topk_idx=topk_idx,
-            topk_weights=topk_weights,
-            overlap_event=overlap_event,
-        )
-
-    def prefilled_group_gemm(
-        self,
-        num_recv_tokens_per_expert_list,
-        num_unaligned_recv_tokens_per_expert: torch.Tensor,
-        recv_src_metadata: torch.Tensor,
-        recv_x: Tuple[torch.Tensor],
-        recv_topk_idx: torch.Tensor,
-        recv_topk_weights: torch.Tensor,
-        hidden_dtype=torch.bfloat16,
-        alpha: Optional[float] = None,
-        limit: Optional[float] = None,
-        clamp_up_add_one: bool = True,
-    ):
-        assert self.enable_ep_moe, "prefilled_group_gemm is only supported when enable_ep_moe is True"
-        return self.fuse_moe_impl.prefilled_group_gemm(
-            num_recv_tokens_per_expert_list=num_recv_tokens_per_expert_list,
-            num_unaligned_recv_tokens_per_expert=num_unaligned_recv_tokens_per_expert,
-            recv_src_metadata=recv_src_metadata,
-            recv_x=recv_x,
-            recv_topk_idx=recv_topk_idx,
-            recv_topk_weights=recv_topk_weights,
-            w13=self.w13,
-            w2=self.w2,
-            hidden_dtype=hidden_dtype,
-            alpha=alpha,
-            limit=limit,
-            clamp_up_add_one=clamp_up_add_one,
-        )
-
-    def prefill_combine(
-        self,
-        gemm_out_b: torch.Tensor,
-        handle: Any,
-        overlap_event: Optional[Any] = None,
-    ):
-        assert self.enable_ep_moe, "prefill_combine is only supported when enable_ep_moe is True"
-        return self.fuse_moe_impl.prefill_combine(
-            gemm_out_b=gemm_out_b,
-            handle=handle,
-            overlap_event=overlap_event,
         )
 
     def load_hf_weights(self, weights):

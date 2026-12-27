@@ -49,6 +49,7 @@ Documentation List
 
    DeepSeek R1 Deployment <tutorial/deepseek_deployment>
    FP8 KV Quantization and Calibration <tutorial/fp8_kv_quantization>
+   NVFP4 KV Cache <tutorial/nvfp4_kv>
    Multi-Level Cache Deployment <tutorial/multi_level_cache_deployment>
    Multiprocess PD Master <tutorial/pd_master_multiprocess>
    Multimodal Deployment <tutorial/multimodal>

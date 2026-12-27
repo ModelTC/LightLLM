@@ -13,6 +13,7 @@ from lightllm.utils.envs_utils import (
     get_pd_cache_high_priority_min_prompt_tokens,
     get_pd_decode_token_batch_wait_ms,
     get_pd_long_prefix_affinity_max_age_seconds,
+    get_pd_master_haproxy_keep_alive_timeout_seconds,
     get_pd_master_tokenizer_threads,
     get_pd_node_busy_retry_timeout_seconds,
     get_pd_node_continuation_resource_wait_timeout_seconds,
@@ -206,6 +207,26 @@ def test_pd_master_tokenizer_threads_defaults_to_6_and_validates(monkeypatch):
         get_pd_master_tokenizer_threads.cache_clear()
 
 
+def test_pd_master_haproxy_keep_alive_timeout_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary = "LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT"
+    fallback = "LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT"
+    monkeypatch.delenv(primary, raising=False)
+    monkeypatch.delenv(fallback, raising=False)
+    assert get_pd_master_haproxy_keep_alive_timeout_seconds() == 10
+
+    monkeypatch.setenv(primary, "   ")
+    monkeypatch.setenv(fallback, " 120 ")
+    assert get_pd_master_haproxy_keep_alive_timeout_seconds() == 120
+
+    monkeypatch.setenv(primary, "45")
+    assert get_pd_master_haproxy_keep_alive_timeout_seconds() == 45
+
+    for invalid_value in ("0", "-1", "abc", "1.5"):
+        monkeypatch.setenv(primary, invalid_value)
+        with pytest.raises(ValueError, match=primary):
+            get_pd_master_haproxy_keep_alive_timeout_seconds()
+
+
 def test_deepep_decode_buffer_capacity_covers_mtp_rows_and_safety_margin(monkeypatch):
     monkeypatch.delenv("NUM_MAX_DISPATCH_TOKENS_PER_RANK_DECODE", raising=False)
     monkeypatch.setattr(
@@ -330,3 +351,49 @@ def test_deepep_buffer_capacity_keeps_explicit_environment_override(monkeypatch)
 
     get_deepep_num_max_dispatch_tokens_per_rank_prefill.cache_clear()
     get_deepep_num_max_dispatch_tokens_per_rank_decode.cache_clear()
+
+
+def test_grammar_cache_env_helpers_defaults_overrides_and_validation(monkeypatch):
+    getters = [
+        envs_utils.get_grammar_cache_max_entry_bytes,
+        envs_utils.get_grammar_cache_max_total_shm_bytes,
+        envs_utils.get_model_grammar_cache_max_bytes,
+        envs_utils.get_model_grammar_cache_max_entry_bytes,
+    ]
+    env_names = [
+        "LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES",
+        "LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES",
+        "LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES",
+        "LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES",
+    ]
+    for name in env_names:
+        monkeypatch.delenv(name, raising=False)
+    for fn in getters:
+        fn.cache_clear()
+
+    assert envs_utils.get_grammar_cache_max_entry_bytes() == 32 * 1024 * 1024
+    assert envs_utils.get_grammar_cache_max_total_shm_bytes() == 512 * 1024 * 1024
+    assert envs_utils.get_model_grammar_cache_max_bytes() == 256 * 1024 * 1024
+    assert envs_utils.get_model_grammar_cache_max_entry_bytes() == 32 * 1024 * 1024
+
+    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES", "-1")
+    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", str(1024 * 1024 * 1024))
+    monkeypatch.setenv("LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES", "1024")
+    monkeypatch.setenv("LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES", "0")
+    for fn in getters:
+        fn.cache_clear()
+
+    assert envs_utils.get_grammar_cache_max_entry_bytes() == 32 * 1024 * 1024
+    assert envs_utils.get_grammar_cache_max_total_shm_bytes() == 1024 * 1024 * 1024
+    assert envs_utils.get_model_grammar_cache_max_bytes() == 1024
+    assert envs_utils.get_model_grammar_cache_max_entry_bytes() == 0
+
+    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES", "0")
+    monkeypatch.setenv("LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES", "0")
+    for fn in getters:
+        fn.cache_clear()
+    assert envs_utils.get_grammar_cache_max_total_shm_bytes() == 512 * 1024 * 1024
+    assert envs_utils.get_grammar_cache_max_entry_bytes() == 32 * 1024 * 1024
+
+    for fn in getters:
+        fn.cache_clear()

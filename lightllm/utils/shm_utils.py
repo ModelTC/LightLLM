@@ -51,7 +51,7 @@ def get_service_shm_name(name):
     return name if name.startswith(prefix) else f"{prefix}{name}"
 
 
-def create_or_link_shm(name, expected_size, force_mode=None):
+def create_or_link_shm(name, expected_size, force_mode=None, init_fn=None):
     """
     Args:
         name: logical name of the shared memory; the current service prefix is added here
@@ -60,6 +60,8 @@ def create_or_link_shm(name, expected_size, force_mode=None):
             - 'create': force create new shared memory, if exists, delete and create
             - 'link': force link to existing shared memory, if not exists, raise exception
             - None (default): smart mode, link to existing, if not exists, create
+        init_fn: optional callable invoked with the new SharedMemory while holding the file lock,
+            only when creating a new segment (ignored when linking to an existing one)
 
     Returns:
         shared_memory.SharedMemory: shared memory object
@@ -73,15 +75,15 @@ def create_or_link_shm(name, expected_size, force_mode=None):
 
     if force_mode == "create":
         with FileLock(lock_name):
-            return _force_create_shm(name, expected_size)
+            return _force_create_shm(name=name, expected_size=expected_size, init_fn=init_fn)
     elif force_mode == "link":
-        return _force_link_shm(name, expected_size)
+        return _force_link_shm(name=name, expected_size=expected_size)
     else:
         with FileLock(lock_name):
-            return _smart_create_or_link_shm(name, expected_size)
+            return _smart_create_or_link_shm(name=name, expected_size=expected_size, init_fn=init_fn)
 
 
-def _force_create_shm(name, expected_size):
+def _force_create_shm(name, expected_size, init_fn=None):
     """强制创建新的共享内存"""
     try:
         existing_shm = ServiceSharedMemory(name=name)
@@ -92,6 +94,12 @@ def _force_create_shm(name, expected_size):
 
     # 创建新的共享内存
     shm = ServiceSharedMemory(name=name, create=True, size=expected_size)
+    if init_fn is not None:
+        try:
+            init_fn(shm)
+        except Exception:
+            logger.exception(f"Failed to initialize shared memory {name}")
+            raise
     return shm
 
 
@@ -110,7 +118,7 @@ def _force_link_shm(name, expected_size):
         raise e
 
 
-def _smart_create_or_link_shm(name, expected_size):
+def _smart_create_or_link_shm(name, expected_size, init_fn=None):
     """优先连接，不存在则创建"""
     try:
         shm = _force_link_shm(name=name, expected_size=expected_size)
@@ -118,4 +126,4 @@ def _smart_create_or_link_shm(name, expected_size):
     except:
         pass
 
-    return _force_create_shm(name=name, expected_size=expected_size)
+    return _force_create_shm(name=name, expected_size=expected_size, init_fn=init_fn)

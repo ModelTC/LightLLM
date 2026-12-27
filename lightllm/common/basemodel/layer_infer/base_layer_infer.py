@@ -30,26 +30,6 @@ class BaseLayerInfer:
         """ """
         return g_cache_manager.alloc_tensor(shape, dtype, device=device)
 
-    def overlap_tpsp_token_forward(
-        self,
-        input0: torch.Tensor,
-        input1: torch.Tensor,
-        infer_state: InferStateInfo,
-        infer_state1: InferStateInfo,
-        layer_weight: BaseLayerWeight,
-    ):
-        raise Exception("need to impl")
-
-    def overlap_tpsp_context_forward(
-        self,
-        input0: torch.Tensor,
-        input1: torch.Tensor,
-        infer_state: InferStateInfo,
-        infer_state1: InferStateInfo,
-        layer_weight: BaseLayerWeight,
-    ):
-        raise Exception("need to impl")
-
     def _tpsp_allgather(self, input: torch.Tensor, infer_state: InferStateInfo):
         if self.tp_world_size_ > 1 and get_env_start_args().enable_tpsp_mix_mode:
             sp_token_num, hidden_dim = input.shape

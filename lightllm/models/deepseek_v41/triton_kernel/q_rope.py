@@ -9,7 +9,8 @@ from lightllm.utils.custom_kernel_utis import get_pdl_launch_kwargs
 def _apply_attention_query_rope_kernel(
     query_input,
     query_output,
-    rope_coefficients,
+    cos_table,
+    sin_table,
     position_ids,
     input_token_stride,
     output_token_stride,
@@ -46,8 +47,10 @@ def _apply_attention_query_rope_kernel(
     ).to(tl.float32)
     query_real, query_imag = tl.split(tl.reshape(rope_values, (HEADS_PER_TILE, NUM_ROPE_PAIRS, 2)))
     token_position = tl.load(position_ids + token_index * position_stride)
-    position_coefficients = tl.load(rope_coefficients + token_position * ROPE_DIM + rope_columns)
-    cos, sin = tl.split(tl.reshape(position_coefficients, (NUM_ROPE_PAIRS, 2)))
+    rope_offsets = token_position * NUM_ROPE_PAIRS + tl.arange(0, NUM_ROPE_PAIRS)
+    # Load sin first to preserve the FMA order on Hopper.
+    sin = tl.load(sin_table + rope_offsets)
+    cos = tl.load(cos_table + rope_offsets)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     rotated_rope_values = tl.reshape(
@@ -63,12 +66,11 @@ def _apply_attention_query_rope_kernel(
 
 
 @torch.no_grad()
-def apply_attention_query_rope(query_input, query_output, freqs_cis, position_ids):
+def apply_attention_query_rope(query_input, query_output, cos_table, sin_table, position_ids):
     """Rotate the last 64 dimensions of BF16 Q with shape [tokens, heads, 512].
 
-    The head dimensions are contiguous and freqs_cis is contiguous complex64
-    with shape [max_position, 32]. The input and output may use different token
-    strides, or share the same layout for in-place rotation.
+    Both RoPE tables are contiguous FP32 tensors of shape [max_position, 32].
+    Input and output may have different token strides or share storage for in-place rotation.
     """
     num_tokens, num_heads, _ = query_input.shape
     num_query_rows = num_tokens * num_heads
@@ -86,7 +88,8 @@ def apply_attention_query_rope(query_input, query_output, freqs_cis, position_id
     _apply_attention_query_rope_kernel[(num_tokens * head_tiles_per_token,)](
         query_input,
         query_output,
-        torch.view_as_real(freqs_cis),
+        cos_table,
+        sin_table,
         position_ids,
         query_input.stride(0),
         query_output.stride(0),

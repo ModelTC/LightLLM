@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import easydict
 from types import SimpleNamespace
@@ -31,7 +32,7 @@ def setup_module_env():
 @pytest.fixture
 def req():
     req_instance = Req()
-    req_instance.init(1, [1, 2, 3], {"max_new_tokens": 1}, None, chunked_prefill_size=128)
+    req_instance.init(1, np.array([1, 2, 3], dtype=np.int64), {"max_new_tokens": 1}, None, chunked_prefill_size=128)
     return req_instance
 
 
@@ -42,7 +43,18 @@ def test_req_init(req):
 
 def test_req_init_validates_dictionary_params():
     with pytest.raises(ValueError, match="max_new_tokens must be at least 1"):
-        Req().init(1, [1], {"max_new_tokens": 0}, None)
+        Req().init(1, np.array([1], dtype=np.int64), {"max_new_tokens": 0}, None)
+
+
+def test_req_init_requires_1d_int64_ndarray():
+    for bad_prompt_ids in (
+        [1, 2, 3],
+        np.array([1, 2, 3], dtype=np.int32),
+        np.array([[1, 2]], dtype=np.int64),
+        np.empty(0, dtype=np.int64),
+    ):
+        with pytest.raises(AssertionError):
+            Req().init(1, bad_prompt_ids, {"max_new_tokens": 1}, None)
 
 
 def test_create_prompt_ids_shm_array(req):

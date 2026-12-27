@@ -11,7 +11,6 @@ from lightllm.common.quantization import Quantcfg
 class Glm4MoeLiteMTPPreAndPostLayerWeight(PreAndPostLayerWeight):
     def __init__(self, data_type, network_config, quant_cfg: Quantcfg, layer_idx=None):
         super().__init__(data_type, network_config)
-        self.quant_cfg: Quantcfg = quant_cfg
 
         if layer_idx is None:
             layer_idx = network_config["mtp_checkpoint_layer_start"]
@@ -22,7 +21,7 @@ class Glm4MoeLiteMTPPreAndPostLayerWeight(PreAndPostLayerWeight):
             out_dims=[hidden_size],
             weight_names=f"model.layers.{layer_idx}.eh_proj.weight",
             data_type=self.data_type_,
-            quant_method=self.quant_cfg.get_quant_method(layer_idx, "eh_proj"),
+            quant_method=quant_cfg.get_quant_method(layer_idx, "eh_proj"),
             tp_rank=0,
             tp_world_size=1,
         )

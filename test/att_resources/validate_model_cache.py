@@ -91,7 +91,7 @@ def validate(model: TpPartBaseModel, args: Namespace, draft_models: Sequence[TpP
     )
     for page, length in zip(pages, lengths):
         batch = executor._make_prefill_input(tokens[:, page * page_tokens : length], source_req, page * page_tokens)
-        output = model.forward(batch)
+        output = model.forward([batch])[0]
         if draft_models:
             executor._fill_mtp_prefill_kv(
                 case=None,
@@ -226,12 +226,12 @@ def validate(model: TpPartBaseModel, args: Namespace, draft_models: Sequence[TpP
                 input_ids=next_token.repeat(step_width),
                 max_kv_seq_len=int(lengths[-1]),
             )
-            output = model.forward(batch)
+            output = model.forward([batch])[0]
             logits = [output.logits.clone()]
             for draft in draft_models:
                 batch.input_ids = output.logits.argmax(dim=-1)
                 batch.mtp_draft_input_hiddens = output.mtp_collector.spec_hidden
-                output = draft.forward(batch)
+                output = draft.forward([batch])[0]
                 logits.append(output.logits.clone())
             if draft_models and hybrid:
                 cuda_req_indices = request.cuda(non_blocking=True)

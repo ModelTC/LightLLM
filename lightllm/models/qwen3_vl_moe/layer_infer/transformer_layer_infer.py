@@ -1,26 +1,34 @@
-import torch
 from typing import Tuple
+
+import torch
+
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.models.qwen2_vl.triton_kernel.mrope import mrope_triton_fused
+from lightllm.common.rope import MRope, RopeConfig, get_rope
 from lightllm.models.qwen3_moe.layer_infer.transformer_layer_infer import Qwen3MOETransformerLayerInfer
-from lightllm.models.qwen3_moe.layer_weights.transformer_layer_weight import Qwen3MOETransformerLayerWeight
+from ..layer_weights.transformers_layer_weight import Qwen3VLMOETransformerLayerWeight
 from lightllm.models.qwen3_vl.infer_struct import Qwen3VLInferStateInfo
 from lightllm.models.qwen3_vl.triton_kernel.deepstack_multimodal_emb import apply_deepstack_features
+from lightllm.utils import envs_utils
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 
 
 class Qwen3VLMOETransformerLayerInfer(Qwen3MOETransformerLayerInfer):
-    def __init__(self, layer_num, network_config):
-        super().__init__(layer_num, network_config)
-        self.mrope_section = torch.tensor(
-            network_config["rope_scaling"]["mrope_section"], dtype=torch.int32, device="cuda"
+    def init_rope(self):
+        layer_types = self.network_config_.get("layer_types")
+        rope_config = RopeConfig.from_hf_config(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=self.network_config_["max_seq_length"],
+            layer_type=layer_types[self.layer_num_] if layer_types else None,
+            mrope_interleaved=True,
         )
+        self.rope = get_rope(rope_config, dtype=envs_utils.get_llm_data_type(), rope_cls=MRope)
 
     def _get_qkv(
         self,
         input: torch.Tensor,
         infer_state: Qwen3VLInferStateInfo,
-        layer_weight: Qwen3MOETransformerLayerWeight,
+        layer_weight: Qwen3VLMOETransformerLayerWeight,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         input = input.view(-1, self.embed_dim_)
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
@@ -34,13 +42,10 @@ class Qwen3VLMOETransformerLayerInfer(Qwen3MOETransformerLayerInfer):
             eps=self.eps_,
         )
         cache_kv = cache_kv.view(-1, (self.tp_k_head_num_ + self.tp_v_head_num_), self.head_dim_)
-        mrope_triton_fused(
+        self.rope(
+            infer_state.position_ids,
             q.view(-1, self.tp_q_head_num_, self.head_dim_),
             cache_kv[:, : self.tp_k_head_num_, :],
-            infer_state.position_cos,
-            infer_state.position_sin,
-            self.mrope_section,
-            is_interleaved=True,
         )
         return q, cache_kv
 

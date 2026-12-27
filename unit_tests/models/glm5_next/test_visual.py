@@ -28,12 +28,13 @@ def test_image_canvas_and_token_expansion(tmp_path, width, height, canvas):
     assert image.token_num == canvas[0] * canvas[1] // 28 ** 2
     multi = MultimodalParams()
     multi.images = [image]
-    ids = tokenizer.encode([1, 100, 102, 101, 2], multi)
-    assert ids == [1, 100, *range(1000, 1000 + image.token_num), 101, 2]
+    ids = tokenizer.expand_multimodal_token_ids(np.array([1, 100, 102, 101, 2], dtype=np.int64), multi)
+    assert isinstance(ids, np.ndarray) and ids.dtype == np.int64
+    assert ids.tolist() == [1, 100, *range(1000, 1000 + image.token_num), 101, 2]
     assert image.start_idx == 2
     assert image.grid_thwd[-1] == 0
-    assert tokenizer.encode([1, 2, 3]) == [1, 2, 3]
-    assert tokenizer.encode([100, 102, 101]) == [100, 101]
+    assert tokenizer.expand_multimodal_token_ids(np.array([1, 2, 3], dtype=np.int64)).tolist() == [1, 2, 3]
+    assert tokenizer.expand_multimodal_token_ids(np.array([100, 102, 101], dtype=np.int64)).tolist() == [100, 102, 101]
 
 
 def test_image_patch_order_temporal_repeat_and_black_padding():

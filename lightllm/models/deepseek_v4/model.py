@@ -2,13 +2,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import torch
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.deepseek_v4.layer_weights.pre_and_post_layer_weight import (
     DeepseekV4PreAndPostLayerWeight,
 )
 from lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight import (
     DeepseekV4TransformerLayerWeight,
+)
+from lightllm.models.deepseek_v4.layer_weights.vision_pre_and_post_layer_weight import (
+    DeepseekV4VisionPreAndPostLayerWeight,
+)
+from lightllm.models.deepseek_v4.layer_weights.vision_transformer_layer_weight import (
+    DeepseekV4VisionTransformerLayerWeight,
 )
 from lightllm.models.deepseek_v4.layer_infer.pre_layer_infer import (
     DeepseekV4PreLayerInfer,
@@ -24,10 +29,6 @@ from lightllm.common.basemodel.triton_kernel.mhc import hc_contract, hc_post
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.swa_prefill_workspace import SwaPrefillBuffer
 from lightllm.models.deepseek_v4.workspace import DeepseekV4Workspace
-from lightllm.models.llama.yarn_rotary_utils import (
-    find_correction_range,
-    linear_ramp_mask,
-)
 from lightllm.utils.envs_utils import get_env_start_args, get_redundancy_expert_num
 from lightllm.utils.log_utils import init_logger
 from lightllm.distributed.communication_op import dist_group_manager
@@ -73,6 +74,13 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
     transformer_layer_infer_class = DeepseekV4TransformerLayerInfer
 
     infer_state_class = DeepseekV4InferStateInfo
+
+    def _init_some_value(self):
+        super()._init_some_value()
+        self.first_logical_layer_id = self.layers_infer[0].layer_num_
+        self.layer_compress_ratios = {layer.layer_num_: layer.compress_ratio for layer in self.layers_infer}
+        self.first_c4_layer = next((i for i, ratio in self.layer_compress_ratios.items() if ratio == 4), None)
+        self.has_c128_layer = 128 in self.layer_compress_ratios.values()
 
     def _verify_params(self):
         assert self.load_way == "HF", "only support HF format weights"
@@ -215,7 +223,6 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         super()._init_att_backend()
 
     def _init_custom(self):
-        self._init_to_get_rotary()
         self.dsv4_workspace = DeepseekV4Workspace(self)
         self.swa_prefill_buffer = SwaPrefillBuffer(self)
         self.dsv4_workspace.init_c128_compress_scratch(self)
@@ -252,63 +259,8 @@ class DeepseekV4TpPartModel(LlamaTpPartModel):
         if self.args.run_mode != "decode":
             super()._check_max_len_infer()
 
-    def _init_to_get_rotary(self):
-        # Interleaved (GPT-J) rope. Build complex64 freqs_cis tables (_freqs_cis_*) following the
-        # gemma4 two-variant convention; the fused CUDA Q/K kernels consume them directly, while
-        # _cos_cached_*/_sin_cached_* are .real/.imag views of the same storage for the inverse
-        # rope and compressor paths.
-        # Pure sliding-window layers use unscaled rope_theta. Compressed layers use
-        # compress_rope_theta with YaRN for both local SWA and compressed attention.
-        # Kept fp32 for accuracy (the apply upcasts anyway).
-        cfg = self.config
-        rs = cfg.get("rope_scaling", {}) or {}
-        dim = cfg["qk_rope_head_dim"]
-        # The rope tables MUST span every absolute position any request can produce (the served
-        # max_req_total_len / max_position_embeddings, up to 1M). Capping them shorter makes
-        # init_some_extra_state's index_select(cos/sin, position_ids) read OOB past the table at
-        # contexts beyond the cap (device-side assert / crash). ~268MB total at 1M, fp32x32 x4 views.
-        max_seq = max(self.max_seq_length, cfg["max_position_embeddings"])
-        freq_exponents = torch.arange(0, dim, 2, dtype=torch.float32, device="cuda") / dim
-        positions = torch.arange(max_seq, dtype=torch.float32, device="cuda")
-
-        rope_type = rs.get("rope_type", rs.get("type", "default"))
-        orig_max = rs.get("original_max_position_embeddings", 0)
-
-        def build_inv_freq(base):
-            freqs = 1.0 / (base ** freq_exponents)
-            if rope_type == "yarn" and orig_max > 0:
-                beta_fast = rs.get("beta_fast", 32)
-                beta_slow = rs.get("beta_slow", 1)
-                factor = rs.get("factor", 1)
-                if factor is None:
-                    factor = cfg["max_position_embeddings"] / orig_max
-                low, high = find_correction_range(beta_fast, beta_slow, dim, base, orig_max)
-                smooth = 1 - linear_ramp_mask(low, high, dim // 2).cuda()
-                freqs = freqs / factor * (1 - smooth) + freqs * smooth
-            return freqs
-
-        sliding_freqs = 1.0 / (cfg["rope_theta"] ** freq_exponents)
-        f = torch.outer(positions, sliding_freqs)  # [max_seq, dim//2]
-        self._freqs_cis_sliding = torch.complex(f.cos(), f.sin())
-
-        compress_freqs = build_inv_freq(cfg["compress_rope_theta"])
-        f = torch.outer(positions, compress_freqs)  # [max_seq, dim//2]
-        self._freqs_cis_compress = torch.complex(f.cos(), f.sin())
-        self._cos_cached_sliding = self._freqs_cis_sliding.real
-        self._sin_cached_sliding = self._freqs_cis_sliding.imag
-        self._cos_cached_compress = self._freqs_cis_compress.real
-        self._sin_cached_compress = self._freqs_cis_compress.imag
-        # Each layer uses exactly one rope variant; wire its table once here (layers are already
-        # built: _init_infer_layer runs before _init_custom) instead of relaying via infer_state.
-        # The compressor needs the full compress tables (entry rope positions != token positions).
-        for layer in self.layers_infer:
-            layer.freqs_cis = self._freqs_cis_compress if layer.compress_ratio else self._freqs_cis_sliding
-            layer.cos_compress_table = self._cos_cached_compress
-            layer.sin_compress_table = self._sin_cached_compress
-            # the indexer-Q fused kernel (compress rope) needs the complex compress freqs table.
-            layer.index_infer.freqs_cis = self._freqs_cis_compress
-        return
-
 
 class DeepseekV4VisionTpPartModel(DeepseekV4TpPartModel):
+    pre_and_post_weight_class = DeepseekV4VisionPreAndPostLayerWeight
+    transformer_weight_class = DeepseekV4VisionTransformerLayerWeight
     has_vision = True

@@ -64,6 +64,10 @@ class StreamOptions(BaseModel):
 
 class ThinkingConfig(BaseModel):
     type: Literal["enabled", "disabled"]
+    # 可选的思考 token 预算上限（严格整数，范围 [0, 2147483647]）；仅在启用思考且未显式传入
+    # thinking_token_budget 时，由 ChatCompletionRequest.sync_thinking_chat_template_kwargs
+    # 转发给 thinking_token_budget，并由后续预算校验与采样约束消费；禁用思考时仅校验取值。
+    budget_tokens: Optional[int] = Field(default=None, ge=0, le=2 ** 31 - 1, strict=True)
 
 
 class JsonSchemaResponseFormat(BaseModel):
@@ -303,20 +307,31 @@ class ChatCompletionRequest(BaseModel):
     def sync_thinking_chat_template_kwargs(self):
         """Use one explicit switch for both prompt rendering and reasoning parsing."""
         kwargs = self.chat_template_kwargs or {}
-        enabled = self.thinking.type == "enabled" if self.thinking is not None else None
+        top_enabled = self.thinking.type == "enabled" if self.thinking is not None else None
+        kwargs_enabled = None
         for key in ("thinking", "enable_thinking"):
             if key in kwargs:
                 value = kwargs[key]
                 if not isinstance(value, bool):
                     raise ValueError(f"chat_template_kwargs.{key} must be a boolean")
-                if enabled is not None and value != enabled:
+                if kwargs_enabled is not None and value != kwargs_enabled:
                     raise ValueError("Explicit thinking settings must agree")
-                enabled = value
+                kwargs_enabled = value
 
+        # Top-level explicit thinking overrides chat_template_kwargs defaults.
+        enabled = top_enabled if top_enabled is not None else kwargs_enabled
         if enabled is None and self.reasoning_effort is not None:
             enabled = self.reasoning_effort != "none"
         if enabled is not None:
             self.chat_template_kwargs = {**kwargs, "thinking": enabled, "enable_thinking": enabled}
+        if (
+            enabled
+            and self.thinking is not None
+            and self.thinking.budget_tokens is not None
+            and self.thinking_token_budget is None
+        ):
+            # Explicit thinking_token_budget takes precedence over thinking.budget_tokens.
+            self.thinking_token_budget = self.thinking.budget_tokens
         return self
 
     @model_validator(mode="after")
