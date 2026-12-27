@@ -1,6 +1,7 @@
 import torch
 from lightllm.common.basemodel import TransformerLayerWeight
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.device_utils import is_sm90_gpu
+from lightllm.utils.envs_utils import enable_env_vars, get_env_start_args
 from lightllm.common.basemodel.layer_weights.meta_weights import (
     MMWeightTpl,
     ROWMMWeight,
@@ -12,6 +13,7 @@ from lightllm.common.basemodel.layer_weights.meta_weights import (
     FusedMoeWeight,
 )
 from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight.mm_weight import BMMWeightTpl
+from lightllm.common.quantization.flashinfer_fp4_moe import FLASHINFER_SM90_FP4_MOE_METHODS
 from .quant_utils import prepare_fp8_weights
 
 
@@ -94,8 +96,17 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
         # Match the official BF16 wo_a computation; FP8 checkpoint weights are dequantized on load.
         # A single local group uses GEMM; multiple groups use batched GEMM.
         self.o_proj_use_mm = (self.o_groups // self.tp_world_size_) == 1
-        if self.network_config_.get("quantization_config", {}).get("quant_method") == "mxfp8":
+        self.wo_a_is_fp8_grouped = False
+        quant_cfg = self.network_config_.get("quantization_config", {}) or {}
+        if quant_cfg.get("quant_method") == "mxfp8":
             self._pending_wo_a = {}
+        self.wo_b_ = COLMMWeight(
+            in_dim=self.o_groups * self.o_lora_rank,
+            out_dims=[self.hidden],
+            weight_names=f"{p}.wo_b.weight",
+            data_type=self.data_type_,
+            quant_method=self.get_quant_method("wo_b"),
+        )
         if self.o_proj_use_mm:
             self.wo_a_ = ROWMMWeight(
                 in_dim=per_group_in,
@@ -105,21 +116,39 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
                 quant_method=None,
             )
         else:
-            self.wo_a_ = ROWBMMWeight(
-                dim0=self.o_groups,
-                dim1=per_group_in,
-                dim2=self.o_lora_rank,
-                weight_names=f"{p}.wo_a.weight",
-                data_type=self.data_type_,
-                quant_method=None,
+            wo_a_qm = self.get_quant_method("wo_a")
+            use_fp8_wo_a = (
+                enable_env_vars("LIGHTLLM_DSV4_FP8_WO_A")
+                and is_sm90_gpu()
+                and quant_cfg.get("quant_method") == "fp8"
+                and quant_cfg.get("weight_block_size", [128, 128]) == [128, 128]
+                and per_group_in % 128 == 0
+                and self.o_lora_rank % 128 == 0
+                and wo_a_qm is not None
+                and wo_a_qm.method_name == "fp8w8a8-b128-deepgemm"
+                and self.wo_b_.quant_method.method_name == "fp8w8a8-b128-deepgemm"
             )
-        self.wo_b_ = COLMMWeight(
-            in_dim=self.o_groups * self.o_lora_rank,
-            out_dims=[self.hidden],
-            weight_names=f"{p}.wo_b.weight",
-            data_type=self.data_type_,
-            quant_method=self.get_quant_method("wo_b"),
-        )
+            if use_fp8_wo_a:
+                from lightllm.common.quantization.deepgemm import preallocate_wo_a_m_indices
+
+                self.wo_a_ = ROWMMWeight(
+                    in_dim=per_group_in,
+                    out_dims=[self.o_groups * self.o_lora_rank],
+                    weight_names=f"{p}.wo_a.weight",
+                    data_type=self.data_type_,
+                    quant_method=wo_a_qm,
+                )
+                self.wo_a_is_fp8_grouped = True
+                preallocate_wo_a_m_indices(self.wo_a_.mm_param.weight.device, self.o_groups // self.tp_world_size_)
+            else:
+                self.wo_a_ = ROWBMMWeight(
+                    dim0=self.o_groups,
+                    dim1=per_group_in,
+                    dim2=self.o_lora_rank,
+                    weight_names=f"{p}.wo_a.weight",
+                    data_type=self.data_type_,
+                    quant_method=None,
+                )
 
     # ------------------------------------------------------------------ compressor / indexer
     def _init_compressor(self):
@@ -245,6 +274,7 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
             tp_rank=shared_tp_rank,
             tp_world_size=shared_tp_world_size,
         )
+        self._pending_fp4_experts = {}
         self.experts = FusedMoeWeight(
             gate_proj_name="w1",
             down_proj_name="w2",
@@ -321,6 +351,17 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
             mxfp8=mxfp8,
         )
 
+        # Load-time FP8-B128 -> compact SM90 FP4 expert conversion (bounded GPU scratch, no 68GB spike).
+        converted_fp4_keys = []
+        if self.experts.quant_method.method_name in FLASHINFER_SM90_FP4_MOE_METHODS:
+            converted_fp4_keys = self.experts.quant_method.convert_fp8_b128_expert_weights(
+                self.experts,
+                f"{self.prefix}.ffn.experts",
+                weights,
+                self._pending_fp4_experts,
+                self.lock,
+                fp8_block_size=quant_config.get("weight_block_size", [128, 128])[0],
+            )
         # MXFP4 loads expert .scale unchanged; FP8 expert kernels expect their own suffix.
         expert_scale_suffix = self.experts.quant_method.weight_scale_suffix
         if expert_scale_suffix is not None and expert_scale_suffix != "scale":
@@ -330,10 +371,14 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
                     runtime_scale_name = scale_name.removesuffix("scale") + expert_scale_suffix
                     weights[runtime_scale_name] = weights[scale_name].to(torch.float32)
                     del weights[scale_name]
-        # Batched GEMM loads [groups, in, o_lora]; single-group GEMM keeps [groups*o_lora, in].
-        if not self.o_proj_use_mm:
+        # Batched GEMM loads [groups, in, o_lora]; single-group / FP8-grouped GEMM keeps [groups*o_lora, in].
+        if not self.o_proj_use_mm and not self.wo_a_is_fp8_grouped:
             if woa in weights and weights[woa].dim() == 2:
                 w = weights[woa]
                 per_group_in = self.n_heads * self.head_dim // self.o_groups
                 weights[woa] = w.view(self.o_groups, self.o_lora_rank, per_group_in).transpose(1, 2)
-        return super().load_hf_weights(weights)
+        try:
+            return super().load_hf_weights(weights)
+        finally:
+            for k in converted_fp4_keys:
+                weights.pop(k, None)

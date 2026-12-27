@@ -233,6 +233,7 @@ class ChatCompletionRequest(BaseModel):
             Annotated[int, Field(strict=True, ge=1, le=100)],
         ]
     ] = None
+    thinking: Optional[Union[bool, Dict[str, Any]]] = None
     chat_template_kwargs: Optional[Dict] = None
     separate_reasoning: Optional[bool] = True
     stream_reasoning: Optional[bool] = False
@@ -280,7 +281,26 @@ class ChatCompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def sync_thinking_chat_template_kwargs(self):
-        """Resolve reasoning effort and mirror the thinking template aliases."""
+        """Resolve thinking/reasoning_effort and mirror the thinking template aliases."""
+        thinking_enabled: Optional[bool] = None
+        if isinstance(self.thinking, bool):
+            thinking_enabled = self.thinking
+        elif isinstance(self.thinking, dict):
+            t_type = self.thinking.get("type")
+            if t_type == "disabled":
+                thinking_enabled = False
+            elif t_type in ("enabled", "adaptive"):
+                thinking_enabled = True
+
+        if thinking_enabled is not None:
+            if self.chat_template_kwargs is None:
+                self.chat_template_kwargs = {}
+            if "thinking" not in self.chat_template_kwargs and "enable_thinking" not in self.chat_template_kwargs:
+                self.chat_template_kwargs["enable_thinking"] = thinking_enabled
+                self.chat_template_kwargs["thinking"] = thinking_enabled
+                if not thinking_enabled and self.reasoning_effort is None:
+                    self.reasoning_effort = "none"
+
         if self.reasoning_effort is not None:
             if self.chat_template_kwargs is None:
                 self.chat_template_kwargs = {}

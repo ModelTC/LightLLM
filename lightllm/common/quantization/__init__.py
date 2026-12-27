@@ -4,11 +4,18 @@ from .registry import QUANTMETHODS
 from .w8a8 import *
 from .w8a8gx import *
 from .humming import HUMMING_FP4_QUANT_METHOD, HUMMING_FP8_QUANT_METHOD
+from .flashinfer_fp4_moe import (
+    FLASHINFER_SM90_FP4_MOE_METHODS,
+    FLASHINFER_SM90_MXFP4_MOE_METHOD,
+    FLASHINFER_SM90_NVFP4_MOE_METHOD,
+    get_flashinfer_gin_fp4_mode,
+)
 from .deepgemm import *
 from .awq import *
 from .no_quant import *
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.device_utils import is_sm100_gpu
+from lightllm.utils.device_utils import is_sm90_gpu, is_sm100_gpu
+from lightllm.utils.envs_utils import enable_env_vars
 
 logger = init_logger(__name__)
 
@@ -36,6 +43,8 @@ class Quantcfg:
         self.start_args_expert_dtype = expert_dtype
         self.config_expert_dtype = network_config.get("expert_dtype", None)
         self.model_type = network_config.get("model_type", None)
+        self.enable_ep_moe = enable_ep_moe
+        self.ep_moe_backend = ep_moe_backend
         self.use_humming = ep_moe_backend == "deepep_v2_humming"
         if self.use_humming and (not enable_ep_moe or self.model_type != "deepseek_v41"):
             raise ValueError("Humming EP MoE requires DeepSeek-V4.1 with --enable_ep_moe")
@@ -69,6 +78,15 @@ class Quantcfg:
             if expert_dtype in ("fp4", "mxfp4") and quant_config.get("scale_fmt") == "ue8m0":
                 return HUMMING_FP4_QUANT_METHOD
             raise ValueError("Humming EP MoE requires a 1x32 FP8 or MXFP4 checkpoint with UE8M0 scales")
+        fp4_gin_mode = get_flashinfer_gin_fp4_mode() if enable_env_vars("LIGHTLLM_FLASHINFER_GIN") else None
+        if (
+            fp4_gin_mode is not None
+            and expert_dtype == "fp8"
+            and self.enable_ep_moe
+            and is_sm90_gpu()
+            and self.model_type in ("deepseek_v4", "deepseek_v41")
+        ):
+            return FLASHINFER_SM90_NVFP4_MOE_METHOD if fp4_gin_mode == "nvfp4" else FLASHINFER_SM90_MXFP4_MOE_METHOD
         quant_type = EXPERT_DTYPE_TO_QUANT_TYPE.get(expert_dtype)
         if quant_type is None:
             raise ValueError(

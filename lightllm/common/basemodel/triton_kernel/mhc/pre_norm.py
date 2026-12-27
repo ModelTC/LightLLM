@@ -18,8 +18,13 @@ from .configs import (
     decode_post_pre_key,
     pre_norm_configs,
     pre_norm_key,
+    arm_mhc_async_proj,
+    get_mhc_proj_stream,
+    is_mhc_async_armed,
     projection_configs,
     projection_key,
+    set_mhc_pending_event,
+    sync_mhc_async_proj,
 )
 from .post import _hc_post_values, hc_post, _hc_post_norm_kernel
 
@@ -384,6 +389,7 @@ def _hc_post_pre_norm_decode(
     run_config=None,
     previous_pre=None,
 ):
+    sync_mhc_async_proj(layer_output.device)
     updated, gp, sp = _hc_post_prenorm_projection(
         layer_output, residual, residual_mix, post_mix, fn, run_config=run_config
     )
@@ -447,6 +453,7 @@ def hc_pre_norm(
     LIGHTLLM_DISABLE_DEEPGEMM_MHC=1 禁用 DeepGEMM，改用 PyTorch 计算投影与平方和。
     """
 
+    sync_mhc_async_proj(x.device)
     assert streams == 4, "the fused mHC kernel is specialized for four streams"
     if LIGHTLLM_DISABLE_DEEPGEMM_MHC:
         # PyTorch produces one complete partition: [1, T, M] and [1, T].
@@ -535,11 +542,25 @@ def _hc_shifted_post_pre_norm(
     previous_pre=None,
     run_config=None,
 ):
+    sync_mhc_async_proj(layer_output.device)
     tokens, hidden = layer_output.shape
+    use_async = (
+        run_config is None
+        and not Autotuner.is_autotune_warmup()
+        and is_mhc_async_armed(layer_output.device)
+        and 32 <= tokens <= 256
+        and hidden >= 4096
+    )
+    from .configs import use_mhc_async_proj, use_mhc_prefill_fuse
+
     if run_config is None:
+        max_fused = 256 if use_mhc_async_proj() else 128
+        prefill_fuse = (
+            tokens > max_fused and hidden >= 4096 and not Autotuner.is_autotune_warmup() and use_mhc_prefill_fuse()
+        )
         run_config = {
-            "fuse_post_norm": 32 <= tokens <= 128 and hidden >= 4096,
-            "post_num_warps": 16,
+            "fuse_post_norm": ((32 <= tokens <= max_fused) or prefill_fuse) and hidden >= 4096,
+            "post_num_warps": 4 if tokens > 256 else (8 if tokens > 128 else 16),
             "weights_num_warps": 1,
         }
     if not run_config["fuse_post_norm"]:
@@ -577,6 +598,45 @@ def _hc_shifted_post_pre_norm(
         BLOCK_H=triton.next_power_of_2(hidden),
         num_warps=run_config["post_num_warps"],
     )
+    if use_async:
+        # Shifted V4.1 output depends only on previous_pre; overlap DeepGEMM projection
+        # and Sinkhorn weights with the following Attention/FFN sublayer inside the CUDA Graph.
+        # Joined automatically at the next mHC boundary (hc_post_pre_norm / hc_post / hc_combine).
+        main_stream = torch.cuda.current_stream(layer_output.device)
+        ev_post = torch.cuda.Event()
+        ev_post.record(main_stream)
+        proj_stream = get_mhc_proj_stream(layer_output.device)
+        updated.record_stream(proj_stream)
+        with torch.cuda.stream(proj_stream):
+            proj_stream.wait_event(ev_post)
+            gp, sp = _hc_prenorm_projection(updated, fn)
+            next_pre, post = torch.empty_like(previous_pre), torch.empty_like(post_mix)
+            mix = torch.empty_like(residual_mix)
+            _hc_shifted_weights_kernel[(tokens,)](
+                gp,
+                sp,
+                scale,
+                base,
+                post,
+                mix,
+                next_pre,
+                TOKENS=tokens,
+                HIDDEN=hidden,
+                N_SPLITS=gp.shape[0],
+                BLOCK_SPLITS=triton.next_power_of_2(gp.shape[0]),
+                RMS_EPS=rms_eps,
+                HC_EPS=hc_eps,
+                POST_MULTIPLIER=post_multiplier,
+                SINKHORN_ITERS=sinkhorn_iters,
+                num_warps=run_config["weights_num_warps"],
+            )
+            next_pre.record_stream(main_stream)
+            post.record_stream(main_stream)
+            mix.record_stream(main_stream)
+            ev_done = torch.cuda.Event()
+            ev_done.record(proj_stream)
+            set_mhc_pending_event(layer_output.device, ev_done)
+        return output, updated, mix, post, next_pre
     if check:
         torch.cuda.current_stream().synchronize()  # Triton post + RMSNorm
     gp, sp = _hc_prenorm_projection(updated, fn)
@@ -696,6 +756,13 @@ def hc_post_pre_norm(
 
 def hc_pre_norm_shifted(x, previous_pre, fn, scale, base, norm_weight, rms_eps, norm_eps, hc_eps, sinkhorn_iters):
     """V4.1: mix with the previous sublayer's coefficients and publish our own."""
+    sync_mhc_async_proj(x.device)
+    if not LIGHTLLM_DISABLE_DEEPGEMM_MHC and x.dtype == torch.bfloat16:
+        from .configs import use_mhc_async_proj
+
+        if use_mhc_async_proj() and x.is_cuda:
+            get_mhc_proj_stream(x.device)
+        arm_mhc_async_proj(x.device)
     if LIGHTLLM_DISABLE_DEEPGEMM_MHC:
         xf = x.float()
         projection = (xf @ fn.T).unsqueeze(0)
@@ -767,7 +834,14 @@ def warmup_mhc_pre_norm(
     x = torch.zeros((buf_tokens, streams * hidden), dtype=dtype, device=device)
     if shifted:
         prev_pre = torch.zeros((buf_tokens, streams), dtype=torch.float32, device=device)
-        fused_lengths = [t for t in valid_lengths if 32 <= t <= 128]
+        from .configs import use_mhc_async_proj, use_mhc_prefill_fuse
+
+        max_fused = 256 if use_mhc_async_proj() else 128
+        fused_lengths = [t for t in valid_lengths if 32 <= t <= max_fused]
+        if use_mhc_prefill_fuse():
+            large_t = [t for t in valid_lengths if t > max_fused]
+            if large_t:
+                fused_lengths.append(large_t[0])
         if fused_lengths and dtype == torch.bfloat16 and not LIGHTLLM_DISABLE_DEEPGEMM_MHC:
             max_fused = max(fused_lengths)
             layer_out = torch.zeros((max_fused, hidden), dtype=dtype, device=device)
@@ -819,5 +893,6 @@ def warmup_mhc_pre_norm(
                 sinkhorn_iters=sinkhorn_iters,
                 post_multiplier=post_multiplier,
             )
+    sync_mhc_async_proj(device)
     torch.cuda.synchronize()
     return len(valid_lengths)

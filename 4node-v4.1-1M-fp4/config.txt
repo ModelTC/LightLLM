@@ -1,0 +1,281 @@
+# H100 Multi-Topology (3P1D / 2P1D / 2P2D / 1P1D) 1M MXFP4 DeepSeek-V4.1 Launch Configuration
+# Active default profile: V41_4P2D_PROFILE=cykj4s-4k-ack
+# Active default topology: PD_MASTER_MODE=3p1d (4x 8xH100 + Cluster L2)
+#
+# Topology node maps (override via PREFILL_HOSTS_CSV / DECODE_HOSTS_CSV / PD_MASTER_IP):
+#   3p1d (default): M0+P0=.229, P1=.182, P2=.166, D0=.143  (Cluster L2 AUTO-ON across P0,P1,P2)
+#   2p1d          : M0+P0=.229, P1=.182,          D0=.143  (Cluster L2 AUTO-ON across P0,P1)
+#   2p2d          : M0+P0=.229, P1=.182, D0=.143, D1=.166  (Cluster L2 AUTO-ON across P0,P1)
+#   1p1d          : M0+P0=.229,                   D0=.143  (Cluster L2 AUTO-OFF)
+
+export V41_MODEL_PRESET="${V41_MODEL_PRESET:-v56}"
+case "$V41_MODEL_PRESET" in
+    v56)
+        _default_model_dir="/mnt/vqa/hongjiawei/delivery/sensenova-flash-763b-v56-all-step927-fp8-b128"
+        _default_draft_dir="/mnt/openrouter/model-weights/DeepSeek-V4.1-Flash-1017-FP8"
+        ;;
+    v62)
+        _default_model_dir="/mnt/openrouter/model-weights/sensenova-flash-763b-v62-step871-fp8-b128"
+        _default_draft_dir="/mnt/openrouter/model-weights/sensenova-flash-763b-v62-step871-fp8-b128/draft"
+        ;;
+    *)
+        echo "Unknown V41_MODEL_PRESET: $V41_MODEL_PRESET (expected v56 or v62)" >&2
+        exit 2
+        ;;
+esac
+export MODEL_DIR="${MODEL_DIR:-$_default_model_dir}"
+export MTP_DRAFT_MODEL_DIR="${MTP_DRAFT_MODEL_DIR:-$_default_draft_dir}"
+unset _default_model_dir _default_draft_dir
+
+export MODEL_NAME="${MODEL_NAME:-DeepSeek-V4.1-Flash-FP8}"
+export PD_MASTER_MODE="${PD_MASTER_MODE:-3p1d}"
+export PD_MASTER_IP="${PD_MASTER_IP:-10.119.19.229}"
+export PD_MASTER_PORT="${PD_MASTER_PORT:-60011}"
+export MAX_REQ_TOTAL_LEN="${MAX_REQ_TOTAL_LEN:-1048576}"
+
+case "$PD_MASTER_MODE" in
+    3p1d)
+        _default_p_csv="10.119.19.229,10.119.19.182,10.119.19.166"
+        _default_d_csv="10.119.19.143"
+        ;;
+    2p1d)
+        _default_p_csv="10.119.19.229,10.119.19.182"
+        _default_d_csv="10.119.19.143"
+        ;;
+    2p2d)
+        _default_p_csv="10.119.19.229,10.119.19.182"
+        _default_d_csv="10.119.19.143,10.119.19.166"
+        ;;
+    1p1d)
+        _default_p_csv="10.119.19.229"
+        _default_d_csv="10.119.19.143"
+        ;;
+    *)
+        if [[ -z "${PREFILL_HOSTS_CSV:-}" || -z "${DECODE_HOSTS_CSV:-}" ]]; then
+            echo "Custom PD_MASTER_MODE=$PD_MASTER_MODE requires PREFILL_HOSTS_CSV and DECODE_HOSTS_CSV" >&2
+            exit 2
+        fi
+        _default_p_csv=""
+        _default_d_csv=""
+        ;;
+esac
+export PREFILL_HOSTS_CSV="${PREFILL_HOSTS_CSV:-$_default_p_csv}"
+export DECODE_HOSTS_CSV="${DECODE_HOSTS_CSV:-$_default_d_csv}"
+unset _default_p_csv _default_d_csv
+
+IFS=, read -r -a PREFILL_HOSTS <<< "$PREFILL_HOSTS_CSV"
+IFS=, read -r -a DECODE_HOSTS <<< "$DECODE_HOSTS_CSV"
+NUM_P_NODES="${#PREFILL_HOSTS[@]}"
+NUM_D_NODES="${#DECODE_HOSTS[@]}"
+
+# Resolve per-role host IP when not explicitly passed.
+case "${LIGHTLLM_EXPERIMENT_ROLE:-}" in
+    P[0-9]*)
+        _p_idx="${LIGHTLLM_EXPERIMENT_ROLE#P}"
+        if [[ -z "${PREFILL_HOST:-}" ]]; then
+            if (( _p_idx >= NUM_P_NODES )); then
+                echo "Role $LIGHTLLM_EXPERIMENT_ROLE exceeds PREFILL_HOSTS ($PREFILL_HOSTS_CSV)" >&2
+                exit 2
+            fi
+            PREFILL_HOST="${PREFILL_HOSTS[$_p_idx]}"
+        fi
+        export PREFILL_HOST
+        unset _p_idx
+        ;;
+    D[0-9]*)
+        _d_idx="${LIGHTLLM_EXPERIMENT_ROLE#D}"
+        if [[ -z "${DECODE_HOST:-}" ]]; then
+            if (( _d_idx >= NUM_D_NODES )); then
+                echo "Role $LIGHTLLM_EXPERIMENT_ROLE exceeds DECODE_HOSTS ($DECODE_HOSTS_CSV)" >&2
+                exit 2
+            fi
+            DECODE_HOST="${DECODE_HOSTS[$_d_idx]}"
+        fi
+        export DECODE_HOST
+        unset _d_idx
+        ;;
+esac
+
+export LIGHTLLM_TOKEN_HASH_LIST_SIZE=4096
+export LIGHTLLM_MODEL_INFER_RECURSION_LIMIT=5000
+export LIGHTLLM_ANTHROPIC_ENABLE_PDF_PARSING=1
+export LIGHTLLM_DSV4_THINKING_EFFORT="${LIGHTLLM_DSV4_THINKING_EFFORT:-high}"
+export LIGHTLLM_USE_UE8M0_SCALES=1
+export LIGHTLLM_LOG_LEVEL="${LIGHTLLM_LOG_LEVEL:-info}"
+
+if [[ "${LIGHTLLM_PRINT_ARGV:-0}" != 1 ]]; then
+    ulimit -Sn 1048576
+fi
+export PATH=/opt/conda/bin:$PATH
+export LOADWORKER="${LOADWORKER:-16}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export LIGHTLLM_TRITON_AUTOTUNE_LEVEL="${LIGHTLLM_TRITON_AUTOTUNE_LEVEL:-1}"
+export NVSHMEM_IB_ENABLE_IBGDA=0
+export UCX_IB_ALLOC=mmap,heap
+export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-=eth0}"
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-eth0}"
+export UCX_NET_DEVICES="${UCX_NET_DEVICES:-eth0,mlx5_0:1,mlx5_1:1,mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_9:1}"
+export EP_NCCL_ROOT_DIR=/opt/conda/lib/python3.10/site-packages/nvidia/nccl
+export LD_LIBRARY_PATH="$EP_NCCL_ROOT_DIR/lib:/opt/conda/lib/python3.10/site-packages/nvidia/nvshmem/lib:${LD_LIBRARY_PATH:-}"
+
+# Ensure all 4 cluster pods + any custom hosts bypass proxy.
+_all_cluster_ips="127.0.0.1,localhost,10.119.19.229,10.119.19.182,10.119.19.166,10.119.19.143,${PD_MASTER_IP},${PREFILL_HOSTS_CSV},${DECODE_HOSTS_CSV}"
+export NO_PROXY="${_all_cluster_ips}${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="$NO_PROXY"
+unset _all_cluster_ips
+
+# Shared H100 Triton cache (verified across all 4 SM90 pods).
+shared_triton_dir=/mnt/openrouter/wanzihao/triton-cache/sm90-triton3.6.0-dsv41-3fbcc2
+if [[ -z ${TRITON_CACHE_DIR:-} && -d $shared_triton_dir && -f $shared_triton_dir.sha256.json ]]; then
+    export TRITON_CACHE_DIR="$shared_triton_dir"
+fi
+unset shared_triton_dir
+
+SOURCE_DIR="${SOURCE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}"
+export SOURCE_DIR
+export DEPS_DIR="${DEPS_DIR:-/root/wz-4p2d-1m-ded6f288-1208/deps}"
+export PYTHONPATH="$SOURCE_DIR:$DEPS_DIR"
+export PYTHONDONTWRITEBYTECODE=1
+export LIGHTLLM_RUN_ID="${LIGHTLLM_RUN_ID:-v41-${PD_MASTER_MODE}-fp4-r01}"
+export RUN_DIR="${RUN_DIR:-/root/lightllm-swarm/runs/$LIGHTLLM_RUN_ID/$LIGHTLLM_EXPERIMENT_ROLE}"
+export LOG_DIR="$RUN_DIR/service"
+export DISK_CACHE_DIR="${DISK_CACHE_DIR:-/root/.cache/lightllm-pd-runs/$LIGHTLLM_RUN_ID/$LIGHTLLM_EXPERIMENT_ROLE}"
+
+# Cluster L2 auto-toggle: ON when NUM_P_NODES >= 2 (override with CLUSTER_L2_ENABLE=0|1).
+if [[ -z "${CLUSTER_L2_ENABLE:-}" ]]; then
+    if (( NUM_P_NODES >= 2 )); then
+        CLUSTER_L2_ENABLE=1
+    else
+        CLUSTER_L2_ENABLE=0
+    fi
+fi
+export CLUSTER_L2_ENABLE
+
+# Always clear inherited L2 vars first so single-P or disabled runs stay clean.
+unset LIGHTLLM_CLUSTER_L2_HINT LIGHTLLM_CLUSTER_L2_NODES LIGHTLLM_CLUSTER_L2_NODE \
+      LIGHTLLM_CLUSTER_L2_NAMESPACE LIGHTLLM_CLUSTER_L2_KEY_FILE \
+      LIGHTLLM_CLUSTER_L2_WINDOWS LIGHTLLM_CLUSTER_L2_CONTINUOUS \
+      LIGHTLLM_CLUSTER_L2_PORT LIGHTLLM_CLUSTER_L2_MAX_PAGES
+
+# Active default profile: cykj4s-4k-ack.
+export V41_4P2D_PROFILE="${V41_4P2D_PROFILE:-cykj4s-4k-ack}"
+http_workers=8
+master_max_reqs=256
+prefill_tokens=8192
+case "$V41_4P2D_PROFILE" in
+    default) ;;
+    cykjs-4k|cykjs-8k|cykj4s-4k-ack)
+        http_workers=16
+        master_max_reqs=128
+        case "$LIGHTLLM_EXPERIMENT_ROLE" in
+            M0)
+                if [[ "$CLUSTER_L2_ENABLE" == 1 ]]; then
+                    export LIGHTLLM_CLUSTER_L2_HINT=1
+                fi
+                if [[ $V41_4P2D_PROFILE == cykj4s-4k-ack ]]; then
+                    export LIGHTLLM_PD_TEXT_ACK=1
+                fi
+                ;;
+            P[0-9]*)
+                # Local DP placement and KV admission use distinct compute and capacity budgets.
+                export LIGHTLLM_PD_PREFER_FIT=1 LIGHTLLM_PD_CHUNK_COST=1
+                export LIGHTLLM_PD_STAGED_KV_TOKENS="${LIGHTLLM_PD_STAGED_KV_TOKENS:-524288}"
+                export LIGHTLLM_PD_BOUNDED_BACKFILL="${LIGHTLLM_PD_BOUNDED_BACKFILL:-short8}"
+                export LIGHTLLM_PD_ADAPTIVE_STAGE="${LIGHTLLM_PD_ADAPTIVE_STAGE:-1}"
+                export LIGHTLLM_PD_DEFER_BINDING="${LIGHTLLM_PD_DEFER_BINDING:-0}"
+                export LIGHTLLM_PD_ADMISSION_STATS=1
+                if [[ $V41_4P2D_PROFILE == cykj4s-4k-ack ]]; then
+                    export LIGHTLLM_PD_BACKFILL_CHUNKS="${LIGHTLLM_PD_BACKFILL_CHUNKS:-4}"
+                fi
+                if [[ $V41_4P2D_PROFILE != cykjs-8k ]]; then
+                    prefill_tokens=4096
+                    export LIGHTLLM_PD_COALESCE_PREFILL=1
+                else
+                    export LIGHTLLM_PD_COALESCE_PREFILL=0
+                fi
+                if [[ "$CLUSTER_L2_ENABLE" == 1 ]]; then
+                    export LIGHTLLM_CLUSTER_L2_NODE="$PREFILL_HOST"
+                    export LIGHTLLM_CLUSTER_L2_NODES="$PREFILL_HOSTS_CSV"
+                    export LIGHTLLM_CLUSTER_L2_PORT="${CLUSTER_L2_PORT:-18579}"
+                    export LIGHTLLM_CLUSTER_L2_WINDOWS="${CLUSTER_L2_WINDOWS:-8}"
+                    export LIGHTLLM_CLUSTER_L2_HINT=1
+                    export LIGHTLLM_CLUSTER_L2_CONTINUOUS=1
+                    export LIGHTLLM_CLUSTER_L2_MAX_PAGES="${CLUSTER_L2_MAX_PAGES:-64}"
+                    export LIGHTLLM_CLUSTER_L2_KEY_FILE="${CLUSTER_L2_KEY_FILE:-/root/.lightllm/cluster_l2.key}"
+                    export LIGHTLLM_CLUSTER_L2_NAMESPACE="${CLUSTER_L2_NAMESPACE:-${LIGHTLLM_RUN_ID}-v41flash-512x16-1m}"
+                    if [[ ${LIGHTLLM_PRINT_ARGV:-0} != 1 && ! -r "$LIGHTLLM_CLUSTER_L2_KEY_FILE" ]]; then
+                        echo "Missing readable Cluster L2 key file: $LIGHTLLM_CLUSTER_L2_KEY_FILE" >&2
+                        exit 2
+                    fi
+                fi
+                ;;
+        esac
+        ;;
+    *)
+        echo "Unknown V41_4P2D_PROFILE: $V41_4P2D_PROFILE" >&2
+        exit 2
+        ;;
+esac
+http_workers="${HTTPSERVER_WORKERS:-$http_workers}"
+master_max_reqs="${MASTER_MAX_REQS:-$master_max_reqs}"
+prefill_tokens="${PREFILL_TOKENS:-$prefill_tokens}"
+
+# H100 FlashInfer CuTeDSL MegaMoE + Swarm Optimization Hooks (P* and D* only).
+if [[ "$LIGHTLLM_EXPERIMENT_ROLE" != M0 ]]; then
+    GIN_ROOT="${GIN_ROOT:-/root/lightllm-swarm/fi-gin-1215}"
+    export FLASHINFER_MOE_EP_GIN_NODE_DEDUP="${FLASHINFER_MOE_EP_GIN_NODE_DEDUP:-off}"
+    export NCCL_HOME="$GIN_ROOT/nccl/nvidia/nccl"
+    export EP_NCCL_ROOT_DIR="$NCCL_HOME"
+    export LIGHTLLM_FLASHINFER_GIN="${LIGHTLLM_FLASHINFER_GIN:-1}"
+    export LD_LIBRARY_PATH="$NCCL_HOME/lib:$LD_LIBRARY_PATH"
+    export PYTHONPATH="$GIN_ROOT/runtime:$GIN_ROOT/runtime/nvidia_cutlass_dsl/dsl_packages:$GIN_ROOT/back:$GIN_ROOT/nccl:$PYTHONPATH"
+
+    # @megamoe: SM90 EP8 MXFP4 MegaMoE + optional autotuned knob cache.
+    export LIGHTLLM_FLASHINFER_GIN_FP4="${LIGHTLLM_FLASHINFER_GIN_FP4:-mxfp4}"
+    if [[ -n "${FLASHINFER_MOE_EP_KNOB_CACHE:-}" ]]; then
+        export FLASHINFER_MOE_EP_KNOB_CACHE
+    fi
+    case "$LIGHTLLM_EXPERIMENT_ROLE" in
+        P[0-9]*)
+            export LIGHTLLM_FI_GIN_SYMM_ARENA_MB="${LIGHTLLM_FI_GIN_SYMM_ARENA_MB:-368}"
+            export LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE="${LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE:-1.0}"
+            ;;
+        D[0-9]*)
+            export LIGHTLLM_FI_GIN_SYMM_ARENA_MB="${LIGHTLLM_FI_GIN_SYMM_ARENA_MB:-128}"
+            ;;
+        *)
+            if [[ -n "${LIGHTLLM_FI_GIN_SYMM_ARENA_MB:-}" ]]; then
+                export LIGHTLLM_FI_GIN_SYMM_ARENA_MB
+            fi
+            ;;
+    esac
+
+    # @megamoe (Phase 4 r04): Native FP8-B128 grouped wo_a (certified 98% GSM8K / 0% trunc; -0.25ms/rnd + 1.44 GiB VRAM/GPU).
+    export LIGHTLLM_DSV4_FP8_WO_A="${LIGHTLLM_DSV4_FP8_WO_A:-1}"
+
+    # @indexer-opt: Hopper 4-layer shared VerifyWorkspace + 4K chunked prefill opts (#22) + Phase 4 r04 (#51).
+    export LIGHTLLM_DSV41_INDEXER_WORKSPACE="${LIGHTLLM_DSV41_INDEXER_WORKSPACE:-1}"
+    export LIGHTLLM_DSV41_INDEXER_DEEPGEMM_NEXTN2="${LIGHTLLM_DSV41_INDEXER_DEEPGEMM_NEXTN2:-1}"
+    export LIGHTLLM_DSV41_PREFILL_LOGITS_BUDGET_MB="${LIGHTLLM_DSV41_PREFILL_LOGITS_BUDGET_MB:-512}"
+    export LIGHTLLM_DSV41_INDEXER_DENSE_GROUPED="${LIGHTLLM_DSV41_INDEXER_DENSE_GROUPED:-1}"
+    export LIGHTLLM_MHC_ASYNC_PROJ="${LIGHTLLM_MHC_ASYNC_PROJ:-1}"
+    export LIGHTLLM_ENGRAM_PREFILL_PREFETCH="${LIGHTLLM_ENGRAM_PREFILL_PREFETCH:-1}"
+    export LIGHTLLM_MHC_PREFILL_FUSE="${LIGHTLLM_MHC_PREFILL_FUSE:-1}"
+    export LIGHTLLM_DSV41_INDEXER_PREFILL_OPT="${LIGHTLLM_DSV41_INDEXER_PREFILL_OPT:-1}"
+fi
+
+if [[ "${LIGHTLLM_PRINT_ARGV:-0}" != 1 ]]; then
+    mkdir -p "$LOG_DIR"
+    cd "$SOURCE_DIR"
+fi
+
+run_lightllm() {
+    if [[ "${LIGHTLLM_PRINT_ARGV:-0}" == 1 ]]; then
+        if [[ "${LIGHTLLM_PRINT_ENV:-0}" == 1 ]]; then
+            env | grep -E "^(V41_|MODEL_|MTP_|PD_|PREFILL_|DECODE_|CLUSTER_L2_|LIGHTLLM_|FLASHINFER_|UCX_|NCCL_SOCKET|GLOO_SOCKET|NVSHMEM_|NUM_MAX_DISPATCH|PYTORCH_CUDA_ALLOC_CONF|TRITON_CACHE_DIR|NO_PROXY|CPU_CACHE_SIZE)" | sort >&2
+        fi
+        printf "%s\0" python -m "$@"
+    else
+        exec -a python /opt/conda/bin/python -m "$@"
+    fi
+}

@@ -183,9 +183,16 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             layers = self.config["engram_layer_ids"]
             for index in range(1, len(layers)):
                 self.layers_infer[layers[index - 1]].next_engram = (index, self.trans_layers_weight[layers[index]])
+            decoder_start = max(self.config["kv_source_layer_ids"])
+            prev_engram = -1
             for index, layer in enumerate(layers):
                 if layer > 0:
-                    self.layers_infer[layer - 1].prefill_next_engram = (index, self.trans_layers_weight[layer])
+                    # Trigger 2 layers ahead in prefill when safely on the same side of CED
+                    # and after the previous Engram layer (at most 1 prefill prefetch live -> <=48 MiB).
+                    min_trigger = max(prev_engram + 1, decoder_start if layer > decoder_start else 0)
+                    trigger_layer = min(layer - 1, max(min_trigger, layer - 2))
+                    self.layers_infer[trigger_layer].prefill_next_engram = (index, self.trans_layers_weight[layer])
+                prev_engram = layer
 
 
 class DeepseekV41VisionTpPartModel(DeepseekV41TpPartModel):

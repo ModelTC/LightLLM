@@ -8,6 +8,7 @@ from lightllm.distributed import dist_group_manager
 from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
 from lightllm.common.quantization.w8a8 import FP8_MOE_B32_QUANT_METHOD
 from lightllm.common.quantization.deepgemm import MXFP8_MOE_QUANT_METHOD
+from lightllm.common.quantization.flashinfer_fp4_moe import FLASHINFER_SM90_FP4_MOE_METHODS
 from lightllm.common.basemodel.triton_kernel.quantization.fp8w8a8_block_gemm_kernel import expanded_grouped_fp8_gemm
 from lightllm.utils.log_utils import init_logger
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
@@ -43,7 +44,9 @@ from lightllm.utils.tensor_buffer_manager import TensorBufferManager
 
 logger = init_logger(__name__)
 GROUP32_EP_METHODS = HUMMING_QUANT_METHODS | {FP8_MOE_B32_QUANT_METHOD, MXFP8_MOE_QUANT_METHOD}
-SUPPORTED_EP_EXPERT_DTYPES = GROUP32_EP_METHODS | {"fp8w8a8-b128-deepgemm", "fp4fp8-b32-deepgemm"}
+SUPPORTED_EP_EXPERT_DTYPES = (
+    GROUP32_EP_METHODS | {"fp8w8a8-b128-deepgemm", "fp4fp8-b32-deepgemm"} | FLASHINFER_SM90_FP4_MOE_METHODS
+)
 
 
 try:
@@ -254,7 +257,12 @@ def _get_mega_moe_cumulative_stats(num_local_experts: int, device: torch.device,
 def prepare_ep_moe_weights(w13: Any, w2: Any, quant_method: Any):
     gin = getattr(dist_group_manager, "fi_gin", None)
     if gin is not None:
-        if w13.weight.shape[0] == 8:
+        if w13.weight.shape[0] != gin.local_experts:
+            if w13.weight.shape[0] * gin.world_size != 128:
+                raise ValueError(
+                    f"FI_GIN unexpected local expert count {w13.weight.shape[0]} "
+                    f"(main expects {gin.local_experts}, draft expects {128 // gin.world_size})"
+                )
             gin = dist_group_manager.fi_gin_draft
             if gin is None:
                 # Prefill only warms/executes the KV path, never a proposal.
@@ -286,10 +294,10 @@ def mega_moe_impl(
     alloc_tensor_func: Callable = torch.empty,
 ):
     if mma_type == "flashinfer_gin":
-        gin = dist_group_manager.fi_gin_draft if w13.weight.shape[0] == 8 else dist_group_manager.fi_gin
-        return gin.run(
-            hidden_states, w13, topk_ids, topk_weights, clamp_limit, alloc_tensor_func
-        )
+        gin = dist_group_manager.fi_gin
+        if w13.weight.shape[0] != gin.local_experts:
+            gin = dist_group_manager.fi_gin_draft
+        return gin.run(hidden_states, w13, topk_ids, topk_weights, clamp_limit, alloc_tensor_func)
 
     kernel_name = "fp8_fp8_mega_moe" if mma_type == "fp8xfp8" else "fp8_fp4_mega_moe"
     if not (HAS_DEEPGEMM and hasattr(deep_gemm, kernel_name)):

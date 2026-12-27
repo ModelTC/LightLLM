@@ -277,11 +277,18 @@ class DistributeGroupManager:
         from lightllm.common.quantization.humming import HUMMING_QUANT_METHODS
         from lightllm.common.quantization.w8a8 import FP8_MOE_B32_QUANT_METHOD
         from lightllm.common.quantization.deepgemm import MXFP8_MOE_QUANT_METHOD
+        from lightllm.common.quantization.flashinfer_fp4_moe import (
+            FLASHINFER_SM90_FP4_MOE_METHODS,
+            get_flashinfer_gin_fp4_mode,
+        )
 
         v2_methods = (
             HUMMING_QUANT_METHODS
             if use_humming
-            else {FP8_MOE_QUANT_METHOD, FP8_MOE_B32_QUANT_METHOD, MXFP8_MOE_QUANT_METHOD}
+            else (
+                {FP8_MOE_QUANT_METHOD, FP8_MOE_B32_QUANT_METHOD, MXFP8_MOE_QUANT_METHOD}
+                | FLASHINFER_SM90_FP4_MOE_METHODS
+            )
         )
         if self.ep_decode_use_v2 and (not expert_quant_method_names or expert_quant_method_names - v2_methods):
             raise ValueError(f"--ep_moe_backend {args.ep_moe_backend} requires one of {sorted(v2_methods)}")
@@ -300,16 +307,61 @@ class DistributeGroupManager:
         # always routes the logical expert space.
         self.ll_decode_num_experts = n_routed_experts
         if enable_env_vars("LIGHTLLM_FLASHINFER_GIN"):
+            fp4_mode = get_flashinfer_gin_fp4_mode()
+            from lightllm.common.basemodel.triton_kernel.fused_moe.flashinfer_gin import FlashInferGin
+
+            if fp4_mode is not None:
+                if not (
+                    is_sm90_gpu()
+                    and args.nnodes == 1
+                    and global_world_size in (2, 4, 8)
+                    and args.tp == args.dp == global_world_size
+                    and args.run_mode in ("prefill", "decode", "normal")
+                    and args.ep_moe_backend == "deepep_v2"
+                    and not args.enable_prefill_eplb
+                    and not args.enable_rl
+                    and bool(expert_quant_method_names)
+                    and expert_quant_method_names <= FLASHINFER_SM90_FP4_MOE_METHODS
+                    and (n_routed_experts, num_experts_per_tok, hidden_size, moe_intermediate_size)
+                    == (384, 6, 5120, 2304)
+                ):
+                    raise RuntimeError(
+                        f"FI_GIN_FP4 ({fp4_mode}) requires SM90 single-node EP2/4/8 DSV41, "
+                        f"got nnodes={args.nnodes} ws={global_world_size} tp={args.tp} dp={args.dp} "
+                        f"mode={args.run_mode} backend={args.ep_moe_backend} quant={expert_quant_method_names}"
+                    )
+                capacity = self.ll_decode_num_tokens if args.run_mode == "decode" else self.ll_num_tokens
+                # All routed experts execute through single-node NVLink FP4 MegaMoE; skip DeepEP buffers.
+                self.ep_buffer = self.ep_low_latency_buffer = self.ep_prefill_moe_workspace = None
+                self.ep_mega_moe_buffer = self.ep_mega_moe_mma_type = self.ep_mega_moe_quant_method = None
+                self.ep_triton_moe_buffer = self.ep_triton_moe_quant_method = None
+                self._set_num_sms_for_deep_gemm(0, 0)
+                self.fi_gin = FlashInferGin(capacity, args.run_mode, fp4_mode=fp4_mode)
+                if args.mtp_mode == "dspark" and args.run_mode != "prefill":
+                    self.fi_gin_draft = FlashInferGin(capacity, "draft", fp4_mode=fp4_mode)
+                logger.info(
+                    "FI_GIN_FP4 exclusive mode=%s role=%s ws=%d cap=%d draft=%s DeepEP buffers=0",
+                    fp4_mode,
+                    args.run_mode,
+                    global_world_size,
+                    capacity,
+                    self.fi_gin_draft is not None,
+                )
+                return
+
             if not (
-                is_sm90_gpu() and args.nnodes == 2 and global_world_size == 16 and args.tp == args.dp == 16
-                and args.run_mode in ("prefill", "decode") and args.ep_moe_backend == "deepep_v2"
-                and not args.enable_prefill_eplb and not args.enable_rl
+                is_sm90_gpu()
+                and args.nnodes == 2
+                and global_world_size == 16
+                and args.tp == args.dp == 16
+                and args.run_mode in ("prefill", "decode")
+                and args.ep_moe_backend == "deepep_v2"
+                and not args.enable_prefill_eplb
+                and not args.enable_rl
                 and expert_quant_method_names == {FP8_MOE_QUANT_METHOD}
                 and (n_routed_experts, num_experts_per_tok, hidden_size, moe_intermediate_size) == (384, 6, 5120, 2304)
             ):
                 raise RuntimeError(f"FI_GIN requires H100 2x8 EP16 FP8 B128 DSV41, got {expert_quant_method_names}")
-            from lightllm.common.basemodel.triton_kernel.fused_moe.flashinfer_gin import FlashInferGin
-
             capacity = self.ll_decode_num_tokens if args.run_mode == "decode" else self.ll_num_tokens
             if args.mtp_mode == "dspark":
                 # All executed experts now use GIN. Prefill commits draft KV only.

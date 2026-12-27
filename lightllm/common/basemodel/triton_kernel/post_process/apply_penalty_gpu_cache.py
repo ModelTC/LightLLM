@@ -27,6 +27,8 @@ def _fwd_kernel_apply_penalty_cache(
     cur_freqency = tl.load(req_to_frequency_penalty + cur_req_idx)
     cur_presence = tl.load(req_to_presence_penalty + cur_req_idx)
     cur_repetition = tl.load(req_to_repetition_penalty + cur_req_idx)
+    if (cur_freqency == 0.0) & (cur_presence == 0.0) & (cur_repetition == 1.0):
+        return
 
     token_ids = BLOCK_P * block_idx + tl.arange(0, BLOCK_P)
     mask = token_ids < vocab_size
@@ -89,42 +91,46 @@ def apply_penalty_gpu_cache(
     b_mask_eos_reqs: torch.Tensor,
     eos_ids: torch.Tensor,
     sampling_params_manager: ReqSamplingParamsManager,
+    skip_token_penalty: bool = False,
+    skip_eos_penalty: bool = False,
 ):
     assert Logits.is_contiguous()
-    BLOCK_P = 2048
-    num_warps = 8
-    vocab_size = sampling_params_manager.vocab_size
-    req_to_out_token_id_counter = sampling_params_manager.req_to_out_token_id_counter
-    _fwd_kernel_apply_penalty_cache[(Logits.shape[0], triton.cdiv(vocab_size, BLOCK_P))](
-        Logits=Logits,
-        stride_logit_b=Logits.stride(0),
-        stride_logit_s=Logits.stride(1),
-        b_req_idx=b_req_idx,
-        req_to_presence_penalty=sampling_params_manager.req_to_presence_penalty,
-        req_to_frequency_penalty=sampling_params_manager.req_to_frequency_penalty,
-        req_to_repetition_penalty=sampling_params_manager.req_to_repetition_penalty,
-        req_to_out_token_id_counter=req_to_out_token_id_counter,
-        stride_counter_r=req_to_out_token_id_counter.stride(0),
-        stride_counter_s=req_to_out_token_id_counter.stride(1),
-        vocab_size=vocab_size,
-        BLOCK_P=BLOCK_P,
-        num_warps=num_warps,
-    )
+    if not skip_token_penalty:
+        BLOCK_P = 2048
+        num_warps = 8
+        vocab_size = sampling_params_manager.vocab_size
+        req_to_out_token_id_counter = sampling_params_manager.req_to_out_token_id_counter
+        _fwd_kernel_apply_penalty_cache[(Logits.shape[0], triton.cdiv(vocab_size, BLOCK_P))](
+            Logits=Logits,
+            stride_logit_b=Logits.stride(0),
+            stride_logit_s=Logits.stride(1),
+            b_req_idx=b_req_idx,
+            req_to_presence_penalty=sampling_params_manager.req_to_presence_penalty,
+            req_to_frequency_penalty=sampling_params_manager.req_to_frequency_penalty,
+            req_to_repetition_penalty=sampling_params_manager.req_to_repetition_penalty,
+            req_to_out_token_id_counter=req_to_out_token_id_counter,
+            stride_counter_r=req_to_out_token_id_counter.stride(0),
+            stride_counter_s=req_to_out_token_id_counter.stride(1),
+            vocab_size=vocab_size,
+            BLOCK_P=BLOCK_P,
+            num_warps=num_warps,
+        )
 
-    BLOCK = 128
-    grid = (triton.cdiv(Logits.shape[0], BLOCK),)
-    _eos_penalty[grid](
-        Logits=Logits,
-        stride_logit_b=Logits.stride(0),
-        stride_logit_s=Logits.stride(1),
-        b_req_idx=b_req_idx,
-        req_to_exponential_decay_length_penalty=sampling_params_manager.req_to_exponential_decay_length_penalty,
-        b_length_penalty_param=b_length_penalty_param,
-        eos_ids=eos_ids,
-        b_mask_eos_reqs=b_mask_eos_reqs,
-        batch_size=Logits.shape[0],
-        BLOCK=BLOCK,
-        EOS_ID_NUM=eos_ids.shape[0],
-        num_warps=1,
-    )
+    if not skip_eos_penalty and eos_ids.shape[0] > 0:
+        BLOCK = 128
+        grid = (triton.cdiv(Logits.shape[0], BLOCK),)
+        _eos_penalty[grid](
+            Logits=Logits,
+            stride_logit_b=Logits.stride(0),
+            stride_logit_s=Logits.stride(1),
+            b_req_idx=b_req_idx,
+            req_to_exponential_decay_length_penalty=sampling_params_manager.req_to_exponential_decay_length_penalty,
+            b_length_penalty_param=b_length_penalty_param,
+            eos_ids=eos_ids,
+            b_mask_eos_reqs=b_mask_eos_reqs,
+            batch_size=Logits.shape[0],
+            BLOCK=BLOCK,
+            EOS_ID_NUM=eos_ids.shape[0],
+            num_warps=1,
+        )
     return

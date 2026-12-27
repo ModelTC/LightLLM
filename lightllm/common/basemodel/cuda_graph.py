@@ -187,16 +187,22 @@ class CudaGraph:
         if not self.capture_infer_cost:
             return
 
+        default_replays = "5" if os.getenv("LIGHTLLM_DSPARK_COST_SMOOTH", "0") == "1" else "1"
+        num_replays = max(1, int(os.getenv("LIGHTLLM_CUDA_GRAPH_COST_REPLAYS", default_replays)))
         dist.barrier(group=dist.group.WORLD)
         start_event = torch.cuda.Event(enable_timing=True)
         end_event = torch.cuda.Event(enable_timing=True)
         graph_obj.replay()
-        start_event.record()
-        graph_obj.replay()
-        end_event.record()
-        end_event.synchronize()
+        samples = []
+        for _ in range(num_replays):
+            start_event.record()
+            graph_obj.replay()
+            end_event.record()
+            end_event.synchronize()
+            samples.append(start_event.elapsed_time(end_event))
+        samples.sort()
         infer_cost_ms_tensor = torch.tensor(
-            [start_event.elapsed_time(end_event)],
+            [samples[len(samples) // 2]],
             dtype=torch.float32,
             device="cuda",
         )

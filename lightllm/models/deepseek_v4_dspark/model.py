@@ -231,15 +231,21 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
                     (batch_size, self.pre_post_weight.main_proj_weight_.in_dim), dtype=self.data_type, device="cuda"
                 ),
             )
+            default_replays = "5" if os.getenv("LIGHTLLM_DSPARK_COST_SMOOTH", "0") == "1" else "1"
+            num_replays = max(1, int(os.getenv("LIGHTLLM_CUDA_GRAPH_COST_REPLAYS", default_replays)))
             self._commit_kv(model_input)
             torch.distributed.barrier()
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
-            start.record()
-            self._commit_kv(model_input)
-            end.record()
-            end.synchronize()
-            cost = torch.tensor([start.elapsed_time(end)], dtype=torch.float32, device="cuda")
+            samples = []
+            for _ in range(num_replays):
+                start.record()
+                self._commit_kv(model_input)
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end))
+            samples.sort()
+            cost = torch.tensor([samples[len(samples) // 2]], dtype=torch.float32, device="cuda")
             # Preserve the existing graph cost aggregation policy.
             torch.distributed.all_reduce(cost, op=torch.distributed.ReduceOp.MIN)
             self.kv_commit_infer_cost_ms_by_batch_size[batch_size] = float(cost.item())

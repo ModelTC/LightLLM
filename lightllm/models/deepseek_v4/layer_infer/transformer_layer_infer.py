@@ -398,6 +398,13 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         position_cos, position_sin = self._select_rope(infer_state)
         inverse_rotary_emb(o[..., -self.qk_rope_head_dim :], position_cos, position_sin)
         T = o.shape[0]
+        if getattr(layer_weight, "wo_a_is_fp8_grouped", False):
+            from lightllm.common.quantization.deepgemm import apply_fp8_b128_wo_a_wo_b
+
+            o = apply_fp8_b128_wo_a_wo_b(
+                o, layer_weight.wo_a_, layer_weight.wo_b_, self.tp_groups, alloc_func=self.alloc_tensor
+            )
+            return self._tpsp_reduce(input=o, infer_state=infer_state)
         if layer_weight.o_proj_use_mm:
             o = layer_weight.wo_a_.mm(o.reshape(T, -1))  # [T, o_lora]
         else:

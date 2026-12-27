@@ -22,6 +22,10 @@ class PagedIndexerMetadata:
     context_lengths: torch.Tensor
     rows_per_chunk: int
     schedulers: tuple[torch.Tensor, ...]
+    pair2_context_lengths: torch.Tensor | None = None
+    pair2_is_split: torch.Tensor | None = None
+    pair2_schedulers: tuple[torch.Tensor, ...] = ()
+    dense_grouped_plan: object = None
 
 
 class DeepseekV4InferStateInfo(InferStateInfo):
@@ -234,19 +238,74 @@ class DeepseekV4InferStateInfo(InferStateInfo):
         )
         rows_per_chunk = max(1, self.position_ids.numel())
         if self.is_prefill:
-            aligned_capacity = ((capacity + 255) // 256) * 256
-            rows_per_chunk = max(1, C4_PREFILL_LOGITS_BUDGET_BYTES // (aligned_capacity * 4))
-        num_sms = deep_gemm.get_num_sms()
-        schedulers = (
-            ()
-            if dense_prefill
-            else tuple(
-                deep_gemm.get_paged_mqa_logits_metadata(
-                    ctx_lens[start : start + rows_per_chunk], INDEXER_PAGE_SIZE, num_sms
-                )
-                for start in range(0, self.position_ids.numel(), rows_per_chunk)
+            from lightllm.models.deepseek_v41.triton_kernel.attention import (
+                get_v41_prefill_logits_budget_bytes,
+                use_v41_indexer_prefill_opt,
             )
+
+            aligned_capacity = ((capacity + 255) // 256) * 256
+            budget_bytes = get_v41_prefill_logits_budget_bytes()
+            max_rows = max(1, budget_bytes // (aligned_capacity * 4))
+            if use_v41_indexer_prefill_opt() and max_rows < rows_per_chunk:
+                # Balance prefill chunks evenly (e.g., [2048, 2048] instead of [3449, 647])
+                # while staying strictly within the logits memory budget.
+                n_chunks = (rows_per_chunk + max_rows - 1) // max_rows
+                rows_per_chunk = (rows_per_chunk + n_chunks - 1) // n_chunks
+            else:
+                rows_per_chunk = max_rows
+        num_sms = deep_gemm.get_num_sms()
+        pair2_ctx = None
+        pair2_is_split = None
+        pair2_schedulers = ()
+        dense_grouped_plan = None
+        rows = self.position_ids.numel()
+        can_dense_decode = (
+            not self.is_prefill
+            and not dense_prefill
+            and getattr(self, "dsv41_has_mtp", False)
+            and rows_per_chunk >= rows
         )
+        use_dense_grouped = False
+        if can_dense_decode and 16 <= rows <= 1024:
+            from lightllm.models.deepseek_v41.triton_kernel.attention import (
+                build_dense_grouped_plan,
+                use_v41_indexer_dense_grouped,
+            )
+
+            use_dense_grouped = use_v41_indexer_dense_grouped()
+        use_pair2 = can_dense_decode and (not use_dense_grouped) and rows >= 2 and rows % 2 == 0
+        if use_pair2:
+            from lightllm.models.deepseek_v41.triton_kernel.attention import (
+                build_dense_pair2_plan,
+                use_v41_indexer_deepgemm_nextn2,
+            )
+
+            use_pair2 = use_v41_indexer_deepgemm_nextn2()
+        if use_dense_grouped:
+            dense_grouped_plan = build_dense_grouped_plan(
+                self.dsv4_sparse_req_idx,
+                valid_len,
+                capacity,
+                self.req_manager.HOLD_REQUEST_ID,
+            )
+            schedulers = ()
+        elif use_pair2:
+            pair2_ctx, pair2_is_split = build_dense_pair2_plan(
+                self.dsv4_sparse_req_idx, valid_len, self.req_manager.HOLD_REQUEST_ID
+            )
+            pair2_schedulers = (deep_gemm.get_paged_mqa_logits_metadata(pair2_ctx, INDEXER_PAGE_SIZE, num_sms),)
+            schedulers = ()
+        else:
+            schedulers = (
+                ()
+                if dense_prefill
+                else tuple(
+                    deep_gemm.get_paged_mqa_logits_metadata(
+                        ctx_lens[start : start + rows_per_chunk], INDEXER_PAGE_SIZE, num_sms
+                    )
+                    for start in range(0, rows, rows_per_chunk)
+                )
+            )
         self.indexer_metadata = PagedIndexerMetadata(
             compress_ratio=ratio,
             page_table=page_table,
@@ -256,5 +315,9 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             context_lengths=ctx_lens,
             rows_per_chunk=rows_per_chunk,
             schedulers=schedulers,
+            pair2_context_lengths=pair2_ctx,
+            pair2_is_split=pair2_is_split,
+            pair2_schedulers=pair2_schedulers,
+            dense_grouped_plan=dense_grouped_plan,
         )
         return self.indexer_metadata

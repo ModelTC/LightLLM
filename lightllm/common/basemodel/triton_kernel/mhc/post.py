@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from lightllm.common.triton_utils.autotuner import autotune
-from .configs import post_configs, post_key
+from .configs import post_configs, post_key, sync_mhc_async_proj
 
 
 @triton.jit
@@ -168,6 +168,7 @@ def hc_post(
         矩阵第一个 stream 维 i 是输入，第二个 stream 维 j 是输出。
     """
 
+    sync_mhc_async_proj(layer_output.device)
     tokens, hidden = layer_output.shape
     assert streams == 4, "the fused mHC kernel is specialized for four streams"
     output = torch.empty(

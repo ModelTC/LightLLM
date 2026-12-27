@@ -6,7 +6,7 @@ from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_nor
 from lightllm.models.deepseek_v4.triton_kernel.cache_io import (
     get_compressed_kv_buffer,
 )
-from ..engram import ENGRAM_PREFILL_CHUNK_ROWS, engram_forward
+from ..engram import ENGRAM_PREFILL_CHUNK_ROWS, engram_forward, use_engram_prefill_prefetch
 from ..infer_struct import DeepseekV41InferStateInfo
 from ..layer_weights.transformer_layer_weight import DeepseekV41TransformerLayerWeight
 from ..triton_kernel.attention import (
@@ -58,12 +58,24 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             pre_mix[:, 0] = 1
         if self.engram_index is not None:
             embedded = None
+            prefetched_chunks = None
             if infer_state.engram_prefetch is not None:
-                embedded, ready = infer_state.engram_prefetch
-                current = torch.cuda.current_stream()
-                current.wait_event(ready)
-                embedded.record_stream(current)
+                pf = infer_state.engram_prefetch
                 infer_state.engram_prefetch = None
+                if len(pf) == 4 and pf[0] == "prefill_chunks":
+                    _, pf_idx, pf_rows, chunks = pf
+                    if pf_idx == self.engram_index and pf_rows == streams.shape[0]:
+                        prefetched_chunks = chunks
+                    else:
+                        current = torch.cuda.current_stream()
+                        for buf, ev in chunks:
+                            current.wait_event(ev)
+                            buf.record_stream(current)
+                else:
+                    embedded, ready = pf
+                    current = torch.cuda.current_stream()
+                    current.wait_event(ready)
+                    embedded.record_stream(current)
             streams = streams.view(-1, self.hc_mult, self.embed_dim_)
             streams = engram_forward(
                 streams,
@@ -74,6 +86,7 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
                 out=streams,
                 local_embedding=embedded,
                 prefetch_stream=infer_state.engram_stream if infer_state.is_prefill else None,
+                prefetched_chunks=prefetched_chunks,
             ).flatten(1)
         x, res_mix, post_mix, attn_pre = hc_pre_norm_shifted(
             streams,
@@ -131,9 +144,12 @@ class DeepseekV41TransformerLayerInfer(DeepseekV4TransformerLayerInfer):
             )
             infer_state = infer_state.decoder_state
         # Use the same row layout that the next layer will see after CED selection.
-        if self.prefill_next_engram is not None and infer_state.input_ids.shape[0] <= ENGRAM_PREFILL_CHUNK_ROWS:
+        if self.prefill_next_engram is not None:
             index, weight = self.prefill_next_engram
-            infer_state.prefetch_engram(weight, index)
+            if infer_state.input_ids.shape[0] <= ENGRAM_PREFILL_CHUNK_ROWS:
+                infer_state.prefetch_engram(weight, index)
+            elif use_engram_prefill_prefetch():
+                infer_state.prefetch_engram_prefill(weight, index)
         x = self.context_attention_forward(x, infer_state, layer_weight)
         x, residual, res_mix, post_mix, ffn_pre = self._hc_ffn_in(
             x, residual, res_mix, post_mix, attn_pre, layer_weight

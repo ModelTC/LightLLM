@@ -1,10 +1,16 @@
 import os
 import torch
+import triton
+import triton.language as tl
 from typing import Optional, List, Union, Tuple
 
 from lightllm.common.quantization.quantize_method import QuantizationMethod, WeightPack
 from lightllm.common.quantization.registry import QUANTMETHODS
-from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import per_token_group_quant_fp8
+from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import rmsnorm_num_warps
+from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
+    _ceil_to_ue8m0,
+    per_token_group_quant_fp8,
+)
 from lightllm.utils.device_utils import is_sm100_gpu
 from lightllm.utils.log_utils import init_logger
 
@@ -16,6 +22,215 @@ try:
     HAS_DEEPGEMM = True
 except ImportError:
     HAS_DEEPGEMM = False
+
+
+@triton.jit
+def _rmsnorm_quant_fp8_b128_kernel(
+    X,
+    W,
+    Y,
+    Q,
+    S,
+    x_stride_m,
+    x_stride_n,
+    scale_stride_n,
+    width: tl.constexpr,
+    eps,
+    quant_eps,
+    BLOCK_SIZE: tl.constexpr,
+    USE_UE8M0: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < width
+    x = tl.load(X + row * x_stride_m + cols * x_stride_n, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / width
+    rstd = 1.0 / tl.sqrt(var + eps)
+    normalized = ((x * rstd) * w).to(Y.dtype.element_ty)
+    tl.store(Y + row * width + cols, normalized, mask=mask)
+
+    groups: tl.constexpr = BLOCK_SIZE // 128
+    grouped = tl.reshape(normalized.to(tl.float32), (groups, 128))
+    amax = tl.max(tl.abs(grouped), axis=1)
+    scales = tl.maximum(amax, quant_eps) / 448.0
+    if USE_UE8M0:
+        scales = _ceil_to_ue8m0(scales)
+    quant = tl.clamp(grouped / scales[:, None], -448.0, 448.0).to(Q.dtype.element_ty)
+    tl.store(Q + row * width + cols, tl.reshape(quant, (BLOCK_SIZE,)), mask=mask)
+    g_ids = tl.arange(0, groups)
+    tl.store(S + row + g_ids * scale_stride_n, scales, mask=g_ids < (width // 128))
+
+
+@triton.jit
+def _wo_a_quant_for_contig_kernel(
+    x_ptr,
+    xq_ptr,
+    xs_ptr,
+    T,
+    T_c,
+    G: tl.constexpr,
+    K: tl.constexpr,
+    GROUPS_PER_CTA: tl.constexpr,
+    EPS: tl.constexpr,
+    USE_UE8M0: tl.constexpr,
+):
+    kb_n: tl.constexpr = K // 128
+    g_kb_n: tl.constexpr = G * kb_n
+    total_blocks = T * g_kb_n
+    b_ids = tl.program_id(0) * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+    valid = b_ids < total_blocks
+    t = b_ids // g_kb_n
+    g_kb = b_ids % g_kb_n
+    g = g_kb // kb_n
+    kb = g_kb % kb_n
+
+    cols = tl.arange(0, 128)[None, :]
+    y = tl.load(x_ptr + b_ids[:, None] * 128 + cols, mask=valid[:, None], other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(y), axis=1)
+    y_s = tl.maximum(amax, EPS) / 448.0
+    if USE_UE8M0:
+        y_s = _ceil_to_ue8m0(y_s)
+    y_q = tl.clamp(y / y_s[:, None], -448.0, 448.0).to(xq_ptr.dtype.element_ty)
+
+    row = g * T_c + t
+    tl.store(xq_ptr + row[:, None] * K + kb[:, None] * 128 + cols, y_q, mask=valid[:, None])
+    tl.store(xs_ptr + kb * (G * T_c) + row, y_s, mask=valid)
+
+
+@triton.jit
+def _wo_b_untranspose_quant_fp8_b128_kernel(
+    x_ptr,
+    xq_ptr,
+    xs_ptr,
+    T,
+    T_c,
+    T_align,
+    G: tl.constexpr,
+    N: tl.constexpr,
+    GROUPS_PER_CTA: tl.constexpr,
+    EPS: tl.constexpr,
+    USE_UE8M0: tl.constexpr,
+):
+    nb_n: tl.constexpr = N // 128
+    total_nb: tl.constexpr = G * nb_n
+    total_blocks = T * total_nb
+    b_ids = tl.program_id(0) * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+    valid = b_ids < total_blocks
+    g_nb = b_ids % total_nb
+    t = b_ids // total_nb
+    g = g_nb // nb_n
+    nb = g_nb % nb_n
+
+    cols = tl.arange(0, 128)[None, :]
+    src_off = (g[:, None] * T_c + t[:, None]) * N + nb[:, None] * 128 + cols
+    y = tl.load(x_ptr + src_off, mask=valid[:, None], other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(y), axis=1)
+    y_s = tl.maximum(amax, EPS) / 448.0
+    if USE_UE8M0:
+        y_s = _ceil_to_ue8m0(y_s)
+    y_q = tl.clamp(y / y_s[:, None], -448.0, 448.0).to(xq_ptr.dtype.element_ty)
+
+    tl.store(xq_ptr + t[:, None] * (G * N) + g_nb[:, None] * 128 + cols, y_q, mask=valid[:, None])
+    tl.store(xs_ptr + g_nb * T_align + t, y_s, mask=valid)
+
+
+_WO_A_M_INDICES_CACHE = {}
+
+
+def preallocate_wo_a_m_indices(device: torch.device, num_groups: int, max_decode_tokens: int = 768) -> None:
+    """Pre-allocate static m_indices tensors outside CUDA Graph capture."""
+    if not HAS_DEEPGEMM or torch.cuda.is_current_stream_capturing():
+        return
+    align_m = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    for t_c in range(align_m, ((max_decode_tokens + align_m - 1) // align_m) * align_m + 1, align_m):
+        key = (dev_idx, num_groups, t_c)
+        if key not in _WO_A_M_INDICES_CACHE:
+            _WO_A_M_INDICES_CACHE[key] = torch.arange(num_groups, dtype=torch.int32, device=device).repeat_interleave(
+                t_c
+            )
+
+
+def apply_fp8_b128_wo_a_wo_b(
+    o: torch.Tensor,
+    wo_a,
+    wo_b,
+    num_groups: int,
+    alloc_func,
+) -> torch.Tensor:
+    """Execute native FP8-B128 grouped wo_a -> wo_b via DeepGEMM with fused transpose+quant."""
+    T = o.shape[0]
+    out_dim = wo_b.mm_param.weight.shape[0]
+    if T == 0:
+        return alloc_func((0, out_dim), dtype=o.dtype, device=o.device)
+
+    o_contig = o.contiguous()
+    wa_w = wo_a.mm_param.weight
+    wa_s = wo_a.mm_param.weight_scale
+    per_group_in = wa_w.shape[1]
+    o_lora = wa_w.shape[0] // num_groups
+    w_a_3d = wa_w.view(num_groups, o_lora, per_group_in)
+    s_a_3d = wa_s.view(num_groups, o_lora // 128, per_group_in // 128)
+
+    align_m = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    T_c = ((T + align_m - 1) // align_m) * align_m
+    dev_idx = o.device.index if o.device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, num_groups, T_c)
+    m_indices = _WO_A_M_INDICES_CACHE.get(key)
+    if m_indices is None:
+        m_indices = torch.arange(num_groups, dtype=torch.int32, device=o.device).repeat_interleave(T_c)
+        if not torch.cuda.is_current_stream_capturing() and T_c <= 4096:
+            _WO_A_M_INDICES_CACHE[key] = m_indices
+
+    ac_fp8 = alloc_func((num_groups * T_c, per_group_in), dtype=wa_w.dtype, device=o.device)
+    ac_sf_cm = alloc_func((per_group_in // 128, num_groups * T_c), dtype=torch.float32, device=o.device)
+    ac_sf = ac_sf_cm.transpose(0, 1)
+    dc_bf16 = alloc_func((num_groups * T_c, o_lora), dtype=o.dtype, device=o.device)
+
+    qm_a = wo_a.quant_method
+    qm_b = wo_b.quant_method
+    gpc_a = 8 if (T * num_groups * (per_group_in // 128)) >= 1024 else 1
+    nw_a = 2 if gpc_a == 8 else 1
+    _wo_a_quant_for_contig_kernel[(triton.cdiv(T * num_groups * (per_group_in // 128), gpc_a),)](
+        o_contig,
+        ac_fp8,
+        ac_sf_cm,
+        T,
+        T_c,
+        G=num_groups,
+        K=per_group_in,
+        GROUPS_PER_CTA=gpc_a,
+        EPS=qm_a.activation_quant_eps,
+        USE_UE8M0=qm_a.use_ue8m0_scales,
+        num_warps=nw_a,
+    )
+    deep_gemm.m_grouped_fp8_gemm_nt_contiguous((ac_fp8, ac_sf), (w_a_3d, s_a_3d), dc_bf16, m_indices)
+
+    T_al = (T + 3) // 4 * 4
+    wo_b_in = num_groups * o_lora
+    bq = alloc_func((T, wo_b_in), dtype=wo_b.mm_param.weight.dtype, device=o.device)
+    bs_cm = alloc_func((wo_b_in // 128, T_al), dtype=torch.float32, device=o.device)
+    bs = bs_cm.transpose(0, 1)[:T]
+    gpc_b = 8 if (T * (wo_b_in // 128)) >= 1024 else 1
+    nw_b = 2 if gpc_b == 8 else 1
+    _wo_b_untranspose_quant_fp8_b128_kernel[(triton.cdiv(T * (wo_b_in // 128), gpc_b),)](
+        dc_bf16,
+        bq,
+        bs_cm,
+        T,
+        T_c,
+        T_al,
+        G=num_groups,
+        N=o_lora,
+        GROUPS_PER_CTA=gpc_b,
+        EPS=qm_b.activation_quant_eps,
+        USE_UE8M0=qm_b.use_ue8m0_scales,
+        num_warps=nw_b,
+    )
+    out = alloc_func((T, out_dim), dtype=o.dtype, device=o.device)
+    _deepgemm_fp8_nt((bq, bs), (wo_b.mm_param.weight, wo_b.mm_param.weight_scale), out, recipe=qm_b.gemm_recipe)
+    return out
 
 
 class DeepGEMMBaseQuantizationMethod(QuantizationMethod):
@@ -224,6 +439,46 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
             assert bias is None, f"Bias addition is not supported in {self.method_name}"
         _deepgemm_fp8_nt((quant, scale), (weight_pack.weight, weight_pack.weight_scale), out, recipe=self.gemm_recipe)
         return out
+
+    def apply_rmsnorm(self, input_tensor, weight_pack, norm_weight, eps, bias=None):
+        width = input_tensor.shape[-1]
+        if (
+            self.use_packed_ue8m0
+            or self.block_size != 128
+            or bias is not None
+            or input_tensor.dtype != torch.bfloat16
+            or width % 128 != 0
+            or width > 4096
+        ):
+            return super().apply_rmsnorm(input_tensor, weight_pack, norm_weight, eps, bias=bias)
+
+        rows = input_tensor.shape[0]
+        device = input_tensor.device
+        normalized = torch.empty(input_tensor.shape, dtype=input_tensor.dtype, device=device)
+        quant = self.cache_manager.empty(input_tensor.shape, dtype=weight_pack.weight.dtype, device=device)
+        aligned_rows = (rows + 3) // 4 * 4
+        scale = self.cache_manager.empty((width // 128, aligned_rows), dtype=torch.float32, device=device).t()[:rows]
+        if rows > 0:
+            block_size = max(128, triton.next_power_of_2(width))
+            _rmsnorm_quant_fp8_b128_kernel[(rows,)](
+                input_tensor,
+                norm_weight.weight,
+                normalized,
+                quant,
+                scale,
+                input_tensor.stride(0),
+                input_tensor.stride(1),
+                scale.stride(1),
+                width=width,
+                eps=eps,
+                quant_eps=self.activation_quant_eps,
+                BLOCK_SIZE=block_size,
+                USE_UE8M0=self.use_ue8m0_scales,
+                num_warps=rmsnorm_num_warps,
+            )
+        out = self.cache_manager.empty((rows, weight_pack.weight.shape[0]), dtype=input_tensor.dtype, device=device)
+        _deepgemm_fp8_nt((quant, scale), (weight_pack.weight, weight_pack.weight_scale), out, recipe=self.gemm_recipe)
+        return normalized, out
 
     def _create_weight(
         self, out_dims: Union[int, List[int]], in_dim: int, dtype: torch.dtype, device_id: int, num_experts: int = 1

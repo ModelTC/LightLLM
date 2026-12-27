@@ -32,7 +32,9 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
         self.is_v41 = network_config.get("model_type") == "deepseek_v41"
         if self.is_v41:
             self.eps = network_config["rms_norm_eps"]
-            self.is_index_source = layer_idx in network_config["index_source_layer_ids"]
+            index_sources = network_config["index_source_layer_ids"]
+            self.is_index_source = layer_idx in index_sources
+            self.is_last_index_source = bool(index_sources) and layer_idx == max(index_sources)
             self.is_candidate_source = layer_idx == network_config["candidate_source_layer_id"]
             self.uses_candidate_blocks = layer_idx > network_config["candidate_source_layer_id"]
             self.candidate_topk_blocks = network_config["candidate_topk_blocks"]
@@ -243,13 +245,15 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
         return top_slots.unsqueeze(1), infer_state.dsv4_c4_lengths
 
     def _use_dense_prefill(self, infer_state):
+        from lightllm.models.deepseek_v41.triton_kernel.attention import get_v41_prefill_logits_budget_bytes
+
         return (
             self.is_v41
             and infer_state.is_prefill
             and infer_state.max_q_seq_len > 1
             and max(1, infer_state.total_token_num // self.compress_ratio)
             * infer_state.mem_manager.cache_config.indexer_bytes
-            <= C4_PREFILL_LOGITS_BUDGET_BYTES
+            <= get_v41_prefill_logits_budget_bytes()
         )
 
     def _build_v41_metadata(self, x, q_lora, infer_state, layer_weight, use_custom_tensor_manager):
@@ -279,8 +283,18 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
 
         from lightllm.models.deepseek_v41.triton_kernel.attention import (
             candidate_indexer_logits,
+            candidate_indexer_logits_workspace,
+            create_and_prepare_verify_workspace,
+            dense_grouped_paged_mqa_logits,
+            dense_pair2_paged_mqa_logits,
+            get_v41_prefill_2stage_group_size,
+            get_v41_prefill_2stage_min_cap,
             select_indexer_candidates,
             select_indexer_topk,
+            select_indexer_topk_dense_2stage,
+            select_indexer_topk_via_candidates,
+            use_v41_indexer_prefill_opt,
+            use_v41_indexer_workspace,
         )
 
         source = infer_state.req_manager.cache_config.layer_to_kv_source[self.layer_idx_]
@@ -293,6 +307,47 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
             self.layer_idx_, capacity, dense_prefill=dense_prefill or sparse_candidates
         )
         if sparse_candidates:
+            if use_v41_indexer_workspace():
+                workspace = getattr(infer_state, "v41_verify_workspace", None)
+                if workspace is None:
+                    workspace = create_and_prepare_verify_workspace(
+                        infer_state.candidate_block_indices,
+                        metadata.valid_lengths,
+                        metadata.logits_page_table,
+                        self.index_topk,
+                        req_idx=infer_state.dsv4_sparse_req_idx,
+                        hold_req_id=infer_state.req_manager.HOLD_REQUEST_ID,
+                        page_rows=metadata.page_table_rows,
+                        raw_topk=getattr(infer_state, "v41_topk_raw_buf", None),
+                        is_prefill=infer_state.is_prefill,
+                        prefill_contig_keys=getattr(infer_state, "v41_prefill_cand_keys", None),
+                    )
+                    infer_state.v41_verify_workspace = workspace
+                    infer_state.v41_topk_raw_buf = workspace.raw_topk
+                logits = candidate_indexer_logits_workspace(
+                    query,
+                    cache,
+                    weights,
+                    workspace,
+                    metadata.valid_lengths,
+                )
+                select_indexer_topk(
+                    logits,
+                    metadata.valid_lengths,
+                    metadata.page_table,
+                    slots,
+                    lengths,
+                    candidate_blocks=infer_state.candidate_block_indices,
+                    page_rows=metadata.page_table_rows,
+                    raw_out=workspace.raw_topk,
+                    topk_lengths=workspace.topk_lengths,
+                )
+                del logits
+                if infer_state.is_prefill and getattr(self, "is_last_index_source", False):
+                    infer_state.v41_verify_workspace = None
+                    infer_state.v41_prefill_cand_keys = None
+                    infer_state.v41_topk_raw_buf = None
+                return {"extra_indices": slots.unsqueeze(1), "extra_lengths": lengths}
             logits = candidate_indexer_logits(
                 query,
                 cache,
@@ -328,6 +383,10 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
                 max(1, infer_state.total_token_num // self.compress_ratio),
                 capacity,
             )
+        use_ws = use_v41_indexer_workspace()
+        if dense_prefill and build_candidates and use_ws:
+            # Cache Layer 20's contiguous gathered keys for consumer layers 24/28/32/36 (same KV source).
+            infer_state.v41_prefill_cand_keys = (keys[0], keys[1], key_starts)
         if build_candidates:
             infer_state.candidate_block_indices = torch.empty(
                 (x.shape[0], min(self.candidate_topk_blocks, triton.cdiv(capacity, 8))),
@@ -335,8 +394,20 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
                 device=x.device,
             )
         chunk_size = metadata.rows_per_chunk
+        raw_buf = getattr(infer_state, "v41_topk_raw_buf", None) if use_ws else None
+        if use_ws and (raw_buf is None or raw_buf.shape != slots.shape):
+            raw_buf = torch.empty_like(slots)
+            infer_state.v41_topk_raw_buf = raw_buf
+        cand_logits_buf = None
+        prefill_opt = infer_state.is_prefill and use_v41_indexer_prefill_opt()
+        min_2stage_cap = get_v41_prefill_2stage_min_cap() if prefill_opt else 131072
+        prefill_2stage_grp = get_v41_prefill_2stage_group_size(capacity) if prefill_opt else 16
+        cand_via_min_cap = 32768 if prefill_opt else 65536
         for chunk, start in enumerate(range(0, x.shape[0], chunk_size)):
             end = min(start + chunk_size, x.shape[0])
+            use_2stage = use_ws and (not build_candidates) and capacity >= min_2stage_cap and (end - start) >= 64
+            pre_bscores = None
+            pre_blens = None
             if dense_prefill:
                 logits = deep_gemm.fp8_mqa_logits(
                     query[start:end],
@@ -346,6 +417,38 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
                     key_ends[start:end],
                     clean_logits=False,
                     max_seqlen_k=capacity,
+                )
+            elif metadata.dense_grouped_plan is not None:
+                bmax_mode = (
+                    1
+                    if (build_candidates and self.candidate_topk_blocks == 2048)
+                    else (2 if (use_2stage and self.index_topk == 512) else 0)
+                )
+                page_rows_in = metadata.page_table_rows
+                lpt_arg = metadata.logits_page_table[start:end] if page_rows_in is None else metadata.logits_page_table
+                pr_arg = page_rows_in[start:end] if page_rows_in is not None else None
+                logits, pre_bscores, pre_blens = dense_grouped_paged_mqa_logits(
+                    query[start:end],
+                    cache,
+                    weights[start:end],
+                    lpt_arg,
+                    metadata.valid_lengths[start:end],
+                    metadata.dense_grouped_plan,
+                    capacity,
+                    page_rows=pr_arg,
+                    bmax_mode=bmax_mode,
+                )
+            elif metadata.pair2_schedulers:
+                logits = dense_pair2_paged_mqa_logits(
+                    query[start:end],
+                    cache,
+                    weights[start:end],
+                    metadata.logits_page_table[start:end],
+                    metadata.valid_lengths[start:end],
+                    metadata.pair2_context_lengths,
+                    metadata.pair2_is_split,
+                    metadata.pair2_schedulers[chunk],
+                    capacity,
                 )
             else:
                 scheduler = metadata.schedulers[chunk]
@@ -361,15 +464,61 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
                 )
             valid = metadata.valid_lengths[start:end]
             if build_candidates:
-                select_indexer_candidates(logits, valid, infer_state.candidate_block_indices[start:end])
+                select_indexer_candidates(
+                    logits,
+                    valid,
+                    infer_state.candidate_block_indices[start:end],
+                    precomputed_scores=pre_bscores,
+                    precomputed_topk_lengths=pre_blens,
+                )
             page_rows = metadata.page_table_rows
-            select_indexer_topk(
-                logits,
-                valid,
-                metadata.page_table[start:end] if page_rows is None else metadata.page_table,
-                slots[start:end],
-                lengths[start:end],
-                page_rows=page_rows[start:end] if page_rows is not None else None,
-            )
-            del logits
+            pages_arg = metadata.page_table[start:end] if page_rows is None else metadata.page_table
+            prows_arg = page_rows[start:end] if page_rows is not None else None
+            raw_arg = raw_buf[start:end] if raw_buf is not None else None
+            if (
+                use_ws
+                and build_candidates
+                and capacity > cand_via_min_cap
+                and infer_state.candidate_block_indices.shape[1] > self.index_topk
+            ):
+                cand_logits_buf = select_indexer_topk_via_candidates(
+                    logits,
+                    valid,
+                    infer_state.candidate_block_indices[start:end],
+                    pages_arg,
+                    slots[start:end],
+                    lengths[start:end],
+                    page_rows=prows_arg,
+                    raw_out=raw_arg,
+                    cand_logits_buf=cand_logits_buf,
+                )
+            elif use_2stage:
+                select_indexer_topk_dense_2stage(
+                    logits,
+                    valid,
+                    pages_arg,
+                    slots[start:end],
+                    lengths[start:end],
+                    page_rows=prows_arg,
+                    raw_out=raw_arg,
+                    group_size=16 if pre_bscores is not None else prefill_2stage_grp,
+                    precomputed_block_max=pre_bscores,
+                    precomputed_block_lens=pre_blens,
+                )
+            else:
+                topk_lens = torch.where(valid > self.index_topk, valid, 0) if use_ws else None
+                select_indexer_topk(
+                    logits,
+                    valid,
+                    pages_arg,
+                    slots[start:end],
+                    lengths[start:end],
+                    page_rows=prows_arg,
+                    raw_out=raw_arg,
+                    topk_lengths=topk_lens,
+                )
+            del logits, pre_bscores
+        if infer_state.is_prefill and getattr(self, "is_last_index_source", False):
+            infer_state.v41_prefill_cand_keys = None
+            infer_state.v41_topk_raw_buf = None
         return {"extra_indices": slots.unsqueeze(1), "extra_lengths": lengths}

@@ -59,6 +59,8 @@ class DecodeTimeLog(threading.local):
             sample = {
                 name + "_ms": self.events[name + "_start"].elapsed_time(self.events[name + "_end"]) for name in phases
             }
+            if "target_end" in self.events and "kv_commit_start" in self.events:
+                sample["sample_ms"] = self.events["target_end"].elapsed_time(self.events["kv_commit_start"])
             sample["gpu_round_ms"] = self.events["round_start"].elapsed_time(self.events["round_end"])
         except RuntimeError as exc:
             # Timing events can still be unready after the decode completion wait.

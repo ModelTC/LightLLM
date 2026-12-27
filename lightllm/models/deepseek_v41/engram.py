@@ -24,6 +24,17 @@ from lightllm.common.weight_cache import is_preloading_weights, initializing_wei
 
 logger = init_logger(__name__)
 ENGRAM_PREFILL_CHUNK_ROWS = 2048
+ENGRAM_PREFILL_PREFETCH_MAX_CHUNKS = 2  # 2 x 2048 = 4096 rows (48 MiB, matches engram_forward 2-buffer cap)
+
+
+def use_engram_prefill_prefetch() -> bool:
+    return os.getenv("LIGHTLLM_ENGRAM_PREFILL_PREFETCH", "1").upper() not in ("0", "FALSE", "OFF")
+
+
+def get_engram_gather_persistent_ctas() -> int:
+    # 8 CTAs x 16 warps (128 warps on only 6% of H100 SMs) maximizes PCIe UVA overlap
+    # with DeepGEMM/FlashMLA/MegaMoE (15x more hidden latency vs full 49K-CTA grid).
+    return int(os.getenv("LIGHTLLM_ENGRAM_GATHER_CTAS", "8"))
 
 
 def build_compressed_token_map(tokenizer):
@@ -249,6 +260,44 @@ def _gather_table(
     tl.store(OUT + row * DIM + col, value * scale, col < DIM)
 
 
+@triton.jit(do_not_specialize=["NUM_ROWS"])
+def _gather_table_multiwarp(
+    IDS,
+    TABLE,
+    SCALE,
+    OUT,
+    NUM_ROWS,
+    START: tl.constexpr,
+    END: tl.constexpr,
+    DIM: tl.constexpr,
+    ROWS_PER_STEP: tl.constexpr,
+):
+    """Low-SM multi-warp persistent UVA gather (0-bit exact vs _gather_table).
+
+    Packs ROWS_PER_STEP=16 rows across num_warps=16 per CTA so 8 CTAs sustain 128
+    concurrent PCIe reads while occupying only 6% of Hopper SMs (zero SM starvation
+    on concurrent DeepGEMM/FlashMLA/MegaMoE kernels).
+    """
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
+    r_local = tl.arange(0, ROWS_PER_STEP)
+    col = tl.arange(0, DIM)
+    scale_col = col // 32
+    base_row = pid * ROWS_PER_STEP
+    step = stride * ROWS_PER_STEP
+    while base_row < NUM_ROWS:
+        rows = base_row + r_local
+        r_mask = rows < NUM_ROWS
+        index = tl.load(IDS + rows, r_mask, 0)
+        valid = r_mask & (index >= START) & (index < END)
+        row_off = index - START
+        value = tl.load(TABLE + row_off[:, None] * DIM + col[None, :], valid[:, None], 0.0).to(tl.float32)
+        exponent = tl.load(SCALE + row_off[:, None] * (DIM // 32) + scale_col[None, :], valid[:, None], 0).to(tl.uint32)
+        scale = (exponent << 23).to(tl.float32, bitcast=True)
+        tl.store(OUT + rows[:, None] * DIM + col[None, :], value * scale, r_mask[:, None])
+        base_row += step
+
+
 class EngramEmbeddingWeight(BaseWeightTpl):
     """One row-sharded FP8 table in pinned host memory; the GPU reads it through UVA."""
 
@@ -357,22 +406,37 @@ class EngramEmbeddingWeight(BaseWeightTpl):
     def verify_load(self):
         return all(self.loaded)
 
-    def gather_local(self, indices, out=None):
+    def gather_local(self, indices, out=None, *, persistent_ctas: int = 0):
         """Read this rank's host shard; no collective is issued on the prefetch stream."""
         indices = indices.contiguous()
         if out is None:
             out = torch.empty((*indices.shape, self.dim), dtype=torch.bfloat16, device=indices.device)
-        _gather_table[(indices.numel(),)](
-            indices,
-            self.device_weight,
-            self.device_scale.view(torch.uint8),
-            out,
-            self.start,
-            self.end,
-            self.dim,
-            triton.next_power_of_2(self.dim),
-            num_warps=1 if self.dim == 256 else 4,
-        )
+        n = indices.numel()
+        if persistent_ctas > 0 and self.dim == 256 and n >= persistent_ctas * 16:
+            _gather_table_multiwarp[(persistent_ctas,)](
+                indices,
+                self.device_weight,
+                self.device_scale.view(torch.uint8),
+                out,
+                n,
+                self.start,
+                self.end,
+                self.dim,
+                ROWS_PER_STEP=16,
+                num_warps=16,
+            )
+        else:
+            _gather_table[(n,)](
+                indices,
+                self.device_weight,
+                self.device_scale.view(torch.uint8),
+                out,
+                self.start,
+                self.end,
+                self.dim,
+                triton.next_power_of_2(self.dim),
+                num_warps=1 if self.dim == 256 else 4,
+            )
         return out.flatten(1)
 
     def lookup(self, indices, local_embedding=None):
@@ -424,9 +488,47 @@ def engram_forward(
     out=None,
     local_embedding=None,
     prefetch_stream=None,
+    prefetched_chunks=None,
 ):
     # Two bounded buffers: 48 MiB total at 24 heads x 256 BF16 dimensions.
     chunk_rows = ENGRAM_PREFILL_CHUNK_ROWS
+    if prefetched_chunks is not None:
+        if out is None:
+            out = torch.empty_like(streams)
+        current = torch.cuda.current_stream()
+        total_rows = streams.shape[0]
+        consumed_rows = 0
+        # Consume cross-layer prefetched chunks (<=2x2048 = 48 MiB, keeping engram_wkv_ kv <= 100 MiB).
+        for c in range(len(prefetched_chunks)):
+            start = c * chunk_rows
+            if start >= total_rows:
+                break
+            end = min(start + chunk_rows, total_rows)
+            buf, ev = prefetched_chunks[c]
+            current.wait_event(ev)
+            buf.record_stream(current)
+            engram_forward(
+                streams[start:end],
+                indices[start:end],
+                weight,
+                eps,
+                token_mask=None if token_mask is None else token_mask[start:end],
+                out=out[start:end],
+                local_embedding=buf[: end - start].flatten(1),
+            )
+            prefetched_chunks[c] = None
+            consumed_rows = end
+        if consumed_rows < total_rows:
+            engram_forward(
+                streams[consumed_rows:],
+                indices[consumed_rows:],
+                weight,
+                eps,
+                token_mask=None if token_mask is None else token_mask[consumed_rows:],
+                out=out[consumed_rows:],
+                prefetch_stream=prefetch_stream,
+            )
+        return out
     if prefetch_stream is not None and streams.shape[0] > chunk_rows:
         if out is None:
             out = torch.empty_like(streams)

@@ -25,6 +25,7 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
     def __init__(self, network_config):
         super().__init__(network_config)
         self.eps_ = network_config["rms_norm_eps"]
+        self.enable_bf16_logits_ = os.getenv("LIGHTLLM_BF16_LOGITS", "0") == "1"
         return
 
     def _norm(self, input, infer_state, layer_weight: LlamaPreAndPostLayerWeight) -> torch.Tensor:
@@ -101,6 +102,23 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
         infer_state: LlamaInferStateInfo,
     ) -> PostLayerOutput:
         """执行原始 lm-head，并收集完整词表 logits。"""
+
+        if (
+            getattr(self, "enable_bf16_logits_", False)
+            and self.tp_world_size_ == 1
+            and not infer_state.is_draft_model
+            and not infer_state.return_all_prompt_logics
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and getattr(layer_weight.lm_head_weight_, "weight", None) is not None
+            and layer_weight.lm_head_weight_.weight.dtype == torch.bfloat16
+            and layer_weight.lm_head_weight_.weight.shape[0] == layer_weight.lm_head_weight_.vocab_size
+        ):
+            normed = self._norm(hidden, infer_state, layer_weight)
+            vocab_size = layer_weight.lm_head_weight_.vocab_size
+            ans_logics = self.alloc_tensor((token_num, vocab_size), dtype=torch.bfloat16)
+            torch.mm(normed, layer_weight.lm_head_weight_.weight.t(), out=ans_logics)
+            return PostLayerOutput(logits=ans_logics)
 
         local_logits = self._project_local_logits(hidden, token_num, layer_weight, infer_state)
 

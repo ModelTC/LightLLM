@@ -77,3 +77,59 @@ def head_key(x, fn, streams):
         "x_dtype": str(x.dtype),
         "fn_dtype": str(fn.dtype),
     }
+
+
+import os as _os
+import torch as _torch
+
+_MHC_PROJ_STREAMS: dict[int, _torch.cuda.Stream] = {}
+_MHC_PENDING_EVENTS: dict[int, _torch.cuda.Event] = {}
+_MHC_ASYNC_ARMED: dict[int, bool] = {}
+
+
+def use_mhc_async_proj() -> bool:
+    return _os.getenv("LIGHTLLM_MHC_ASYNC_PROJ", "1").upper() not in ("0", "FALSE", "OFF")
+
+
+def get_mhc_proj_stream(device: _torch.device) -> _torch.cuda.Stream:
+    idx = device.index if device.index is not None else _torch.cuda.current_device()
+    s = _MHC_PROJ_STREAMS.get(idx)
+    if s is None:
+        s = _torch.cuda.Stream(device=device)
+        _MHC_PROJ_STREAMS[idx] = s
+    return s
+
+
+def arm_mhc_async_proj(device: _torch.device) -> None:
+    if device.type != "cuda":
+        return
+    idx = device.index if device.index is not None else _torch.cuda.current_device()
+    if use_mhc_async_proj() and _torch.cuda.is_current_stream_capturing():
+        _MHC_ASYNC_ARMED[idx] = True
+
+
+def is_mhc_async_armed(device: _torch.device) -> bool:
+    if device.type != "cuda" or not use_mhc_async_proj():
+        return False
+    idx = device.index if device.index is not None else _torch.cuda.current_device()
+    return bool(_MHC_ASYNC_ARMED.get(idx, False) and _torch.cuda.is_current_stream_capturing())
+
+
+def set_mhc_pending_event(device: _torch.device, event: _torch.cuda.Event) -> None:
+    idx = device.index if device.index is not None else _torch.cuda.current_device()
+    _MHC_PENDING_EVENTS[idx] = event
+
+
+def sync_mhc_async_proj(device: _torch.device, *, disarm: bool = False) -> None:
+    if device.type != "cuda":
+        return
+    idx = device.index if device.index is not None else _torch.cuda.current_device()
+    ev = _MHC_PENDING_EVENTS.pop(idx, None)
+    if ev is not None:
+        _torch.cuda.current_stream(device).wait_event(ev)
+    if disarm or not _torch.cuda.is_current_stream_capturing():
+        _MHC_ASYNC_ARMED[idx] = False
+
+
+def use_mhc_prefill_fuse() -> bool:
+    return _os.getenv("LIGHTLLM_MHC_PREFILL_FUSE", "1").upper() not in ("0", "FALSE", "OFF")

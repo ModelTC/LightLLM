@@ -32,6 +32,10 @@ class DSparkPlanner(BaseMtpPlanner):
         self.backend = backend
         self.max_draft_step = int(backend.max_draft_step)
         self.block_size = int(backend.draft_models[0].block_size)
+        self.enable_cost_smooth = os.getenv("LIGHTLLM_DSPARK_COST_SMOOTH", "0") == "1"
+        self.long_ctx_slope_ms = max(0.0, float(os.getenv("LIGHTLLM_DSPARK_LONG_CTX_SLOPE_US", "0"))) * 1e-3
+        self.fixed_round_overhead_ms = max(0.0, float(os.getenv("LIGHTLLM_DSPARK_FIXED_OVERHEAD_MS", "0")))
+        self.max_verify_rows = max(0, int(os.getenv("LIGHTLLM_DSPARK_MAX_VERIFY_ROWS", "0")))
         self.target_infer_costs = _InferCostMsTable()
         self.draft_infer_costs = _InferCostMsTable()
         self.kv_commit_infer_costs = _InferCostMsTable()
@@ -152,6 +156,9 @@ class DSparkPlanner(BaseMtpPlanner):
                 max_graph = self._get_max_graph_batch_size()
                 if max_graph is not None and req_num <= max_graph < fill_cap:
                     fill_cap = max_graph
+                max_verify_rows = int(getattr(self, "max_verify_rows", 0))
+                if max_verify_rows > 0 and req_num <= max_verify_rows < fill_cap:
+                    fill_cap = max_verify_rows
                 dynamic_batch_size = min(max(int(q_max), int(dynamic_batch_size), req_num), fill_cap)
 
         return dynamic_batch_size
@@ -190,6 +197,26 @@ class DSparkPlanner(BaseMtpPlanner):
                 continue
             for batch_size, infer_cost_ms in draft_graph.infer_cost_ms_by_batch_size.items():
                 self.draft_infer_costs.update(batch_size=batch_size, infer_cost_ms=infer_cost_ms)
+
+        if getattr(self, "enable_cost_smooth", False):
+            self._smooth_cost_table_monotonic(self.target_infer_costs)
+            self._smooth_cost_table_monotonic(self.kv_commit_infer_costs)
+            self._smooth_cost_table_monotonic(self.draft_infer_costs)
+
+    @staticmethod
+    def _smooth_cost_table_monotonic(cost_table: _InferCostMsTable) -> None:
+        """Clip upward single-replay startup jitter spikes via right-to-left running min."""
+        table = cost_table.infer_cost_ms_table
+        if len(table) < 2:
+            return
+        keys = list(table.keys())
+        running_min = float(table[keys[-1]])
+        for key in reversed(keys[:-1]):
+            val = float(table[key])
+            if val > running_min:
+                table[key] = running_min
+            else:
+                running_min = val
 
     def _update_confidence_probs(self, confidence_probs, req_num: int) -> None:
         """Record a confidence-derived future capacity estimate.
@@ -233,6 +260,9 @@ class DSparkPlanner(BaseMtpPlanner):
     ) -> int:
         flat_survival_scores = survival_scores.reshape(-1)
         max_batch_size = int(req_num + flat_survival_scores.shape[0])
+        max_verify_rows = int(getattr(self, "max_verify_rows", 0))
+        if max_verify_rows > 0:
+            max_batch_size = min(max_batch_size, max(int(req_num), max_verify_rows))
         if flat_survival_scores.shape[0] == 0:
             return int(req_num)
 
@@ -252,15 +282,22 @@ class DSparkPlanner(BaseMtpPlanner):
             counts=selected_draft_counts,
         )
 
+        fixed_overhead_ms = float(getattr(self, "fixed_round_overhead_ms", 0.0))
+        slope_ms = float(getattr(self, "long_ctx_slope_ms", 0.0))
         best_batch_size = int(req_num)
         best_throughput = -float("inf")
         for dynamic_batch_size in sorted(candidate_batch_sizes):
             selected_draft_count = dynamic_batch_size - int(req_num)
             expected_tokens = float(req_num) + float(expected_accepts_by_count[selected_draft_count])
-            round_ms = self.target_infer_costs.estimate(dynamic_batch_size) + self._get_draft_cost_ms(
-                req_num=req_num,
-                verify_batch_size=dynamic_batch_size,
-                draft_step=self.max_draft_step,
+            round_ms = (
+                self.target_infer_costs.estimate(dynamic_batch_size)
+                + self._get_draft_cost_ms(
+                    req_num=req_num,
+                    verify_batch_size=dynamic_batch_size,
+                    draft_step=self.max_draft_step,
+                )
+                + fixed_overhead_ms
+                + slope_ms * float(dynamic_batch_size)
             )
             throughput = expected_tokens / max(round_ms, 1e-6)
             if throughput > best_throughput:
