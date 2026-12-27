@@ -1,19 +1,109 @@
-import os
 import torch
-import copy
 import bisect
 import triton
-from typing import List, Tuple
-from typing import Optional
+import inspect
+from dataclasses import dataclass, fields, is_dataclass
+from functools import wraps
+from typing import Any, Callable, List, Optional, Tuple
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
-from lightllm.distributed import dist_group_manager
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput
 from .infer_struct import InferStateInfo
 from .cuda_graph import CudaGraph
 
 logger = init_logger(__name__)
+
+
+class BreakableCudaGraph:
+    """Records alternating CUDA graph segments and eager callbacks over one shared memory pool."""
+
+    current: Optional["BreakableCudaGraph"] = None
+
+    def __init__(self, mem_pool: Any) -> None:
+        self.mem_pool = mem_pool
+        self.steps: List[torch.cuda.CUDAGraph | Callable[[InferStateInfo], None]] = []
+        self._current_ctx: Optional[torch.cuda.graph] = None
+
+    def __enter__(self) -> "BreakableCudaGraph":
+        assert BreakableCudaGraph.current is None, "nested BreakableCudaGraph capture is not supported"
+        BreakableCudaGraph.current = self
+        try:
+            self._open_segment()
+        except Exception:
+            BreakableCudaGraph.current = None
+            raise
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            self._close_segment()
+        finally:
+            BreakableCudaGraph.current = None
+
+    def break_for_eager(self, run_eager: Callable[[InferStateInfo], None]) -> None:
+        self._close_segment()
+        self.steps.append(run_eager)
+        self._open_segment()
+
+    def replay(self, infer_state: InferStateInfo) -> None:
+        for step in self.steps:
+            if isinstance(step, torch.cuda.CUDAGraph):
+                step.replay()
+            else:
+                step(infer_state)
+
+    def _open_segment(self) -> None:
+        graph_obj = torch.cuda.CUDAGraph()
+        ctx = torch.cuda.graph(graph_obj, pool=self.mem_pool)
+        ctx.__enter__()
+        self.steps.append(graph_obj)
+        self._current_ctx = ctx
+
+    def _close_segment(self) -> None:
+        if self._current_ctx is not None:
+            ctx = self._current_ctx
+            self._current_ctx = None
+            ctx.__exit__(None, None, None)
+
+
+def eager_on_prefill_graph(fn: Callable) -> Callable:
+    """将 Prefill 分段图中需在图外执行的原地算子（attention backend 调用、动态索引、EP prefill、多模态叠加等）标记为 eager 步骤。
+
+    约定：
+    1. 捕获期跳过函数体执行，输出张量须由调用方在图内预分配后作为普通参数传入并原地写入；
+       未处于图捕获状态（未开 prefill CUDA graph 或回退 Eager）时直接透传原函数返回值，
+       方便调用方仅在捕获期按需预分配 out，保留 Eager 路径的零额外分配与零拷贝性能；
+    2. 捕获期仅将非 infer_state 入参中的 CUDA 张量转成无引用视图并注册回调；
+       若签名包含 infer_state，回放时用当步新的 infer_state 替换后再执行原函数；
+    3. 常规模型通过 TransformerLayerInferTpl._run_att_backend 统一复用本装饰器，
+       带动态前置逻辑或非 attention 的算子直接在对应方法上使用本装饰器。
+    """
+    sig = inspect.signature(fn)
+    has_infer_state = "infer_state" in sig.parameters
+
+    @wraps(fn)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        graph = BreakableCudaGraph.current
+        if graph is None:
+            # 图外直接透传返回值，允许调用方在 Eager 路径省略 out 预分配以保持零额外开销。
+            return fn(*args, **kwargs)
+
+        bound = sig.bind(*args, **kwargs)
+        raw_args = {name: (None if name == "infer_state" else value) for name, value in bound.arguments.items()}
+        detached_args = _map_tensors(
+            value=raw_args,
+            fn=lambda tensor: tensor_to_no_ref_tensor(tensor) if tensor.is_cuda else tensor,
+        )
+
+        def run_eager(new_infer_state: InferStateInfo) -> None:
+            replay_args = {**detached_args, "infer_state": new_infer_state} if has_infer_state else detached_args
+            replay_bound = inspect.BoundArguments(sig, replay_args)
+            fn(*replay_bound.args, **replay_bound.kwargs)
+
+        graph.break_for_eager(run_eager=run_eager)
+
+    return wrapped
 
 
 class PrefillCudaGraph:
@@ -74,20 +164,18 @@ class PrefillCudaGraph:
         else:
             return None
 
-    def _capture_prefill(
-        self, prefill_func, input_tensors: List[torch.Tensor], infer_state: InferStateInfo
-    ) -> List[torch.Tensor]:
+    def _capture_prefill(self, prefill_func, input_tensors: List[torch.Tensor], infer_state: InferStateInfo) -> Any:
         handle_token_num = infer_state.input_ids.shape[0]
-        infer_state.mem_pool = self.mempool
-        infer_state.prefill_cuda_graph_create_graph_obj()
-        infer_state.prefill_cuda_graph_get_current_capture_graph().__enter__()
-        graph_input_tensors: List[torch.Tensor] = [torch.empty_like(e) for e in input_tensors]
-        graph_out_tensors: List[torch.Tensor] = prefill_func(graph_input_tensors, infer_state)
-        graph_out_tensors = [e.contiguous() for e in graph_out_tensors]
-        infer_state.prefill_cuda_graph_get_current_capture_graph().__exit__(None, None, None)
+        with BreakableCudaGraph(mem_pool=self.mempool) as graph:
+            graph_input_tensors: List[torch.Tensor] = [torch.empty_like(e) for e in input_tensors]
+            graph_out_tensors = prefill_func(graph_input_tensors, infer_state)
+            graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
 
         graph_input_tensors = [tensor_to_no_ref_tensor(e) for e in graph_input_tensors]
-        graph_out_tensors = [tensor_to_no_ref_tensor(e) for e in graph_out_tensors]
+        graph_out_tensors = _map_tensors(
+            value=graph_out_tensors,
+            fn=lambda tensor: tensor_to_no_ref_tensor(tensor) if tensor.is_cuda else tensor,
+        )
 
         graph_hidden_collector = infer_state.hidden_collector
         hidden_tensor_count, hidden_tensor_nbytes = graph_hidden_collector.release_graph_tensor_ownership()
@@ -99,11 +187,12 @@ class PrefillCudaGraph:
             f"no_ref_tensor_nbytes={hidden_tensor_nbytes}。"
             f"这些 tensor 的固定地址由 graph memory pool 管理，collector 仅保留无所有权引用供 replay 使用。"
         )
-        self.graph[handle_token_num] = (
-            infer_state,
-            graph_input_tensors,
-            graph_out_tensors,
-            graph_hidden_collector,
+        self.graph[handle_token_num] = _CapturedPrefillGraph(
+            graph=graph,
+            infer_state=infer_state,
+            input_tensors=graph_input_tensors,
+            output_tensors=graph_out_tensors,
+            hidden_collector=graph_hidden_collector,
         )
         self.replay(input_tensors, infer_state)
 
@@ -146,24 +235,21 @@ class PrefillCudaGraph:
                 prefill_func=prefill_func, input_tensors=input_tensors, infer_state=infer_state
             )
 
-    def _replay(self, input_tensors: List[torch.Tensor], infer_state: InferStateInfo) -> List[torch.Tensor]:
+    def _replay(self, input_tensors: List[torch.Tensor], infer_state: InferStateInfo) -> Any:
         handle_token_num = infer_state.input_ids.shape[0]
-        graph_infer_state, graph_input_tensors, graph_output_tensors, graph_hidden_collector = self.graph[
-            handle_token_num
-        ]
-        graph_infer_state: InferStateInfo = graph_infer_state
-        for graph_in_tensor, in_tensor in zip(graph_input_tensors, input_tensors):
+        captured: _CapturedPrefillGraph = self.graph[handle_token_num]
+        for graph_in_tensor, in_tensor in zip(captured.input_tensors, input_tensors):
             graph_in_tensor.copy_(in_tensor)
 
-        graph_infer_state.copy_for_prefill_cuda_graph(new_infer_state=infer_state)
-        # 首次 capture 后 replay 时，infer_state 与 graph_infer_state 是同一对象，
-        # 需要先创建运行时实例，避免 finish_output 清空 graph 中保存的 capture collector。
-        if infer_state.hidden_collector is graph_hidden_collector:
-            infer_state.hidden_collector = graph_hidden_collector.new_instance()
-        infer_state.hidden_collector.restore_graph_state(graph_hidden_collector)
-        graph_infer_state.prefill_replay(infer_state)
+        captured.infer_state.copy_for_prefill_cuda_graph(new_infer_state=infer_state)
+        # On the first replay right after capture, infer_state is captured.infer_state.
+        # Swap in a fresh collector instance so finish_output cannot clear captured state.
+        if infer_state.hidden_collector is captured.hidden_collector:
+            infer_state.hidden_collector = captured.hidden_collector.new_instance()
+        infer_state.hidden_collector.restore_graph_state(captured.hidden_collector)
+        captured.graph.replay(infer_state)
 
-        return graph_output_tensors
+        return captured.output_tensors
 
     def _replay_overlap(
         self,
@@ -304,3 +390,34 @@ class PrefillCudaGraph:
             f"Capture overlap cudagraph success, handle_token_num <={self.max_handle_token_num} "
             f" will infer with cudagraph."
         )
+
+
+@dataclass
+class _CapturedPrefillGraph:
+    # 可中断 CUDA Graph 对象，记录交替执行的图段与图外回调，由 _replay 调用回放。
+    graph: BreakableCudaGraph
+    # 捕获阶段保存的 InferStateInfo，replay 时仅作为静态 tensor 缓冲拷贝目标，不直接传给回调。
+    infer_state: InferStateInfo
+    # 捕获图入口的无所有权输入 tensor 视图，replay 前从外部输入拷贝覆盖。
+    input_tensors: List[torch.Tensor]
+    # 捕获图出口的无所有权输出视图（支持张量及 tuple/list/dict/dataclass 嵌套结构），地址由 graph mempool 管理并直接返回给调用方。
+    output_tensors: Any
+    # 捕获阶段托管了无所有权中间层 hidden 引用的 collector 原型，用于 replay 前恢复引用。
+    hidden_collector: object
+
+
+def _map_tensors(value: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> Any:
+    if isinstance(value, torch.Tensor):
+        return fn(value)
+    if isinstance(value, tuple):
+        items = (_map_tensors(value=item, fn=fn) for item in value)
+        return type(value)(*items) if hasattr(value, "_fields") else tuple(items)
+    if isinstance(value, list):
+        return [_map_tensors(value=item, fn=fn) for item in value]
+    if isinstance(value, dict):
+        return {key: _map_tensors(value=item, fn=fn) for key, item in value.items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        return type(value)(
+            **{f.name: _map_tensors(value=getattr(value, f.name), fn=fn) for f in fields(value) if f.init}
+        )
+    return value

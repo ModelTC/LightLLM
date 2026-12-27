@@ -255,3 +255,73 @@ class TestMoeRouteInfoManager:
         )
         assert not manager.is_buffer_initialized()
         assert manager.routing_buffer_ptr is None
+
+    def test_prefill_cuda_graph_replay_captures_real_tokens_and_skips_hold(self, monkeypatch):
+        _skip_without_cuda()
+
+        from lightllm.common.basemodel.hidden_collector import NoopHiddenCollector
+        from lightllm.common.basemodel.prefill_cuda_graph import PrefillCudaGraph, eager_on_prefill_graph
+
+        manager = MoeRouteInfoManager(num_moe_layers=1, topk=2, dtype_id=1)
+        manager.init_capture_buffer(kv_cache_size=64)
+        monkeypatch.setattr(MoeRouteInfoManager, "_instance", manager)
+
+        monkeypatch.setattr(
+            "lightllm.common.basemodel.prefill_cuda_graph.get_env_start_args",
+            lambda: SimpleNamespace(
+                enable_prefill_microbatch_overlap=False,
+                prefill_cudagraph_max_handle_token=8,
+                batch_max_tokens=8,
+                enable_tpsp_mix_mode=False,
+            ),
+        )
+        prefill_graph = PrefillCudaGraph(decode_cuda_graph=None, tp_world_size=1)
+
+        @eager_on_prefill_graph
+        def eager_ep_step(x, out):
+            out.copy_(x)
+
+        def prefill_func(input_tensors, infer_state):
+            x = input_tensors[0]
+            # Simulate routing selection inside the captured CUDA graph before the eager EP break.
+            topk_ids = x[:, :2].to(torch.int64).contiguous()
+            callback = get_moe_capture_callback(infer_state, layer_index=0)
+            assert callback is not None
+            callback(topk_ids)
+            out = torch.empty_like(x)
+            eager_ep_step(x, out)
+            return [out]
+
+        # Warmup capture uses HOLD indices (>= kv_cache_size) which must be filtered out.
+        warmup_state = InferStateInfo()
+        warmup_state.input_ids = torch.ones((4,), dtype=torch.int64, device="cuda")
+        warmup_state.mem_index = torch.tensor([64, 65, 66, 67], dtype=torch.int32, device="cuda")
+        warmup_state.hidden_collector = NoopHiddenCollector()
+        warmup_input = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]], dtype=torch.float32, device="cuda")
+        prefill_graph.capture_prefill(prefill_func, [warmup_input], warmup_state)
+        torch.cuda.synchronize()
+        assert int(manager.routing_buffer.sum().item()) == 0
+
+        # Replay mixes 3 real tokens and 1 padded HOLD token.
+        replay_state = InferStateInfo()
+        replay_state.input_ids = torch.ones((4,), dtype=torch.int64, device="cuda")
+        replay_state.mem_index = torch.tensor([5, 12, 33, 64], dtype=torch.int32, device="cuda")
+        replay_state.hidden_collector = NoopHiddenCollector()
+        replay_input = torch.tensor([[9, 10], [11, 12], [13, 14], [99, 98]], dtype=torch.float32, device="cuda")
+        prefill_graph.replay([replay_input], replay_state)
+        torch.cuda.synchronize()
+
+        result = manager.extract(replay_state.mem_index[:3])
+        np.testing.assert_array_equal(result[:, 0, :], np.array([[9, 10], [11, 12], [13, 14]], dtype=np.uint8))
+
+    def test_mode_backend_initializes_capture_buffers_before_init_runtime(self):
+        import inspect
+        from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
+
+        src = inspect.getsource(ModeBackend.init_model)
+        moe_init_pos = src.index("MoeRouteInfoManager.get_instance()")
+        runtime_init_pos = src.index("item.init_runtime()")
+        assert moe_init_pos < runtime_init_pos, (
+            "MoeRouteInfoManager.init_capture_buffer must run before item.init_runtime() "
+            "so CUDA graph capture includes routed-experts scatter kernels."
+        )

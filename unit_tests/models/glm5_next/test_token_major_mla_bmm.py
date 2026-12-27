@@ -20,9 +20,16 @@ def make_projection(layer, heads: int, inner: int, cols: int, dtype: torch.dtype
         layer.layer_num_ = 0
         layer.softmax_scale = inner ** -0.5
         layer.indexer = SimpleNamespace(_get_indices=lambda **kwargs: (None, None))
-        # Attention returns the projected query it receives.
+        # Attention copies and captures the projected query it receives.
+        captured_q = []
+
+        def capture_forward(infer_state, att_metadata, att_inputs, *, out):
+            captured_q.append(att_inputs.q)
+            out.copy_(att_inputs.q)
+            return out
+
         backend = Mock()
-        backend.forward.side_effect = lambda infer_state, att_metadata, att_inputs, **kwargs: att_inputs.q
+        backend.forward.side_effect = capture_forward
         state = SimpleNamespace(
             att_state_role="main",
             att_state_manager=Mock(),
@@ -34,7 +41,10 @@ def make_projection(layer, heads: int, inner: int, cols: int, dtype: torch.dtype
 
         def run(x):
             state.get_topk_indices_params = {"hidden_states": None, "q_lora": None}
-            return layer._context_attention_kernel(x, None, state, weight)
+            captured_q.clear()
+            out = torch.empty((x.shape[0], heads, cols), device=x.device, dtype=x.dtype)
+            layer._context_attention_kernel(x, None, state, weight, out=out)
+            return captured_q[-1]
 
     else:
         layer.v_head_dim = cols

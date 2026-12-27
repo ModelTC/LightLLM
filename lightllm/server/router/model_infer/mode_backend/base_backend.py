@@ -196,6 +196,20 @@ class ModeBackend:
             )
         for item in models:
             item.bind_shared_workspace()
+        # 同一 DP 组内只需主 rank 初始化真实的 capture buffer 并执行后续相关操作；
+        # 必须在 init_runtime() 捕获 Decode/Prefill CUDA Graph 之前初始化，否则捕图期间
+        # get_moe_capture_callback 会因 buffer 未就绪返回 None，导致图重放漏录 routed_experts。
+        if self.is_master_in_dp:
+            # Capture 只保存 allocator 管理的真实 KV 槽位，HOLD 页对应的 padding 写入由 kernel 过滤。
+            kv_cache_size = self.model.att_state_manager.full_att_allocator.size
+            if self.args.enable_prompt_logprobs:
+                mgr = PromptLogprobsCaptureManager.get_instance()
+                if mgr is not None:
+                    mgr.init_capture_buffer(kv_cache_size=kv_cache_size)
+            if self.args.enable_return_routed_experts:
+                mgr = MoeRouteInfoManager.get_instance()
+                if mgr is not None:
+                    mgr.init_capture_buffer(kv_cache_size=kv_cache_size)
         for item in models:
             item.init_runtime()
         torch.cuda.empty_cache()
@@ -283,20 +297,6 @@ class ModeBackend:
                     reader_count=self.dp_size_in_node - 1,
                 )
             dist.barrier(group=self.node_nccl_group)
-
-        # 同一 DP 组内只需主 rank 初始化真实的 capture buffer 并执行后续相关操作；
-        # 非主 rank 不需要分配 buffer，避免重复占用内存。
-        if self.is_master_in_dp:
-            # Capture 只保存 allocator 管理的真实 KV 槽位，HOLD 页对应的 padding 写入由 kernel 过滤。
-            kv_cache_size = self.model.att_state_manager.full_att_allocator.size
-            if self.args.enable_prompt_logprobs:
-                mgr = PromptLogprobsCaptureManager.get_instance()
-                if mgr is not None:
-                    mgr.init_capture_buffer(kv_cache_size=kv_cache_size)
-            if self.args.enable_return_routed_experts:
-                mgr = MoeRouteInfoManager.get_instance()
-                if mgr is not None:
-                    mgr.init_capture_buffer(kv_cache_size=kv_cache_size)
 
         self.init_custom()
 

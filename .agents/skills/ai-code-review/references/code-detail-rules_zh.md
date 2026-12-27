@@ -493,3 +493,86 @@ if getattr(args, "output_constraint_mode", None) == "xgrammar" and getattr(args,
 if args.output_constraint_mode == "xgrammar" and args.run_mode in ("normal", "prefill", "decode"):
     ...
 ```
+
+## D-16：新增或修改模型的 Prefill 路径必须显式支持 `@eager_on_prefill_graph`
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增的模型，或新增/修改的模型 Prefill 前向路径（`context_forward`、`context_attention_forward`、`_context_attention_kernel`、线性/稀疏注意力、多模态特征注入等；不对未改动的老代码执行检查）。
+- **检查要点**：
+  - `PrefillAttentionBackend.forward` 不做隐式自动断图；所有在 Prefill CUDA Graph 捕获期间无法入图的动态步骤，都必须显式接入 `lightllm.common.basemodel.prefill_cuda_graph.eager_on_prefill_graph`。
+  - **标准 Attention Backend 调用（无前置动态逻辑）**：在图内预分配 `out` 后，统一经由 `TransformerLayerInferTpl._run_att_backend(backend=..., infer_state=..., att_inputs=..., out=...)` 调用（该基类方法已带 `@eager_on_prefill_graph`）；**禁止**在 Prefill 路径中直接裸调 `backend.forward(...)`。
+  - **带前置动态逻辑或非 Attention 的动态算子**（如 MLA KV 解压、Sparse MLA / QSA 动态 indexer、多模态特征叠加等依赖运行时 seq_len/缓存元数据或 host 同步的步骤）：必须将动态逻辑收口到**原地写入 `out`（无返回值）且参数包含 `infer_state`** 的函数/方法上，并显式添加 `@eager_on_prefill_graph`；外层在图内完成可捕获投影与输出张量预分配。
+  - **禁止手写图捕获分支**：不要在模型层里手动判断 `torch.cuda.is_current_stream_capturing()` 或手工拆段/调用 `tensor_to_no_ref_tensor`。
+  - **豁免范围**：纯 Decode 草稿层（`attention_config.prefill is None`）及独立视觉编码器（如 ViT）豁免本条检查。
+
+```python
+# 避免：新增模型在 Prefill 路径直接裸调 backend.forward，开启 --enable_prefill_cudagraph 时会失败
+def _context_attention_kernel(self, q, kv, infer_state, layer_weight, out=None) -> torch.Tensor:
+    return backend.forward(
+        infer_state=infer_state,
+        att_metadata=infer_state.att_metadata[backend.att_config],
+        att_inputs=inputs,
+        out=self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device),
+        alloc_func=self.alloc_tensor,
+    )
+
+
+# 推荐 1：标准注意力直接复用基类已带 @eager_on_prefill_graph 的 _run_att_backend
+def _context_attention_kernel(self, q, kv, infer_state, layer_weight, out=None) -> torch.Tensor:
+    output = self.alloc_tensor(shape=query.shape, dtype=query.dtype, device=query.device)
+    self._run_att_backend(
+        backend=backend,
+        infer_state=infer_state,
+        att_inputs=inputs,
+        out=output,
+    )
+    return output
+
+
+# 推荐 2：有动态前置逻辑（如 indexer/解压）或非 attention 原地算子时，显式添加 @eager_on_prefill_graph
+def _context_attention_kernel(self, q, kv, infer_state, layer_weight, out=None) -> torch.Tensor:
+    if out is None:
+        out = self.alloc_tensor((q.shape[0], q.shape[1], self.v_head_dim), dtype=q.dtype, device=q.device)
+    self._custom_prefill_kernel(q=q, infer_state=infer_state, layer_weight=layer_weight, out=out)
+    return out
+
+
+@eager_on_prefill_graph
+def _custom_prefill_kernel(
+    self, q: torch.Tensor, infer_state: InferStateInfo, layer_weight: Any, out: torch.Tensor
+) -> None:
+    ...
+    backend.forward(
+        infer_state=infer_state,
+        att_metadata=infer_state.att_metadata[backend.att_config],
+        att_inputs=inputs,
+        out=out,
+        alloc_func=self.alloc_tensor,
+    )
+```
+
+## D-17：核心执行步骤单独成行（避免高阶包装内联嵌套核心调用）
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的 Python 控制流、前向推理与图捕获/后处理代码（不对未改动的老代码执行检查）。
+- **检查要点**：
+  - **核心调用与后处理转换分行书写**：不要将核心前向调用、带副作用的回调/算子执行或关键状态变更直接内联塞进外层转换或高阶包装函数的参数中（例如 `_map_tensors(value=prefill_func(...), fn=...)`、`postprocess(run_layers(...))`）；应先在独立一行执行核心调用并赋给具名局部变量，下一行再做后处理、类型转换或封装。
+  - **提升可读性与排障体验**：拆分后主执行链路一目了然，发生异常时堆栈能直接区分是核心计算失败还是后处理失败，也便于断点调试与检查中间输出。
+  - **合理边界**：纯无副作用的轻量属性访问、简短表达式或基础构造（如 `len(items)`、`x.shape[0]`、`tuple(items)`）无需刻意拆行，避免过度碎片化。
+
+```python
+# 避免：将核心前向调用 prefill_func(...) 直接内联在外层转换 _map_tensors(...) 参数中，掩盖主执行步骤
+with BreakableCudaGraph(mem_pool=self.mempool) as graph:
+    graph_input_tensors = [torch.empty_like(e) for e in input_tensors]
+    graph_out_tensors = _map_tensors(
+        value=prefill_func(graph_input_tensors, infer_state),
+        fn=lambda tensor: tensor.contiguous(),
+    )
+
+
+# 推荐：核心前向调用独立成行，下一行再做张量规范化/后处理
+with BreakableCudaGraph(mem_pool=self.mempool) as graph:
+    graph_input_tensors = [torch.empty_like(e) for e in input_tensors]
+    graph_out_tensors = prefill_func(graph_input_tensors, infer_state)
+    graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
+```

@@ -389,7 +389,7 @@ def test_ep_ffn_uses_combined_output_and_replicated_shared_expert(
             kwargs["topk_ids"].sort(dim=-1).values,
             torch.tensor([[2, 3]] * 3, device="cuda"),
         )
-        return torch.full_like(input_tensor, 17) + kwargs["shared_expert_func"]()
+        return torch.full_like(input_tensor, 17) + kwargs["shared_expert_func"](input_tensor)
 
     monkeypatch.setattr(layer, "_ffn_tp", run_shared)
     monkeypatch.setattr(weight.experts.fuse_moe_impl, "_fused_experts", combined_output)

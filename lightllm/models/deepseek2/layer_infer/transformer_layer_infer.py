@@ -12,6 +12,7 @@ from lightllm.models.deepseek2.triton_kernel.sample_kv import sample_kv
 from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
 from lightllm.models.deepseek2.infer_struct import Deepseek2InferStateInfo
+from lightllm.common.basemodel.prefill_cuda_graph import eager_on_prefill_graph
 from functools import partial
 from lightllm.utils import envs_utils
 from lightllm.utils.envs_utils import get_env_start_args
@@ -97,6 +98,24 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         layer_weight: Deepseek2TransformerLayerWeight,
         out=None,
     ) -> torch.Tensor:
+        if out is None:
+            out = self.alloc_tensor((q.shape[0], q.shape[1], self.v_head_dim), dtype=q.dtype, device=q.device)
+        self._mla_prefill_kernel(
+            q=q,
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+            out=out,
+        )
+        return out
+
+    @eager_on_prefill_graph
+    def _mla_prefill_kernel(
+        self,
+        q: torch.Tensor,
+        infer_state: Deepseek2InferStateInfo,
+        layer_weight: Deepseek2TransformerLayerWeight,
+        out: torch.Tensor,
+    ) -> None:
         k_nope, k_rope, v = self._decompress_kv(
             infer_state=infer_state,
             layer_weight=layer_weight,
@@ -104,11 +123,11 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
-        return backend.forward(
-            infer_state,
-            infer_state.att_metadata[backend.att_config],
-            MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
-            out=self.alloc_tensor((q.shape[0], q.shape[1], v.shape[-1]), dtype=q.dtype, device=q.device),
+        backend.forward(
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
+            out=out,
             alloc_func=self.alloc_tensor,
         )
 
@@ -271,10 +290,11 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         router_logits = layer_weight.moe_gate.mm(hidden_states.to(moe_gate_dtype))
         shared_expert_func = None
         if self.n_shared_experts is not None:
-            shared_expert_func = lambda: LlamaTransformerLayerInfer._ffn_tp(
+            # 显式接收激活张量且不捕获 infer_state，避免 prefill CUDA graph 断图时闭包钉死图内存池显存。
+            shared_expert_func = lambda x: LlamaTransformerLayerInfer._ffn_tp(
                 self,
-                input=hidden_states,
-                infer_state=infer_state,
+                input=x,
+                infer_state=None,
                 layer_weight=layer_weight,
             )
         ep_output = layer_weight.experts.experts(
