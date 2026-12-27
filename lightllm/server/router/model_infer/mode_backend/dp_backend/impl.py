@@ -188,7 +188,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         model_input, run_reqs = prepare_prefill_inputs(prefill_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
         run_reqs_num = len(run_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            model_output = self.model.forward(model_input)
+            model_output = self.model.forward([model_input])[0]
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
 
         # 第二阶段
@@ -245,7 +245,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         model_input: ModelInput = model_input
         run_reqs_num = len(run_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            model_output = self.model.forward(model_input)
+            model_output = self.model.forward([model_input])[0]
 
         # 第二阶段
         event_pack.notify_post_handle_and_wait_pre_post_handle()
@@ -300,7 +300,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         ) = overlap_prepare_prefill_inputs(prefill_reqs)
 
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            model_output0, model_output1 = self.model.microbatch_overlap_prefill(model_input0, model_input1)
+            model_output0, model_output1 = self.model.forward([model_input0, model_input1])
             self._capture_prompt_logprobs_if_needed(model_input0, run_reqs0, model_output0.prompt_logics)
             self._capture_prompt_logprobs_if_needed(model_input1, run_reqs1, model_output1.prompt_logics)
             logits0 = model_output0.logits
@@ -372,7 +372,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         req_num0, req_num1 = len(run_reqs0), len(run_reqs1)
 
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            model_output0, model_output1 = self.model.microbatch_overlap_decode(model_input0, model_input1)
+            model_output0, model_output1 = self.model.forward([model_input0, model_input1])
 
         # 第二阶段
         event_pack.notify_post_handle_and_wait_pre_post_handle()
@@ -429,7 +429,7 @@ class DPChunkedPrefillBackend(ModeBackend):
         )
         req_num = len(run_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            model_output: ModelOutput = self.model.forward(model_input)
+            model_output: ModelOutput = self.model.forward([model_input])[0]
             b_has_out_cpu = model_input.b_prefill_has_output_cpu
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
             b_req_idx = model_input.b_req_idx
@@ -512,7 +512,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                 req_num=req_num,
                 plan=spec_plan,
             )
-            model_output = self.model.forward(model_input)
+            model_output = self.model.forward([model_input])[0]
 
             if async_selected_row_mask_cpu is not None:
                 async_selected_row_mask_cpu.wait()
@@ -657,7 +657,7 @@ class DPChunkedPrefillBackend(ModeBackend):
             run_reqs1,
         ) = overlap_prepare_prefill_inputs(prefill_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            model_output0, model_output1 = self.model.microbatch_overlap_prefill(model_input0, model_input1)
+            model_output0, model_output1 = self.model.forward([model_input0, model_input1])
             self._capture_prompt_logprobs_if_needed(model_input0, run_reqs0, model_output0.prompt_logics)
             self._capture_prompt_logprobs_if_needed(model_input1, run_reqs1, model_output1.prompt_logics)
             logits0 = model_output0.logits
@@ -770,7 +770,7 @@ class DPChunkedPrefillBackend(ModeBackend):
                 req_num1=real_request_num1,
                 plan=spec_plan,
             )
-            model_output0, model_output1 = self.model.microbatch_overlap_decode(model_input0, model_input1)
+            model_output0, model_output1 = self.model.forward([model_input0, model_input1])
 
             if selected_row_mask_cpu0 is not None:
                 selected_row_mask_cpu0.wait()

@@ -160,7 +160,7 @@ def test_different_att_configs_build_separate_metadata(monkeypatch):
     for is_prefill, representative, other in zip((True, False), sliding, full):
         assert representative is not other
         state = step(is_prefill)
-        state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(state)
+        (state.att_metadata,) = model.attention_backend_manager.create_att_metadata((state,))
         assert set(state.att_metadata) == {representative.att_config, other.att_config}
         assert state.att_metadata[representative.att_config] is not state.att_metadata[other.att_config]
     assert prepared_by == [sliding[0], full[0], sliding[1], full[1]]
@@ -177,10 +177,10 @@ def test_layer_attention_state_belongs_to_its_microbatch(prefill):
     model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     first = step(prefill)
-    first.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(first)
+    (first.att_metadata,) = model.attention_backend_manager.create_att_metadata((first,))
     second = step(prefill)
     second.microbatch_index = 1
-    second.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(second)
+    (second.att_metadata,) = model.attention_backend_manager.create_att_metadata((second,))
     state = first.att_metadata[backend.att_config]
     assert state is not second.att_metadata[backend.att_config]
     assert state.b_req_idx is first.b_req_idx
@@ -423,7 +423,7 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
     model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     prefill = step(prefill=True)
-    prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
+    (prefill.att_metadata,) = model.attention_backend_manager.create_att_metadata((prefill,))
     # Building one phase does not construct the other phase again.
     assert sorted(created) == [
         ("fake_decode", 1),
@@ -443,13 +443,13 @@ def test_runtime_initializes_once_per_group_and_phase(model_with_fake_backends):
     assert len(batches) == 1
 
     decode = step(prefill=False)
-    decode.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(decode)
+    (decode.att_metadata,) = model.attention_backend_manager.create_att_metadata((decode,))
     first_metadata = decode.att_metadata[first_decode.att_config]
     assert first_decode is not second_decode
     assert first_metadata is not decode.att_metadata[second_decode.att_config]
     overlap = step(prefill=False, batch_size=3)
     overlap.microbatch_index = 1
-    overlap.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(overlap)
+    (overlap.att_metadata,) = model.attention_backend_manager.create_att_metadata((overlap,))
     assert overlap.att_metadata[first_decode.att_config] is not overlap.att_metadata[second_decode.att_config]
     assert overlap.att_metadata[first_decode.att_config].batch.microbatch_index == 1
     assert decode.att_metadata[first_decode.att_config] is first_metadata
@@ -476,11 +476,11 @@ def test_decode_only_layers_build_no_prefill_att_state(model_with_fake_backends)
     model.attention_backend_manager.finish_backend_registration()
     model.attention_backend_manager.init_shared_workspace()
     prefill = step(prefill=True)
-    prefill.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(prefill)
+    (prefill.att_metadata,) = model.attention_backend_manager.create_att_metadata((prefill,))
     assert prefill.att_metadata == {} and created == [("fake_decode", 1)]
 
     decode = step(prefill=False)
-    decode.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(decode)
+    (decode.att_metadata,) = model.attention_backend_manager.create_att_metadata((decode,))
     assert set(decode.att_metadata) == {decode_backend.att_config} and created == [("fake_decode", 1)]
 
 
@@ -526,7 +526,7 @@ def test_models_without_layers_build_no_att_state(model_with_fake_backends):
     state = step(prefill=True)
     manager = register_model(model_with_fake_backends)
     manager.finish_backend_registration()
-    state.att_metadata = manager.create_att_metadata_by_group(state)
+    (state.att_metadata,) = manager.create_att_metadata((state,))
     assert state.att_metadata == {}
 
 
@@ -552,7 +552,7 @@ def test_roles_share_the_manager_but_not_backend_instances():
     # Each step builds its own role's states.
     state = step(prefill=False)
     state.att_state_role = "draft0"
-    state.att_metadata = manager.create_att_metadata_by_group(state)
+    (state.att_metadata,) = manager.create_att_metadata((state,))
     assert list(state.att_metadata) == [draft_decode.att_config]
 
 
@@ -698,6 +698,41 @@ def test_fa3_decode_page_tables_are_cut_from_the_reused_buffer(monkeypatch):
         )
     with pytest.raises(AssertionError, match="max KV sequence length"):
         backend.create_att_metadata(decode_step(rows=1, max_kv_len=capacities["max_seq_len"] + 1, microbatch_index=0))
+
+
+def test_create_att_metadata_isolates_reused_workspace_for_two_microbatches(monkeypatch):
+    from lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
+    from lightllm.common.basemodel.triton_kernel import fa3_utils
+
+    monkeypatch.setattr(fa3_utils, "page_table_copy", lambda **kwargs: None)
+    manager = AttentionBackendManager()
+    config = gqa()
+    capacities = dict(page_size=16, max_seq_len=1024, max_decode_rows=8, graph_max_batch_size=4)
+    backend = init_backend(FA3GQADecodeBackend, config, **capacities)
+    manager.group_backends["main"] = {"decode": [{config: backend}, {config: backend}]}
+    manager._reused = torch.empty(1 << 20, dtype=torch.int8)
+    manager._workspace_initialized = True
+    manager.finish_backend_registration()
+
+    def make_state(rows, max_kv_len, index):
+        state = step(prefill=False, batch_size=rows)
+        state.att_state_role = "main"
+        state.microbatch_index = index
+        state.max_kv_seq_len = max_kv_len
+        state.attention_backend_manager = manager
+        state.b_seq_len.fill_(max_kv_len)
+        state.b1_cu_q_seq_len = torch.arange(rows + 1, dtype=torch.int32)
+        state.b1_cu_kv_seq_len = torch.arange(rows + 1, dtype=torch.int32) * max_kv_len
+        return state
+
+    first_meta, second_meta = manager.create_att_metadata((make_state(3, 100, 0), make_state(2, 64, 1)))
+    t0, t1 = first_meta[config].page_table, second_meta[config].page_table
+    base = manager._reused.data_ptr()
+    assert t0.untyped_storage().data_ptr() == base
+    assert t1.untyped_storage().data_ptr() == base
+    assert t0.data_ptr() + t0.numel() * t0.element_size() <= t1.data_ptr()
+    again_meta, _ = manager.create_att_metadata((make_state(3, 100, 0), make_state(2, 64, 1)))
+    assert again_meta[config].page_table.data_ptr() == t0.data_ptr()
 
 
 class FakeState:

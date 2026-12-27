@@ -36,7 +36,7 @@ class VanillaWithAttProposer(BaseSpecProposer):
                 b_next_token_ids=draft_token_ids,
                 mtp_draft_input_hiddens=draft_hidden,
             )
-            draft_output = draft_model.forward(draft_input)
+            draft_output = draft_model.forward([draft_input])[0]
             # The final chained draft only needs its KV cache. Its output is
             # consumed by no subsequent draft model.
             if draft_index + 1 == len(self.backend.draft_models):
@@ -91,7 +91,7 @@ class VanillaWithAttProposer(BaseSpecProposer):
         for step in range(draft_step):
             draft_input.input_ids = draft_token_ids
             draft_input.mtp_draft_input_hiddens = draft_hidden
-            draft_output = self.backend.draft_models[step].forward(draft_input)
+            draft_output = self.backend.draft_models[step].forward([draft_input])[0]
             draft_hidden = draft_output.mtp_collector.spec_hidden
 
             if self.enable_dynmaic_mtp:

@@ -220,7 +220,7 @@ class PrefillCudaGraph:
                 multimodal_params=[{"images": [], "audios": []}],
                 **model._gen_special_model_input(token_num=total_token_num),
             )
-            model_output: ModelOutput = model.forward(model_input)
+            model_output: ModelOutput = model.forward([model_input])[0]
             del model_output
             del input_ids
             del b_req_idx
@@ -287,7 +287,7 @@ class PrefillCudaGraph:
                         del locals()[var_name]
                 torch.cuda.empty_cache()
 
-            _, _ = model.microbatch_overlap_prefill(prefill_batches[0], prefill_batches[1])
+            _ = model.forward(prefill_batches)
 
             model.att_state_manager.full_att_allocator.free_all()
             model.req_manager.free_all()

@@ -18,7 +18,7 @@ class MixtralTransformerLayerInfer(LlamaTransformerLayerInfer):
         num_tokens, hidden_dim = hidden_states.shape
 
         router_logits = layer_weight.moe_gate.mm(hidden_states)
-        layer_weight.experts.experts(
+        hidden_states = layer_weight.experts.experts(
             hidden_states,
             router_logits=router_logits,
             top_k=self.num_experts_per_tok,

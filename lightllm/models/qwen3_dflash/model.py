@@ -1,3 +1,5 @@
+from typing import Sequence
+
 import torch
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput
@@ -64,9 +66,11 @@ class Qwen3DFlashModel(LlamaTpPartModel):
             for i in range(self.config["n_layer"])
         ]
 
-    def _decode(self, model_input: ModelInput) -> ModelOutput:
+    def _run_decode(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
+        assert len(model_inputs) == 1
+        model_input = model_inputs[0]
         if model_input.mtp_draft_input_hiddens is None:
-            return super()._decode(model_input)
+            return super()._run_decode(model_inputs)
 
         assert model_input.mtp_draft_input_hiddens.shape[0] == model_input.batch_size
 
@@ -88,7 +92,7 @@ class Qwen3DFlashModel(LlamaTpPartModel):
         for layer, layer_weight in zip(self.layers_infer, self.trans_layers_weight):
             hidden = layer.context_forward(hidden, infer_state, layer_weight)
 
-        return ModelOutput(logits=hidden.new_empty((model_input.batch_size, 1)))
+        return [ModelOutput(logits=hidden.new_empty((model_input.batch_size, 1)))]
 
     def _gen_special_model_input(self, token_num: int):
         return {"mtp_draft_input_hiddens": None}

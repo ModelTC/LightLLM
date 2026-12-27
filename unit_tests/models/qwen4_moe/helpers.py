@@ -338,5 +338,5 @@ def make_state(model, requests, lengths, tokens, *, prefix=None, mode=GraphMode.
     state.attention_backend_manager = model.attention_backend_manager
     state.init_some_extra_state(model)
     if model.attention_backend_manager.has_attention(state.att_state_role):
-        state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(state)
+        (state.att_metadata,) = model.attention_backend_manager.create_att_metadata((state,))
     return state

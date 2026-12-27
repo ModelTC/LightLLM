@@ -110,7 +110,7 @@ class ChunkedPrefillBackend(ModeBackend):
         # 第一阶段: 模型推理
         model_input, run_reqs = prepare_prefill_inputs(prefill_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            model_output = self.model.forward(model_input)
+            model_output = self.model.forward([model_input])[0]
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
 
         # 第二阶段
@@ -163,7 +163,7 @@ class ChunkedPrefillBackend(ModeBackend):
     ):
         model_input, run_reqs = prepare_decode_inputs(decode_reqs)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            model_output = self.model.forward(model_input)
+            model_output = self.model.forward([model_input])[0]
 
         # 第二阶段
         event_pack.notify_post_handle_and_wait_pre_post_handle()
@@ -211,7 +211,7 @@ class ChunkedPrefillBackend(ModeBackend):
     ):
         model_input, run_reqs = prepare_prefill_inputs(prefill_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
         with torch.cuda.stream(g_infer_context.get_overlap_stream()):
-            model_output = self.model.forward(model_input)
+            model_output = self.model.forward([model_input])[0]
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
 
         # 第二阶段
@@ -286,7 +286,7 @@ class ChunkedPrefillBackend(ModeBackend):
                 plan=spec_plan,
             )
 
-            model_output = self.model.forward(model_input)
+            model_output = self.model.forward([model_input])[0]
             # 动态 MTP verify 可能只从原始物理 batch 中选择部分行参与 target forward。
             # 等待异步回传的行选择掩码后，按相同掩码过滤 run_reqs，使请求列表的
             # 长度和顺序与压缩后的 model_output.logits 保持一一对应，供后续采样使用。

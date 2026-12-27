@@ -11,7 +11,7 @@ from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 
 def test_dspark_prefill_uses_a_shallow_copy_for_target_hidden():
     forwarded_inputs = []
-    draft_model = SimpleNamespace(forward=forwarded_inputs.append)
+    draft_model = SimpleNamespace(forward=forwarded_inputs.extend)
     proposer = DSparkProposer(
         backend=SimpleNamespace(draft_models=[draft_model]),
         enable_dynmaic_mtp=False,
@@ -59,9 +59,9 @@ def test_dspark_commits_verify_kv_and_builds_parallel_block(monkeypatch):
     )
     forwarded_inputs = []
 
-    def forward(model_input):
-        forwarded_inputs.append(model_input)
-        return block_output if len(forwarded_inputs) == 2 else SimpleNamespace()
+    def forward(model_inputs):
+        forwarded_inputs.append(model_inputs[0])
+        return [block_output if len(forwarded_inputs) == 2 else SimpleNamespace()]
 
     draft_model = SimpleNamespace(
         block_size=block_size,
