@@ -550,3 +550,29 @@ def _custom_prefill_kernel(
         alloc_func=self.alloc_tensor,
     )
 ```
+
+## D-17. Keep core execution calls on their own line instead of nesting them inside wrapper transforms
+
+- **Source.** Review-specific rule.
+- **Scope.** Added or modified Python control flow, forward execution, and graph-capture/post-processing code (leave untouched legacy code alone).
+- **Checks**
+  - **Separate execution from post-processing.** Do not inline a core forward call, side-effectful callback/kernel invocation, or key state transition directly inside an outer wrapper or higher-order transform call (e.g., `_map_tensors(value=prefill_func(...), fn=...)` or `postprocess(run_layers(...))`). Execute the core call on its own line into a named local variable, then apply the transform or post-processing on the next line.
+  - **Preserve readability and debuggability.** Keeping the main step on its own line makes the primary dataflow obvious, separates core-compute tracebacks from post-processing failures, and simplifies interactive debugging.
+  - **Reasonable boundary.** Simple, side-effect-free lookups and trivial expressions (such as `len(items)`, `x.shape[0]`, or `tuple(items)`) do not need to be split.
+
+```python
+# Avoid: nesting the core forward call inside an outer transform hides the main execution step.
+with BreakableCudaGraph(mem_pool=self.mempool) as graph:
+    graph_input_tensors = [torch.empty_like(e) for e in input_tensors]
+    graph_out_tensors = _map_tensors(
+        value=prefill_func(graph_input_tensors, infer_state),
+        fn=lambda tensor: tensor.contiguous(),
+    )
+
+
+# Prefer: run the core forward call on its own line, then apply the transform on the next line.
+with BreakableCudaGraph(mem_pool=self.mempool) as graph:
+    graph_input_tensors = [torch.empty_like(e) for e in input_tensors]
+    graph_out_tensors = prefill_func(graph_input_tensors, infer_state)
+    graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
+```

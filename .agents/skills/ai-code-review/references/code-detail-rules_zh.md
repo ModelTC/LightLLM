@@ -550,3 +550,29 @@ def _custom_prefill_kernel(
         alloc_func=self.alloc_tensor,
     )
 ```
+
+## D-17：核心执行步骤单独成行（避免高阶包装内联嵌套核心调用）
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的 Python 控制流、前向推理与图捕获/后处理代码（不对未改动的老代码执行检查）。
+- **检查要点**：
+  - **核心调用与后处理转换分行书写**：不要将核心前向调用、带副作用的回调/算子执行或关键状态变更直接内联塞进外层转换或高阶包装函数的参数中（例如 `_map_tensors(value=prefill_func(...), fn=...)`、`postprocess(run_layers(...))`）；应先在独立一行执行核心调用并赋给具名局部变量，下一行再做后处理、类型转换或封装。
+  - **提升可读性与排障体验**：拆分后主执行链路一目了然，发生异常时堆栈能直接区分是核心计算失败还是后处理失败，也便于断点调试与检查中间输出。
+  - **合理边界**：纯无副作用的轻量属性访问、简短表达式或基础构造（如 `len(items)`、`x.shape[0]`、`tuple(items)`）无需刻意拆行，避免过度碎片化。
+
+```python
+# 避免：将核心前向调用 prefill_func(...) 直接内联在外层转换 _map_tensors(...) 参数中，掩盖主执行步骤
+with BreakableCudaGraph(mem_pool=self.mempool) as graph:
+    graph_input_tensors = [torch.empty_like(e) for e in input_tensors]
+    graph_out_tensors = _map_tensors(
+        value=prefill_func(graph_input_tensors, infer_state),
+        fn=lambda tensor: tensor.contiguous(),
+    )
+
+
+# 推荐：核心前向调用独立成行，下一行再做张量规范化/后处理
+with BreakableCudaGraph(mem_pool=self.mempool) as graph:
+    graph_input_tensors = [torch.empty_like(e) for e in input_tensors]
+    graph_out_tensors = prefill_func(graph_input_tensors, infer_state)
+    graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
+```

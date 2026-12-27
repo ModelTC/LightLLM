@@ -88,10 +88,11 @@ def eager_on_prefill_graph(fn: Callable) -> Callable:
             return
 
         bound = sig.bind(*args, **kwargs)
-        detached_args = {
-            name: (None if name == "infer_state" else _detach_value(value=value))
-            for name, value in bound.arguments.items()
-        }
+        raw_args = {name: (None if name == "infer_state" else value) for name, value in bound.arguments.items()}
+        detached_args = _map_tensors(
+            value=raw_args,
+            fn=lambda tensor: tensor_to_no_ref_tensor(tensor) if tensor.is_cuda else tensor,
+        )
 
         def run_eager(new_infer_state: InferStateInfo) -> None:
             replay_bound = inspect.BoundArguments(sig, {**detached_args, "infer_state": new_infer_state})
@@ -160,17 +161,18 @@ class PrefillCudaGraph:
         else:
             return None
 
-    def _capture_prefill(
-        self, prefill_func, input_tensors: List[torch.Tensor], infer_state: InferStateInfo
-    ) -> List[torch.Tensor]:
+    def _capture_prefill(self, prefill_func, input_tensors: List[torch.Tensor], infer_state: InferStateInfo) -> Any:
         handle_token_num = infer_state.input_ids.shape[0]
         with BreakableCudaGraph(mem_pool=self.mempool) as graph:
             graph_input_tensors: List[torch.Tensor] = [torch.empty_like(e) for e in input_tensors]
-            graph_out_tensors: List[torch.Tensor] = prefill_func(graph_input_tensors, infer_state)
-            graph_out_tensors = [e.contiguous() for e in graph_out_tensors]
+            graph_out_tensors = prefill_func(graph_input_tensors, infer_state)
+            graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
 
         graph_input_tensors = [tensor_to_no_ref_tensor(e) for e in graph_input_tensors]
-        graph_out_tensors = [tensor_to_no_ref_tensor(e) for e in graph_out_tensors]
+        graph_out_tensors = _map_tensors(
+            value=graph_out_tensors,
+            fn=lambda tensor: tensor_to_no_ref_tensor(tensor) if tensor.is_cuda else tensor,
+        )
 
         graph_hidden_collector = infer_state.hidden_collector
         hidden_tensor_count, hidden_tensor_nbytes = graph_hidden_collector.release_graph_tensor_ownership()
@@ -230,7 +232,7 @@ class PrefillCudaGraph:
                 prefill_func=prefill_func, input_tensors=input_tensors, infer_state=infer_state
             )
 
-    def _replay(self, input_tensors: List[torch.Tensor], infer_state: InferStateInfo) -> List[torch.Tensor]:
+    def _replay(self, input_tensors: List[torch.Tensor], infer_state: InferStateInfo) -> Any:
         handle_token_num = infer_state.input_ids.shape[0]
         captured: _CapturedPrefillGraph = self.graph[handle_token_num]
         for graph_in_tensor, in_tensor in zip(captured.input_tensors, input_tensors):
@@ -395,22 +397,24 @@ class _CapturedPrefillGraph:
     infer_state: InferStateInfo
     # 捕获图入口的无所有权输入 tensor 视图，replay 前从外部输入拷贝覆盖。
     input_tensors: List[torch.Tensor]
-    # 捕获图出口的无所有权输出 tensor 视图，地址由 graph mempool 管理并直接返回给调用方。
-    output_tensors: List[torch.Tensor]
+    # 捕获图出口的无所有权输出视图（支持张量及 tuple/list/dict/dataclass 嵌套结构），地址由 graph mempool 管理并直接返回给调用方。
+    output_tensors: Any
     # 捕获阶段托管了无所有权中间层 hidden 引用的 collector 原型，用于 replay 前恢复引用。
     hidden_collector: object
 
 
-def _detach_value(value: Any) -> Any:
+def _map_tensors(value: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> Any:
     if isinstance(value, torch.Tensor):
-        return tensor_to_no_ref_tensor(value) if value.is_cuda else value
+        return fn(value)
     if isinstance(value, tuple):
-        items = (_detach_value(value=item) for item in value)
+        items = (_map_tensors(value=item, fn=fn) for item in value)
         return type(value)(*items) if hasattr(value, "_fields") else tuple(items)
     if isinstance(value, list):
-        return [_detach_value(value=item) for item in value]
+        return [_map_tensors(value=item, fn=fn) for item in value]
     if isinstance(value, dict):
-        return {key: _detach_value(value=item) for key, item in value.items()}
+        return {key: _map_tensors(value=item, fn=fn) for key, item in value.items()}
     if is_dataclass(value) and not isinstance(value, type):
-        return type(value)(**{f.name: _detach_value(value=getattr(value, f.name)) for f in fields(value) if f.init})
+        return type(value)(
+            **{f.name: _map_tensors(value=getattr(value, f.name), fn=fn) for f in fields(value) if f.init}
+        )
     return value
