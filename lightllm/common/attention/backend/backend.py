@@ -175,31 +175,21 @@ class AttentionBackend(ABC, Generic[AttConfig, AttentionMetadata, AttInputs]):
 class PrefillAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, AttInputs]):
     """Prefill 阶段后端基类。通过继承区分阶段，而非额外保存 phase 字段。"""
 
-    def __init__(
-        self,
-        role: str,
-        microbatch_index: int,
-        att_config: AttConfig,
-        build_info: AttentionBuildInfo,
-    ) -> None:
-        super().__init__(
-            role=role,
-            microbatch_index=microbatch_index,
-            att_config=att_config,
-            build_info=build_info,
-        )
-        raw_forward = self.forward
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        raw_forward = cls.__dict__.get("forward")
+        if raw_forward is None:
+            return
 
         @wraps(raw_forward)
         def wrapped(
+            self: "PrefillAttentionBackend",
             infer_state: "InferStateInfo",
             att_metadata: Any,
             att_inputs: Any,
             out: Optional[torch.Tensor] = None,
             alloc_func: Any = torch.empty,
         ) -> torch.Tensor:
-            if not torch.cuda.is_current_stream_capturing():
-                return raw_forward(infer_state, att_metadata, att_inputs, out, alloc_func)
             from lightllm.common.basemodel.prefill_cuda_graph import (
                 BreakableCudaGraph,
                 break_prefill_backend_forward,
@@ -207,7 +197,14 @@ class PrefillAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, Att
 
             graph = BreakableCudaGraph.current
             if graph is None:
-                return raw_forward(infer_state, att_metadata, att_inputs, out, alloc_func)
+                return raw_forward(
+                    self,
+                    infer_state=infer_state,
+                    att_metadata=att_metadata,
+                    att_inputs=att_inputs,
+                    out=out,
+                    alloc_func=alloc_func,
+                )
             return break_prefill_backend_forward(
                 graph=graph,
                 backend=self,
@@ -216,7 +213,7 @@ class PrefillAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, Att
                 alloc_func=alloc_func,
             )
 
-        self.forward = wrapped
+        cls.forward = wrapped
 
 
 class DecodeAttentionBackend(AttentionBackend[AttConfig, AttentionMetadata, AttInputs]):

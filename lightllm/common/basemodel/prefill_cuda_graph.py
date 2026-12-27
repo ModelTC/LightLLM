@@ -32,7 +32,7 @@ class BreakableCudaGraph:
         assert BreakableCudaGraph.current is None, "nested BreakableCudaGraph capture is not supported"
         BreakableCudaGraph.current = self
         try:
-            self.open_segment()
+            self._open_segment()
         except Exception:
             BreakableCudaGraph.current = None
             raise
@@ -40,27 +40,14 @@ class BreakableCudaGraph:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         try:
-            self.close_segment()
+            self._close_segment()
         finally:
             BreakableCudaGraph.current = None
 
-    def open_segment(self) -> None:
-        graph_obj = torch.cuda.CUDAGraph()
-        ctx = torch.cuda.graph(graph_obj, pool=self.mem_pool)
-        ctx.__enter__()
-        self.steps.append(graph_obj)
-        self._current_ctx = ctx
-
-    def close_segment(self) -> None:
-        if self._current_ctx is not None:
-            ctx = self._current_ctx
-            self._current_ctx = None
-            ctx.__exit__(None, None, None)
-
     def break_for_eager(self, run_eager: Callable[[InferStateInfo], None]) -> None:
-        self.close_segment()
-        self.open_segment()
-        self.steps.insert(-1, run_eager)
+        self._close_segment()
+        self.steps.append(run_eager)
+        self._open_segment()
 
     def replay(self, infer_state: InferStateInfo) -> None:
         for step in self.steps:
@@ -68,6 +55,19 @@ class BreakableCudaGraph:
                 step.replay()
             else:
                 step(infer_state)
+
+    def _open_segment(self) -> None:
+        graph_obj = torch.cuda.CUDAGraph()
+        ctx = torch.cuda.graph(graph_obj, pool=self.mem_pool)
+        ctx.__enter__()
+        self.steps.append(graph_obj)
+        self._current_ctx = ctx
+
+    def _close_segment(self) -> None:
+        if self._current_ctx is not None:
+            ctx = self._current_ctx
+            self._current_ctx = None
+            ctx.__exit__(None, None, None)
 
 
 def eager_on_prefill_graph(fn: Callable) -> Callable:
@@ -77,7 +77,7 @@ def eager_on_prefill_graph(fn: Callable) -> Callable:
     1. 被装饰函数必须是原地写入（无返回值）的算子，所有输出张量由调用方在图内预分配后作为普通参数传入；
     2. 捕获期跳过函数体执行，仅将非 infer_state 入参中的 CUDA 张量转成无引用视图并注册回调；
        回放时用当步新的 infer_state 替换后直接执行原函数；
-    3. 常规 PrefillAttentionBackend 已在基类 __init__ 自动截断，本装饰器仅用于无法只在 backend.forward 处截断的特例。
+    3. 常规 PrefillAttentionBackend 已在基类 __init_subclass__ 自动截断，本装饰器仅用于无法只在 backend.forward 处截断的特例。
     """
     sig = inspect.signature(fn)
     assert "infer_state" in sig.parameters, f"{fn.__qualname__} must accept an infer_state parameter"
@@ -91,7 +91,7 @@ def eager_on_prefill_graph(fn: Callable) -> Callable:
 
         bound = sig.bind(*args, **kwargs)
         detached_args = {
-            name: (value if name == "infer_state" else _detach_value(value=value))
+            name: (None if name == "infer_state" else _detach_value(value=value))
             for name, value in bound.arguments.items()
         }
 
@@ -117,16 +117,14 @@ def break_prefill_backend_forward(
     detached_out = _detach_value(value=out)
 
     def run_eager(new_infer_state: InferStateInfo) -> None:
-        # Call backend.forward (not raw_forward) so post-capture monkey-patches in tests run on replay.
-        result = backend.forward(
-            new_infer_state,
-            new_infer_state.att_metadata[backend.att_config],
-            detached_inputs,
+        # 通过实例的 backend.forward 动态派发，保留外部对该入口的包装或覆写。
+        backend.forward(
+            infer_state=new_infer_state,
+            att_metadata=new_infer_state.att_metadata[backend.att_config],
+            att_inputs=detached_inputs,
             out=detached_out,
             alloc_func=alloc_func,
         )
-        if result is not None and result.data_ptr() != detached_out.data_ptr():
-            detached_out.copy_(result)
 
     graph.break_for_eager(run_eager=run_eager)
     return out

@@ -273,7 +273,11 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         topk_params = infer_state.get_topk_indices_params
         del infer_state.get_topk_indices_params
         if out is None:
-            out = self.alloc_tensor((q.shape[0], self.tp_q_head_num_, self.kv_lora_rank), dtype=q.dtype, device=q.device)
+            out = self.alloc_tensor(
+                (q.shape[0], self.tp_q_head_num_, self.kv_lora_rank),
+                dtype=q.dtype,
+                device=q.device,
+            )
         self._sparse_mla_prefill(
             q=q_nope,
             kv=kv,
@@ -324,9 +328,9 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
             fp8_workspace=self.get_fp8_sparse_prefill_workspace(microbatch_index=infer_state.microbatch_index),
         )
         backend.forward(
-            infer_state,
-            infer_state.att_metadata[backend.att_config],
-            inputs,
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=inputs,
             out=out,
         )
 

@@ -240,33 +240,16 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         self._post_cache_kv(kv, infer_state, layer_weight)
         query = query.view(-1, self.tp_q_head_num_, self.head_dim_)
         output = self.alloc_tensor(query.shape, dtype=query.dtype, device=query.device)
-        core = self._qsa_prefill_core if infer_state.is_prefill else self._qsa_attention_core
-        core(
+        self._qsa_attention_core(
             hidden=hidden,
             query=query,
             infer_state=infer_state,
             layer_weight=layer_weight,
             out=output,
         )
-        return self._get_o(output, infer_state, layer_weight)
+        return self._get_o(input=output, infer_state=infer_state, layer_weight=layer_weight)
 
     @eager_on_prefill_graph
-    def _qsa_prefill_core(
-        self,
-        hidden: torch.Tensor,
-        query: torch.Tensor,
-        infer_state: Any,
-        layer_weight: Any,
-        out: torch.Tensor,
-    ) -> None:
-        self._qsa_attention_core(
-            hidden=hidden,
-            query=query,
-            infer_state=infer_state,
-            layer_weight=layer_weight,
-            out=out,
-        )
-
     def _qsa_attention_core(
         self,
         hidden: torch.Tensor,

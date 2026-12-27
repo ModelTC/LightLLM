@@ -124,9 +124,9 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         backend.forward(
-            infer_state,
-            infer_state.att_metadata[backend.att_config],
-            MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=MLAPrefillAttInputs(q=q, k_nope=k_nope, k_rope=k_rope, v=v),
             out=out,
             alloc_func=self.alloc_tensor,
         )

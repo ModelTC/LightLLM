@@ -143,9 +143,9 @@ class Deepseek3_2TransformerLayerInfer(Deepseek2TransformerLayerInfer):
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
         backend.forward(
-            infer_state,
-            infer_state.att_metadata[backend.att_config],
-            inputs,
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=inputs,
             out=out,
         )
 

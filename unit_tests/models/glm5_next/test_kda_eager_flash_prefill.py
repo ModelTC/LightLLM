@@ -146,10 +146,10 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
         forward = backend.forward
         captured_out_ptrs = []
 
-        def check_destination(infer_state, att_metadata, inputs, *, out, alloc_func):
+        def check_destination(infer_state, att_metadata, att_inputs, *, out, alloc_func):
             assert out is not None
             captured_out_ptrs.append(out.data_ptr())
-            return forward(infer_state, att_metadata, inputs, out=out, alloc_func=alloc_func)
+            return forward(infer_state, att_metadata, att_inputs, out=out, alloc_func=alloc_func)
 
         backend.forward = check_destination
         breakable_graph.replay(infer)

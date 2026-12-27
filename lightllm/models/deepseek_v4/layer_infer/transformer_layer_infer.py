@@ -326,7 +326,12 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
-        backend.forward(infer_state, infer_state.att_metadata[backend.att_config], inputs, out=out)
+        backend.forward(
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=inputs,
+            out=out,
+        )
 
     def _context_attention_kernel(
         self,

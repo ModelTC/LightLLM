@@ -1,3 +1,5 @@
+import gc
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -362,6 +364,66 @@ def test_prefill_backend_auto_wraps_and_refreshes_metadata(monkeypatch):
     assert patched_hits == [100.0, 200.0]
     assert [c[0] for c in calls] == [replay_state_1, replay_state_2]
     assert [c[1] for c in calls] == [100.0, 200.0]
+
+
+def test_prefill_backend_supports_kwonly_out_class_patch_and_no_capture_state_pin(monkeypatch):
+    events = []
+    _patch_fake_cuda_graph(monkeypatch, events)
+
+    class KwOnlyPrefillBackend(PrefillAttentionBackend):
+        def create_att_metadata(self, infer_state: SimpleNamespace):
+            return infer_state.scale
+
+        def forward(
+            self,
+            infer_state: SimpleNamespace,
+            att_metadata: float,
+            att_inputs: torch.Tensor,
+            *,
+            out: torch.Tensor,
+            alloc_func=torch.empty,
+        ) -> torch.Tensor:
+            out.copy_(att_inputs * att_metadata)
+            return out
+
+    backend = KwOnlyPrefillBackend(role="main", microbatch_index=0, att_config="k_cfg", build_info=None)
+    assert "forward" not in backend.__dict__
+    x = torch.full((2, 3), 2.0)
+    direct_out = torch.empty_like(x)
+    backend.forward(SimpleNamespace(), 3.0, x, out=direct_out)
+    assert torch.equal(direct_out, torch.full_like(x, 6.0))
+
+    # Class-level monkeypatch after instantiation must not be shadowed by an instance attribute.
+    class_hits = []
+    orig_cls_forward = KwOnlyPrefillBackend.forward
+
+    def class_patched_forward(self, infer_state, att_metadata, att_inputs, *, out, alloc_func=torch.empty):
+        class_hits.append(att_metadata)
+        return orig_cls_forward(self, infer_state, att_metadata, att_inputs, out=out, alloc_func=alloc_func)
+
+    monkeypatch.setattr(KwOnlyPrefillBackend, "forward", class_patched_forward)
+    backend.forward(SimpleNamespace(), 4.0, x, out=direct_out)
+    assert class_hits == [4.0]
+    assert torch.equal(direct_out, torch.full_like(x, 8.0))
+
+    # @eager_on_prefill_graph must not pin the capture-time infer_state.
+    class _EphemeralState:
+        pass
+
+    @eager_on_prefill_graph
+    def write_val(src: torch.Tensor, infer_state: object, dst: torch.Tensor) -> None:
+        dst.copy_(src + infer_state.bias)
+
+    capture_state = _EphemeralState()
+    capture_ref = weakref.ref(capture_state)
+    dst = torch.empty_like(x)
+    with BreakableCudaGraph(mem_pool=object()) as graph:
+        write_val(src=x, infer_state=capture_state, dst=dst)
+    del capture_state
+    gc.collect()
+    assert capture_ref() is None
+    graph.replay(SimpleNamespace(bias=5.0))
+    assert torch.equal(dst, torch.full_like(x, 7.0))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

@@ -99,14 +99,23 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
     expected_split = model._prefill_forward(
         (make_state(model, [2, 3], [2, 2], [19, 23] + all_tokens[:2], prefix=[0, 0]),)
     )[0].logits.clone()
-    calls = []
-    qsa_forward = Qwen4MoeTransformerLayerInfer._qsa_attention_forward
+    from lightllm.models.qwen4_moe.layer_infer.indexer import Qwen4QSAIndexer
 
-    def track_qsa(self, *args):
-        calls.append(torch.cuda.is_current_stream_capturing())
+    forward_calls = []
+    core_calls = []
+    qsa_forward = Qwen4MoeTransformerLayerInfer._qsa_attention_forward
+    select_slots = Qwen4QSAIndexer.select_cache_slots
+
+    def track_qsa_forward(self, *args):
+        forward_calls.append(torch.cuda.is_current_stream_capturing())
         return qsa_forward(self, *args)
 
-    monkeypatch.setattr(Qwen4MoeTransformerLayerInfer, "_qsa_attention_forward", track_qsa)
+    def track_select_slots(self, *args, **kwargs):
+        core_calls.append(torch.cuda.is_current_stream_capturing())
+        return select_slots(self, *args, **kwargs)
+
+    monkeypatch.setattr(Qwen4MoeTransformerLayerInfer, "_qsa_attention_forward", track_qsa_forward)
+    monkeypatch.setattr(Qwen4QSAIndexer, "select_cache_slots", track_select_slots)
     model.prefill_graph = PrefillCudaGraph(None, 1)
     model._prefill_forward((make_state(model, [0], [4], [7, 11, 13, 17], prefix=[0]),))
     model.att_state_manager.reset_bounded_att_state([0])
@@ -145,7 +154,8 @@ def test_prefill_graph_handles_longer_cached_prefix(runtime, monkeypatch):
     actual = model._prefill_forward((state,))[0].logits
     torch.testing.assert_close(actual, expected, atol=0.025, rtol=0.025)
     assert model.engram_hasher.token_ids_by_slot[slots].tolist() == all_tokens[:2]
-    assert calls == [True, False, False, False]
+    assert forward_calls == [True]
+    assert core_calls == [False, False, False]
 
 
 @requires_cuda
