@@ -30,7 +30,7 @@ def test_local_vocab_topk_tiled_transpose_matches_torch_topk(local_vocab_size, t
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_transpose_vocab_logits_kernel_int64_offsets():
     free_bytes, _ = torch.cuda.mem_get_info()
-    if free_bytes < 10 * 1024**3:
+    if free_bytes < 10 * 1024 ** 3:
         pytest.skip("requires at least 10 GiB free GPU memory")
 
     # V * T = 2,147,767,296 > 2^31 crosses signed int32 input and output offsets.
