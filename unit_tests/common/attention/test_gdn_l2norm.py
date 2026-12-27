@@ -30,7 +30,7 @@ def test_l2norm_fwd_non_pow2_and_standard_dims(monkeypatch, D, use_default_fla):
 )
 def test_l2norm_fwd_int64_pointer_offsets(monkeypatch, M, D, use_default_fla):
     free_bytes, _ = torch.cuda.mem_get_info()
-    if free_bytes < 10 * 1024**3:
+    if free_bytes < 10 * 1024 ** 3:
         pytest.skip("requires at least 10 GiB free GPU memory")
 
     monkeypatch.setattr(l2norm, "USE_DEFAULT_FLA_NORM", use_default_fla)
@@ -39,7 +39,7 @@ def test_l2norm_fwd_int64_pointer_offsets(monkeypatch, M, D, use_default_fla):
     out = l2norm.l2norm_fwd(x, eps=1e-6)
     torch.cuda.synchronize()
 
-    exp_pos = torch.full((D,), 1.0 / (D**0.5), dtype=torch.bfloat16, device="cuda")
+    exp_pos = torch.full((D,), 1.0 / (D ** 0.5), dtype=torch.bfloat16, device="cuda")
     exp_neg = -exp_pos
     torch.testing.assert_close(out[0], exp_pos, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(out[-2], exp_pos, atol=1e-2, rtol=1e-2)
