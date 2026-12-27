@@ -290,10 +290,11 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         router_logits = layer_weight.moe_gate.mm(hidden_states.to(moe_gate_dtype))
         shared_expert_func = None
         if self.n_shared_experts is not None:
-            shared_expert_func = lambda: LlamaTransformerLayerInfer._ffn_tp(
+            # 显式接收激活张量且不捕获 infer_state，避免 prefill CUDA graph 断图时闭包钉死图内存池显存。
+            shared_expert_func = lambda x: LlamaTransformerLayerInfer._ffn_tp(
                 self,
-                input=hidden_states,
-                infer_state=infer_state,
+                input=x,
+                infer_state=None,
                 layer_weight=layer_weight,
             )
         ep_output = layer_weight.experts.experts(

@@ -239,12 +239,33 @@ def test_eager_on_prefill_graph_capture_and_replay_modes(monkeypatch):
     assert torch.equal(out_b, torch.full_like(x, 8.0))
 
 
-def test_eager_on_prefill_graph_requires_infer_state_parameter():
-    with pytest.raises(AssertionError, match="infer_state"):
+def test_eager_on_prefill_graph_allows_omitting_infer_state_parameter(monkeypatch):
+    events = []
+    _patch_fake_cuda_graph(monkeypatch, events)
+    calls = []
 
-        @eager_on_prefill_graph
-        def bad_op(q: torch.Tensor, dst: torch.Tensor) -> None:
-            dst.copy_(q)
+    @eager_on_prefill_graph
+    def stateless_op(src: torch.Tensor, dst: torch.Tensor) -> None:
+        calls.append(float(src[0, 0]))
+        dst.copy_(src * 2.0)
+
+    src = torch.full((2, 3), 1.5)
+    dst = torch.empty_like(src)
+    stateless_op(src=src, dst=dst)
+    assert calls == [1.5]
+    assert torch.equal(dst, torch.full_like(src, 3.0))
+
+    calls.clear()
+    dst.zero_()
+    with BreakableCudaGraph(mem_pool=object()) as graph:
+        stateless_op(src=src, dst=dst)
+    assert calls == []
+    assert len(graph.steps) == 3
+
+    src.fill_(4.0)
+    graph.replay(SimpleNamespace())
+    assert calls == [4.0]
+    assert torch.equal(dst, torch.full_like(src, 8.0))
 
 
 def test_capture_breakable_graph_cleans_state_on_enter_and_body_errors(monkeypatch):
@@ -662,3 +683,217 @@ def test_cuda_capture_prefill_nested_tuple_matches_v41_post_layer():
             torch.testing.assert_close(graph_state.prompt_logics, eager_state.prompt_logics, atol=0.0, rtol=0.0)
         else:
             assert eager_state.prompt_logics is None and graph_state.prompt_logics is None
+
+
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_ep_prefill_fused_experts_breaks_capture_and_replays_shared_expert(monkeypatch, with_shared):
+    from contextlib import nullcontext
+    from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
+        prefill_decode_sync as sync,
+    )
+
+    events = []
+    _patch_fake_cuda_graph(monkeypatch, events)
+    monkeypatch.setattr(sync, "per_token_group_quant_fp8", lambda x, *args, **kwargs: (x, x))
+    monkeypatch.setattr(sync, "get_mk_alignment_for_contiguous_layout", lambda: 128)
+    monkeypatch.setattr(sync, "get_deepep_num_max_dispatch_tokens_per_rank_prefill", lambda: 16)
+    monkeypatch.setattr(sync, "get_ep_num_sms", lambda overlap_with_compute: 8)
+    monkeypatch.setattr(sync, "use_full_deepgemm_sms", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(sync, "chunked_expanded_moe_forward", lambda **kwargs: kwargs["recv_x"][0] * 2.0)
+
+    import deep_ep
+
+    monkeypatch.setattr(deep_ep.ElasticBuffer, "capture", staticmethod(lambda: "ev"))
+
+    seen_calls = []
+
+    class _Event:
+        def current_stream_wait(self):
+            seen_calls.append("combine_wait")
+
+    def dispatch(x, **kwargs):
+        assert kwargs["do_cpu_sync"] is True
+        seen_calls.append(("dispatch", float(x[0][0, 0])))
+        handle = SimpleNamespace(
+            num_recv_tokens_per_expert_list=[x[0].shape[0]],
+            num_unaligned_recv_tokens_per_expert=None,
+            recv_src_metadata=torch.zeros((x[0].shape[0], 3), dtype=torch.int32),
+        )
+        return x, None, kwargs["topk_weights"], handle, None
+
+    def combine(expert_output, handle, **kwargs):
+        seen_calls.append("combine")
+        return expert_output, None, _Event()
+
+    buffer = SimpleNamespace(dispatch=dispatch, combine=combine)
+    hidden = torch.full((3, 4), 1.0)
+    w1 = torch.ones((2, 8, 4))
+    w2 = torch.ones((2, 4, 4))
+    topk_weights = torch.ones((3, 2))
+    topk_idx = torch.zeros((3, 2), dtype=torch.int64)
+
+    shared_seen = []
+
+    def shared_expert(x: torch.Tensor) -> torch.Tensor:
+        shared_seen.append(x.data_ptr())
+        return x * 5.0
+
+    # Outside BreakableCudaGraph, eager prefill returns combined_x directly without preallocating out.
+    combined_holder = []
+    orig_combine = buffer.combine
+
+    def tracking_combine(expert_output, handle, **kwargs):
+        combined_x, extra, ev = orig_combine(expert_output, handle, **kwargs)
+        combined_holder.append(combined_x)
+        return combined_x, extra, ev
+
+    buffer.combine = tracking_combine
+    eager_out = sync.fused_experts_impl(
+        hidden_states=hidden,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_idx=topk_idx,
+        num_experts=4,
+        buffer=buffer,
+        is_prefill=True,
+        use_fp8_w8a8=True,
+        use_fp8_all2all=True,
+        shared_expert_func=shared_expert if with_shared else None,
+    )
+    assert eager_out is combined_holder[-1]
+    assert torch.equal(eager_out, torch.full_like(hidden, 2.0 + (5.0 if with_shared else 0.0)))
+    seen_calls.clear()
+    shared_seen.clear()
+    buffer.combine = orig_combine
+
+    with BreakableCudaGraph(mem_pool=object()) as graph:
+        out = sync.fused_experts_impl(
+            hidden_states=hidden,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_idx=topk_idx,
+            num_experts=4,
+            buffer=buffer,
+            is_prefill=True,
+            use_fp8_w8a8=True,
+            use_fp8_all2all=True,
+            shared_expert_func=shared_expert if with_shared else None,
+        )
+
+    assert len(graph.steps) == 3
+    assert seen_calls == []
+    assert shared_seen == []
+
+    hidden.fill_(2.0)
+    graph.replay(SimpleNamespace())
+    expected_1 = 2.0 * 2.0 + (2.0 * 5.0 if with_shared else 0.0)
+    assert torch.equal(out, torch.full_like(hidden, expected_1))
+
+    hidden.fill_(3.0)
+    graph.replay(SimpleNamespace())
+    expected_2 = 3.0 * 2.0 + (3.0 * 5.0 if with_shared else 0.0)
+    assert torch.equal(out, torch.full_like(hidden, expected_2))
+
+    if with_shared:
+        assert shared_seen == [hidden.data_ptr(), hidden.data_ptr()]
+    else:
+        assert shared_seen == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_ep_prefill_fused_experts_graph_capture_and_replay(monkeypatch):
+    from contextlib import nullcontext
+    from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
+        prefill_decode_sync as sync,
+    )
+    from lightllm.models.deepseek_v4.layer_infer import transformer_layer_infer as v4_layer_mod
+
+    monkeypatch.setattr(sync, "per_token_group_quant_fp8", lambda x, *args, **kwargs: (x, x))
+    monkeypatch.setattr(sync, "get_mk_alignment_for_contiguous_layout", lambda: 128)
+    monkeypatch.setattr(sync, "get_deepep_num_max_dispatch_tokens_per_rank_prefill", lambda: 16)
+    monkeypatch.setattr(sync, "get_ep_num_sms", lambda overlap_with_compute: 8)
+    monkeypatch.setattr(sync, "use_full_deepgemm_sms", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(sync, "chunked_expanded_moe_forward", lambda **kwargs: kwargs["recv_x"][0] * 1.5)
+
+    import deep_ep
+
+    monkeypatch.setattr(deep_ep.ElasticBuffer, "capture", staticmethod(lambda: "ev"))
+
+    class _Event:
+        def current_stream_wait(self):
+            return None
+
+    def dispatch(x, **kwargs):
+        # Verify dispatch never runs while CUDA stream is capturing.
+        assert not torch.cuda.is_current_stream_capturing()
+        handle = SimpleNamespace(
+            num_recv_tokens_per_expert_list=[x[0].shape[0]],
+            num_unaligned_recv_tokens_per_expert=None,
+            recv_src_metadata=torch.zeros((x[0].shape[0], 3), dtype=torch.int32, device=x[0].device),
+        )
+        return x, None, kwargs["topk_weights"], handle, None
+
+    def combine(expert_output, handle, **kwargs):
+        assert not torch.cuda.is_current_stream_capturing()
+        return expert_output.clone(), None, _Event()
+
+    buffer = SimpleNamespace(dispatch=dispatch, combine=combine)
+    w1 = torch.ones((2, 8, 4), dtype=torch.bfloat16, device="cuda")
+    w2 = torch.ones((2, 4, 4), dtype=torch.bfloat16, device="cuda")
+    topk_weights = torch.ones((4, 2), dtype=torch.float32, device="cuda")
+    topk_idx = torch.zeros((4, 2), dtype=torch.int64, device="cuda")
+
+    # Verify V4 _ffn_ep passes a closure free of CUDA tensors and infer_state.
+    monkeypatch.setattr(v4_layer_mod, "use_sm100_mega_moe", lambda method: False)
+    v4_layer = v4_layer_mod.DeepseekV4TransformerLayerInfer.__new__(v4_layer_mod.DeepseekV4TransformerLayerInfer)
+    v4_layer.swiglu_limit = 7.0
+    v4_layer._ffn_shared_expert = lambda x, state, lw: x * 2.5
+
+    captured_cb = []
+
+    def fake_experts_with_topk(**kwargs):
+        captured_cb.append(kwargs["shared_expert_func"])
+        return sync.fused_experts_impl(
+            hidden_states=kwargs["input_tensor"],
+            w1=w1,
+            w2=w2,
+            topk_weights=kwargs["topk_weights"],
+            topk_idx=kwargs["topk_ids"],
+            num_experts=4,
+            buffer=buffer,
+            is_prefill=kwargs["is_prefill"],
+            use_fp8_w8a8=True,
+            use_fp8_all2all=True,
+            shared_expert_func=kwargs["shared_expert_func"],
+        )
+
+    fake_lw = SimpleNamespace(experts=SimpleNamespace(quant_method=None, experts_with_topk=fake_experts_with_topk))
+
+    def run_layer(x_in: torch.Tensor, state: SimpleNamespace) -> torch.Tensor:
+        pre = x_in + 1.0
+        moe_out = v4_layer._ffn_ep(pre, state, fake_lw, topk_weights, topk_idx)
+        return moe_out * 2.0
+
+    torch.cuda.synchronize()
+    mem_pool = torch.cuda.graph_pool_handle()
+    with BreakableCudaGraph(mem_pool=mem_pool) as graph:
+        g_in = torch.empty((4, 4), dtype=torch.bfloat16, device="cuda")
+        g_out = run_layer(g_in, SimpleNamespace(is_prefill=True, marker="capture"))
+
+    assert len(graph.steps) == 3
+    assert len(captured_cb) == 1
+    closure_vals = [cell.cell_contents for cell in (captured_cb[0].__closure__ or ())]
+    assert not any(isinstance(v, torch.Tensor) for v in closure_vals)
+    assert not any(hasattr(v, "marker") for v in closure_vals)
+
+    g_in_view = tensor_to_no_ref_tensor(g_in)
+    g_out_view = tensor_to_no_ref_tensor(g_out)
+    for val in (1.0, -2.0, 0.25):
+        x = torch.full((4, 4), val, dtype=torch.bfloat16, device="cuda")
+        st = SimpleNamespace(is_prefill=True)
+        eager_out = run_layer(x, st)
+        g_in_view.copy_(x)
+        graph.replay(st)
+        torch.testing.assert_close(g_out_view, eager_out, atol=0.0, rtol=0.0)

@@ -226,7 +226,8 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
     def _moe_ffn_ep(self, input, infer_state, layer_weight, topk_weights, topk_ids):
         shared_expert_func = None
         if self.n_shared_experts is not None:
-            shared_expert_func = lambda: self._ffn_tp(input, infer_state, layer_weight)
+            # 显式接收激活张量且不捕获 infer_state，避免 prefill CUDA graph 断图时闭包钉死图内存池显存。
+            shared_expert_func = lambda x: self._ffn_tp(x, None, layer_weight)
         return layer_weight.experts.experts_with_topk(
             input_tensor=input,
             topk_weights=topk_weights,

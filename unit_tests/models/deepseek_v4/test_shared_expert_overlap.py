@@ -51,7 +51,7 @@ def test_ep_ffn_passes_the_shared_expert_callback(monkeypatch):
 
     def routed(**kwargs):
         events.append("routed")
-        return torch.full((3, 4), 3.0) + kwargs["shared_expert_func"]()
+        return torch.full((3, 4), 3.0) + kwargs["shared_expert_func"](kwargs["input_tensor"])
 
     experts = SimpleNamespace(quant_method=None, experts_with_topk=routed)
     result = layer._ffn(
@@ -117,7 +117,7 @@ def test_decode_runs_shared_expert_between_combine_send_and_recv(monkeypatch, ru
         is_prefill=False,
         use_fp8_w8a8=True,
         use_fp8_all2all=True,
-        shared_expert_func=lambda: events.append("shared") or torch.full((3, 4), 2.0),
+        shared_expert_func=lambda x: events.append("shared") or torch.full_like(x, 2.0),
     )
     assert events == ["dispatch", "gemm", "reduce", "event", "combine_send", "shared", "combine_recv"]
     assert torch.all(result == 5)
@@ -164,7 +164,7 @@ def test_prefill_overlaps_shared_expert_with_combine(monkeypatch, runtime_start_
         is_prefill=True,
         use_fp8_w8a8=True,
         use_fp8_all2all=True,
-        shared_expert_func=lambda: events.append("shared") or torch.full((3, 4), 2.0),
+        shared_expert_func=lambda x: events.append("shared") or torch.full_like(x, 2.0),
     )
     assert events == ["dispatch", "event", "combine_send", "shared", "combine_recv"]
     assert torch.all(result == 5)

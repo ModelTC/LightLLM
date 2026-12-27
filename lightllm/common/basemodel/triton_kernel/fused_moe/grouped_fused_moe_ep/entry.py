@@ -31,7 +31,7 @@ def fused_experts(
     alpha: Optional[float] = None,
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
-    shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
+    shared_expert_func: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     origin_num_routed_experts: Optional[int] = None,
 ) -> torch.Tensor:
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)
@@ -40,7 +40,7 @@ def fused_experts(
         if limit is not None:
             raise NotImplementedError("FP4 Mega MoE does not support clamped SwiGLU")
         # Mega MoE has no split combine, so the shared expert cannot overlap it.
-        shared = shared_expert_func() if shared_expert_func is not None else None
+        shared = shared_expert_func(hidden_states) if shared_expert_func is not None else None
         routed = mega_moe_impl(
             hidden_states=hidden_states,
             w13=w13,

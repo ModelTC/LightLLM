@@ -498,7 +498,8 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             alpha=1.0,
             limit=self.swiglu_limit,
             clamp_up_add_one=False,
-            shared_expert_func=lambda: self._ffn_shared_expert(x, infer_state, layer_weight),
+            # 显式接收激活张量且不捕获 infer_state，避免 prefill CUDA graph 断图时闭包钉死图内存池显存。
+            shared_expert_func=lambda hidden_states: self._ffn_shared_expert(hidden_states, None, layer_weight),
         )
 
     def _ffn(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):

@@ -100,7 +100,8 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             is_prefill=infer_state.is_prefill,
             infer_state=infer_state,
             token_mask=mask,
-            shared_expert_func=lambda: self._compute_shared_expert(input, infer_state, layer_weight),
+            # 显式接收激活张量且不捕获 infer_state，避免 prefill CUDA graph 断图时闭包钉死图内存池显存。
+            shared_expert_func=lambda hidden_states: self._compute_shared_expert(hidden_states, None, layer_weight),
         )
 
     def _tpsp_reduce(self, input, infer_state):

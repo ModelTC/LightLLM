@@ -53,7 +53,7 @@ def fused_experts_overlap_impl(
     limit: Optional[float] = None,
     clamp_up_add_one: bool = True,
     block_size_k: int = 128,
-    shared_expert_func: Optional[Callable[[], torch.Tensor]] = None,
+    shared_expert_func: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     origin_num_routed_experts: Optional[int] = None,
 ) -> torch.Tensor:
     """运行 DeepEP TBO 交错 MoE，通过 TboScheduler.yield_microbatch() 与对端微批交替推进。"""
@@ -116,7 +116,7 @@ def _prefill_overlap(
     limit: Optional[float],
     clamp_up_add_one: bool,
     block_size_k: int,
-    shared_expert_func: Optional[Callable[[], torch.Tensor]],
+    shared_expert_func: Optional[Callable[[torch.Tensor], torch.Tensor]],
 ) -> torch.Tensor:
     """Prefill TBO 交错路径（与 Decode 的核心差异：先 capture+yield，再发起 dispatch）。
 
@@ -179,7 +179,7 @@ def _prefill_overlap(
 
     # 3. Overlap shared expert with dispatch tail, wait on dispatch, run GEMM, and free recv_x
     #    before yielding so peer dispatch1 overlaps shared0+gemm0 and recv_x0 is released early.
-    shared = shared_expert_func() if shared_expert_func is not None else None
+    shared = shared_expert_func(hidden_states) if shared_expert_func is not None else None
     event.current_stream_wait()
 
     gather_out = _run_prefill_gemm(
@@ -232,7 +232,7 @@ def _decode_overlap(
     limit: Optional[float],
     clamp_up_add_one: bool,
     block_size_k: int,
-    shared_expert_func: Optional[Callable[[], torch.Tensor]],
+    shared_expert_func: Optional[Callable[[torch.Tensor], torch.Tensor]],
     origin_num_routed_experts: Optional[int],
 ) -> torch.Tensor:
     """Decode TBO 交错路径（与 Prefill 的核心差异：直接先异步发射 dispatch，再 yield）。
@@ -248,7 +248,7 @@ def _decode_overlap(
     top_k = topk_idx.shape[1]
 
     # 1. 先算共享专家再量化 dispatch 输入（不占用后续异步通信等待窗口）。
-    shared = shared_expert_func() if shared_expert_func is not None else None
+    shared = shared_expert_func(hidden_states) if shared_expert_func is not None else None
     qinput_tensor, input_scale = per_token_group_quant_fp8(
         x=hidden_states,
         group_size=block_size_k,

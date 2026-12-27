@@ -68,24 +68,26 @@ class BreakableCudaGraph:
 
 
 def eager_on_prefill_graph(fn: Callable) -> Callable:
-    """将 Prefill 分段图中需在图外执行的原地算子（attention backend 调用、动态索引、多模态叠加等）标记为 eager 步骤。
+    """将 Prefill 分段图中需在图外执行的原地算子（attention backend 调用、动态索引、EP prefill、多模态叠加等）标记为 eager 步骤。
 
     约定：
-    1. 被装饰函数必须是原地写入（无返回值）的算子，所有输出张量由调用方在图内预分配后作为普通参数传入；
-    2. 捕获期跳过函数体执行，仅将非 infer_state 入参中的 CUDA 张量转成无引用视图并注册回调；
-       回放时用当步新的 infer_state 替换后直接执行原函数；
+    1. 捕获期跳过函数体执行，输出张量须由调用方在图内预分配后作为普通参数传入并原地写入；
+       未处于图捕获状态（未开 prefill CUDA graph 或回退 Eager）时直接透传原函数返回值，
+       方便调用方仅在捕获期按需预分配 out，保留 Eager 路径的零额外分配与零拷贝性能；
+    2. 捕获期仅将非 infer_state 入参中的 CUDA 张量转成无引用视图并注册回调；
+       若签名包含 infer_state，回放时用当步新的 infer_state 替换后再执行原函数；
     3. 常规模型通过 TransformerLayerInferTpl._run_att_backend 统一复用本装饰器，
        带动态前置逻辑或非 attention 的算子直接在对应方法上使用本装饰器。
     """
     sig = inspect.signature(fn)
-    assert "infer_state" in sig.parameters, f"{fn.__qualname__} must accept an infer_state parameter"
+    has_infer_state = "infer_state" in sig.parameters
 
     @wraps(fn)
-    def wrapped(*args: Any, **kwargs: Any) -> None:
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
         graph = BreakableCudaGraph.current
         if graph is None:
-            fn(*args, **kwargs)
-            return
+            # 图外直接透传返回值，允许调用方在 Eager 路径省略 out 预分配以保持零额外开销。
+            return fn(*args, **kwargs)
 
         bound = sig.bind(*args, **kwargs)
         raw_args = {name: (None if name == "infer_state" else value) for name, value in bound.arguments.items()}
@@ -95,7 +97,8 @@ def eager_on_prefill_graph(fn: Callable) -> Callable:
         )
 
         def run_eager(new_infer_state: InferStateInfo) -> None:
-            replay_bound = inspect.BoundArguments(sig, {**detached_args, "infer_state": new_infer_state})
+            replay_args = {**detached_args, "infer_state": new_infer_state} if has_infer_state else detached_args
+            replay_bound = inspect.BoundArguments(sig, replay_args)
             fn(*replay_bound.args, **replay_bound.kwargs)
 
         graph.break_for_eager(run_eager=run_eager)
