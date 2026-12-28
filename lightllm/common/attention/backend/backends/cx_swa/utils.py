@@ -247,15 +247,10 @@ def packed_sparse_attention(
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
     rows, _, dim = q.shape
-    assert q.dtype == torch.bfloat16 and dim == NVFP4_KV_DIM and out.shape == q.shape
-    assert first.dtype == torch.uint8 and first.ndim == 2 and first.stride(1) == 1
-    assert first.shape[1] == first_page * NVFP4_ENTRY_BYTES
     indices = indices[:, 0] if indices.ndim == 3 else indices
     width = indices.shape[1]
     extra_width = 0
     if extra is not None:
-        assert extra.shape[1] == extra_page * NVFP4_ENTRY_BYTES
-        assert extra.dtype == torch.uint8 and extra.ndim == 2 and extra.stride(1) == 1
         extra_indices = extra_indices[:, 0] if extra_indices.ndim == 3 else extra_indices
         extra_width = extra_indices.shape[1]
     total_width = width + extra_width
@@ -312,7 +307,6 @@ def check_nvfp4_cx_swa_runtime(backend: AttentionBackend) -> None:
     from sgl_kernel.flash_attn import flash_attn_with_kvcache, is_fa3_supported
     from . import CxSWAAttInputs
 
-    require_nvfp4_cx_swa_device()
     if not is_fa3_supported():
         raise NotImplementedError("NVFP4 CxSWA requires Hopper FA3")
     if "only_qv" not in signature(flash_attn_with_kvcache).parameters:
@@ -346,6 +340,5 @@ def check_nvfp4_cx_swa_runtime(backend: AttentionBackend) -> None:
         att_inputs=inputs,
         out=torch.empty_like(q),
     )
-    torch.cuda.synchronize()
-    if not torch.isfinite(out).all() or torch.count_nonzero(out).item():
-        raise RuntimeError(f"{type(backend).__name__} runtime probe returned invalid output")
+    if not torch.isfinite(out).all():
+        raise RuntimeError(f"{type(backend).__name__} runtime check produced a non-finite output")

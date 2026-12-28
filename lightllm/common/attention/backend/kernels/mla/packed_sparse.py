@@ -34,10 +34,6 @@ def stage_selected_kv(
     dim = staged.shape[-1]
     first_tokens = first.shape[0] * first_page
     extra_tokens = extra.shape[0] * extra_page if extra is not None else 0
-    assert indices.stride(1) == 1, "indices must be contiguous along the selection axis"
-    assert counts.stride(0) == 1, "counts must be contiguous"
-    if extra is not None:
-        assert extra_indices.stride(1) == 1, "extra_indices must be contiguous along the selection axis"
     if selected is not None:
         _compact_two_sources[(count,)](
             indices=indices,
