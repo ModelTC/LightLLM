@@ -1,4 +1,8 @@
 import copy
+from pathlib import Path
+import pickle
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -182,3 +186,66 @@ def test_encode_without_multimodal_params_skips_placeholder_validation(tokenizer
     encoded = tokenizer.encode(f"ab{IMAGE_TOKEN}c", add_special_tokens=False)
     assert isinstance(encoded, np.ndarray) and encoded.dtype == np.int64
     assert encoded.tolist() == [7, 7, 99, 7]
+
+
+def test_dynamic_prompt_subclass_is_normalized_to_plain_str_for_cross_process_pickle(tmp_path: Path) -> None:
+    from lightllm.models.deepseek_v41.tokenizer import DeepSeekV41Tokenizer
+
+    encoder_source = (
+        "class _Prompt(str):\n"
+        "    def __new__(cls, text, special_spans=()):\n"
+        "        obj = super().__new__(cls, text)\n"
+        "        obj.special_spans = special_spans\n"
+        "        return obj\n\n"
+        "    def __str__(self):\n"
+        "        return self\n\n"
+        "def encode_messages(messages, **kwargs):\n"
+        "    return _Prompt(f\"<|User|>{messages[0]['content']}<|Assistant|>\", ((0, 8),))\n"
+    )
+    v4_dir_a = tmp_path / "v4_a"
+    v4_dir_b = tmp_path / "v4_b"
+    v41_dir = tmp_path / "v41"
+    for model_dir, filename in (
+        (v4_dir_a, "encoding_dsv4.py"),
+        (v4_dir_b, "encoding_dsv4.py"),
+        (v41_dir, "encoding.py"),
+    ):
+        enc_dir = model_dir / "encoding"
+        enc_dir.mkdir(parents=True)
+        (enc_dir / filename).write_text(encoder_source)
+
+    tok_a = DeepSeekV4Tokenizer(tokenizer=_Tokenizer(), model_dir=str(v4_dir_a), model_config={"vision_n_layers": 0})
+    tok_b = DeepSeekV4Tokenizer(tokenizer=_Tokenizer(), model_dir=str(v4_dir_b), model_config={"vision_n_layers": 0})
+    tok_v41 = DeepSeekV41Tokenizer(
+        tokenizer=_Tokenizer(),
+        model_dir=str(v41_dir),
+        model_config={"model_type": "deepseek_v41", "text_config": {}},
+    )
+
+    prompt_a = tok_a.apply_chat_template(messages=[{"role": "user", "content": "hello"}])
+    prompt_b = tok_b.apply_chat_template(messages=[{"role": "user", "content": "world"}])
+    prompt_v41 = tok_v41.apply_chat_template(messages=[{"role": "user", "content": "v41"}])
+
+    assert type(prompt_a) is str
+    assert type(prompt_b) is str
+    assert type(prompt_v41) is str
+    assert prompt_a == "<|User|>hello<|Assistant|>"
+    assert prompt_b == "<|User|>world<|Assistant|>"
+    assert prompt_v41 == "<|User|>v41<|Assistant|>"
+    assert "lightllm_deepseek_v4_encoding_dsv4" not in sys.modules
+
+    payload = pickle.dumps((prompt_a, prompt_b, prompt_v41), protocol=pickle.HIGHEST_PROTOCOL)
+    proc = subprocess.run(
+        args=[sys.executable, "-c", "import pickle, sys; print(repr(pickle.loads(sys.stdin.buffer.read())))"],
+        input=payload,
+        capture_output=True,
+        check=True,
+    )
+    assert proc.stdout.decode().strip() == repr((prompt_a, prompt_b, prompt_v41))
+
+    encode_mock = Mock(return_value=[1, 2])
+    recording_tok = SimpleNamespace(convert_tokens_to_ids=lambda token: 99, encode=encode_mock)
+    tok_c = DeepSeekV4Tokenizer(tokenizer=recording_tok, model_dir=str(v4_dir_a), model_config={"vision_n_layers": 0})
+    assert tok_c.apply_chat_template(messages=[{"role": "user", "content": "hi"}], tokenize=True) == [1, 2]
+    encode_mock.assert_called_once_with("<|User|>hi<|Assistant|>", add_special_tokens=False)
+    assert type(encode_mock.call_args.args[0]) is str
