@@ -41,7 +41,9 @@ class Quantcfg:
         self.layer_num = network_config["n_layer"]
         self.quant_type = quant_type
         self.start_args_expert_dtype = expert_dtype
-        self.config_expert_dtype = network_config.get("expert_dtype", None)
+        self.config_expert_dtype = network_config.get("expert_dtype") or (
+            network_config.get("quantization_config") or {}
+        ).get("expert_dtype")
         self.model_type = network_config.get("model_type", None)
         self.enable_ep_moe = enable_ep_moe
         self.ep_moe_backend = ep_moe_backend
@@ -78,15 +80,21 @@ class Quantcfg:
             if expert_dtype in ("fp4", "mxfp4") and quant_config.get("scale_fmt") == "ue8m0":
                 return HUMMING_FP4_QUANT_METHOD
             raise ValueError("Humming EP MoE requires a 1x32 FP8 or MXFP4 checkpoint with UE8M0 scales")
-        fp4_gin_mode = get_flashinfer_gin_fp4_mode() if enable_env_vars("LIGHTLLM_FLASHINFER_GIN") else None
         if (
-            fp4_gin_mode is not None
-            and expert_dtype == "fp8"
+            enable_env_vars("LIGHTLLM_FLASHINFER_GIN")
             and self.enable_ep_moe
             and is_sm90_gpu()
             and self.model_type in ("deepseek_v4", "deepseek_v41")
         ):
-            return FLASHINFER_SM90_NVFP4_MOE_METHOD if fp4_gin_mode == "nvfp4" else FLASHINFER_SM90_MXFP4_MOE_METHOD
+            fp4_gin_mode = get_flashinfer_gin_fp4_mode()
+            if fp4_gin_mode is not None and expert_dtype == "fp8":
+                return FLASHINFER_SM90_NVFP4_MOE_METHOD if fp4_gin_mode == "nvfp4" else FLASHINFER_SM90_MXFP4_MOE_METHOD
+            if expert_dtype in ("mxfp4", "fp4"):
+                if fp4_gin_mode == "nvfp4":
+                    raise ValueError(
+                        "Pre-packed MXFP4 checkpoint is incompatible with LIGHTLLM_FLASHINFER_GIN_FP4=nvfp4"
+                    )
+                return FLASHINFER_SM90_MXFP4_MOE_METHOD
         quant_type = EXPERT_DTYPE_TO_QUANT_TYPE.get(expert_dtype)
         if quant_type is None:
             raise ValueError(

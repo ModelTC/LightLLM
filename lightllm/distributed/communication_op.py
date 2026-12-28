@@ -279,6 +279,7 @@ class DistributeGroupManager:
         from lightllm.common.quantization.deepgemm import MXFP8_MOE_QUANT_METHOD
         from lightllm.common.quantization.flashinfer_fp4_moe import (
             FLASHINFER_SM90_FP4_MOE_METHODS,
+            FLASHINFER_SM90_MXFP4_MOE_METHOD,
             get_flashinfer_gin_fp4_mode,
         )
 
@@ -308,6 +309,8 @@ class DistributeGroupManager:
         self.ll_decode_num_experts = n_routed_experts
         if enable_env_vars("LIGHTLLM_FLASHINFER_GIN"):
             fp4_mode = get_flashinfer_gin_fp4_mode()
+            if fp4_mode is None and expert_quant_method_names == {FLASHINFER_SM90_MXFP4_MOE_METHOD}:
+                fp4_mode = "mxfp4"
             from lightllm.common.basemodel.triton_kernel.fused_moe.flashinfer_gin import FlashInferGin
 
             if fp4_mode is not None:

@@ -316,6 +316,28 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
     def _check_weight_need_quanted(self, weight: torch.Tensor) -> bool:
         return False
 
+    def load_weight(self, weight: torch.Tensor, weight_pack: WeightPack) -> None:
+        if weight.dtype == torch.int8:
+            weight = weight.view(torch.uint8)
+        if weight.dtype != torch.uint8 or weight.shape != weight_pack.weight.shape:
+            raise ValueError(
+                f"{self.method_name} expects uint8/int8 weight {tuple(weight_pack.weight.shape)}, "
+                f"got {weight.dtype} {tuple(weight.shape)}"
+            )
+        super().load_weight(weight, weight_pack)
+
+    def load_weight_scale(self, weight_scale: torch.Tensor, weight_pack: WeightPack) -> None:
+        if weight_scale is None:
+            return
+        if weight_scale.dtype == torch.float8_e8m0fnu:
+            weight_scale = weight_scale.view(torch.uint8)
+        if weight_scale.dtype != torch.uint8 or weight_scale.shape != weight_pack.weight_scale.shape:
+            raise ValueError(
+                f"{self.method_name} expects uint8/e8m0 scale {tuple(weight_pack.weight_scale.shape)}, "
+                f"got {weight_scale.dtype} {tuple(weight_scale.shape)}"
+            )
+        super().load_weight_scale(weight_scale, weight_pack)
+
     def _create_weight(
         self,
         out_dims: Union[int, List[int]],
@@ -384,8 +406,14 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
                 continue
             if eid not in owned_experts:
                 continue
-            if key.endswith(".weight") and weights[key].dtype == torch.uint8:
+            if key.endswith(".weight") and weights[key].dtype in (torch.uint8, torch.int8):
                 continue
+            if self.fp4_mode == "mxfp4" and key.endswith(".scale"):
+                parts = rest.split(".")
+                if len(parts) == 3 and parts[1] in ("w1", "w2", "w3"):
+                    sample_pack = experts_weight.w2_list[0] if parts[1] == "w2" else experts_weight.w1_list[0]
+                    if weights[key].shape == sample_pack.weight_scale.shape:
+                        continue
             touched_experts.add(eid)
 
         if not touched_experts:
@@ -421,8 +449,12 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
         def _pop_pair(eid: int, proj: str) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
             wk = f"{prefix_dot}{eid}.{proj}.weight"
             sk = f"{prefix_dot}{eid}.{proj}.scale"
-            if wk in weights and weights[wk].dtype == torch.uint8:
+            if wk in weights and weights[wk].dtype in (torch.uint8, torch.int8):
                 return None
+            if self.fp4_mode == "mxfp4" and sk in weights:
+                sample_pack = experts_weight.w2_list[0] if proj == "w2" else experts_weight.w1_list[0]
+                if weights[sk].shape == sample_pack.weight_scale.shape:
+                    return None
             with lock:
                 if wk in weights:
                     pending[wk] = weights.pop(wk)

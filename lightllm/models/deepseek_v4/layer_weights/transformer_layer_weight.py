@@ -351,9 +351,11 @@ class DeepseekV4TransformerLayerWeight(TransformerLayerWeight):
             mxfp8=mxfp8,
         )
 
-        # Load-time FP8-B128 -> compact SM90 FP4 expert conversion (bounded GPU scratch, no 68GB spike).
+        # Load-time FP8-B128 -> compact SM90 FP4 expert conversion (skipped when checkpoint is pre-packed MXFP4).
         converted_fp4_keys = []
-        if self.experts.quant_method.method_name in FLASHINFER_SM90_FP4_MOE_METHODS:
+        if self.experts.quant_method.method_name in FLASHINFER_SM90_FP4_MOE_METHODS and quant_config.get(
+            "expert_dtype", "fp8"
+        ) not in ("mxfp4", "fp4"):
             converted_fp4_keys = self.experts.quant_method.convert_fp8_b128_expert_weights(
                 self.experts,
                 f"{self.prefix}.ffn.experts",
