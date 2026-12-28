@@ -1,8 +1,8 @@
-from typing import Any, ContextManager, Optional
+from typing import ContextManager, Optional
 
 import torch
 
-from lightllm.platform.backend import HardwareBackendGraph
+from lightllm.platform.backend import DeviceGraph, DeviceStream, HardwareBackendGraph
 
 
 class CudaLikeGraph(HardwareBackendGraph):
@@ -11,13 +11,13 @@ class CudaLikeGraph(HardwareBackendGraph):
 
     def graph(
         self,
-        graph_obj: Any,
-        pool: Optional[Any] = None,
-        stream: Optional[Any] = None,
+        graph_obj: DeviceGraph,
+        pool: Optional[object] = None,
+        stream: Optional[DeviceStream] = None,
     ) -> ContextManager[None]:
         return torch.cuda.graph(cuda_graph=graph_obj, pool=pool, stream=stream)
 
-    def graph_pool_handle(self) -> Any:
+    def graph_pool_handle(self) -> tuple[int, int]:
         return torch.cuda.graph_pool_handle()
 
     def is_capturing(self) -> bool:

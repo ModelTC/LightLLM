@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import importlib
+from typing import Optional
 
 from lightllm.platform.backend import HardwareBackend
 
@@ -66,7 +67,7 @@ class PlatformRegistry:
 
     def get(self, name: str) -> PlatformSpec:
         """按平台名获取对应的 ``PlatformSpec``；未注册时直接抛出包含已注册列表的 ``RuntimeError``。"""
-        spec = self._platforms.get(name)
+        spec: Optional[PlatformSpec] = self._platforms.get(name)
         if spec is None:
             raise RuntimeError(f"Platform {name!r} is not registered, registered: {sorted(self._platforms.keys())}.")
         return spec

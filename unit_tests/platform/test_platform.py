@@ -681,6 +681,7 @@ def test_platform_package_has_no_upward_imports_or_module_globals():
     platform_root = Path(__file__).resolve().parents[2] / "lightllm" / "platform"
     forbidden_prefixes = ("lightllm.models", "lightllm.server")
     allowed_module_bindings = {"logger", "__all__", "DeviceLike"}
+    allowed_typing_factories = {"TypeVar", "ParamSpec"}
     import_violations: list[str] = []
     global_violations: list[str] = []
 
@@ -699,6 +700,13 @@ def test_platform_package_has_no_upward_imports_or_module_globals():
 
         for node in tree.body:
             if isinstance(node, ast.Assign):
+                is_typing_def = (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id in allowed_typing_factories
+                )
+                if is_typing_def:
+                    continue
                 for target in node.targets:
                     if isinstance(target, ast.Name) and target.id not in allowed_module_bindings:
                         global_violations.append(f"{rel_path}:{node.lineno} assigns module global {target.id!r}")

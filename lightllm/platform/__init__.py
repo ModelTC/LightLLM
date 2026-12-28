@@ -10,7 +10,11 @@ from functools import lru_cache
 
 from lightllm.platform.backend import (
     DeviceCapabilities,
+    DeviceEvent,
+    DeviceGraph,
     DeviceLike,
+    DeviceProperties,
+    DeviceStream,
     HardwareBackend,
     HardwareBackendGraph,
     HardwareBackendRuntime,
@@ -25,6 +29,8 @@ from lightllm.platform.ops import (
     platform_op,
 )
 from lightllm.platform.plugin import (
+    ExtraPluginConfig,
+    PlatformPluginConfig,
     discover_platform_plugins,
     load_extra_plugins,
     load_platform_plugin,
@@ -52,19 +58,19 @@ def get_hardware_backend() -> HardwareBackend:
       不触发扩展插件加载） -> 按 CLI 顺序加载 ``--extra_plugins`` -> 一次性激活算子分派绑定。
     """
     start_args = get_env_start_args()
-    platform_name = start_args.hardware_platform
-    platform_registry = get_platform_registry()
-    op_registry = get_op_registry()
+    platform_name: str = start_args.hardware_platform
+    platform_registry: PlatformRegistry = get_platform_registry()
+    op_registry: OpRegistry = get_op_registry()
 
     # 1. 若不在内置平台表中，按需发现并加载外部硬件平台插件（lightllm.platform_plugins）
     if not platform_registry.has(name=platform_name):
         load_platform_plugin(platform_name=platform_name, registry=platform_registry)
 
-    spec = platform_registry.get(name=platform_name)
-    backend_cls = spec.load_backend_cls()
+    spec: PlatformSpec = platform_registry.get(name=platform_name)
+    backend_cls: type[HardwareBackend] = spec.load_backend_cls()
 
     # 2. 构造后端并校验设备可用性（硬件不可用时快速失败，不加载额外扩展插件）
-    backend = backend_cls()
+    backend: HardwareBackend = backend_cls()
     if not backend.runtime.is_available():
         raise RuntimeError(f"Hardware backend {backend_cls.__name__} is not available.")
 
@@ -78,12 +84,18 @@ def get_hardware_backend() -> HardwareBackend:
 
 __all__ = [
     "DeviceCapabilities",
+    "DeviceEvent",
+    "DeviceGraph",
     "DeviceLike",
+    "DeviceProperties",
+    "DeviceStream",
+    "ExtraPluginConfig",
     "HardwareBackend",
     "HardwareBackendGraph",
     "HardwareBackendRuntime",
     "OpDispatcher",
     "OpRegistry",
+    "PlatformPluginConfig",
     "PlatformRegistry",
     "PlatformSpec",
     "activate_platform_ops",

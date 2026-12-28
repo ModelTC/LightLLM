@@ -2,7 +2,7 @@ from typing import Any, ContextManager, Optional
 
 import torch
 
-from lightllm.platform.backend import DeviceLike, HardwareBackendRuntime
+from lightllm.platform.backend import DeviceLike, DeviceProperties, DeviceStream, HardwareBackendRuntime
 
 
 class CudaLikeRuntime(HardwareBackendRuntime):
@@ -17,7 +17,7 @@ class CudaLikeRuntime(HardwareBackendRuntime):
     def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
         return torch.cuda.mem_get_info(self._parse(device))
 
-    def get_device_properties(self, device: DeviceLike) -> Any:
+    def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
         return torch.cuda.get_device_properties(self._parse(device))
 
     def device_count(self) -> int:
@@ -40,7 +40,7 @@ class CudaLikeRuntime(HardwareBackendRuntime):
     def create_stream(self, **kwargs: Any) -> torch.cuda.Stream:
         return torch.cuda.Stream(**kwargs)
 
-    def stream(self, stream: Any) -> ContextManager[None]:
+    def stream(self, stream: Optional[DeviceStream]) -> ContextManager[None]:
         return torch.cuda.stream(stream)
 
     def current_stream(self, device_id: Optional[int] = None) -> torch.cuda.Stream:

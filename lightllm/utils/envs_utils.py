@@ -1,9 +1,13 @@
 import os
 import json
+from typing import TYPE_CHECKING
 import uuid
 from easydict import EasyDict
 from functools import lru_cache
 from lightllm.utils.log_utils import init_logger
+
+if TYPE_CHECKING:
+    from lightllm.server.core.objs.start_args_type import StartArgs
 
 
 logger = init_logger(__name__)
@@ -42,7 +46,7 @@ def set_env_start_args(args):
 
 
 @lru_cache(maxsize=None)
-def get_env_start_args():
+def get_env_start_args() -> "StartArgs":
     from lightllm.server.core.objs.start_args_type import StartArgs
 
     start_args: StartArgs = json.loads(os.environ["LIGHTLLM_START_ARGS"])

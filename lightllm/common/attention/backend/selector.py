@@ -598,7 +598,7 @@ def register_attention_backend(
     """
     if phase not in PHASES:
         raise ValueError(f"phase must be one of {PHASES}, got {phase!r}")
-    family = _REGISTRY.get(att_config_cls)
+    family: Optional[Family] = _REGISTRY.get(att_config_cls)
     if family is None:
         raise KeyError(f"AttConfig class {att_config_cls!r} is not registered in BackendSelector.")
     if not isinstance(name, str) or not name.strip() or name != name.strip():
@@ -608,29 +608,31 @@ def register_attention_backend(
     if prepend_mtp_decode_auto_priority and phase != "decode":
         raise ValueError("prepend_mtp_decode_auto_priority is only valid when phase == 'decode'")
 
-    classes = (backend_classes,) if isinstance(backend_classes, type) else tuple(backend_classes)
+    classes: tuple[type, ...] = (backend_classes,) if isinstance(backend_classes, type) else tuple(backend_classes)
     if not classes:
         raise ValueError(f"backend_classes must be non-empty when registering {name!r}")
-    expected_base = PrefillAttentionBackend if phase == "prefill" else DecodeAttentionBackend
+    expected_base: type = PrefillAttentionBackend if phase == "prefill" else DecodeAttentionBackend
     for backend_cls in classes:
         if not isinstance(backend_cls, type) or not issubclass(backend_cls, expected_base):
             raise TypeError(
                 f"backend class {backend_cls!r} must be a subclass of {expected_base.__name__} for phase {phase!r}"
             )
 
-    existing_phase = family.backend_paths.get(phase, {})
+    existing_phase: dict[str, tuple[type, ...]] = family.backend_paths.get(phase, {})
     if name in existing_phase and not replace:
         raise ValueError(
             f"{phase} attention backend {name!r} is already registered for {att_config_cls.__name__}; "
             "pass replace=True to override it."
         )
 
-    new_backend_paths = {phase_key: dict(impls) for phase_key, impls in family.backend_paths.items()}
+    new_backend_paths: dict[str, dict[str, tuple[type, ...]]] = {
+        phase_key: dict(impls) for phase_key, impls in family.backend_paths.items()
+    }
     new_backend_paths.setdefault(phase, {})[name] = classes
 
-    prefill_priority = family.prefill_auto_priority
-    decode_priority = family.decode_auto_priority
-    mtp_decode_priority = family.mtp_decode_auto_priority
+    prefill_priority: AutoPriority = family.prefill_auto_priority
+    decode_priority: AutoPriority = family.decode_auto_priority
+    mtp_decode_priority: Optional[AutoPriority] = family.mtp_decode_auto_priority
 
     if prepend_auto_priority:
         if phase == "prefill":

@@ -11,10 +11,26 @@ from __future__ import annotations
 
 import importlib
 from importlib.metadata import EntryPoint, entry_points
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional, TypedDict
 
 from lightllm.platform.ops import OpRegistry, get_op_registry
 from lightllm.platform.registry import PlatformRegistry, get_platform_registry
+
+
+class PlatformPluginConfig(TypedDict, total=False):
+    """声明式外部硬件平台插件入口（``lightllm.platform_plugins``）的返回配置契约。"""
+
+    # 硬件后端延迟加载路径（格式 "module.path:ClassName"），未提前调用 register_platform 时由加载器自动注册
+    backend: str
+    # 需要按顺序导入以注册算子覆盖与 Attention Backend 的模块路径列表或逗号分隔字符串
+    modules: str | Iterable[str]
+
+
+class ExtraPluginConfig(TypedDict, total=False):
+    """声明式扩展优化插件入口（``lightllm.extra_plugins``）的返回配置契约。"""
+
+    # 需要按顺序导入以注册扩展算子或 Attention Backend 的模块路径列表或逗号分隔字符串
+    modules: str | Iterable[str]
 
 
 def discover_platform_plugins() -> dict[str, list[EntryPoint]]:
@@ -49,12 +65,12 @@ def load_platform_plugin(
       与 ``"modules"``（可选，依次导入以注册算子覆盖与 Attention Backend）的 Mapping；
     - 命令式：函数内部自行调用 ``register_platform`` / ``override_op`` / ``register_attention_backend`` 后返回 ``None``。
     """
-    target_registry = get_platform_registry() if registry is None else registry
-    discovered = discover_platform_plugins()
-    matches = discovered.get(platform_name)
+    target_registry: PlatformRegistry = get_platform_registry() if registry is None else registry
+    discovered: dict[str, list[EntryPoint]] = discover_platform_plugins()
+    matches: Optional[list[EntryPoint]] = discovered.get(platform_name)
     if not matches:
-        builtin = target_registry.list_names()
-        available_plugins = tuple(sorted(discovered))
+        builtin: tuple[str, ...] = target_registry.list_names()
+        available_plugins: tuple[str, ...] = tuple(sorted(discovered))
         raise RuntimeError(
             f"Platform {platform_name!r} is not registered. "
             f"Builtin platforms: {builtin}; installed platform plugins: {available_plugins}."
@@ -99,7 +115,7 @@ def load_extra_plugins(
 
     ``register_plugin()`` 可返回 ``{"modules": [...]}`` 或直接注册后返回 ``None``。
     """
-    plugin_names = _dedupe_str_tuple(value=raw_names)
+    plugin_names: tuple[str, ...] = _dedupe_str_tuple(value=raw_names)
     if not plugin_names:
         return
 
@@ -109,9 +125,9 @@ def load_extra_plugins(
         entry_points_by_name.setdefault(entry_point.name, []).append(entry_point)
 
     # 先校验所有插件均存在且无同名冲突，再执行加载，避免半初始化副作用。
-    missing = [name for name in plugin_names if name not in entry_points_by_name]
+    missing: list[str] = [name for name in plugin_names if name not in entry_points_by_name]
     if missing:
-        available = tuple(sorted(entry_points_by_name))
+        available: tuple[str, ...] = tuple(sorted(entry_points_by_name))
         message = f"Extra plugin(s) not found in entry point group {group!r}: {sorted(missing)}"
         if available:
             message += f". Installed plugins: {available}"
@@ -119,11 +135,11 @@ def load_extra_plugins(
             message += f". No extra plugins installed; register entry points in group {group!r}."
         raise RuntimeError(message)
 
-    duplicates = [name for name in plugin_names if len(entry_points_by_name[name]) > 1]
+    duplicates: list[str] = [name for name in plugin_names if len(entry_points_by_name[name]) > 1]
     if duplicates:
         raise RuntimeError(f"Duplicate extra plugin entry point(s) in group {group!r}: {duplicates}")
 
-    target_op_registry = get_op_registry() if op_registry is None else op_registry
+    target_op_registry: OpRegistry = get_op_registry() if op_registry is None else op_registry
     with target_op_registry.extra_plugin_scope():
         modules: list[str] = []
         seen_modules: set[str] = set()

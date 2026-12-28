@@ -9,14 +9,76 @@
 设计约束：本模块属于最底层基础设施，禁止导入 ``lightllm.models`` 或 ``lightllm.server``。
 """
 
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, ClassVar, ContextManager, Optional, Union
+from typing import Any, ClassVar, ContextManager, Optional, Protocol, Union
 
 import torch
 import torch.distributed as dist
 
 DeviceLike = Union[int, str, torch.device]
+
+
+class DeviceProperties(Protocol):
+    """跨硬件设备属性对象的最小只读契约（如 ``torch.cuda.get_device_properties`` 返回值）。"""
+
+    @property
+    def name(self) -> str:
+        """设备型号名称字符串。"""
+
+    @property
+    def total_memory(self) -> int:
+        """设备总显存容量（单位：字节）。"""
+
+
+class DeviceStream(Protocol):
+    """跨硬件异步执行流对象的最小契约（如 ``torch.cuda.Stream`` / ``torch.npu.Stream``）。"""
+
+    def synchronize(self) -> None:
+        """等待该流上已提交的全部任务执行完毕。"""
+
+    def wait_stream(self, stream: Any) -> None:
+        """令当前流等待另一条流上已提交的任务完成。"""
+
+    def wait_event(self, event: Any) -> None:
+        """令当前流等待指定事件完成。"""
+
+    def record_event(self, event: Any = None) -> DeviceEvent:
+        """在当前流中记录事件并返回该事件对象。"""
+
+    def query(self) -> bool:
+        """非阻塞查询当前流上已提交任务是否全部完成。"""
+
+
+class DeviceEvent(Protocol):
+    """跨硬件设备事件对象的最小契约（如 ``torch.cuda.Event`` / ``torch.npu.Event``）。"""
+
+    def record(self, stream: Any = None) -> None:
+        """在指定流（或当前流）中记录该事件。"""
+
+    def wait(self, stream: Any = None) -> None:
+        """令指定流（或当前流）等待该事件。"""
+
+    def synchronize(self) -> None:
+        """阻塞主机线程直至该事件完成。"""
+
+    def elapsed_time(self, end_event: Any) -> float:
+        """返回从本事件到 ``end_event`` 之间的耗时（单位：毫秒）。"""
+
+    def query(self) -> bool:
+        """非阻塞查询该事件是否已完成。"""
+
+
+class DeviceGraph(Protocol):
+    """跨硬件设备图对象的最小契约（如 ``torch.cuda.CUDAGraph`` / ``torch.npu.NPUGraph``）。"""
+
+    def replay(self) -> None:
+        """回放已捕获的设备图。"""
+
+    def reset(self) -> None:
+        """释放当前设备图持有的底层图资源。"""
 
 
 @dataclass(frozen=True)
@@ -102,8 +164,8 @@ class HardwareBackendRuntime(ABC):
         """返回指定设备的 ``(free_bytes, total_bytes)`` 显存字节数，供 KV cache 容量估算使用。"""
 
     @abstractmethod
-    def get_device_properties(self, device: DeviceLike) -> Any:
-        """返回底层运行时提供的设备属性对象（用于查询 SM/核数、总显存等硬件信息）。"""
+    def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
+        """返回底层运行时提供的设备属性对象（用于查询设备名、总显存等硬件信息）。"""
 
     def target_device(self, device_id: Optional[int] = None) -> torch.device:
         """构造归属当前平台的 ``torch.device`` 对象；``device_id`` 为 ``None`` 时取当前活动卡号。"""
@@ -132,19 +194,19 @@ class HardwareBackendRuntime(ABC):
         """将当前线程的默认计算设备切换到指定卡。"""
 
     @abstractmethod
-    def create_stream(self, **kwargs: Any) -> Any:
+    def create_stream(self, **kwargs: Any) -> DeviceStream:
         """创建一条新的设备异步执行流（用于计算/通信/拷贝重叠）。"""
 
     @abstractmethod
-    def stream(self, stream: Any) -> ContextManager[None]:
+    def stream(self, stream: Optional[DeviceStream]) -> ContextManager[None]:
         """返回切换当前执行流的上下文管理器，对应 ``torch.cuda.stream`` 等接口。"""
 
     @abstractmethod
-    def current_stream(self, device_id: Optional[int] = None) -> Any:
+    def current_stream(self, device_id: Optional[int] = None) -> DeviceStream:
         """返回指定设备上当前正在使用的执行流对象。"""
 
     @abstractmethod
-    def create_event(self, **kwargs: Any) -> Any:
+    def create_event(self, **kwargs: Any) -> DeviceEvent:
         """创建设备事件对象，用于跨流同步或耗时统计。"""
 
     @abstractmethod
@@ -193,25 +255,25 @@ class HardwareBackendGraph(ABC):
     """
 
     @abstractmethod
-    def create_graph(self) -> Any:
+    def create_graph(self) -> DeviceGraph:
         """创建一个新的空白设备图对象。"""
 
     @abstractmethod
     def graph(
         self,
-        graph_obj: Any,
-        pool: Optional[Any] = None,
-        stream: Optional[Any] = None,
+        graph_obj: DeviceGraph,
+        pool: Optional[object] = None,
+        stream: Optional[DeviceStream] = None,
     ) -> ContextManager[None]:
         """返回进入设备图捕获模式的上下文管理器，可选共享内存池句柄与指定捕获流。"""
 
-    def replay_graph(self, graph_obj: Any) -> None:
+    def replay_graph(self, graph_obj: DeviceGraph) -> None:
         """回放已捕获的设备图；默认直接调用 ``graph_obj.replay()``，特殊平台可覆写。"""
         graph_obj.replay()
 
     @abstractmethod
-    def graph_pool_handle(self) -> Any:
-        """申请一个新的图内存池句柄，供不同 batch size 的多张设备图复用同一块显存池。"""
+    def graph_pool_handle(self) -> object:
+        """申请一个新的图内存池不透明句柄，供不同 batch size 的多张设备图复用同一块显存池。"""
 
     @abstractmethod
     def is_capturing(self) -> bool:

@@ -16,45 +16,49 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import functools
 from functools import lru_cache
-from typing import Any, Callable, Iterator, Optional, overload
+from typing import Any, Callable, Generic, Iterator, NoReturn, Optional, ParamSpec, TypeVar, overload
 
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_FuncT = TypeVar("_FuncT", bound=Callable[..., Any])
 
-class OpDispatcher:
+
+class OpDispatcher(Generic[_P, _R]):
     """原地算子分派器。
 
-    设计初衷：在算子原文件原地替换原函数句柄，对外保持与默认函数相同的调用签名与元信息（同时兼容
-    Triton ``Autotuner`` 这类缺少 ``__name__`` 的可调用对象）。默认直接转发到原模块实现，启动期由
-    ``OpRegistry`` 一次性重绑定 ``_active``，使推理热路径无需查字典。
+    设计初衷：在算子原文件原地替换原函数句柄，通过 ``Generic[_P, _R]`` 完整保留原函数的参数与返回值
+    类型签名（同时兼容 Triton ``Autotuner`` 这类缺少 ``__name__`` 的可调用对象）。默认直接转发到原模块实现，
+    启动期由 ``OpRegistry`` 一次性重绑定 ``_active``，使推理热路径无需查字典。
     """
 
     def __init__(
         self,
         *,
         name: str,
-        default_fn: Callable[..., Any],
+        default_fn: Callable[_P, _R],
         default_platforms: Optional[tuple[str, ...]] = None,
     ) -> None:
         self.name = name
         self.default_fn = default_fn
         self.default_platforms = default_platforms
-        self._active: Callable[..., Any] = default_fn
+        self._active: Callable[_P, _R] = default_fn
         assigned = tuple(attr for attr in functools.WRAPPER_ASSIGNMENTS if hasattr(default_fn, attr))
         functools.update_wrapper(self, default_fn, assigned=assigned)
 
     @property
-    def active_impl(self) -> Callable[..., Any]:
+    def active_impl(self) -> Callable[_P, _R]:
         """返回当前已绑定的实际执行函数（主要用于启动诊断与单测校验）。"""
         return self._active
 
-    def bind(self, impl: Callable[..., Any]) -> None:
+    def bind(self, impl: Callable[_P, _R]) -> None:
         """更新当前分派器绑定的目标实现，由所属 ``OpRegistry`` 在激活或热注册时调用。"""
         self._active = impl
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         return self._active(*args, **kwargs)
 
 
@@ -66,7 +70,7 @@ class OpRegistry:
     """
 
     def __init__(self) -> None:
-        self._dispatchers: dict[str, OpDispatcher] = {}
+        self._dispatchers: dict[str, OpDispatcher[..., Any]] = {}
         self._overrides: dict[tuple[str, str], _OpOverride] = {}
         self._active_platform: Optional[str] = None
         self._extra_plugin_registering: ContextVar[bool] = ContextVar(
@@ -84,7 +88,7 @@ class OpRegistry:
         name: str,
         *,
         default_platforms: Optional[tuple[str, ...]] = None,
-    ) -> Callable[[Callable[..., Any]], OpDispatcher]:
+    ) -> Callable[[Callable[_P, _R]], OpDispatcher[_P, _R]]:
         """在算子原文件就地声明可被硬件插件覆写的算子入口。
 
         Args:
@@ -97,10 +101,10 @@ class OpRegistry:
         if default_platforms is not None and not default_platforms:
             raise ValueError(f"default_platforms must be None or non-empty for op {name!r}.")
 
-        def decorator(default_fn: Callable[..., Any]) -> OpDispatcher:
+        def decorator(default_fn: Callable[_P, _R]) -> OpDispatcher[_P, _R]:
             if name in self._dispatchers:
                 raise ValueError(f"Platform op {name!r} is already defined.")
-            dispatcher = OpDispatcher(
+            dispatcher: OpDispatcher[_P, _R] = OpDispatcher(
                 name=name,
                 default_fn=default_fn,
                 default_platforms=default_platforms,
@@ -120,7 +124,7 @@ class OpRegistry:
         *,
         platforms: tuple[str, ...],
         fn: None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    ) -> Callable[[_FuncT], _FuncT]:
         ...
 
     @overload
@@ -129,8 +133,8 @@ class OpRegistry:
         name: str,
         *,
         platforms: tuple[str, ...],
-        fn: Callable[..., Any],
-    ) -> Callable[..., Any]:
+        fn: _FuncT,
+    ) -> _FuncT:
         ...
 
     def override_op(
@@ -138,7 +142,7 @@ class OpRegistry:
         name: str,
         *,
         platforms: tuple[str, ...],
-        fn: Optional[Callable[..., Any]] = None,
+        fn: Optional[_FuncT] = None,
     ) -> Callable[..., Any]:
         """为指定硬件平台注册算子覆盖实现（支持装饰器与直接调用两种用法）。
 
@@ -150,12 +154,12 @@ class OpRegistry:
         if not platforms:
             raise ValueError(f"platforms must be non-empty when overriding op {name!r}.")
 
-        def _register(impl_fn: Callable[..., Any]) -> Callable[..., Any]:
-            extra_plugin = self.is_extra_plugin_registering()
+        def _register(impl_fn: _FuncT) -> _FuncT:
+            extra_plugin: bool = self.is_extra_plugin_registering()
             staged: dict[tuple[str, str], _OpOverride] = {}
             for platform in platforms:
-                key = (platform, name)
-                current = staged.get(key, self._overrides.get(key))
+                key: tuple[str, str] = (platform, name)
+                current: Optional[_OpOverride] = staged.get(key, self._overrides.get(key))
                 if current is None:
                     staged[key] = _OpOverride(fn=impl_fn, extra_plugin=extra_plugin)
                     continue
@@ -168,7 +172,7 @@ class OpRegistry:
             self._overrides.update(staged)
             # 若当前平台已激活且命中，同步刷新对应分派器绑定
             if self._active_platform is not None and self._active_platform in platforms:
-                dispatcher = self._dispatchers.get(name)
+                dispatcher: Optional[OpDispatcher[..., Any]] = self._dispatchers.get(name)
                 if dispatcher is not None:
                     self._bind_dispatcher(dispatcher=dispatcher, platform=self._active_platform)
             return impl_fn
@@ -183,9 +187,9 @@ class OpRegistry:
         for dispatcher in self._dispatchers.values():
             self._bind_dispatcher(dispatcher=dispatcher, platform=platform)
 
-    def get_dispatcher(self, name: str) -> OpDispatcher:
+    def get_dispatcher(self, name: str) -> OpDispatcher[..., Any]:
         """按算子唯一名查询已声明的 ``OpDispatcher``，未声明时抛出 ``KeyError``。"""
-        dispatcher = self._dispatchers.get(name)
+        dispatcher: Optional[OpDispatcher[..., Any]] = self._dispatchers.get(name)
         if dispatcher is None:
             raise KeyError(f"Platform op {name!r} is not defined.")
         return dispatcher
@@ -196,7 +200,7 @@ class OpRegistry:
 
     def is_extra_plugin_override(self, *, platform: str, name: str) -> bool:
         """判断指定平台上的算子覆盖是否来自 ``--extra_plugins`` 扩展插件层。"""
-        override = self._overrides.get((platform, name))
+        override: Optional[_OpOverride] = self._overrides.get((platform, name))
         return override is not None and override.extra_plugin
 
     @contextmanager
@@ -212,12 +216,12 @@ class OpRegistry:
         """查询当前执行上下文是否处于 ``extra_plugin_scope`` 之内。"""
         return self._extra_plugin_registering.get()
 
-    def _bind_dispatcher(self, *, dispatcher: OpDispatcher, platform: Optional[str]) -> None:
+    def _bind_dispatcher(self, *, dispatcher: OpDispatcher[..., Any], platform: Optional[str]) -> None:
         """按“覆盖实现 -> 平台默认实现 -> 不支持占位函数”顺序解析并绑定单个分派器。"""
         if platform is None:
             dispatcher.bind(impl=dispatcher.default_fn)
             return
-        override = self._overrides.get((platform, dispatcher.name))
+        override: Optional[_OpOverride] = self._overrides.get((platform, dispatcher.name))
         if override is not None:
             dispatcher.bind(impl=override.fn)
             return
@@ -237,7 +241,7 @@ def platform_op(
     name: str,
     *,
     default_platforms: Optional[tuple[str, ...]] = None,
-) -> Callable[[Callable[..., Any]], OpDispatcher]:
+) -> Callable[[Callable[_P, _R]], OpDispatcher[_P, _R]]:
     """使用进程级默认 ``OpRegistry`` 原地声明可覆写算子（``get_op_registry().platform_op`` 的便捷入口）。"""
     return get_op_registry().platform_op(name=name, default_platforms=default_platforms)
 
@@ -248,7 +252,7 @@ def override_op(
     *,
     platforms: tuple[str, ...],
     fn: None = None,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+) -> Callable[[_FuncT], _FuncT]:
     ...
 
 
@@ -257,8 +261,8 @@ def override_op(
     name: str,
     *,
     platforms: tuple[str, ...],
-    fn: Callable[..., Any],
-) -> Callable[..., Any]:
+    fn: _FuncT,
+) -> _FuncT:
     ...
 
 
@@ -266,7 +270,7 @@ def override_op(
     name: str,
     *,
     platforms: tuple[str, ...],
-    fn: Optional[Callable[..., Any]] = None,
+    fn: Optional[_FuncT] = None,
 ) -> Callable[..., Any]:
     """向进程级默认 ``OpRegistry`` 注册平台算子覆盖（``get_op_registry().override_op`` 的便捷入口）。"""
     return get_op_registry().override_op(name=name, platforms=platforms, fn=fn)
@@ -277,7 +281,7 @@ def activate_platform_ops(platform: Optional[str]) -> None:
     get_op_registry().activate(platform=platform)
 
 
-def get_op_dispatcher(name: str) -> OpDispatcher:
+def get_op_dispatcher(name: str) -> OpDispatcher[..., Any]:
     """从进程级默认 ``OpRegistry`` 中按名称获取算子分派器。"""
     return get_op_registry().get_dispatcher(name=name)
 
@@ -290,10 +294,10 @@ class _OpOverride:
     extra_plugin: bool
 
 
-def _unsupported_op(platform: str, name: str) -> Callable[..., Any]:
+def _unsupported_op(platform: str, name: str) -> Callable[..., NoReturn]:
     """为未实现该算子的平台生成延迟抛 ``NotImplementedError`` 的占位函数，避免导入期误杀未使用算子。"""
 
-    def op(*args: Any, **kwargs: Any) -> Any:
+    def op(*args: Any, **kwargs: Any) -> NoReturn:
         raise NotImplementedError(f"Op {name!r} is not implemented for platform {platform!r}.")
 
     op.__name__ = name.rsplit(".", 1)[-1]
