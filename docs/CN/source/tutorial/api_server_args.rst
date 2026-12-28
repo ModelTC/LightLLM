@@ -834,6 +834,10 @@ DeepSeek 冗余专家参数
     - ``LIGHTLLM_FLASHINFER_MOE_TREE``：可选，指定外部 SM90 FlashInfer MegaMoE 包覆盖路径。
     - ``LIGHTLLM_FI_GIN_SYMM_ARENA_MB``：可选，单机缺少 ``nvshmem4py`` 时 PyTorch ``_symmetric_memory`` NVLink
       对称内存池大小（MB，默认按容量自动选择 256/512/1024 MB）。
+    - ``LIGHTLLM_FLASHINFER_GIN_FP4``：配合 ``LIGHTLLM_FLASHINFER_GIN=1`` 在单机 EP2/4/8 上将 FP8-B128 路由专家在加载期
+      流式转为紧凑 E2M1 FP4（取值 ``mxfp4`` / ``1`` 启用 MXFP4 block-32 UE8M0，``nvfp4`` 启用 NVFP4 block-16 E4M3，
+      默认关闭）。8×H100 80GB EP8 下路由专家显存由 ~68 GB/卡降至 ~36.1 GB/卡（MXFP4）。
+    - ``LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE``：可选，Prefill 阶段 SM90 FP4 MegaMoE 集群占用比例（默认 ``0.95``）。
 
 监控和日志参数
 --------------

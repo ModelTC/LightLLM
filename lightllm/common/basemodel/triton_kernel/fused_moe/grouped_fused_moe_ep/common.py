@@ -5,12 +5,22 @@ from lightllm.distributed import dist_group_manager
 from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
     per_token_group_quant_fp8,
 )
-from lightllm.utils.device_utils import is_sm100_gpu
+from lightllm.common.quantization.flashinfer_fp4_moe import (
+    FLASHINFER_SM90_FP4_MOE_METHODS,
+    FLASHINFER_SM90_MXFP4_MOE_METHOD,
+    FLASHINFER_SM90_NVFP4_MOE_METHOD,
+)
+from lightllm.utils.device_utils import is_sm90_gpu, is_sm100_gpu
 from lightllm.utils.envs_utils import get_env_use_ue8m0_scales
 
 from .fp4_mega import use_sm100_mega_moe
 
-SUPPORTED_EP_EXPERT_DTYPES = ("fp8w8a8-b128-deepgemm", "fp4fp8-b32-deepgemm")
+SUPPORTED_EP_EXPERT_DTYPES = (
+    "fp8w8a8-b128-deepgemm",
+    "fp4fp8-b32-deepgemm",
+    FLASHINFER_SM90_MXFP4_MOE_METHOD,
+    FLASHINFER_SM90_NVFP4_MOE_METHOD,
+)
 
 
 def get_ep_num_sms(overlap_with_compute: bool) -> int:
@@ -32,6 +42,8 @@ def check_ep_expert_dtype(quant_method: Any):
         raise RuntimeError(
             "--expert_dtype fp4 requires an SM100 GPU for EP MoE; " "please use --expert_dtype fp8 on non-SM100 GPUs."
         )
+    if expert_dtype in FLASHINFER_SM90_FP4_MOE_METHODS and not is_sm90_gpu():
+        raise RuntimeError(f"{expert_dtype} requires an SM90 (Hopper) GPU for EP MoE.")
 
 
 def quantize_fused_experts_input(

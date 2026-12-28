@@ -10,6 +10,8 @@ class WeightPack:
     weight: Optional[torch.Tensor] = None
     weight_scale: Optional[torch.Tensor] = None
     weight_zero_point: Optional[torch.Tensor] = None
+    global_scale: Optional[torch.Tensor] = None
+    global_scale_loaded: Optional[List[bool]] = None
 
     def __post_init__(self):
         self.load_ok = [False, self.weight_scale is None, self.weight_zero_point is None]

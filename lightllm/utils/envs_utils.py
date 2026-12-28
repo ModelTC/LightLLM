@@ -552,6 +552,30 @@ def get_model_grammar_cache_max_entry_bytes() -> int:
     return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=0)
 
 
+def get_flashinfer_gin_fp4_mode() -> Optional[str]:
+    """解析 ``LIGHTLLM_FLASHINFER_GIN_FP4`` 环境变量，返回 ``'mxfp4'``、``'nvfp4'`` 或 ``None``（默认关闭，重启生效）。
+
+    作用：配合 ``LIGHTLLM_FLASHINFER_GIN=1`` 在 Hopper 单机 EP2/4/8 上将 FP8-B128 路由专家在加载期
+    流式转换为紧凑 E2M1 FP4（MXFP4 block-32 UE8M0 或 NVFP4 block-16 E4M3 + global scale）。
+    价值：在 8×H100 80GB EP8 下将路由专家权重显存由 ~68 GB/卡降至 ~36.1 GB/卡（MXFP4），释放更多 KV Cache 空间。
+    约束：合法取值为空/``0``/``false``/``off``/``none``（关闭）、``mxfp4``/``1``/``true``/``on``、``nvfp4``，非法值抛出 ``ValueError``。
+    """
+    raw = os.getenv("LIGHTLLM_FLASHINFER_GIN_FP4", "").strip().lower()
+    if raw in ("", "0", "false", "off", "none"):
+        return None
+    if raw in ("mxfp4", "1", "true", "on"):
+        return "mxfp4"
+    if raw == "nvfp4":
+        return "nvfp4"
+    raise ValueError(f"Unsupported LIGHTLLM_FLASHINFER_GIN_FP4={raw!r}; expected one of 'mxfp4', 'nvfp4', or unset.")
+
+
+def get_flashinfer_gin_prefill_cluster_scale() -> float:
+    """Prefill 阶段 SM90 FP4 MegaMoE 集群占用比例 ``LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE``（默认 ``0.95``，重启生效）。"""
+    raw = os.getenv("LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE", "").strip()
+    return float(raw) if raw else 0.95
+
+
 def get_flashinfer_moe_tree() -> Optional[str]:
     """可选覆盖 SM90 FlashInfer MegaMoE 包搜索路径 ``LIGHTLLM_FLASHINFER_MOE_TREE``（默认不覆盖，重启生效）。"""
     raw = os.getenv("LIGHTLLM_FLASHINFER_MOE_TREE", "").strip()
