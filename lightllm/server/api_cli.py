@@ -979,7 +979,8 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="""enable RL control plane (HTTP APIs, router rl_rpyc, model RlBackendOps).
-        When disabled (default), RL routes/services are not started.""",
+        When disabled (default), RL routes/services are not started.
+        Cannot be combined with --enable_disk_cache, because flush_cache cannot clear disk cache pages.""",
     )
     parser.add_argument(
         "--enable_torch_memory_saver",

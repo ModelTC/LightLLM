@@ -8,7 +8,9 @@ import torch
 from lightllm.common.attention.state.allocators import FullAttKVAllocator
 from lightllm.common.req_manager import ReqManager
 from lightllm.common.req_manager.base import _ReqIndexPool
+from lightllm.server.io_struct import FlushCacheReq
 from lightllm.server.router.model_infer.mode_backend.rl_backend_ops import RlBackendOps
+from lightllm.utils.kv_cache_utils import CpuKVCacheMeta
 from lightllm.utils.torch_memory_saver_utils import MemoryTag
 
 
@@ -55,3 +57,29 @@ def test_resume_memory_initializes_hold_indexes_only_for_kv_cache(
     assert req_manager.req_to_token_indexs[req_manager.HOLD_REQUEST_ID].tolist() == expected
     assert req_manager.req_to_token_indexs[:2].eq(-1).all()
     backend.logger.error.assert_not_called()
+
+
+def test_flush_cache_drops_unreferenced_cpu_cache_pages(cpu_cache_factory):
+    client = cpu_cache_factory(CpuKVCacheMeta(4, 16))
+    # 更新权重前结束的请求已把两页 prompt KV 写回 CPU cache，其中一页仍被一次加载引用。
+    pages, _ = client.allocate_pages(hash_keys=[11, 22], disk_offload_enable=False)
+    client.update_pages_status_to_ready(page_list=pages, deref=True)
+    busy_page, _ = client.query_one_page(hash_key=22)
+    backend = SimpleNamespace(
+        radix_cache=None,
+        args=SimpleNamespace(enable_cpu_cache=True),
+        is_master_in_dp=True,
+        multi_level_cache_module=SimpleNamespace(cpu_cache_client=client),
+        logger=Mock(),
+    )
+
+    success, message = RlBackendOps(backend).flush_cache(FlushCacheReq())
+
+    assert success, message
+    # 更新权重后的请求不能再命中旧权重的页面；仍被引用的页面保留，由日志提示。
+    assert client.query_one_page(hash_key=11) == (None, False)
+    assert client.page_items.linked_items[busy_page].ref_count == 1
+    backend.logger.warning.assert_called_once()
+    # 清空的页面可以重新分配给新的 hash。
+    new_pages, ready = client.allocate_pages(hash_keys=[11, 33, 44], disk_offload_enable=False)
+    assert busy_page not in new_pages and -1 not in new_pages and ready == [False, False, False]

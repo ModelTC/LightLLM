@@ -264,6 +264,28 @@ class CpuKvCacheClient(object):
 
         return
 
+    def flush_unreferenced_pages(self) -> int:
+        """
+        清空所有未被引用页面的 hash 索引，使其之后无法再被匹配复用，调用方需要持有 lock。
+        返回仍被引用、因此没有清空的页面数量。
+        """
+        busy_page_num = 0
+        page_items = self.page_items.linked_items
+        for page_index in range(self.page_num):
+            cur_page: _CpuPageStatus = page_items[page_index]
+            if cur_page.is_empty():
+                continue
+            if cur_page.ref_count > 0:
+                busy_page_num += 1
+                continue
+            self.page_hash_dict.remove(cur_page.hash_key)
+            cur_page.hash_key = 0
+            cur_page.status = _CpuPageStatus.EMPTY
+            # 未被引用的页面都在 LRU 列表中，清空后移到头部优先复用。
+            cur_page.del_self_from_list()
+            self.page_items.add_item_to_head(page_index)
+        return busy_page_num
+
     def _create_cpu_status_list(self, init_shm_data: bool):
         self.page_items = ShmLinkedList(
             name="cpu_kv_cache_page_items",
