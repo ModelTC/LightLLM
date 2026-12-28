@@ -70,25 +70,18 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self._init_compress_and_index()
 
     def attention_config(self, model) -> LayerAttentionConfig:
+        common = dict(
+            num_heads=self.flashmla_q_head_num_,
+            v_head_dim=self.v_head_dim,
+            softmax_scale=self.softmax_scale,
+            dtype=model.data_type,
+            compress_ratio=self.compress_ratio,
+            has_sinks=True,
+        )
         if dsv4_kv_format(kv_type=model.args.llm_kv_type) == "nvfp4_block16":
-            config = NVFP4CxSWAAttConfig(
-                num_heads=self.flashmla_q_head_num_,
-                v_head_dim=self.v_head_dim,
-                softmax_scale=self.softmax_scale,
-                dtype=model.data_type,
-                compress_ratio=self.compress_ratio,
-                has_sinks=True,
-                rope_dim=self.qk_rope_head_dim,
-            )
+            config = NVFP4CxSWAAttConfig(**common, rope_dim=self.qk_rope_head_dim)
         else:
-            config = CxSWAAttConfig(
-                num_heads=self.flashmla_q_head_num_,
-                v_head_dim=self.v_head_dim,
-                softmax_scale=self.softmax_scale,
-                dtype=model.data_type,
-                compress_ratio=self.compress_ratio,
-                has_sinks=True,
-            )
+            config = CxSWAAttConfig(**common)
         return LayerAttentionConfig(prefill=config, decode=config)
 
     def init_rope(self):
