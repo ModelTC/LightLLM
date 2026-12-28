@@ -829,6 +829,12 @@ Sampling and Generation Parameters
     * ``triton``: Use torch and triton kernel (default)
     * ``sglang_kernel``: Use sglang_kernel implementation
 
+    Additionally, ``LIGHTLLM_FUSED_GUMBEL_SAMPLE`` enables a two-stage single-pass Triton Gumbel-Max categorical
+    sampling kernel (following ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1`` to enable; disabled
+    by default; requires a service restart). Active when ``top_p == 1.0``, top-k filtering is disabled, requests are
+    not all-greedy, ``output_top_logprobs`` is unused, and all requests have ``temperature >= 0.1`` (natively supports
+    contiguous BF16/FP32 logits; ~``3.8x`` faster sampling kernel on H100).
+
     Additionally, the environment variable ``LIGHTLLM_FUSED_FLASHINFER_SOFTMAX`` controls whether
     temperature scaling and ``softmax`` are fused on the sampling hot path (following
     ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1``, case-insensitive, to enable;
