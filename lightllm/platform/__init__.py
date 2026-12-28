@@ -19,31 +19,9 @@ from lightllm.platform.backend import (
     HardwareBackendGraph,
     HardwareBackendRuntime,
 )
-from lightllm.platform.ops import (
-    OpDispatcher,
-    OpRegistry,
-    activate_platform_ops,
-    get_op_dispatcher,
-    get_op_registry,
-    override_op,
-    platform_op,
-)
-from lightllm.platform.plugin import (
-    ExtraPluginConfig,
-    PlatformPluginConfig,
-    discover_platform_plugins,
-    load_extra_plugins,
-    load_platform_plugin,
-)
-from lightllm.platform.registry import (
-    PlatformRegistry,
-    PlatformSpec,
-    get_platform_registry,
-    get_platform_spec,
-    has_platform,
-    list_platforms,
-    register_platform,
-)
+from lightllm.platform.ops import OpDispatcher, OpRegistry, get_op_registry, override_op, platform_op
+from lightllm.platform.plugin import discover_platform_plugins, load_extra_plugins, load_platform_plugin
+from lightllm.platform.registry import PlatformRegistry, get_platform_registry, register_platform
 from lightllm.utils.envs_utils import get_env_start_args
 
 
@@ -66,8 +44,7 @@ def get_hardware_backend() -> HardwareBackend:
     if not platform_registry.has(name=platform_name):
         load_platform_plugin(platform_name=platform_name, registry=platform_registry)
 
-    spec: PlatformSpec = platform_registry.get(name=platform_name)
-    backend_cls: type[HardwareBackend] = spec.load_backend_cls()
+    backend_cls: type[HardwareBackend] = platform_registry.load_backend_cls(name=platform_name)
 
     # 2. 构造后端并校验设备可用性（硬件不可用时快速失败，不加载额外扩展插件）
     backend: HardwareBackend = backend_cls()
@@ -75,7 +52,7 @@ def get_hardware_backend() -> HardwareBackend:
         raise RuntimeError(f"Hardware backend {backend_cls.__name__} is not available.")
 
     # 3. 按 CLI --extra_plugins 顺序加载额外扩展插件
-    load_extra_plugins(raw_names=start_args.extra_plugins, op_registry=op_registry)
+    load_extra_plugins(raw_names=start_args.extra_plugins)
 
     # 4. 一次性激活当前平台的算子分发绑定（热路径直调无字典查找）
     op_registry.activate(platform=backend.name)
@@ -89,24 +66,16 @@ __all__ = [
     "DeviceLike",
     "DeviceProperties",
     "DeviceStream",
-    "ExtraPluginConfig",
     "HardwareBackend",
     "HardwareBackendGraph",
     "HardwareBackendRuntime",
     "OpDispatcher",
     "OpRegistry",
-    "PlatformPluginConfig",
     "PlatformRegistry",
-    "PlatformSpec",
-    "activate_platform_ops",
     "discover_platform_plugins",
     "get_hardware_backend",
-    "get_op_dispatcher",
     "get_op_registry",
     "get_platform_registry",
-    "get_platform_spec",
-    "has_platform",
-    "list_platforms",
     "override_op",
     "platform_op",
     "register_platform",
