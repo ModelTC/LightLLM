@@ -257,9 +257,15 @@ class _PrefillTransModule:
                 logger.error(f"send WRITE request to decode failed: {trans_task.to_str()}")
                 logger.exception(str(e))
                 with self.waiting_dict_lock:
-                    # 超时、取消或 READY 可能已取走任务。开始写入后，同一任务还会带着传输句柄重新入表。
-                    # 只有仍在等 READY 的任务才能在这里失败，否则可能重复归还源页或中断正在进行的写入。
-                    if self.waiting_dict.get(key) is not trans_task or trans_task.xfer_handle is not None:
+                    waiting_task = self.waiting_dict.get(key)
+                    if waiting_task is None:
+                        # 任务已被超时检查、取消流程或 Decode 的 READY 通知从 waiting_dict 取走，
+                        # 不再由此处负责失败处理，避免重复入 failed_queue 导致源页被重复归还。
+                        continue
+                    if waiting_task.xfer_handle is not None:
+                        # 收到 READY 并启动底层异步写入后，write_peer_kv_loop 会带着 xfer_handle
+                        # 将同一任务重新放回 waiting_dict；此时已进入写入阶段，不能在这里弹出或拆连接，
+                        # 否则会中断正在进行的传输并在传输结束前归还源页。
                         continue
                     self.waiting_dict.pop(key)
                 trans_task.error_info = f"send WRITE request to decode failed: {str(e)}"
