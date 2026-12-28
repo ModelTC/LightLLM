@@ -157,11 +157,14 @@ def test_prefill_microbatches_use_independent_scratch_during_graph_replay(monkey
 
 
 def test_sparse_layer_passes_each_microbatch_its_reserved_workspace():
+    seen = []
+
     class CapturePrefill:
         att_config = object()
 
-        def forward(self, infer_state, att_metadata, inputs, *, out):
-            return inputs.fp8_workspace
+        def forward(self, infer_state, att_metadata, att_inputs, *, out):
+            seen.append(att_inputs.fp8_workspace)
+            return out
 
     backend = CapturePrefill()
     regions = [{"gathered_kv": torch.empty(1)} for _ in range(2)]
@@ -189,7 +192,8 @@ def test_sparse_layer_passes_each_microbatch_its_reserved_workspace():
                 att_metadata={backend.att_config: SimpleNamespace(query_rows=None)},
                 get_topk_indices_params={"hidden_states": query, "q_lora": query},
             )
-            assert layer._context_attention_kernel(query, query, state, weights) is regions[slot]
+            layer._context_attention_kernel(query, query, state, weights)
+            assert seen[-1] is regions[slot]
     finally:
         if had_workspace:
             Glm5NextTransformerLayerInfer.fp8_sparse_prefill_workspaces = previous

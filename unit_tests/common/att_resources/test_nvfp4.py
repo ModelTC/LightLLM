@@ -434,7 +434,7 @@ def test_nvfp4_mtp_decode_graph_copies_current_metadata(causal):
     kd, vd = dequantize(k, dim, dtype), dequantize(v, dim, dtype)
     table = torch.stack([torch.randperm(capacity, device="cuda") for _ in range(3)])
     config = gqa_att_config(8, 2, dim, dtype, "nvfp4kv", causal=causal)
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton import NVFP4TritonDecodeBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton_decode import NVFP4TritonDecodeBackend
 
     info = build_info(max_seq_len=600, graph_max_kv_seq_len=600, max_decode_rows_per_request=3)
     backend = select_backend(config, "decode", "auto", build_info=info, mtp_step=2)
@@ -610,7 +610,7 @@ def test_eager_decode_reuses_split_bucket_across_context_lengths(monkeypatch):
 def test_long_prefix_prefill_handles_ragged_empty_splits(dim, queries, dtype, causal):
     from lightllm.common.attention.backend.backends.gqa import gqa_att_config
     from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttInputs
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton import NVFP4TritonPrefillBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton_prefill import NVFP4TritonPrefillBackend
     from unit_tests.common.attention.build_info import build_info
 
     torch.manual_seed(117)
@@ -668,7 +668,7 @@ def test_long_prefix_prefill_handles_ragged_empty_splits(dim, queries, dtype, ca
 def test_split_prefill_reuses_kernels_and_returns_to_direct_scan(monkeypatch):
     from lightllm.common.attention.backend.backends.gqa import gqa_att_config
     from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttInputs
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton import NVFP4TritonPrefillBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton_prefill import NVFP4TritonPrefillBackend
     from unit_tests.common.attention.build_info import build_info
 
     config = gqa_att_config(8, 1, 128, torch.bfloat16, "nvfp4kv")

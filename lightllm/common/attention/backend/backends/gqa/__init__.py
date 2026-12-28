@@ -76,9 +76,21 @@ def gqa_att_config(
         has_q_scale=has_q_scale,
     )
     kv_quant = quant["kv_quant"]
-    if kv_quant is None or kv_quant == "nvfp4_block16":
-        config = GQAAttConfig if kv_quant is None else NVFP4AttConfig
-        return config(
+    if kv_quant is None:
+        return GQAAttConfig(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            sliding_window=sliding_window,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            has_sinks=has_sinks,
+            has_alibi=has_alibi,
+            bidirectional_image_spans=bidirectional_image_spans,
+        )
+    if kv_quant == "nvfp4_block16":
+        return NVFP4AttConfig(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,

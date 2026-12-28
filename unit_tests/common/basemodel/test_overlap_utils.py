@@ -33,22 +33,17 @@ def test_base_model_prefill_accepts_two_prebuilt_inputs(monkeypatch):
     )
     captured_inputs = []
 
-    def fake_overlap_forward(input0, input1):
+    def fake_overlap_forward(inputs):
         events.append("forward")
-        captured_inputs.extend((input0, input1))
-        return (
-            ModelOutput(logits=torch.zeros((input0.batch_size, 1))),
-            ModelOutput(logits=torch.zeros((input1.batch_size, 1))),
-        )
+        captured_inputs.extend(inputs)
+        return [ModelOutput(logits=torch.zeros((item.batch_size, 1))) for item in inputs]
 
-    model._microbatch_overlap_prefill_cuda = fake_overlap_forward
+    model._run_prefill = fake_overlap_forward
 
-    outputs = model.microbatch_overlap_prefill(model_input0, model_input1)
+    outputs = model.forward([model_input0, model_input1])
 
-    assert events == ["to_cuda", "gather", "to_cuda", "gather", "forward"]
+    assert events == ["to_cuda", "to_cuda", "forward"]
     assert captured_inputs == [model_input0, model_input1]
-    assert captured_inputs[0].input_ids.tolist() == [10, 91]
-    assert captured_inputs[1].input_ids.tolist() == [92]
     assert len(outputs) == 2
 
 
@@ -84,22 +79,17 @@ def test_base_model_decode_accepts_two_inputs_and_skips_empty_gather(monkeypatch
     )
     captured_inputs = []
 
-    def fake_overlap_forward(input0, input1):
+    def fake_overlap_forward(inputs):
         events.append("forward")
-        captured_inputs.extend((input0, input1))
-        return (
-            ModelOutput(logits=torch.zeros((input0.batch_size, 1))),
-            ModelOutput(logits=torch.zeros((input1.batch_size, 1))),
-        )
+        captured_inputs.extend(inputs)
+        return [ModelOutput(logits=torch.zeros((item.batch_size, 1))) for item in inputs]
 
-    model._microbatch_overlap_decode_cuda = fake_overlap_forward
+    model._run_decode = fake_overlap_forward
 
-    model.microbatch_overlap_decode(model_input0, model_input1)
+    model.forward([model_input0, model_input1])
 
-    assert events == ["to_cuda", "gather", "to_cuda", "forward"]
+    assert events == ["to_cuda", "to_cuda", "forward"]
     assert captured_inputs == [model_input0, model_input1]
-    assert captured_inputs[0].input_ids.tolist() == [40, 41, 42, 43, 44, 45]
-    assert captured_inputs[1].input_ids.numel() == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -129,7 +119,7 @@ def test_overlap_decode_cuda_pads_empty_side_and_unpads_outputs(monkeypatch):
     model.req_manager = SimpleNamespace(HOLD_REQUEST_ID=88, req_to_token_indexs=object())
     infer_batch_sizes = []
 
-    def fake_create_inferstate(model_input, microbatch_index):
+    def fake_create_inferstate(model_input, microbatch_index, graph_mode=None):
         infer_batch_sizes.append(model_input.batch_size)
         return SimpleNamespace(
             b_req_idx=model_input.b_req_idx,
@@ -138,12 +128,11 @@ def test_overlap_decode_cuda_pads_empty_side_and_unpads_outputs(monkeypatch):
         )
 
     model._create_inferstate = fake_create_inferstate
-    model._attach_microbatch_overlap_att_metadata = lambda infer_state, infer_state1: None
-    model._overlap_tpsp_token_forward = lambda infer_state0, infer_state1: (
-        ModelOutput(logits=torch.zeros((infer_state0.b_req_idx.shape[0], 1), device="cuda")),
-        ModelOutput(logits=torch.zeros((infer_state1.b_req_idx.shape[0], 1), device="cuda")),
+    model.attention_backend_manager = SimpleNamespace(create_att_metadata=lambda states: tuple({} for _ in states))
+    model._decode_forward = lambda infer_states: tuple(
+        ModelOutput(logits=torch.zeros((state.b_req_idx.shape[0], 1), device="cuda")) for state in infer_states
     )
-    output0, output1 = model._microbatch_overlap_decode_cuda(model_input0, model_input1)
+    output0, output1 = model._run_decode([model_input0, model_input1])
 
     assert infer_batch_sizes == [2, 2]
     assert output0.logits.shape == (1, 1)

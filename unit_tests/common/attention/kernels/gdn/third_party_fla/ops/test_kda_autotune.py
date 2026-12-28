@@ -10,6 +10,9 @@ import torch
 import triton
 
 from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops import kda
+from lightllm.common.attention.backend.kernels.gdn.third_party_fla.ops.chunk_delta_h import (
+    chunk_gated_delta_rule_fwd_h,
+)
 from lightllm.common.kernel_config import KernelConfigs
 from lightllm.common.triton_utils import autotuner as autotuner_module
 from lightllm.common.triton_utils.autotuner import Autotuner, AutotuneLevel
@@ -128,6 +131,113 @@ def recurrent_reference(q, k, v, g, beta, initial_state, sequences):
             output[batch, t] = torch.einsum("hk,hkv->hv", q[batch, t], state)
         final[n] = state
     return output, final
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("packed", [False, True], ids=["single-sequence", "packed-sequences"])
+def test_kda_state_offsets_above_int32_range(packed):
+    if torch.cuda.mem_get_info()[0] < 32 * 1024 ** 3:
+        pytest.skip("Large-state regression requires 32 GiB of available GPU memory")
+    triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device="cuda", dtype=torch.int8))
+    heads, dim, chunk_size = 64, 128, 64
+    boundary_chunks = 2 ** 31 // (heads * dim * dim)
+    boundary_tokens = boundary_chunks * chunk_size
+    tokens = boundary_tokens + 128
+    boundaries = [0, boundary_tokens, tokens] if packed else [0, tokens]
+    cu_seqlens = torch.tensor(boundaries, device="cuda", dtype=torch.int32)
+    zeros = torch.zeros(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    ones = torch.ones_like(zeros)
+    initial = torch.ones(len(boundaries) - 1, heads, dim, dim, device="cuda")
+    if packed:
+        initial[1].mul_(2)
+    state, residuals, final = chunk_gated_delta_rule_fwd_h(
+        k=zeros, w=zeros, u=ones, initial_state=initial, output_final_state=True, cu_seqlens=cu_seqlens
+    )
+    chunk_rows = [0, boundary_chunks - 1, boundary_chunks, boundary_chunks + 1]
+    expected_values = torch.tensor([1, 1, 2, 2] if packed else [1, 1, 1, 1], device="cuda")
+    expected_state = expected_values[:, None, None, None].expand(4, heads, dim, dim).to(state.dtype)
+    torch.testing.assert_close(state[0, chunk_rows], expected_state, atol=0, rtol=0)
+    torch.testing.assert_close(final, initial, atol=0, rtol=0)
+    rows = [0, boundary_tokens - 1, boundary_tokens, tokens - 1]
+    torch.testing.assert_close(residuals[0, rows], ones[0, rows], atol=0, rtol=0)
+
+    output = torch.empty_like(ones)
+    gates = torch.zeros_like(zeros, dtype=torch.float32)
+    local_weights = torch.zeros(1, tokens, heads, chunk_size, device="cuda", dtype=ones.dtype)
+    kda.chunk_gla_fwd_o_gk(
+        q=ones,
+        v=residuals,
+        g=gates,
+        Aqk=local_weights,
+        h=state,
+        o=output,
+        scale=1 / dim,
+        cu_seqlens=cu_seqlens,
+    )
+    expected_output = expected_values[:, None, None].expand(4, heads, dim).to(output.dtype)
+    torch.testing.assert_close(output[0, rows], expected_output, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_kda_packed_initial_and_final_state_offsets():
+    if torch.cuda.mem_get_info()[0] < 15 * 1024 ** 3:
+        pytest.skip("Packed state regression requires 15 GiB of available GPU memory")
+    triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device="cuda", dtype=torch.int8))
+    heads, dim = 64, 256
+    boundary = 2 ** 31 // (heads * dim * dim)
+    # One active request, then cached requests with no new tokens. Their
+    # final states should retain the initial values on both sides of 2**31.
+    cu_seqlens = torch.ones(boundary + 2, device="cuda", dtype=torch.int32)
+    cu_seqlens[0] = 0
+    zeros = torch.zeros(1, 1, heads, dim, device="cuda", dtype=torch.bfloat16)
+    initial = zeros.new_zeros(boundary + 1, heads, dim, dim)
+    initial[boundary - 1].fill_(1)
+    initial[boundary].fill_(2)
+    _, _, final = chunk_gated_delta_rule_fwd_h(
+        k=zeros, w=zeros, u=zeros, initial_state=initial, output_final_state=True, cu_seqlens=cu_seqlens
+    )
+    for row, head in [(0, 0), (boundary - 1, -1), (boundary, 0), (boundary, -1)]:
+        torch.testing.assert_close(final[row, head], initial[row, head].float(), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_kda_prefill_token_offsets_above_int32_range():
+    if torch.cuda.mem_get_info()[0] < 64 * 1024 ** 3:
+        pytest.skip("Packed long-context regression requires 64 GiB of available GPU memory")
+    heads, dim, chunk_size = 128, 64, 64
+    boundary = 2 ** 31 // (heads * dim)
+    second_start = boundary + chunk_size
+    tokens = second_start + chunk_size
+    cu_seqlens = torch.tensor([0, second_start, tokens], device="cuda", dtype=torch.int32)
+    shape = (1, tokens, heads, dim)
+    q = torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+    q[..., 0] = 1
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    gates = torch.zeros_like(q)
+    beta = torch.ones(shape[:-1], device="cuda", dtype=torch.bfloat16)
+    initial = torch.ones(2, heads, dim, dim, device="cuda", dtype=torch.float32)
+    initial[1].mul_(2)
+    output, final = kda.chunk_kda_with_fused_gate(
+        q=q,
+        k=k,
+        v=v,
+        raw_g=gates,
+        beta=beta,
+        A_log=torch.zeros(heads, device="cuda"),
+        g_bias=None,
+        cu_seqlens=cu_seqlens,
+        scale=1.0,
+        initial_state=initial,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        safe_gate=True,
+        lower_bound=0.0,
+    )
+    rows = [0, boundary - 1, boundary, second_start, tokens - 1]
+    expected = torch.tensor([1, 1, 1, 2, 2], device="cuda", dtype=output.dtype)[:, None, None].expand(5, heads, dim)
+    torch.testing.assert_close(output[0, rows], expected, atol=0, rtol=0)
+    torch.testing.assert_close(final, initial, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

@@ -336,9 +336,12 @@ class HttpServerManager(HttpRlManagerHelper, object):
         request: Request,
         pd_upload_websocket: ClientConnection = None,
         pd_event: asyncio.Event = None,
+        compiled_grammar: Optional[bytes] = None,
     ) -> AsyncGenerator[Tuple[int, str, dict, FinishStatus], None]:
         """客户端输出统一包裹 stop；P/D 节点和 TP slave 转发原始流。"""
-        generator = self._generate(prompt, sampling_params, multimodal_params, request, pd_upload_websocket, pd_event)
+        generator = self._generate(
+            prompt, sampling_params, multimodal_params, request, pd_upload_websocket, pd_event, compiled_grammar
+        )
         if self.pd_mode.is_normal() and not self.is_multinode_tp_slave:
             return wrap_stop_match_stream(self, generator, sampling_params, prompt)
         return generator
@@ -353,6 +356,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
         pd_upload_websocket: ClientConnection = None,
         # 用于等待 pd_master 下发的交换信息
         pd_event: asyncio.Event = None,
+        compiled_grammar: Optional[bytes] = None,
     ) -> AsyncGenerator[Tuple[int, str, dict, FinishStatus], None]:
 
         # 非 str / np.ndarray（预期为 list[int]）时直接原地强制转为 np.int64 数组，与 PD 等场景锁定一致
@@ -361,8 +365,9 @@ class HttpServerManager(HttpRlManagerHelper, object):
             prompt = np.asarray(prompt, dtype=np.int64)
 
         start_time = time.time()
-        # 在请求登记、编码和 PD 握手前获取语法；缓存未命中时先完成编译，避免后续流程等待或校验失败。
-        compiled_grammar = await sampling_params.get_compiled_grammar(self.output_grammar_compiler)
+        # P/D 节点和 TP 从节点只收到采样参数，需要在本地校验并取得语法。
+        if compiled_grammar is None:
+            compiled_grammar = await sampling_params.get_compiled_grammar(self.output_grammar_compiler)
         request_headers = request.headers if request is not None else {}
         group_request_id = self.alloc_req_id(sampling_params)
         audio_count = len(multimodal_params.audios) if multimodal_params is not None else 0
@@ -523,6 +528,8 @@ class HttpServerManager(HttpRlManagerHelper, object):
             except BaseException:
                 await self._release_unregistered_shm_reqs(alloced_req_indexes, req_objs)
                 raise
+            # 序列化语法产物可能达数十至数百 MiB；上方已写入 SHM，此处断开引用避免流式输出期间滞留在协程帧中
+            compiled_grammar = None
             # RL：请求已登记到 req_id_to_out_inf 并即将转发下游，从 admission gate
             # 注销，避免 pause 统计里仍把它算作“等待准入”的 pending 请求。
             if self.rl_controller is not None:
@@ -867,7 +874,19 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 pass
 
             # 多机 TP slave 只跟随 master 执行，不能独立判定超时并中止请求。
-            if is_first_token and not self.is_multinode_tp_slave and req_status.has_timed_out_waiting_for_inference():
+            # handle_loop 把输出（含终态 token）搬进 out_token_info_list 后，out_tokens_queue
+            # 即为空；若此时 detoken 已置 can_released_mark 且推理侧已归还引用计数，
+            # recycle_resource_loop 可能在当前协程消费首 token（is_first_token 仍为 True）前
+            # 就回收该共享请求槽。随后新请求复用此槽会重置 infer_start_time=0 并写入自己的
+            # router_arrival_time 与超时配置；当等待超时设为 0（或极小值）或事件循环严重卡顿时，
+            # 若仍调用 has_timed_out_waiting_for_inference()，会误读新请求状态并对已有打包输出的
+            # 请求错抛 ServerBusyError。因此已有输出时不再依据共享槽判定等待推理超时。
+            if (
+                is_first_token
+                and not req_status.out_token_info_list
+                and not self.is_multinode_tp_slave
+                and req_status.has_timed_out_waiting_for_inference()
+            ):
                 resource_wait_timeout_seconds = sampling_params.pd_node_resource_wait_timeout_seconds
                 raise ServerBusyError(
                     f"PD {self.args.run_mode} node is busy: request did not enter inference "

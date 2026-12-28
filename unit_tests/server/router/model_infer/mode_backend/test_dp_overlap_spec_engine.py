@@ -278,7 +278,7 @@ def test_dp_decode_mtp_runs_common_engine_for_empty_batch(monkeypatch):
     backend = DPChunkedPrefillBackend.__new__(DPChunkedPrefillBackend)
     backend.spec_engine = _CommonEngine()
     backend.args = SimpleNamespace(penalty_counter_mode="gpu_counter")
-    backend.model = SimpleNamespace(forward=lambda _: model_output)
+    backend.model = SimpleNamespace(forward=lambda _: [model_output])
     event_pack = SimpleNamespace(
         notify_post_handle_and_wait_pre_post_handle=lambda: calls.append("post_wait"),
         notify_forward_and_wait_post_handle=lambda: calls.append("forward_wait"),
@@ -462,7 +462,7 @@ def test_dp_overlap_decode_delegates_empty_layout(monkeypatch):
     backend.decode_draft_engine = _OverlapEngine()
     backend.args = SimpleNamespace(penalty_counter_mode="gpu_counter")
     backend.model = SimpleNamespace(
-        microbatch_overlap_decode=lambda input0, input1: (model_output0, model_output1),
+        forward=lambda inputs: [model_output0, model_output1],
     )
     event_pack = SimpleNamespace(
         notify_post_handle_and_wait_pre_post_handle=lambda: calls.append("post_wait"),

@@ -7,6 +7,7 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
     silu_and_mul_fwd,
     silu_and_mul_quant_fp8,
+    try_silu_and_mul_quant_fp8_float_scale,
 )
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul_mix_quant_ep import (
     silu_and_mul_psum_post_quant_fwd,
@@ -308,6 +309,23 @@ def chunked_expanded_moe_forward(
                     run_config={"GROUPS_PER_CTA": 4, "num_warps": 1},
                 )
                 del gemm_out_a
+            elif (
+                not is_autotune_warmup
+                and not clamp_up_add_one
+                and not get_env_use_ue8m0_scales()
+                and (
+                    fused := try_silu_and_mul_quant_fp8_float_scale(
+                        input=gemm_out_a,
+                        group_size=block_size_k,
+                        dtype=w2.dtype,
+                        limit=limit,
+                        alpha=alpha,
+                    )
+                )
+                is not None
+            ):
+                qsilu_out, qsilu_out_scale = fused
+                del gemm_out_a, fused
             else:
                 silu_out = torch.empty((chunk_rows, intermediate_size), dtype=hidden_dtype, device=recv_x[0].device)
                 silu_and_mul_fwd(gemm_out_a, silu_out, alpha=alpha, limit=limit, clamp_up_add_one=clamp_up_add_one)

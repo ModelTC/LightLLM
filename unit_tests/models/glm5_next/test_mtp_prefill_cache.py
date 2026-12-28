@@ -93,7 +93,9 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
     attention_config = object()
     query_rows = object()
     model.attention_backend_manager = SimpleNamespace(
-        create_att_metadata_by_group=lambda infer_state: {attention_config: SimpleNamespace(query_rows=query_rows)},
+        create_att_metadata=lambda states: tuple(
+            {attention_config: SimpleNamespace(query_rows=query_rows)} for _ in states
+        ),
         get_backend=lambda **kwargs: SimpleNamespace(att_config=attention_config),
     )
     model._select_mem_indexes = lambda model_input: torch.zeros_like(model_input.input_ids)
@@ -147,7 +149,7 @@ def test_forward_uses_common_prefill(monkeypatch, tokens, mode):
     monkeypatch.setattr(InferStateInfo, "init_some_extra_state", Mock())
     event = Mock()
     monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=event))
-    output = model.forward(model_input)
+    output = model.forward([model_input])[0]
     assert output.prefill_mem_indexes_ready_event is event
     assert output.logits.numel() == 0
     assert output.mtp_collector.spec_hidden is None
@@ -297,3 +299,137 @@ def test_cache_only_matches_full_prefill_cache_writes(monkeypatch, kv_type, requ
         assert torch.equal(actual, before)
     assert torch.equal(stores[2][:, ::2], initial[2][:, ::2])
     assert torch.equal(stores[3][:, 3], initial[3][:, 3])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cache_only_prefill_cuda_graph_replays_multi_request_k_pools(monkeypatch):
+    """Verify GLM-5.3 MTP prefill_kv_only breaks graph for write_k_pools and updates dynamic batch metadata."""
+    from lightllm.common.basemodel.prefill_cuda_graph import PrefillCudaGraph
+    from lightllm.common.basemodel.hidden_collector import NoopHiddenCollector
+
+    torch.manual_seed(54)
+    layer_id, tokens = 45, 12
+    layer = Glm5NextMTPTransformerLayerInfer.__new__(Glm5NextMTPTransformerLayerInfer)
+    layer.layer_num_, layer.num_hidden_layers = layer_id, 1
+    layer.use_mhc = layer.is_linear_attention_layer = False
+    layer.tp_world_size_ = layer.tp_q_head_num_ = 1
+    layer.embed_dim_ = layer.q_lora_rank = 64
+    layer.kv_lora_rank = layer.qk_nope_head_dim = 512
+    layer.eps_ = 1e-5
+    layer.indexer = Glm5NextNsaInfer(
+        layer_id, dict(index_topk=2048, index_n_heads=1, index_head_dim=128, rms_norm_eps=1e-5, index_kpool=4), 1
+    )
+
+    def projection(rows, cols):
+        weight = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16) * 0.1
+        return SimpleNamespace(mm=lambda x: x @ weight)
+
+    def norm(input, eps, **_):
+        return rmsnorm_forward(input, None, eps)
+
+    weights = SimpleNamespace(
+        att_norm_weight_=norm,
+        qkv_a_proj_with_mqa_=projection(64, 576),
+        q_a_layernorm_=SimpleNamespace(weight=torch.ones(64, device="cuda", dtype=torch.bfloat16)),
+        kv_a_layernorm_=SimpleNamespace(weight=torch.ones(512, device="cuda", dtype=torch.bfloat16)),
+        wk_proj_=projection(64, 128),
+        k_norm_=norm,
+        index_kpool_compress_gate=projection(64, 128),
+        index_kpool_compress_ape=SimpleNamespace(weight=torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)),
+    )
+
+    resources = AttentionStateManager(request_capacity=4)
+    full = PackedMLAFullAttentionState(
+        PackedMLAAttentionConfig(
+            PackedMLALogicalConfig(
+                logical_layer_groups=((layer_id,),),
+                latent_dim=512,
+                format="packed_bf16",
+                indexer_dim=128,
+            )
+        ),
+        device="cuda",
+    )
+    full.allocate_storage(2 * tokens + 2)
+    full.storage.fill_(0x5A)
+    tail = WindowCompressorState(
+        WindowCompressorStateConfig(
+            logical_layer_ids=(layer_id,),
+            window_size=4,
+            compress_stride=4,
+            state_dim=256,
+            gate_offset=128,
+            target="indexer",
+            dtype=torch.bfloat16,
+        ),
+        request_capacity=4,
+        mtp_step=1,
+    )
+    tail.buffer.normal_()
+    resources.register_state("draft0", full)
+    resources.register_state("draft0", tail)
+    resources.finish_state_registration()
+    initial_full = full.storage.clone()
+    initial_tail = tail.buffer.clone()
+
+    att_config = object()
+
+    def make_state(requests, mem_indices):
+        q_lengths = [q for _, _, q in requests]
+        lengths = torch.cat([torch.arange(past + 1, past + q + 1, device="cuda") for _, past, q in requests]).int()
+        state = InferStateInfo()
+        state.is_prefill = True
+        state.is_draft_model = True
+        state.prefill_kv_only = True
+        state.att_state_role = "draft0"
+        state.att_state_manager = resources
+        state.microbatch_index = 0
+        state.input_ids = torch.arange(tokens, device="cuda", dtype=torch.int64)
+        state.mem_index = mem_indices.clone()
+        state.b_req_idx = torch.tensor([r for r, _, _ in requests], device="cuda", dtype=torch.int32)
+        state.b_seq_len = torch.tensor([p + q for _, p, q in requests], device="cuda", dtype=torch.int32)
+        state.b1_cu_q_seq_len = torch.tensor([0, *q_lengths], device="cuda", dtype=torch.int32).cumsum(0).int()
+        state.max_q_seq_len = max(q_lengths)
+        state.max_kv_seq_len = 2048
+        state.attention_backend_manager = SimpleNamespace(
+            get_backend=lambda **kwargs: SimpleNamespace(att_config=att_config)
+        )
+        state.att_metadata = {
+            att_config: SimpleNamespace(query_rows=SimpleNamespace(q_kv_seq_len=lengths, q_req_idx=None))
+        }
+        state.hidden_collector = NoopHiddenCollector()
+        return state
+
+    prefill_graph = PrefillCudaGraph.__new__(PrefillCudaGraph)
+    prefill_graph.graph = {}
+    prefill_graph.mempool = torch.cuda.graph_pool_handle()
+    prefill_graph.enable_prefill_microbatch_overlap = False
+
+    # Capture with batch_size=1 HOLD request (mirrors PrefillCudaGraph.warmup).
+    warmup_mem = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    cap_state = make_state(requests=((3, 0, tokens),), mem_indices=warmup_mem)
+    cap_in = torch.randn((tokens, 64), device="cuda", dtype=torch.bfloat16)
+    prefill_graph._capture_prefill(
+        prefill_func=lambda inputs, st: [layer.context_forward(inputs[0], st, weights)],
+        input_tensors=[cap_in],
+        infer_state=cap_state,
+    )
+
+    # Replay with multi-request batch (batch_size=2, non-zero past cache len, different mem_index).
+    full.storage.copy_(initial_full)
+    tail.buffer.copy_(initial_tail)
+    replay_reqs = ((1, 3, 4), (0, 5, 8))
+    replay_mem = 2 * torch.arange(tokens, device="cuda", dtype=torch.int32) + 1
+    replay_in = torch.randn((tokens, 64), device="cuda", dtype=torch.bfloat16)
+    eager_state = make_state(requests=replay_reqs, mem_indices=replay_mem)
+    layer.context_forward(replay_in, eager_state, weights)
+    expected_full = full.storage.clone()
+    expected_tail = tail.buffer.clone()
+
+    full.storage.copy_(initial_full)
+    tail.buffer.copy_(initial_tail)
+    graph_state = make_state(requests=replay_reqs, mem_indices=replay_mem)
+    out = prefill_graph._replay(input_tensors=[replay_in], infer_state=graph_state)[0]
+    assert out.shape == (0, 64)
+    assert torch.equal(full.storage, expected_full)
+    assert torch.equal(tail.buffer, expected_tail)

@@ -149,9 +149,9 @@ def test_decode_graph_replays_new_lengths(start_args):
     graph = CudaGraph(BATCH, BATCH, BATCH, max_batch_size=BATCH, max_len_in_batch=CAPACITY)
     mb = _Microbatch(seed=0)
     captured = mb.state(runner, (7, 5), 0, capture=True)
-    graph.capture_decode(mb.forward, captured)
+    graph.capture_decode(lambda infer_states: (mb.forward(infer_states[0]),), (captured,))
     for lengths in [(150, 83), (31, 192), (1, 2)]:
-        outputs = graph.replay(mb.state(runner, lengths, 0, replay=True))
+        (outputs,) = graph.replay((mb.state(runner, lengths, 0, replay=True),))
         mb.check(outputs, lengths)
 
 
@@ -162,19 +162,23 @@ def test_overlap_graph_keeps_microbatch_schedules_apart(start_args):
     graph = CudaGraph(BATCH, BATCH, BATCH, max_batch_size=BATCH, max_len_in_batch=CAPACITY)
     mbs = [_Microbatch(seed=1), _Microbatch(seed=2)]
 
-    def forward(state0, state1):
-        return mbs[0].forward(state0), mbs[1].forward(state1)
+    def forward(infer_states):
+        return mbs[0].forward(infer_states[0]), mbs[1].forward(infer_states[1])
 
     graph.capture_decode(
         forward,
-        mbs[0].state(runner, (7, 5), 0, capture=True),
-        mbs[1].state(runner, (3, 9), 1, capture=True),
+        (
+            mbs[0].state(runner, (7, 5), 0, capture=True),
+            mbs[1].state(runner, (3, 9), 1, capture=True),
+        ),
     )
     # Microbatches replay with different lengths, so a shared split schedule would mix them up.
     for lengths0, lengths1 in [((150, 83), (2, 177)), ((40, 40), (190, 1))]:
         outputs0, outputs1 = graph.replay(
-            mbs[0].state(runner, lengths0, 0, replay=True),
-            mbs[1].state(runner, lengths1, 1, replay=True),
+            (
+                mbs[0].state(runner, lengths0, 0, replay=True),
+                mbs[1].state(runner, lengths1, 1, replay=True),
+            )
         )
         mbs[0].check(outputs0, lengths0)
         mbs[1].check(outputs1, lengths1)

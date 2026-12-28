@@ -18,7 +18,7 @@ class RewardModelBackend(ChunkedPrefillBackend):
         assert self.disable_chunked_prefill is True
         model_input, run_reqs = prepare_prefill_inputs(prefill_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
 
-        model_output = self.model.forward(model_input)
+        model_output = self.model.forward([model_input])[0]
         scores: torch.Tensor = model_output.logits
         scores = scores.unsqueeze(1).detach().cpu().float().numpy()
 

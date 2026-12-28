@@ -28,9 +28,11 @@ from .backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBac
 from .backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
 from .backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
 from .backends.gqa.gqa_nvfp4 import NVFP4AttConfig
-from .backends.gqa.gqa_nvfp4.fa3 import NVFP4FA3PrefillBackend
-from .backends.gqa.gqa_nvfp4.flashinfer import NVFP4FlashInferDecodeBackend, NVFP4FlashInferPrefillBackend
-from .backends.gqa.gqa_nvfp4.triton import NVFP4TritonDecodeBackend, NVFP4TritonPrefillBackend
+from .backends.gqa.gqa_nvfp4.fa3_prefill import NVFP4FA3PrefillBackend
+from .backends.gqa.gqa_nvfp4.flashinfer_decode import NVFP4FlashInferDecodeBackend
+from .backends.gqa.gqa_nvfp4.flashinfer_prefill import NVFP4FlashInferPrefillBackend
+from .backends.gqa.gqa_nvfp4.triton_decode import NVFP4TritonDecodeBackend
+from .backends.gqa.gqa_nvfp4.triton_prefill import NVFP4TritonPrefillBackend
 from .backends.gqa.gqa_fp8kv import FP8KVAttConfig
 from .backends.gqa.gqa_intxkv import IntXKVAttConfig
 from .backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend

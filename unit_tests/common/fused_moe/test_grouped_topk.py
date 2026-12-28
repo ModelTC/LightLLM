@@ -96,5 +96,84 @@ def test_grouped_topk(expert_num, topk_group, group_num, topk_num, scoring_func,
     return
 
 
+@pytest.mark.parametrize("token_count", [7, 512])
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.float64])
+def test_single_group_matches_selection_with_all_groups_active(token_count, bias_dtype):
+    # Include a non-power-of-two expert count, negative corrected scores, and exact ties.
+    logits = torch.randint(-3, 4, (token_count, 288), device="cuda").float()
+    bias = torch.randint(-4, 2, (288,), device="cuda").to(bias_dtype)
+
+    def route(groups):
+        return triton_grouped_topk(None, logits, bias, 8, True, groups, groups, "sigmoid")
+
+    weights, ids = route(1)
+    expected_weights, expected_ids = route(2)
+    assert torch.equal(ids, expected_ids)
+    torch.testing.assert_close(weights, expected_weights, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("rows", [8, 16, 32, 33])
+def test_single_group_top8_preserves_sort_and_weights(rows, renormalize):
+    from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_topk import grouped_topk_kernel
+
+    logits = torch.randn((rows, 288), device="cuda", dtype=torch.float32)
+    bias = torch.randn(288, device="cuda", dtype=torch.bfloat16) * 0.025
+    bias[:9] = 0
+    # Ties at the maximum and at the eighth slot must use the original
+    # ordering. Other rows in this launch still take the partial selection.
+    logits[0, :2] = 100
+    logits[1, :9] = 100
+    logits[2, :7] = torch.arange(7, device="cuda") + 5
+    logits[2, 7:9] = 4
+    logits[3, 0] = float("nan")
+    logits[4].zero_()
+    logits[5, :3] = float("inf")
+    logits[:3, 9:] = -10
+
+    scores_buffer = torch.empty((rows, 288), dtype=torch.float32, device="cuda")
+    ref_weights = torch.empty((rows, 8), dtype=torch.float32, device="cuda")
+    ref_ids = torch.empty((rows, 8), dtype=torch.long, device="cuda")
+    grouped_topk_kernel[(rows,)](
+        logits,
+        *logits.stride(),
+        bias,
+        scores_buffer,
+        *scores_buffer.stride(),
+        *scores_buffer.view(rows, 1, -1).stride(),
+        ref_weights,
+        *ref_weights.stride(),
+        ref_ids,
+        *ref_ids.stride(),
+        group_num=1,
+        group_expert_num=288,
+        total_expert_num=288,
+        topk_num=8,
+        group_topk_num=1,
+        IS_SIGMOID=True,
+        HAS_CORRECTION_BIAS=True,
+        EXPERT_BLOCK_SIZE=512,
+        EXPERT_GROUP_NUM=1,
+        EXPERT_GROUP_SIZE=512,
+        RENORMALIZE=renormalize,
+        GROUP_SCORE_USED_TOPK_NUM=2,
+        num_warps=4,
+        num_stages=1,
+    )
+    weights, ids = triton_grouped_topk(None, logits, bias, 8, renormalize, 1, 1, "sigmoid")
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("rows", [17, 513])
+def test_single_group_padding_cannot_outrank_negative_bias(rows):
+    logits = torch.zeros((rows, 63), device="cuda")
+    bias = torch.full((63,), -2e7, device="cuda")
+    bias[0], bias[1] = 0, -1.5e7
+    weights, ids = triton_grouped_topk(None, logits, bias, 2, True, 1, 1, "sigmoid")
+    assert torch.equal(ids, torch.arange(2, device="cuda").expand(rows, 2))
+    torch.testing.assert_close(weights, torch.full_like(weights, 0.5))
+
+
 if __name__ == "__main__":
     pytest.main()

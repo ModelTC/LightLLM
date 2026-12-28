@@ -331,20 +331,23 @@ def test_layer_group_replays_through_cuda_graph(start_args, overlap, page_size):
     if overlap:
         capture0, capture1 = mbs[0].state((33, 17), 0, capture=True), mbs[1].state((5, 40), 1, capture=True)
         runner.prepare_overlap_att_metadata(capture0, capture1)
-        graph.capture_decode(lambda s0, s1: (mbs[0].forward(s0), mbs[1].forward(s1)), capture0, capture1)
+        graph.capture_decode(
+            lambda infer_states: (mbs[0].forward(infer_states[0]), mbs[1].forward(infer_states[1])),
+            (capture0, capture1),
+        )
         # Microbatches replay with different lengths, so a shared wrapper or buffer would mix them up.
         for lengths0, lengths1 in [((129, 65), (2, 300)), ((300, 257), (64, 1))]:
             replay0, replay1 = mbs[0].state(lengths0, 0, replay=True), mbs[1].state(lengths1, 1, replay=True)
             runner.prepare_overlap_att_metadata(replay0, replay1)
-            out0, out1 = graph.replay(replay0, replay1)
+            out0, out1 = graph.replay((replay0, replay1))
             mbs[0].check(out0, lengths0)
             mbs[1].check(out1, lengths1)
     else:
         mb = mbs[0]
         capture = mb.state((33, 17), 0, capture=True)
         runner.prepare_att_metadata(capture)
-        graph.capture_decode(mb.forward, capture)
+        graph.capture_decode(lambda infer_states: (mb.forward(infer_states[0]),), (capture,))
         for lengths in [(129, 65), (300, 257), (1, 2)]:
             replay = mb.state(lengths, 0, replay=True)
             runner.prepare_att_metadata(replay)
-            mb.check(graph.replay(replay), lengths)
+            mb.check(graph.replay((replay,))[0], lengths)

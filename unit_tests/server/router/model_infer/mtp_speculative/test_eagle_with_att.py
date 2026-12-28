@@ -13,13 +13,16 @@ def test_eagle3_reuses_attention_flow_and_maps_proposal_tokens():
     target_input_ids = torch.tensor([10, 20], dtype=torch.int64)
     target_hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
 
-    def forward(model_input):
+    def forward(model_inputs):
+        model_input = model_inputs[0]
         assert model_input.input_ids is target_input_ids
         assert model_input.mtp_draft_input_hiddens is target_hidden
-        return ModelOutput(
-            logits=torch.tensor([[1.0], [2.0]]),
-            mtp_collector=ModelMtpOutputCollector(spec_hidden=target_hidden + 10),
-        )
+        return [
+            ModelOutput(
+                logits=torch.tensor([[1.0], [2.0]]),
+                mtp_collector=ModelMtpOutputCollector(spec_hidden=target_hidden + 10),
+            )
+        ]
 
     draft_model = SimpleNamespace(
         forward=forward,
@@ -90,7 +93,8 @@ def test_eagle_with_att_prefill_builds_draft_kv_without_mutating_target():
     )
     forwarded = []
 
-    def forward(model_input):
+    def forward(model_inputs):
+        model_input = model_inputs[0]
         forwarded.append(
             (
                 model_input,
@@ -99,7 +103,7 @@ def test_eagle_with_att_prefill_builds_draft_kv_without_mutating_target():
                 model_input.b_is_decode_req,
             )
         )
-        return ModelOutput(logits=torch.empty((0,), device=device))
+        return [ModelOutput(logits=torch.empty((0,), device=device))]
 
     proposer = EagleWithAttProposer(
         backend=SimpleNamespace(draft_models=[SimpleNamespace(forward=forward)]),
@@ -133,7 +137,8 @@ def test_eagle_with_att_commits_verify_kv_then_recurrently_decodes(monkeypatch):
     decode_hidden = torch.tensor([[201.0, 202.0], [203.0, 204.0]], device=device)
     draft_calls = []
 
-    def forward(model_input):
+    def forward(model_inputs):
+        model_input = model_inputs[0]
         draft_calls.append(
             {
                 "model_input": model_input,
@@ -148,14 +153,18 @@ def test_eagle_with_att_commits_verify_kv_then_recurrently_decodes(monkeypatch):
             }
         )
         if len(draft_calls) == 1:
-            return ModelOutput(
-                logits=torch.arange(30, 36, dtype=torch.float32, device=device).unsqueeze(1),
-                mtp_collector=ModelMtpOutputCollector(spec_hidden=extend_hidden),
+            return [
+                ModelOutput(
+                    logits=torch.arange(30, 36, dtype=torch.float32, device=device).unsqueeze(1),
+                    mtp_collector=ModelMtpOutputCollector(spec_hidden=extend_hidden),
+                )
+            ]
+        return [
+            ModelOutput(
+                logits=torch.tensor([[40.0], [41.0]], device=device),
+                mtp_collector=ModelMtpOutputCollector(spec_hidden=decode_hidden),
             )
-        return ModelOutput(
-            logits=torch.tensor([[40.0], [41.0]], device=device),
-            mtp_collector=ModelMtpOutputCollector(spec_hidden=decode_hidden),
-        )
+        ]
 
     backend = SimpleNamespace(
         draft_models=[SimpleNamespace(forward=forward)],

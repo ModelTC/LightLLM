@@ -1,5 +1,6 @@
 """Exercise the real streaming proxy bundled by ray-haproxy."""
 
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -11,6 +12,7 @@ import subprocess
 import threading
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
@@ -450,3 +452,37 @@ def test_real_haproxy_allows_slow_health_checks_and_rejects_a_timed_out_worker(h
     assert second_timeout - first_timeout >= 3.0 + 1.6 - 0.1
     assert _probe_response(opener, base_url, "/liveness")[0] == 200
     assert _probe_response(opener, base_url, "/readiness")[0] == 200
+
+
+@pytest.fixture
+def short_haproxy_keep_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIGHTLLM_PD_MASTER_HAPROXY_KEEP_ALIVE_TIMEOUT", "1")
+    monkeypatch.delenv("LIGHTLLM_PD_MASTER_HTTP_KEEP_ALIVE_TIMEOUT", raising=False)
+
+
+def test_real_haproxy_reuses_and_expires_keep_alive_connection(
+    short_haproxy_keep_alive: None,
+    haproxy_proxy: tuple[str, object, dict[str, object]],
+) -> None:
+    base_url, _, _ = haproxy_proxy
+    parsed = urlsplit(base_url)
+    conn = HTTPConnection(host=parsed.hostname, port=parsed.port, timeout=3)
+    try:
+        conn.request("GET", "/worker")
+        first = conn.getresponse()
+        assert first.status == 200
+        first.read()
+        first_client_port = conn.sock.getsockname()[1]
+
+        conn.request("GET", "/worker")
+        second = conn.getresponse()
+        assert second.status == 200
+        second.read()
+        assert conn.sock.getsockname()[1] == first_client_port
+
+        # Overridden 1s keep-alive closes the idle client socket after >1s.
+        time.sleep(1.3)
+        conn.sock.settimeout(0.5)
+        assert conn.sock.recv(1, socket.MSG_PEEK) == b""
+    finally:
+        conn.close()

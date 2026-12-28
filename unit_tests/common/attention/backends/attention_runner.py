@@ -69,16 +69,14 @@ class ModelAttentionRunner:
     def prepare_att_metadata(self, infer_state) -> None:
         model = self.model
         self._bind_attention_step(infer_state)
-        infer_state.att_metadata = model.attention_backend_manager.create_att_metadata_by_group(infer_state)
+        (infer_state.att_metadata,) = model.attention_backend_manager.create_att_metadata((infer_state,))
 
     def prepare_overlap_att_metadata(self, infer_state, infer_state1) -> None:
         """Build both microbatches on one reused cursor, as an overlap step does."""
         model = self.model
         self._bind_attention_step(infer_state)
         self._bind_attention_step(infer_state1)
-        (metadata, metadata1,) = model.attention_backend_manager.create_microbatch_overlap_att_metadata(
-            infer_state=infer_state, infer_state1=infer_state1
-        )
+        metadata, metadata1 = model.attention_backend_manager.create_att_metadata((infer_state, infer_state1))
         infer_state.att_metadata = metadata
         infer_state1.att_metadata = metadata1
 
@@ -147,7 +145,7 @@ class LayerAttention:
         """Build attention metadata from the microbatch's prepared inputs."""
         phase = "prefill" if infer_state.is_prefill else "decode"
         infer_state.attention_backend_manager = self.manager
-        return self.manager.create_att_metadata_by_group(infer_state)[self.backends[phase].att_config]
+        return self.manager.create_att_metadata((infer_state,))[0][self.backends[phase].att_config]
 
     def run(
         self,
