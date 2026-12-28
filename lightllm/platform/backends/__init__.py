@@ -1,25 +1,6 @@
-"""内置硬件平台注册入口。
+"""硬件平台后端实现包。
 
-设计初衷：核心仓库仅内置与 ``torch.cuda`` 接口兼容的 ``cuda`` / ``musa`` 后端；其他异构硬件
-（如 Ascend、ROCm 等）通过 ``lightllm.plugins`` 独立外部插件包接入，避免核心仓库堆积
-未验证的硬件分支。
+设计初衷：所有支持的硬件平台均在本包下提供显式后端目录与代理类（如 ``cuda_like/``、``ascend/``），
+由 ``lightllm.platform.get_hardware_backend`` 按 ``--hardware_platform`` 显式按需导入，避免未选用
+硬件的底层依赖被提前加载。
 """
-
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from lightllm.platform.registry import PlatformRegistry
-
-
-def register_builtin_platforms(registry: PlatformRegistry) -> None:
-    """向指定 ``PlatformRegistry`` 注册内置平台规格（采用字符串路径延迟加载，无导入副作用）。"""
-    registry.register(
-        name="cuda",
-        backend="lightllm.platform.backends.cuda_like:CudaBackend",
-    )
-    registry.register(
-        name="musa",
-        backend="lightllm.platform.backends.cuda_like:MusaBackend",
-    )

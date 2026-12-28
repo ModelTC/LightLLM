@@ -1,7 +1,5 @@
 import ast
 from pathlib import Path
-import sys
-import types
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +11,6 @@ from lightllm.common.attention.backend.backends.gqa.gqa_intxkv import IntXKVAttC
 from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
 import lightllm.platform as platform_pkg
 from lightllm.platform import ops as ops_mod
-from lightllm.platform import plugin as plugin_mod
 from lightllm.platform.backend import (
     DeviceCapabilities,
     HardwareBackend,
@@ -23,8 +20,7 @@ from lightllm.platform.backend import (
 from lightllm.platform.backends.ascend import AscendBackend
 from lightllm.platform.backends.cuda_like import CudaBackend, MusaBackend
 from lightllm.platform.ops import OpDispatcher, platform_op
-from lightllm.platform.plugin import load_plugins
-from lightllm.platform.registry import PlatformRegistry
+from lightllm.platform.plugins import ExtraPlugin
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs.start_args_type import StartArgs
 from unit_tests.common.attention.build_info import build_info, gqa_att
@@ -38,7 +34,6 @@ def test_cli_hardware_platform_and_extra_plugins_roundtrip():
     assert default_args.hardware_platform == "cuda"
     assert default_args.extra_plugins is None
 
-    # 外部硬件平台名不再受 choices=["cuda", "musa"] 写死限制
     parsed = parser.parse_args(
         [
             "--model_dir",
@@ -54,57 +49,46 @@ def test_cli_hardware_platform_and_extra_plugins_roundtrip():
     assert start_args.extra_plugins == "fast_ops,custom_att"
 
 
-def test_registry_register_load_and_validation(monkeypatch):
-    # 直接实例化独立的 PlatformRegistry，无需 monkeypatch 全局状态
-    registry = PlatformRegistry()
-    assert registry.has(name="fake") is False
+def test_resolve_backend_cls_and_unknown_platform():
+    assert platform_pkg._resolve_backend_cls(platform_name="cuda") is CudaBackend
+    assert platform_pkg._resolve_backend_cls(platform_name="musa") is MusaBackend
+    assert platform_pkg._resolve_backend_cls(platform_name="ascend") is AscendBackend
 
-    mod = types.ModuleType("_test_platform_reg_mod")
+    with pytest.raises(ValueError, match="Unsupported hardware platform"):
+        platform_pkg._resolve_backend_cls(platform_name="missing")
 
-    class _GoodBackend(HardwareBackend):
-        platform_name = "fake"
 
-    class _NotBackend:
-        pass
+def test_load_extra_plugins_order_dedupe_and_fail_fast(monkeypatch):
+    events: list[str] = []
 
-    class _WrongNameBackend(HardwareBackend):
-        platform_name = "other"
+    class _TrackedPlugin(ExtraPlugin):
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
 
-    mod.GoodBackend = _GoodBackend
-    mod.NotBackend = _NotBackend
-    mod.NotClass = object()
-    mod.WrongNameBackend = _WrongNameBackend
-    monkeypatch.setitem(dic=sys.modules, name="_test_platform_reg_mod", value=mod)
+        def register(self) -> None:
+            events.append(f"register:{self._tag}")
 
-    registry.register(name="fake", backend="_test_platform_reg_mod:GoodBackend")
-    assert registry.has(name="fake") is True
-    assert registry.load_backend_cls(name="fake") is _GoodBackend
+    registry = {"plugin_a": _TrackedPlugin("a"), "plugin_b": _TrackedPlugin("b")}
 
-    with pytest.raises(ValueError, match="already registered"):
-        registry.register(name="fake", backend="_test_platform_reg_mod:GoodBackend")
-    with pytest.raises(ValueError, match="module.path:ClassName"):
-        registry.register(name="bad_fmt", backend="pkg.mod.FakeBackend")
-    with pytest.raises(RuntimeError, match="not registered"):
-        registry.load_backend_cls(name="missing")
+    def _fake_resolve(*, name: str) -> ExtraPlugin:
+        if name not in registry:
+            raise ValueError(f"Unknown extra plugin {name!r}")
+        return registry[name]
 
-    registry.register(name="not_sub", backend="_test_platform_reg_mod:NotBackend")
-    registry.register(name="not_cls", backend="_test_platform_reg_mod:NotClass")
-    registry.register(name="wrong_name", backend="_test_platform_reg_mod:WrongNameBackend")
-    with pytest.raises(TypeError, match="HardwareBackend subclass"):
-        registry.load_backend_cls(name="not_sub")
-    with pytest.raises(TypeError, match="HardwareBackend subclass"):
-        registry.load_backend_cls(name="not_cls")
-    with pytest.raises(ValueError, match="does not match"):
-        registry.load_backend_cls(name="wrong_name")
+    # 默认无注册插件代理时直接报未知插件
+    with pytest.raises(ValueError, match="Unknown extra plugin"):
+        platform_pkg._load_extra_plugins(raw_names="unknown_p")
 
-    # 验证默认注册表内置包含 cuda 与 musa
-    PlatformRegistry.get_default.cache_clear()
-    try:
-        default_registry = PlatformRegistry.get_default()
-        assert default_registry.has(name="cuda") is True
-        assert default_registry.has(name="musa") is True
-    finally:
-        PlatformRegistry.get_default.cache_clear()
+    monkeypatch.setattr(target=platform_pkg, name="_resolve_extra_plugin", value=_fake_resolve)
+
+    # 缺少任一插件时，前序插件不得产生注册副作用
+    with pytest.raises(ValueError, match="missing_p"):
+        platform_pkg._load_extra_plugins(raw_names="plugin_a,missing_p")
+    assert events == []
+
+    # 合法 CLI 列表严格按顺序保序去重执行 register()
+    platform_pkg._load_extra_plugins(raw_names="plugin_a, plugin_b, plugin_a")
+    assert events == ["register:a", "register:b"]
 
 
 def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(monkeypatch):
@@ -194,51 +178,7 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
     assert op_with_all(8) == "all_v2:8"
 
 
-def test_load_plugins_order_dedupe_and_fail_fast(monkeypatch):
-    events: list[str] = []
-
-    def _make_loader(tag: str):
-        def _load():
-            events.append(f"load:{tag}")
-
-            def _register() -> None:
-                events.append(f"run:{tag}")
-
-            return _register
-
-        return _load
-
-    # 故意以与指定顺序相反返回 entry_points，验证严格按入参顺序加载并去重
-    fake_eps = _FakeEntryPoints(
-        [
-            _FakeEntryPoint(name="plugin_b", group="lightllm.plugins", loader=_make_loader("b")),
-            _FakeEntryPoint(name="plugin_a", group="lightllm.plugins", loader=_make_loader("a")),
-        ]
-    )
-    monkeypatch.setattr(target=plugin_mod, name="entry_points", value=lambda: fake_eps)
-
-    # 缺少任一插件时必须在加载任何前序插件之前报错（零副作用）
-    with pytest.raises(RuntimeError, match="missing_p"):
-        load_plugins(names="plugin_a,missing_p")
-    assert events == []
-
-    # 合法列表严格按传入顺序加载并去重
-    load_plugins(names="plugin_a, plugin_b, plugin_a")
-    assert events == ["load:a", "run:a", "load:b", "run:b"]
-
-    # 重名 entry point 必须在加载前拦截
-    dup_eps = _FakeEntryPoints(
-        [
-            _FakeEntryPoint(name="dup", group="lightllm.plugins", loader=lambda: (lambda: None)),
-            _FakeEntryPoint(name="dup", group="lightllm.plugins", loader=lambda: (lambda: None)),
-        ]
-    )
-    monkeypatch.setattr(target=plugin_mod, name="entry_points", value=lambda: dup_eps)
-    with pytest.raises(RuntimeError, match="Duplicate plugin"):
-        load_plugins(names="dup")
-
-
-def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monkeypatch):
+def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugin_proxy(monkeypatch):
     monkeypatch.setattr(target=selector, name="_REGISTRY", value=dict(selector._REGISTRY))
     monkeypatch.setattr(target=selector, name="runtime_is_available", value=lambda **kwargs: True)
 
@@ -246,7 +186,6 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
     extra_loaded_count = 0
     available = False
 
-    PlatformRegistry.get_default.cache_clear()
     platform_pkg.get_hardware_backend.cache_clear()
     try:
 
@@ -261,8 +200,6 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
         @platform_op(register_as_all=True)
         def e2e_fallback(x: int) -> str:
             return f"all_fallback:{x}"
-
-        fake_backend_mod = types.ModuleType("_test_e2e_ascend_backend")
 
         class _FakeAscendBackend(HardwareBackend):
             platform_name = "ascend"
@@ -283,44 +220,32 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
                     ),
                 )
 
-        fake_backend_mod.AscendBackend = _FakeAscendBackend
-        monkeypatch.setitem(dic=sys.modules, name="_test_e2e_ascend_backend", value=fake_backend_mod)
+        class _FastAscendExtraPlugin(ExtraPlugin):
+            def register(self) -> None:
+                nonlocal extra_loaded_count
+                extra_loaded_count += 1
+                e2e_act.register(platforms=("ascend",), replace=True)(lambda x: f"fast_ascend_act:{x}")
+                selector.register_attention_backend(
+                    att_config_cls=GQAAttConfig,
+                    phase="prefill",
+                    name="ascend_fa",
+                    backend_classes=_FakePrefillAttentionBackend,
+                    prepend_auto_priority=True,
+                )
 
-        def _register_ascend_platform() -> None:
-            PlatformRegistry.get_default().register(name="ascend", backend="_test_e2e_ascend_backend:AscendBackend")
-            e2e_norm.register(platforms=("ascend",))(lambda x: f"ascend_norm:{x}")
-            e2e_act.register(platforms=("ascend",))(lambda x: f"ascend_act:{x}")
-            selector.register_attention_backend(
-                att_config_cls=GQAAttConfig,
-                phase="prefill",
-                name="ascend_fa",
-                backend_classes=_FakePrefillAttentionBackend,
-                prepend_auto_priority=True,
-            )
+        e2e_norm.register(platforms=("ascend",))(lambda x: f"ascend_norm:{x}")
+        e2e_act.register(platforms=("ascend",))(lambda x: f"ascend_act:{x}")
 
-        def _register_fast_extra() -> None:
-            nonlocal extra_loaded_count
-            extra_loaded_count += 1
-            e2e_act.register(platforms=("ascend",), replace=True)(lambda x: f"fast_ascend_act:{x}")
-
-        fake_eps = _FakeEntryPoints(
-            [
-                _FakeEntryPoint(name="ascend", group="lightllm.plugins", loader=lambda: _register_ascend_platform),
-                _FakeEntryPoint(name="ascend_fast", group="lightllm.plugins", loader=lambda: _register_fast_extra),
-                _FakeEntryPoint(name="broken", group="lightllm.plugins", loader=lambda: (lambda: None)),
-            ]
-        )
-        monkeypatch.setattr(target=plugin_mod, name="entry_points", value=lambda: fake_eps)
-
-        # 插件入口忘记注册对应平台时直接报错
         monkeypatch.setattr(
             target=platform_pkg,
-            name="get_env_start_args",
-            value=lambda: SimpleNamespace(hardware_platform="broken", extra_plugins=None),
+            name="_resolve_backend_cls",
+            value=lambda *, platform_name: _FakeAscendBackend,
         )
-        with pytest.raises(RuntimeError, match="not registered"):
-            platform_pkg.get_hardware_backend()
-
+        monkeypatch.setattr(
+            target=platform_pkg,
+            name="_resolve_extra_plugin",
+            value=lambda *, name: _FastAscendExtraPlugin(),
+        )
         monkeypatch.setattr(
             target=platform_pkg,
             name="get_env_start_args",
@@ -338,9 +263,8 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
         assert init_count == 1
         assert extra_loaded_count == 0
 
-        # 第二次恢复可用后（平台已注册不再重复加载平台插件），加载 extra_plugins 并缓存单例
+        # 硬件可用时成功初始化、加载 extra plugin 代理类并缓存单例
         available = True
-
         first = platform_pkg.get_hardware_backend()
         second = platform_pkg.get_hardware_backend()
         assert first is second
@@ -351,12 +275,12 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
         assert first.runtime.dist_backend == "hccl"
         assert first.capabilities.default_pd_trans_mode == "hccl"
 
-        # 验证算子分发：norm 走平台插件，act 被 --extra_plugins 以 replace=True 替换，fallback 回退 "all"
+        # 验证算子分发：norm 走平台实现，act 被扩展插件代理替换，fallback 回退 "all"
         assert e2e_norm(4) == "ascend_norm:4"
         assert e2e_act(4) == "fast_ascend_act:4"
         assert e2e_fallback(4) == "all_fallback:4"
 
-        # 验证外部平台插件注册的 Attention Backend 直接进入 BackendSelector
+        # 验证扩展插件注册的 Attention Backend 直接进入 BackendSelector
         gqa_cfg = gqa_att(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
         args = SimpleNamespace(att_backend={}, mtp_step=0, enable_ep_moe=False)
         selected = selector.BackendSelector(args, build_info=build_info()).select(
@@ -367,7 +291,6 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
         assert isinstance(selected, _FakePrefillAttentionBackend)
     finally:
         platform_pkg.get_hardware_backend.cache_clear()
-        PlatformRegistry.get_default.cache_clear()
 
 
 def test_register_attention_backend_in_selector(monkeypatch):
@@ -742,21 +665,3 @@ class _FakeGraph(HardwareBackendGraph):
 
     def is_capturing(self) -> bool:
         return False
-
-
-class _FakeEntryPoints:
-    def __init__(self, entries) -> None:
-        self._entries = list(entries)
-
-    def select(self, *, group: str):
-        return [entry for entry in self._entries if entry.group == group]
-
-
-class _FakeEntryPoint:
-    def __init__(self, *, name: str, group: str, loader) -> None:
-        self.name = name
-        self.group = group
-        self._loader = loader
-
-    def load(self):
-        return self._loader()

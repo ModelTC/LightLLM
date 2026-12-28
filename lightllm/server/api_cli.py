@@ -1065,7 +1065,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--hardware_platform",
         type=str,
         default="cuda",
-        help="""Hardware platform name (e.g. cuda, musa, or an installed platform plugin).""",
+        help="""Hardware platform name (e.g. cuda, musa, ascend).""",
     )
     parser.add_argument(
         "--enable_torch_fallback",
@@ -1105,8 +1105,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--extra_plugins",
         type=str,
         default=None,
-        help="""Extra plugin(s) to load at startup, comma-separated names.
-                Each name must match an entry point in group 'lightllm.plugins'.""",
+        help="""Extra plugin proxy name(s) to load at startup, comma-separated.""",
     )
     return parser
 

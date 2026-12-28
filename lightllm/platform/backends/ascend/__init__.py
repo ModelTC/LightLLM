@@ -1,8 +1,8 @@
 """昇腾 Ascend NPU 硬件后端占位实现。
 
 设计初衷：预先保留 ``lightllm/platform/backends/ascend/`` 目录结构与最小 ``HardwareBackend`` 骨架，
-便于后续逐步补齐 NPU 能力探测、算子覆盖与 Attention 后端；当前暂不在 ``register_builtin_platforms``
-中默认注册，避免抢占外部 ``lightllm.plugins`` 插件入口。
+便于后续逐步补齐 NPU 能力探测、算子覆写与 Attention 后端；仅在 ``--hardware_platform ascend``
+时按需导入，不影响 CUDA 环境启动。
 """
 
 from __future__ import annotations
