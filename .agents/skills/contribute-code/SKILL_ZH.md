@@ -30,7 +30,7 @@ description: 编写或修改 LightLLM 的 Python 代码、推理后端、Triton 
 
 - 同一服务内进程间的 ZMQ 通道遵循 [D-06 内部通信](references/service-internal-ipc_zh.md)。
 - 修改 Triton kernel、参数或调用时检查 [D-08 至 D-11 寻址与特化](references/triton_zh.md)。
-- 设计优化路径、attention backend、协议、多态接口、节点内 RPyC 调用或模块层级排布时参考 [S-01 至 S-08 设计规则](references/design_zh.md)。
+- 设计优化路径、attention backend、协议、多态接口、节点内 RPyC 调用、模块层级排布或接口取舍时参考 [S-01 至 S-09 设计规则](references/design_zh.md)。
 
 ## 验证
 

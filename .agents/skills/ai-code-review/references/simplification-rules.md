@@ -252,3 +252,35 @@ class DeviceStream(Protocol): ...
 - **Exceptions.** (1) Direct inheritance (`class Sub(Base)`) still requires the base class to be defined before its subclass at runtime; (2) Small flat data-only modules, or untouched legacy files (never reorder legacy code outside the current diff).
 
 <!-- Add further cases using the format “### S-09. …” -->
+
+### S-09. Remove unused interfaces in new code; document the rationale when deliberately reserved
+
+- **Signals.** Newly added methods, properties, module-level pass-through wrappers, empty config classes, or `__all__` exports have **no callers in production paths**—for example, `list_*`, `get_*`, or `discover_*` helpers added purely for symmetry or "just in case", or helpers only exercised by unit tests.
+- **Problem.** Unused public interfaces inflate API surface area, add reading noise, create accidental compatibility burdens during future refactors, and often overlap with `D-03` (keeping test-only code out of production).
+- **Recommendation**
+  1. **Delete by default.** Audit every newly introduced public method and function; if it has no production caller and no clear reservation purpose, remove it (along with tests that existed solely to cover it).
+  2. **Document deliberate extension points.** When an interface is intentionally reserved for incremental rollout, external plugins, or subclass hooks, keeping it is acceptable **only with a clear Chinese docstring/comment** explaining its design intent, expected callers, and why it is retained.
+
+```python
+# Avoid: adding unused ornamental helpers or one-line wrappers with no production caller.
+class PlatformRegistry:
+    def list_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._backends.keys()))
+
+
+# Prefer 1: delete it until an actual caller needs it.
+# Prefer 2: if deliberately reserved as an extension hook, document its design intent clearly.
+class HardwareBackendRuntime(ABC):
+    def dist_init_kwargs(self, target_device: torch.device) -> dict[str, Any]:
+        """返回传递给 init_process_group 的平台专属附加参数。
+
+        设计初衷：供 HCCL 等需额外传 pg_options 或 device_id 的后端子类覆写，无需复制建组流程；
+        CUDA 默认返回空字典以避免触发 device-bound split 影响 RL 动态建组。
+        """
+        return {}
+```
+
+- **Trade-offs.** Prefer YAGNI: adding a 3-line method later when a real caller appears is cheaper than carrying dead API surface today.
+- **Exceptions.** (1) Methods required to satisfy an ABC or `Protocol` contract; (2) External protocol, CLI, HTTP, or entry-point callbacks; (3) Untouched legacy code outside the current diff.
+
+<!-- Add further cases using the format “### S-10. …” -->
