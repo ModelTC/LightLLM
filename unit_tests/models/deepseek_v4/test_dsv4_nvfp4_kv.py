@@ -327,17 +327,20 @@ def test_two_microbatch_graphs_replay_serially_with_shared_scratch(ratio: int):
             manager = make_runtime(backend=backend).attention_backend_manager
 
         def run(
-            step: InferStateInfo,
+            steps: tuple[InferStateInfo, ...],
             backend: NVFP4CxSWAPrefillBackend | NVFP4CxSWADecodeBackend = backend,
             q: torch.Tensor = q,
             pool: tuple[torch.Tensor, torch.Tensor | None] = pool,
             params: dict[str, torch.Tensor | int | float | None] = params,
         ):
-            return backend.forward(
-                infer_state=step,
-                att_metadata=step.att_metadata[backend.att_config],
-                att_inputs=inputs(q=q, pool=pool, params=params),
-                out=torch.empty_like(q),
+            step = steps[0]
+            return (
+                backend.forward(
+                    infer_state=step,
+                    att_metadata=step.att_metadata[backend.att_config],
+                    att_inputs=inputs(q=q, pool=pool, params=params),
+                    out=torch.empty_like(q),
+                ),
             )
 
         graph = CudaGraph(
@@ -347,7 +350,7 @@ def test_two_microbatch_graphs_replay_serially_with_shared_scratch(ratio: int):
             max_batch_size=5,
             max_len_in_batch=16384,
         )
-        graph.capture_decode(decode_func=run, infer_state=make_step(backend=backend, params=params))
+        graph.capture_decode(decode_func=run, infer_states=(make_step(backend=backend, params=params),))
         # Keep the cache allocation alive for the entire CUDA Graph lifetime.
         cases.append((backend, q, decoded, extra_decoded, params, graph, pool))
 
@@ -363,7 +366,7 @@ def test_two_microbatch_graphs_replay_serially_with_shared_scratch(ratio: int):
                 if length == 1:
                     params["extra_indices"][0].fill_(-1)
             # Production prepares fresh metadata outside capture and copies it on replay.
-            results.append(graph.replay(infer_state=make_step(backend=backend, params=params)))
+            results.append(graph.replay(infer_states=(make_step(backend=backend, params=params),))[0])
         for out, (_, q, decoded, extra_decoded, params, _, _) in zip(results, cases):
             torch.testing.assert_close(
                 actual=out[:, :16],
