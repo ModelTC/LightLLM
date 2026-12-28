@@ -19,6 +19,7 @@ from lightllm.platform.backend import (
     HardwareBackendGraph,
     HardwareBackendRuntime,
 )
+from lightllm.platform.backends.ascend import AscendBackend
 from lightllm.platform.backends.cuda_like import CudaBackend, MusaBackend
 from lightllm.platform.ops import (
     OpDispatcher,
@@ -675,6 +676,34 @@ def test_cuda_like_capabilities_and_runtime_parse(monkeypatch):
         runtime._parse(True)
     with pytest.raises(ValueError, match="Expected device type"):
         runtime._parse("cpu")
+
+
+def test_ascend_backend_placeholder_capabilities_and_runtime(monkeypatch):
+    # 未安装 torch_npu 时安全降级，不抛异常
+    unavail = AscendBackend()
+    assert unavail.name == "ascend"
+    assert unavail.runtime.device_type == "npu"
+    assert unavail.runtime.dist_backend == "hccl"
+    assert unavail.capabilities == DeviceCapabilities(
+        supports_bf16=False,
+        supports_fp8=False,
+        supports_nvfp4=False,
+        supports_tma=False,
+        supports_graph=False,
+        default_pd_trans_mode="hccl",
+    )
+
+    # 模拟 torch_npu 可用时返回对应能力画像
+    monkeypatch.setattr(target=unavail.runtime.__class__, name="is_available", value=lambda self: True)
+    avail = AscendBackend()
+    assert avail.capabilities == DeviceCapabilities(
+        supports_bf16=True,
+        supports_fp8=False,
+        supports_nvfp4=False,
+        supports_tma=False,
+        supports_graph=True,
+        default_pd_trans_mode="hccl",
+    )
 
 
 def test_platform_package_has_no_upward_imports_or_module_globals():

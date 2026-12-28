@@ -15,33 +15,6 @@ from typing import Optional
 from lightllm.platform.backend import HardwareBackend
 
 
-@dataclass(frozen=True)
-class PlatformSpec:
-    """单个硬件平台的延迟加载规格描述。"""
-
-    # 硬件平台注册名（例如 "cuda"、"musa"、"ascend"），与启动参数 hardware_platform 匹配
-    name: str
-    # 后端类延迟加载路径，格式为 "module.path:ClassName"，由 load_backend_cls 动态导入并校验
-    backend: str
-
-    def load_backend_cls(self) -> type[HardwareBackend]:
-        """按 ``module.path:ClassName`` 动态导入后端类，并校验其继承关系与 ``platform_name`` 一致性。"""
-        module_name, class_name = self.backend.rsplit(":", 1)
-        module = importlib.import_module(module_name)
-        backend_cls = getattr(module, class_name)
-        if not isinstance(backend_cls, type) or not issubclass(backend_cls, HardwareBackend):
-            raise TypeError(f"Platform {self.name!r} backend {self.backend!r} must be a HardwareBackend subclass.")
-
-        platform_name = getattr(backend_cls, "platform_name", None)
-        if platform_name != self.name:
-            raise ValueError(
-                f"Registered platform {self.name!r} does not match "
-                f"{backend_cls.__name__}.platform_name {platform_name!r}."
-            )
-
-        return backend_cls
-
-
 class PlatformRegistry:
     """内聚管理已注册的硬件平台规格表。
 
@@ -77,6 +50,34 @@ class PlatformRegistry:
         return tuple(sorted(self._platforms.keys()))
 
 
+@dataclass(frozen=True)
+class PlatformSpec:
+    """单个硬件平台的延迟加载规格描述。"""
+
+    # 硬件平台注册名（例如 "cuda"、"musa"、"ascend"），与启动参数 hardware_platform 匹配
+    name: str
+    # 后端类延迟加载路径，格式为 "module.path:ClassName"，由 load_backend_cls 动态导入并校验
+    backend: str
+
+    def load_backend_cls(self) -> type[HardwareBackend]:
+        """按 ``module.path:ClassName`` 动态导入后端类，并校验其继承关系与 ``platform_name`` 一致性。"""
+        module_name, class_name = self.backend.rsplit(":", 1)
+        module = importlib.import_module(module_name)
+        backend_cls = getattr(module, class_name)
+        if not isinstance(backend_cls, type) or not issubclass(backend_cls, HardwareBackend):
+            raise TypeError(f"Platform {self.name!r} backend {self.backend!r} must be a HardwareBackend subclass.")
+
+        platform_name = getattr(backend_cls, "platform_name", None)
+        if platform_name != self.name:
+            raise ValueError(
+                f"Registered platform {self.name!r} does not match "
+                f"{backend_cls.__name__}.platform_name {platform_name!r}."
+            )
+
+        return backend_cls
+
+
+# --- 进程级默认注册表与便捷入口 ---
 @lru_cache(maxsize=1)
 def get_platform_registry() -> PlatformRegistry:
     """获取进程级默认 ``PlatformRegistry`` 单例，并在首次访问时自动灌入内置平台（cuda / musa）。"""

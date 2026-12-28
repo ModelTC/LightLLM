@@ -17,22 +17,7 @@ from lightllm.platform.ops import OpRegistry, get_op_registry
 from lightllm.platform.registry import PlatformRegistry, get_platform_registry
 
 
-class PlatformPluginConfig(TypedDict, total=False):
-    """声明式外部硬件平台插件入口（``lightllm.platform_plugins``）的返回配置契约。"""
-
-    # 硬件后端延迟加载路径（格式 "module.path:ClassName"），未提前调用 register_platform 时由加载器自动注册
-    backend: str
-    # 需要按顺序导入以注册算子覆盖与 Attention Backend 的模块路径列表或逗号分隔字符串
-    modules: str | Iterable[str]
-
-
-class ExtraPluginConfig(TypedDict, total=False):
-    """声明式扩展优化插件入口（``lightllm.extra_plugins``）的返回配置契约。"""
-
-    # 需要按顺序导入以注册扩展算子或 Attention Backend 的模块路径列表或逗号分隔字符串
-    modules: str | Iterable[str]
-
-
+# --- 插件发现与加载入口 ---
 def discover_platform_plugins() -> dict[str, list[EntryPoint]]:
     """仅读取 ``lightllm.platform_plugins`` entry point 元数据，不提前导入任何插件模块。
 
@@ -159,6 +144,24 @@ def load_extra_plugins(
             importlib.import_module(module_name)
 
 
+# --- 插件返回配置契约 ---
+class PlatformPluginConfig(TypedDict, total=False):
+    """声明式外部硬件平台插件入口（``lightllm.platform_plugins``）的返回配置契约。"""
+
+    # 硬件后端延迟加载路径（格式 "module.path:ClassName"），未提前调用 register_platform 时由加载器自动注册
+    backend: str
+    # 需要按顺序导入以注册算子覆盖与 Attention Backend 的模块路径列表或逗号分隔字符串
+    modules: str | Iterable[str]
+
+
+class ExtraPluginConfig(TypedDict, total=False):
+    """声明式扩展优化插件入口（``lightllm.extra_plugins``）的返回配置契约。"""
+
+    # 需要按顺序导入以注册扩展算子或 Attention Backend 的模块路径列表或逗号分隔字符串
+    modules: str | Iterable[str]
+
+
+# --- 私有辅助函数 ---
 def _dedupe_str_tuple(value: Any) -> tuple[str, ...]:
     """将逗号分隔字符串或字符串序列规范化为保序去重元组，忽略空白项。"""
     if value is None:

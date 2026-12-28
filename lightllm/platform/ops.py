@@ -27,41 +27,7 @@ _R = TypeVar("_R")
 _FuncT = TypeVar("_FuncT", bound=Callable[..., Any])
 
 
-class OpDispatcher(Generic[_P, _R]):
-    """原地算子分派器。
-
-    设计初衷：在算子原文件原地替换原函数句柄，通过 ``Generic[_P, _R]`` 完整保留原函数的参数与返回值
-    类型签名（同时兼容 Triton ``Autotuner`` 这类缺少 ``__name__`` 的可调用对象）。默认直接转发到原模块实现，
-    启动期由 ``OpRegistry`` 一次性重绑定 ``_active``，使推理热路径无需查字典。
-    """
-
-    def __init__(
-        self,
-        *,
-        name: str,
-        default_fn: Callable[_P, _R],
-        default_platforms: Optional[tuple[str, ...]] = None,
-    ) -> None:
-        self.name = name
-        self.default_fn = default_fn
-        self.default_platforms = default_platforms
-        self._active: Callable[_P, _R] = default_fn
-        assigned = tuple(attr for attr in functools.WRAPPER_ASSIGNMENTS if hasattr(default_fn, attr))
-        functools.update_wrapper(self, default_fn, assigned=assigned)
-
-    @property
-    def active_impl(self) -> Callable[_P, _R]:
-        """返回当前已绑定的实际执行函数（主要用于启动诊断与单测校验）。"""
-        return self._active
-
-    def bind(self, impl: Callable[_P, _R]) -> None:
-        """更新当前分派器绑定的目标实现，由所属 ``OpRegistry`` 在激活或热注册时调用。"""
-        self._active = impl
-
-    def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
-        return self._active(*args, **kwargs)
-
-
+# --- 核心算子注册表与分派器 ---
 class OpRegistry:
     """内聚管理原地算子分派器、平台覆盖表、当前激活平台与扩展插件作用域。
 
@@ -231,6 +197,42 @@ class OpRegistry:
         dispatcher.bind(impl=dispatcher.default_fn)
 
 
+class OpDispatcher(Generic[_P, _R]):
+    """原地算子分派器。
+
+    设计初衷：在算子原文件原地替换原函数句柄，通过 ``Generic[_P, _R]`` 完整保留原函数的参数与返回值
+    类型签名（同时兼容 Triton ``Autotuner`` 这类缺少 ``__name__`` 的可调用对象）。默认直接转发到原模块实现，
+    启动期由 ``OpRegistry`` 一次性重绑定 ``_active``，使推理热路径无需查字典。
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        default_fn: Callable[_P, _R],
+        default_platforms: Optional[tuple[str, ...]] = None,
+    ) -> None:
+        self.name = name
+        self.default_fn = default_fn
+        self.default_platforms = default_platforms
+        self._active: Callable[_P, _R] = default_fn
+        assigned = tuple(attr for attr in functools.WRAPPER_ASSIGNMENTS if hasattr(default_fn, attr))
+        functools.update_wrapper(self, default_fn, assigned=assigned)
+
+    @property
+    def active_impl(self) -> Callable[_P, _R]:
+        """返回当前已绑定的实际执行函数（主要用于启动诊断与单测校验）。"""
+        return self._active
+
+    def bind(self, impl: Callable[_P, _R]) -> None:
+        """更新当前分派器绑定的目标实现，由所属 ``OpRegistry`` 在激活或热注册时调用。"""
+        self._active = impl
+
+    def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        return self._active(*args, **kwargs)
+
+
+# --- 进程级默认注册表与便捷入口 ---
 @lru_cache(maxsize=1)
 def get_op_registry() -> OpRegistry:
     """获取进程级默认 ``OpRegistry`` 单例，供模块级装饰器与启动初始化共用。"""
@@ -286,6 +288,7 @@ def get_op_dispatcher(name: str) -> OpDispatcher[..., Any]:
     return get_op_registry().get_dispatcher(name=name)
 
 
+# --- 私有辅助结构与占位实现 ---
 @dataclass(frozen=True)
 class _OpOverride:
     # 登记的算子覆盖实现函数，由 OpRegistry._bind_dispatcher 在激活平台时绑定
