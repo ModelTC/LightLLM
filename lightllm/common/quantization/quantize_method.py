@@ -2,7 +2,7 @@ import torch
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from lightllm.utils.dist_utils import get_current_device_id
-from typing import Optional, List, Tuple
+from typing import Any, Optional, List, Tuple
 
 
 @dataclass
@@ -105,6 +105,10 @@ class QuantizationMethod(ABC):
             return
         weight_pack.weight_zero_point.copy_(weight_zero_point)
         weight_pack.load_ok[2] = True
+        return
+
+    def finalize_moe_weight(self, moe_weight: Any) -> None:
+        """权重加载完成后的可选后处理钩子（例如 SM90 FlashInfer GIN 权重重排）。"""
         return
 
     def _check_weight_need_quanted(self, weight: torch.Tensor) -> bool:

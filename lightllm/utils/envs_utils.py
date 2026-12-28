@@ -1,4 +1,5 @@
 import os
+from typing import Optional
 import json
 import uuid
 from easydict import EasyDict
@@ -549,6 +550,23 @@ def get_model_grammar_cache_max_entry_bytes() -> int:
     实际生效值为与 ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES`` 的较小值。
     """
     return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=0)
+
+
+def get_flashinfer_moe_tree() -> Optional[str]:
+    """可选覆盖 SM90 FlashInfer MegaMoE 包搜索路径 ``LIGHTLLM_FLASHINFER_MOE_TREE``（默认不覆盖，重启生效）。"""
+    raw = os.getenv("LIGHTLLM_FLASHINFER_MOE_TREE", "").strip()
+    return raw or None
+
+
+def get_flashinfer_gin_symm_arena_mb() -> Optional[int]:
+    """单机无 nvshmem4py 时，PyTorch ``_symmetric_memory`` NVLink 内存池容量（MB），由 ``LIGHTLLM_FI_GIN_SYMM_ARENA_MB`` 控制（默认按容量自动选择，重启生效）。"""
+    raw = os.getenv("LIGHTLLM_FI_GIN_SYMM_ARENA_MB", "").strip()
+    if not raw:
+        return None
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"LIGHTLLM_FI_GIN_SYMM_ARENA_MB must be > 0, got {val}")
+    return val
 
 
 @lru_cache(maxsize=None)

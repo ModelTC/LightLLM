@@ -17,7 +17,7 @@ from .deepgemm import (
     get_mk_alignment_for_contiguous_layout,
     set_mk_alignment_for_contiguous_layout,
 )
-from .entry import fused_experts
+from .entry import fused_experts, prepare_ep_moe_weights
 from .fp4_mega import mega_moe_impl, use_sm100_mega_moe
 from .prefill_decode_overlap import fused_experts_overlap_impl
 from .prefill_decode_sync import fused_experts_impl
@@ -37,6 +37,7 @@ __all__ = [
     "get_ep_num_sms",
     "get_mk_alignment_for_contiguous_layout",
     "mega_moe_impl",
+    "prepare_ep_moe_weights",
     "quantize_fused_experts_input",
     "set_mk_alignment_for_contiguous_layout",
     "use_sm100_mega_moe",
