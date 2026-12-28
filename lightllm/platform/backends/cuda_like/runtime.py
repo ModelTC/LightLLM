@@ -1,7 +1,8 @@
-from typing import Any, ContextManager, Optional, Tuple
+from typing import Any, ContextManager, Optional
 
 import torch
-from lightllm.platform.base.runtime import DeviceLike, HardwareBackendRuntime
+
+from lightllm.platform.backend import DeviceLike, HardwareBackendRuntime
 
 
 class CudaLikeRuntime(HardwareBackendRuntime):
@@ -13,7 +14,7 @@ class CudaLikeRuntime(HardwareBackendRuntime):
     def dist_backend(self) -> str:
         return "nccl"
 
-    def mem_get_info(self, device: DeviceLike) -> Tuple[int, int]:
+    def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
         return torch.cuda.mem_get_info(self._parse(device))
 
     def get_device_properties(self, device: DeviceLike) -> Any:
@@ -36,18 +37,18 @@ class CudaLikeRuntime(HardwareBackendRuntime):
     def set_device(self, device: DeviceLike) -> None:
         torch.cuda.set_device(self._parse(device))
 
-    def create_stream(self, **kwargs: Any) -> Any:
+    def create_stream(self, **kwargs: Any) -> torch.cuda.Stream:
         return torch.cuda.Stream(**kwargs)
 
-    def stream(self, stream: Any) -> ContextManager[Any]:
+    def stream(self, stream: Any) -> ContextManager[None]:
         return torch.cuda.stream(stream)
 
-    def current_stream(self, device_id: Optional[int] = None) -> Any:
+    def current_stream(self, device_id: Optional[int] = None) -> torch.cuda.Stream:
         if device_id is None:
             device_id = self.current_device()
         return torch.cuda.current_stream(device_id)
 
-    def create_event(self, **kwargs: Any) -> torch.Event:
+    def create_event(self, **kwargs: Any) -> torch.cuda.Event:
         return torch.cuda.Event(**kwargs)
 
     def synchronize(self, device: Optional[DeviceLike] = None) -> None:

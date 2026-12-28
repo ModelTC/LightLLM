@@ -1065,8 +1065,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--hardware_platform",
         type=str,
         default="cuda",
-        choices=["cuda", "musa"],
-        help="""Hardware platform: cuda | musa""",
+        help="""Hardware platform name (e.g. cuda, musa, or an installed platform plugin).""",
     )
     parser.add_argument(
         "--enable_torch_fallback",
@@ -1103,18 +1102,11 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                 A NVTX range named 'LIGHTLLM_PROFILE' will be added within the profiling range.""",
     )
     parser.add_argument(
-        "--extra_ops",
+        "--extra_plugins",
         type=str,
         default=None,
-        help="""Extra ops plugin(s) to load at startup, comma-separated names.
-                Each name must match a pip-installed plugin.""",
-    )
-    parser.add_argument(
-        "--extra_att",
-        type=str,
-        default=None,
-        help="""Extra att plugin(s) to load at startup, comma-separated names.
-                Each name must match a pip-installed plugin.""",
+        help="""Extra plugin(s) to load at startup, comma-separated names.
+                Each name must match an entry point in group 'lightllm.extra_plugins'.""",
     )
     return parser
 

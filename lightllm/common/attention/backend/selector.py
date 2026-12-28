@@ -574,6 +574,83 @@ class BackendSelector:
         return triton_fallback
 
 
+def register_attention_backend(
+    *,
+    att_config_cls: type,
+    phase: str,
+    name: str,
+    backend_classes: Union[type, Sequence[type]],
+    prepend_auto_priority: bool = False,
+    prepend_mtp_decode_auto_priority: bool = False,
+    replace: bool = False,
+) -> None:
+    """向现有 AttConfig 族动态注册额外或硬件平台专属的 attention backend。
+
+    设计初衷：复用 ``BackendSelector`` 既有的 ``AttConfig`` 分族、多实现回退、配置兼容性检查与
+    子进程 runtime 检查体系，避免在 ``lightllm/platform`` 中维护第二套割裂的注意力注册表。
+    外部硬件平台插件或 ``--extra_plugins`` 插件可调用本函数向 ``_REGISTRY`` 注入新的 prefill/decode
+    实现，使模型无需修改代码即可通过 ``auto`` 或 ``--att_backend FAMILY.PHASE=NAME`` 选中它。
+
+    实现契约：
+    - 写入时复制阶段字典并重建不可变 ``Family``，避免原地修改已有条目；
+    - 登记期即校验阶段基类（``PrefillAttentionBackend`` / ``DecodeAttentionBackend``），提前暴露误配；
+    - 置顶 auto 优先级时同时兼容固定元组与按 ``att_config`` 动态计算的 ``Callable`` 优先级函数。
+    """
+    if phase not in PHASES:
+        raise ValueError(f"phase must be one of {PHASES}, got {phase!r}")
+    family = _REGISTRY.get(att_config_cls)
+    if family is None:
+        raise KeyError(f"AttConfig class {att_config_cls!r} is not registered in BackendSelector.")
+    if not isinstance(name, str) or not name.strip() or name != name.strip():
+        raise ValueError(f"attention backend name must be a non-empty trimmed string, got {name!r}")
+    if name == "auto":
+        raise ValueError("attention backend name cannot be 'auto'")
+    if prepend_mtp_decode_auto_priority and phase != "decode":
+        raise ValueError("prepend_mtp_decode_auto_priority is only valid when phase == 'decode'")
+
+    classes = (backend_classes,) if isinstance(backend_classes, type) else tuple(backend_classes)
+    if not classes:
+        raise ValueError(f"backend_classes must be non-empty when registering {name!r}")
+    expected_base = PrefillAttentionBackend if phase == "prefill" else DecodeAttentionBackend
+    for backend_cls in classes:
+        if not isinstance(backend_cls, type) or not issubclass(backend_cls, expected_base):
+            raise TypeError(
+                f"backend class {backend_cls!r} must be a subclass of {expected_base.__name__} for phase {phase!r}"
+            )
+
+    existing_phase = family.backend_paths.get(phase, {})
+    if name in existing_phase and not replace:
+        raise ValueError(
+            f"{phase} attention backend {name!r} is already registered for {att_config_cls.__name__}; "
+            "pass replace=True to override it."
+        )
+
+    new_backend_paths = {phase_key: dict(impls) for phase_key, impls in family.backend_paths.items()}
+    new_backend_paths.setdefault(phase, {})[name] = classes
+
+    prefill_priority = family.prefill_auto_priority
+    decode_priority = family.decode_auto_priority
+    mtp_decode_priority = family.mtp_decode_auto_priority
+
+    if prepend_auto_priority:
+        if phase == "prefill":
+            prefill_priority = _prepend_auto_priority(priority=prefill_priority, name=name)
+        else:
+            decode_priority = _prepend_auto_priority(priority=decode_priority, name=name)
+
+    if prepend_mtp_decode_auto_priority:
+        base_mtp_priority = mtp_decode_priority if mtp_decode_priority is not None else decode_priority
+        mtp_decode_priority = _prepend_auto_priority(priority=base_mtp_priority, name=name)
+
+    _REGISTRY[att_config_cls] = Family(
+        name=family.name,
+        backend_paths=new_backend_paths,
+        prefill_auto_priority=prefill_priority,
+        decode_auto_priority=decode_priority,
+        mtp_decode_auto_priority=mtp_decode_priority,
+    )
+
+
 def validate_backend_overrides(overrides: dict[str, str]) -> None:
     """拒绝登记表里没有的 --att_backend 键，以及该 FAMILY.PHASE 不能选的实现名。
 
@@ -590,3 +667,14 @@ def validate_backend_overrides(overrides: dict[str, str]) -> None:
             raise ValueError(f"unknown attention backend key {key!r}; choose from {', '.join(offered)}")
         if name not in offered[key]:
             raise ValueError(f"invalid attention backend {name!r} for {key}; choose from {', '.join(offered[key])}")
+
+
+def _prepend_auto_priority(priority: AutoPriority, name: str) -> AutoPriority:
+    if callable(priority):
+
+        def wrapped(att_config: Any) -> tuple[str, ...]:
+            items = priority(att_config=att_config)
+            return (name, *(item for item in items if item != name))
+
+        return wrapped
+    return (name, *(item for item in priority if item != name))

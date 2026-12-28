@@ -1,11 +1,12 @@
 from typing import Any, ContextManager, Optional
 
 import torch
-from lightllm.platform.base.graph import HardwareBackendGraph
+
+from lightllm.platform.backend import HardwareBackendGraph
 
 
 class CudaLikeGraph(HardwareBackendGraph):
-    def create_graph(self) -> Any:
+    def create_graph(self) -> torch.cuda.CUDAGraph:
         return torch.cuda.CUDAGraph()
 
     def graph(
@@ -13,7 +14,7 @@ class CudaLikeGraph(HardwareBackendGraph):
         graph_obj: Any,
         pool: Optional[Any] = None,
         stream: Optional[Any] = None,
-    ) -> ContextManager:
+    ) -> ContextManager[None]:
         return torch.cuda.graph(cuda_graph=graph_obj, pool=pool, stream=stream)
 
     def graph_pool_handle(self) -> Any:
