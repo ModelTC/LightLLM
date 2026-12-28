@@ -266,6 +266,8 @@ class _PrefillTransModule:
                         # 收到 READY 并启动底层异步写入后，write_peer_kv_loop 会带着 xfer_handle
                         # 将同一任务重新放回 waiting_dict；此时已进入写入阶段，不能在这里弹出或拆连接，
                         # 否则会中断正在进行的传输并在传输结束前归还源页。
+                        # TODO: 该分支属于极低概率的防御性加固（请求已送达对端并回 READY 且启动写入后，
+                        # 本端发送调用才抛异常）；后续将“等 READY”与“传输中”拆成两张表后可移除此特判。
                         continue
                     self.waiting_dict.pop(key)
                 trans_task.error_info = f"send WRITE request to decode failed: {str(e)}"
