@@ -398,8 +398,11 @@ def test_reused_request_slot_disables_stale_mask(compiler, sampling_manager, rep
     assert sampling_manager.req_to_bitmask_enabled[1]
 
 
+@pytest.mark.parametrize("sampling_manager", ["cpu_counter", "gpu_counter"], indirect=True)
 @pytest.mark.parametrize("constraints_enabled,draft_step", [(True, 2), (False, 2), (True, 0)])
 def test_mtp_scatter_reuses_snapshot_and_only_copies_when_needed(sampling_manager, constraints_enabled, draft_step):
+    # The CPU snapshot is read by output constraints and by the cpu_counter penalties.
+    needs_snapshot = constraints_enabled or sampling_manager.penalty_counter_mode == "cpu_counter"
     table = sampling_manager.req_to_next_token_ids
     snapshot = sampling_manager.req_to_next_token_ids_cpu
     snapshot.fill_(-42)
@@ -424,7 +427,7 @@ def test_mtp_scatter_reuses_snapshot_and_only_copies_when_needed(sampling_manage
             completed.record()
         completed.synchronize()
         assert snapshot.data_ptr() == snapshot_ptr
-        if constraints_enabled:
+        if needs_snapshot:
             expected = [7, first_draft, first_draft + 1, 1] if draft_step else [7, 1, 1, 1]
             assert snapshot[0].tolist() == expected
             # CPU snapshot is independent of subsequent writes to the GPU table.
