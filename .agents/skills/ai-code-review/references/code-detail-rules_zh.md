@@ -33,7 +33,9 @@ class VerifyInputs:
   - **普通新函数调用**：实参数量 `>= 3` 时，**必须**显式写成 `param_name=value` 形式；实参数量 `< 3` 时不强制命名。
   - **Triton 算子调用**：保持**全量命名**。`kernel[grid](...)` 中的张量、标量、`tl.constexpr` 参数（包括 `TOPK`、`BLOCK` 等）以及 `num_warps` 等启动参数都须写成 `param_name=value`。
   - **避免隐式展开传参**：如非必要，不要用 `*args`、`*activations`、`**kwargs` 把一组参数展开传进去，避免隐藏真实参数列表。
-  - **类型标注**：新写的函数参数必须带类型标注。
+  - **参数与返回值类型标注**：新写的函数与方法（尤其是主框架流程、抽象基类、公共接口与被多处复用的工具函数）的参数和**返回值**都必须带完整类型标注（无返回值显式标注 `-> None`）。
+  - **避免泛滥使用 `Any`**：返回值类型应尽量准确，不要用 `-> Any` 敷衍具有明确结构或方法契约的对象；多硬件/多态抽象接口优先使用具体类型、`Protocol`、`TypedDict` 或 `TypeVar`/`ParamSpec` 泛型表达调用方实际依赖的契约，方便阅读与 IDE 补全跳转。
+  - **主框架链路类型连贯**：当主框架复用流程调用尚未标注返回类型的既有工具函数时，优先在安全范围内为被调复用函数补全返回类型（或在主流程关键接收变量上标明类型），避免类型链在主流程中断裂。
   - **豁免范围**：Python 内置函数（如 `len`、`min`、`isinstance`、`str`）、C/第三方库的 positional-only 参数，以及不涉及歧义的单参惯用方法调用（如 `.append(x)`）豁免命名参数检查。
 
 ```python
@@ -91,7 +93,7 @@ def build_batch(req_ids: list[int]) -> Batch:
   - 配置、阈值、分块大小或状态优先通过参数显式传递，或放在类/配置对象/局部作用域内部定义。
   - 不要为了复用顺手把局部值抽成模块顶层的全大写常数，也不要自行引入隐藏的模块级可变全局状态。
   - 如确有必要新增模块级全局变量或全局常数，须先得到用户明确同意或指令。
-  - **核查方式与豁免**：审查时须逐文件扫描本次 diff 新增/修改的模块顶层赋值（`Assign`/`AnnAssign`），不要仅靠肉眼跳过；`logger`、`__all__` 及类型别名（如 `TypeAlias`）豁免。
+  - **核查方式与豁免**：审查时须逐文件扫描本次 diff 新增/修改的模块顶层赋值（`Assign`/`AnnAssign`），不要仅靠肉眼跳过；`logger`、`__all__` 及类型定义（如 `TypeAlias`、`TypeVar`、`ParamSpec`）豁免。
   - **自动化处置边界**（允许自动修改时）：
     - **直接自动修改**：仅在本文件、本类或本模块默认参数内使用的阈值、重试次数、默认配置常量，直接内联为参数默认值、局部变量或类属性（同步更新本次 diff 内的测试引用）；
     - **留待用户确认**：确实需要跨对象/跨模块共享的可变进程级全局状态（如全局锁、限频时间戳、缓存单例），或涉及对外公开契约/需与相邻模块既有公开常量对齐的顶层常量。
@@ -607,4 +609,35 @@ class OpRegistry:
     def __init__(self) -> None:
         self._dispatchers: dict[str, OpDispatcher] = {}
         self._active_platform: Optional[str] = None
+```
+
+## D-19：主框架与复用流程中接收函数调用返回值的关键变量建议显式标注类型（`a: Type = b()`）
+
+- **来源**：[开发约定 D-19](../../contribute-code/SKILL_ZH.md)（配合 `D-02` 使用）
+- **约束级别**：**建议（非强制，但尽量遵循）**——仅审查模式下作为提升可读性的建议，不单独作为阻断合并的硬性条件；**在用户允许自动修改/优化时，只要类型明确且不破坏分层边界，应直接顺手补全**。
+- **适用范围**：本次改动中新增或修改的主框架编排流程、公共接口实现与高频复用代码（不对未改动的老代码执行检查）。
+- **检查要点**：
+  - **调用返回值尽量显式标类型**：当通过函数/方法调用接收返回值，且从右侧调用表达式本身无法一眼看出具体类型时（例如工厂函数、注册表查询、动态加载、跨模块 helper 调用），**建议尽量**写成 `var: Type = call(...)`，让读者在纯文本 diff 审查或快速通读主流程时无需跳转定义即可看清类型流转。
+  - **合理边界（避免无意义噪声）**：右侧本身已直接给出明确类型的简单字面量或直接类构造（如 `registry = PlatformRegistry()`、`count = len(items)`、`flag = False`）无需重复标注；空容器无法推断元素类型时（如 `modules: list[str] = []`）建议标明。
+  - **尊重分层边界**：不得为了给局部变量写类型注解而引入跨层/循环导入（例如 Layer-0 基础设施不得为了标注而导入上层 `lightllm.server` 或 `lightllm.models`）；此类场景应由被调复用函数自身维护返回类型标注。
+
+```python
+# 避免：主流程连续调用多个工厂/注册表函数却不标注接收变量类型，阅读 diff 时必须反复跳转定义
+def get_hardware_backend() -> HardwareBackend:
+    platform_registry = get_platform_registry()
+    op_registry = get_op_registry()
+    spec = platform_registry.get(name=platform_name)
+    backend_cls = spec.load_backend_cls()
+    backend = backend_cls()
+    return backend
+
+
+# 推荐：关键调用返回值显式写成 a: Type = b()，主流程类型脉络一目了然
+def get_hardware_backend() -> HardwareBackend:
+    platform_registry: PlatformRegistry = get_platform_registry()
+    op_registry: OpRegistry = get_op_registry()
+    spec: PlatformSpec = platform_registry.get(name=platform_name)
+    backend_cls: type[HardwareBackend] = spec.load_backend_cls()
+    backend: HardwareBackend = backend_cls()
+    return backend
 ```

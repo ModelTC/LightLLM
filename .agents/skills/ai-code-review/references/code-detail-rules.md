@@ -33,7 +33,9 @@ class VerifyInputs:
   - **Ordinary calls.** With `>= 3` arguments, **require** explicit `param_name=value` syntax. With `< 3` arguments, naming is optional.
   - **Triton operators.** Name **every** argument to `kernel[grid](...)`, including tensors, scalars, `tl.constexpr` arguments such as `TOPK` and `BLOCK` and launch settings such as `num_warps`. Use `param_name=value` throughout.
   - **Unpacking.** Avoid unnecessary `*args`, `*activations` and `**kwargs` expansions that obscure the actual parameter list.
-  - **Type annotations.** Annotate the parameters of new functions.
+  - **Parameter and return type annotations.** Annotate both parameters and **return types** of new functions and methods—especially main framework flows, abstract base classes, public APIs, and reusable helpers (use `-> None` for void returns).
+  - **Avoid vague `Any` returns.** Keep return types accurate instead of defaulting to `-> Any` when an object has a clear contract. For polymorphic, multi-hardware, or plugin interfaces, prefer concrete types, `Protocol`, `TypedDict`, or `TypeVar`/`ParamSpec` generics so readers and IDEs can immediately inspect the contract.
+  - **Preserve type continuity on main flows.** When a main framework flow calls an older reusable helper that lacks a return annotation, prefer adding the return annotation to that helper (when safe) or annotating the receiving variable at the main call site so readability is not broken.
   - **Exceptions.** Exempt Python built-ins such as `len`, `min`, `isinstance` and `str`, positional-only arguments of C or third-party libraries, and unambiguous idiomatic methods with one argument such as `.append(x)` from keyword checks.
 
 ```python
@@ -91,7 +93,7 @@ def build_batch(req_ids: list[int]) -> Batch:
   - Pass configuration, thresholds, tile sizes and state explicitly or define them in a class, configuration object or local scope.
   - Keep local values local. Reuse alone is insufficient reason to introduce an uppercase module constant or hidden mutable state.
   - Obtain explicit user agreement or instructions before adding a necessary module-level variable or constant.
-  - **Verification and exemptions.** Scan added or modified module-level assignments (`Assign`/`AnnAssign`) file by file rather than skimming by eye. `logger`, `__all__` and type aliases (such as `TypeAlias`) are exempt.
+  - **Verification and exemptions.** Scan added or modified module-level assignments (`Assign`/`AnnAssign`) file by file rather than skimming by eye. `logger`, `__all__`, and typing definitions (such as `TypeAlias`, `TypeVar`, and `ParamSpec`) are exempt.
   - **Automatic-edit boundary** (when automatic edits are enabled):
     - **Edit directly:** Inline thresholds, retry counts and default configuration constants used only within the same file, class or module default parameters into parameter defaults, local variables or class attributes (updating test references within the diff).
     - **Confirm with the user:** Mutable process-level global state genuinely shared across objects or modules (such as global locks, rate-limit timestamps or singleton caches), or top-level constants tied to external contracts or aligned with existing public constants in adjacent modules.
@@ -607,4 +609,35 @@ class OpRegistry:
     def __init__(self) -> None:
         self._dispatchers: dict[str, OpDispatcher] = {}
         self._active_platform: Optional[str] = None
+```
+
+## D-19. Prefer annotating key local variables receiving function call returns (`a: Type = b()`)
+
+- **Source.** [Coding convention D-19](../../contribute-code/SKILL.md) (complements `D-02`).
+- **Severity.** **Recommended (not mandatory, follow whenever practical)**—in review-only mode, report as a readability suggestion rather than a standalone merge blocker; **when automatic edits are enabled, apply these annotations directly wherever the concrete type is clear and respects module layering**.
+- **Scope.** Added or modified main framework flows, orchestration paths, public APIs, and reusable helpers in this change (leave untouched legacy code alone).
+- **Checks**
+  - **Prefer annotating non-obvious call returns.** When assigning the result of a function or method call whose concrete type is not immediately obvious from the right-hand side—such as factories, registry lookups, dynamic loaders, or cross-module helpers—prefer writing `var: Type = call(...)` whenever practical so readers reviewing a plain diff or skimming a core flow can follow the types without jumping to definitions.
+  - **Avoid redundant noise.** Simple literals, built-ins, or direct constructor calls whose type is already explicit on the right-hand side (such as `registry = PlatformRegistry()`, `count = len(items)`, or `flag = False`) do not need redundant annotations; empty containers whose element type cannot be inferred (such as `modules: list[str] = []`) are still good candidates to annotate.
+  - **Respect layering boundaries.** Never introduce upward or circular imports solely to annotate a local variable (e.g., Layer-0 infrastructure must not import `lightllm.server` or `lightllm.models`); instead, ensure the called helper itself carries an accurate return annotation.
+
+```python
+# Avoid: chaining factory and registry calls in a main flow without annotating received types.
+def get_hardware_backend() -> HardwareBackend:
+    platform_registry = get_platform_registry()
+    op_registry = get_op_registry()
+    spec = platform_registry.get(name=platform_name)
+    backend_cls = spec.load_backend_cls()
+    backend = backend_cls()
+    return backend
+
+
+# Prefer: annotate key call-return variables inline (a: Type = b()) so dataflow types read directly.
+def get_hardware_backend() -> HardwareBackend:
+    platform_registry: PlatformRegistry = get_platform_registry()
+    op_registry: OpRegistry = get_op_registry()
+    spec: PlatformSpec = platform_registry.get(name=platform_name)
+    backend_cls: type[HardwareBackend] = spec.load_backend_cls()
+    backend: HardwareBackend = backend_cls()
+    return backend
 ```
