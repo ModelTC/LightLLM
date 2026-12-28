@@ -3,7 +3,7 @@ import torch
 import dataclasses
 import bisect
 from functools import lru_cache
-from typing import Optional, List, Deque
+from typing import Optional, List, Deque, Tuple
 from collections import deque
 from lightllm.server.multi_level_kv_cache import CacheTier
 from lightllm.server.multi_level_kv_cache.cpu_cache_client import CpuKvCacheClient
@@ -103,20 +103,45 @@ class MultiLevelKvCacheModule(object):
                 matched_page_num = bisect.bisect_right(page_len_list, cache_len, hi=matched_page_num)
             match_tokens = page_len_list[matched_page_num - 1] if matched_page_num else 0
 
-            # TODO: 单独修复命中统计：只计实际提交加载的新增区间，并扣除磁盘命中与 GPU 前缀的重叠，
-            # 避免跳过加载仍计数或 GPU / disk 重复计数；本次 Decode CPU cache 保留原统计口径。
-            # 更新命中的 cpu kv cache 长度, 减去radix cache和disk cache的部分.
+            min_load_tokens = get_cpu_cache_min_load_tokens(self.args.run_mode)
             if is_master_in_dp:
                 req.shm_req.disk_prompt_cache_len = max(
                     0, req.shm_req.disk_prompt_cache_len - (original_match_tokens - match_tokens)
                 )
+
+            if (
+                matched_page_num < len(page_len_list)
+                and matched_page_num == len(page_list)
+                and self.backend.dp_world_size == 1
+                and self.args.run_mode in ("normal", "prefill")
+                and req.shm_req.input_len >= 256
+                and self.backend.model.att_state_manager.get_cpu_cache_operator().need_stores_bounded_state
+            ):
+                tail = self._match_hybrid_cpu_tail(
+                    req=req,
+                    full_end=match_tokens,
+                    next_end=page_len_list[matched_page_num],
+                    idle_tokens=idle_token_num,
+                    min_load_tokens=min_load_tokens,
+                )
+                if tail is not None:
+                    match_tokens, page = tail
+                    # 仅在本次加载路径追加碎页，不改写 shm_req 规范页列表，
+                    # 确保扩展后的长轮次在 offload 阶段仍按完整大页链写出。
+                    page_list = [*page_list, page]
+                    page_len_list = [*page_len_list[:matched_page_num], match_tokens]
+                    matched_page_num += 1
+
+            # TODO: 单独修复命中统计：只计实际提交加载的新增区间，并扣除磁盘命中与 GPU 前缀的重叠，
+            # 避免跳过加载仍计数或 GPU / disk 重复计数；本次 Decode CPU cache 保留原统计口径。
+            # 更新命中的 cpu kv cache 长度, 减去radix cache和disk cache的部分.
+            if is_master_in_dp:
                 req.shm_req.cpu_prompt_cache_len = max(
                     0, match_tokens - req.cur_kv_len - req.shm_req.disk_prompt_cache_len
                 )
 
             need_token_num = match_tokens - req.cur_kv_len
             # 命中够长、请求够长、剩余显存放得下，才进行复制，不然代价过高。
-            min_load_tokens = get_cpu_cache_min_load_tokens(self.args.run_mode)
             if need_token_num >= min_load_tokens and req.shm_req.input_len >= 256 and need_token_num <= idle_token_num:
                 assert req.cur_kv_len % self.args.page_size == 0
                 assert match_tokens % self.args.page_size == 0
@@ -387,6 +412,48 @@ class MultiLevelKvCacheModule(object):
             )
 
         return trans_task
+
+    def _match_hybrid_cpu_tail(
+        self,
+        req: InferReq,
+        full_end: int,
+        next_end: int,
+        idle_tokens: int,
+        min_load_tokens: int,
+    ) -> Optional[Tuple[int, int]]:
+        """在首个缺失大页内反向查找已就绪的混合注意力碎页 checkpoint，用于多轮续聊增量恢复。"""
+        granularity = self.args.linear_att_hash_page_size
+        if (
+            self.args.disable_linear_att_small_page_cpu_cache
+            or req.mm_input_spans
+            or req.sampling_param.shm_param.disable_prompt_cache
+            or full_end % self.args.cpu_cache_token_page_size != 0
+            or granularity < 128
+            or granularity % self.args.page_size != 0
+        ):
+            return None
+        last = min(
+            (next_end - 1) // granularity,
+            (req.shm_req.input_len - 1) // granularity,
+            (req.cur_kv_len + idle_tokens) // granularity,
+            req.shm_req.hybrid_token_hash_list.size,
+        )
+        first = max(
+            full_end // granularity + 1,
+            (req.cur_kv_len + min_load_tokens + granularity - 1) // granularity,
+        )
+        if last < first:
+            return None
+        keys = req.shm_req.hybrid_token_hash_list.get_range(start=first - 1, end=last)
+        self.cpu_cache_client.lock.acquire_sleep1ms()
+        try:
+            for offset in reversed(range(len(keys))):
+                page, _ = self.cpu_cache_client.query_one_page(keys[offset])
+                if page is not None:
+                    return (first + offset) * granularity, page
+        finally:
+            self.cpu_cache_client.lock.release()
+        return None
 
     def _handle_hybrid_att_last_page(self, req: InferReq, move_block_size: int, page_len_list: List[int]) -> int:
         if not self.backend.model.att_state_manager.get_cpu_cache_operator().need_stores_bounded_state:

@@ -1138,7 +1138,7 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
     att_config = CxSWAAttConfig(
         num_heads=64,
         v_head_dim=512,
-        softmax_scale=512 ** -0.5,
+        softmax_scale=512**-0.5,
         dtype=torch.bfloat16,
         has_sinks=True,
     )
@@ -2087,7 +2087,7 @@ def test_image_metadata_and_embeddings_preserve_canonical_cache(cache, prefix_le
         {"vision_n_layers": 1},
     )
     params = MultimodalParams(images=[{"type": "url", "data": "unused"} for _ in range(3)])
-    token_base, canonical_length = 2 ** 62, 13
+    token_base, canonical_length = 2**62, 13
     for image in params.images:
         image.token_id, image.token_num, image.start_index_in_embed_cache = (
             token_base,
@@ -2278,3 +2278,248 @@ def test_full_batch_unaligned_prefill_workspace_is_bounded_and_private(cache, mt
         expected = torch.where(positions[:, None] < ready, req + 1, req + 17).expand_as(actual).to(torch.uint8)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         requests.free_req(req)
+
+
+@pytest.mark.parametrize("length,prefix", [(768, 0), (2816, 0), (2816, 2304)])
+@pytest.mark.parametrize("run_mode", ["normal", "prefill"])
+def test_extended_v4_turn_restores_ready_cpu_tail_checkpoint(cache, monkeypatch, length, prefix, run_mode):
+    """An extended turn should restore the previous turn's ready partial CPU tail page."""
+    from collections import deque
+    from lightllm.server.core.objs.token_chunck_hash_list import TokenHashList
+    from lightllm.server.multi_level_kv_cache import CacheTier
+    from lightllm.server.router.model_infer.infer_batch import InferReq
+    from lightllm.server.router.model_infer.mode_backend import multi_level_kv_cache as common
+    from unit_tests.common.dsv4_test_utils import DeepseekV4StateCacheManager
+
+    manager, requests = cache
+    source, src = _reserve(manager, requests, length)
+    requests.create_small_page_cache_manager(4)
+    page_tokens = get_env_start_args().cpu_cache_token_page_size
+    granularity = 256
+    ends = list(range(page_tokens, length + 1, page_tokens))
+    assert length % page_tokens != 0
+    ends.append(length)
+
+    source_checkpoints = {}
+    tail = None
+    expected_checkpoints = []
+    for end in ends:
+        _prepare_swa(requests, source, end, length)
+        state_pool = requests.small_page_buffers if end % page_tokens else manager.big_page_buffers
+        slot = state_pool.alloc_one_state_cache()
+        requests.save_state(_checkpoint_req(source, end), slot, state_pool)
+        torch.cuda.synchronize()
+        expected_checkpoints.append(state_pool.buffer[slot].clone())
+        if end % page_tokens:
+            tail = slot
+        else:
+            source_checkpoints[end] = slot
+
+    requests.req_to_swa.flatten(1, 2).fill_(99)
+    _state_buffer(requests, "c4").fill_(88)
+    _state_buffer(requests, "c4_indexer").fill_(77)
+    _randomize_compressed_kv(manager)
+
+    pages = torch.full(
+        (len(ends) + 2, 1, 1, 1, manager.cache_config.get_cpu_cache_big_page_bytes()),
+        221,
+        dtype=torch.uint8,
+        pin_memory=True,
+    )
+    released = []
+    tail_hash_key = 10_000 + (length // granularity)
+    tail_page_id = len(ends)
+    ready_tail_pages = {tail_hash_key: tail_page_id}
+
+    def query_one_page(hash_key: int):
+        page_id = ready_tail_pages.get(hash_key)
+        return (page_id, True) if page_id is not None else (None, False)
+
+    client = SimpleNamespace(
+        cpu_kv_cache_tensor=pages,
+        lock=SimpleNamespace(acquire_sleep1ms=lambda: None, release=lambda: None),
+        allocate_pages=lambda hashes, **kwargs: (list(range(1, len(hashes) + 1)), [False] * len(hashes)),
+        update_pages_status_to_ready=lambda **kwargs: None,
+        query_one_page=query_one_page,
+        deref_pages=lambda page_list: released.extend(page_list),
+    )
+
+    req = SimpleNamespace(
+        req_idx=source,
+        req_id=42,
+        cur_kv_len=length,
+        hold_kv_len=src.numel(),
+        shared_kv_node=None,
+        hybrid_len_to_big_page_id=source_checkpoints,
+        hybrid_cache_len=length,
+        tail_small_page_buffer_id=tail,
+        cpu_cache_offload_task_status=InferReq._CpuCacheTaskStatus.NOT_STARTED,
+        cache_tiers=(CacheTier.CPU,),
+        shm_req=SimpleNamespace(
+            group_req_id=42,
+            request_id=42,
+            input_len=length + 1,
+            token_hash_list=SimpleNamespace(get_all=lambda: list(range(len(ends)))),
+            token_hash_page_len_list=SimpleNamespace(get_all=lambda: ends),
+        ),
+    )
+    attach_req_token_index(req, requests, src.cpu(), mode="pin_mem_cache")
+    shared_page_ids = [source_checkpoints.pop(end) for end in range(page_tokens, prefix + 1, page_tokens)]
+    producer = torch.cuda.current_stream()
+    context = common.g_infer_context
+    monkeypatch.setattr(context, "req_manager", requests)
+    monkeypatch.setattr(context, "att_state_manager", manager.manager)
+    monkeypatch.setattr(
+        context,
+        "radix_cache",
+        SimpleNamespace(
+            get_big_page_ids_by_node=lambda node: shared_page_ids.copy(),
+            free_one_small_page_buffer=lambda: None,
+            free_radix_cache_to_get_enough_token=lambda need: None,
+        ),
+    )
+    monkeypatch.setattr(context, "is_hybrid_att_model", True)
+    monkeypatch.setattr(context, "get_overlap_stream", lambda: producer)
+    monkeypatch.setattr(context, "get_can_alloc_token_num", lambda: manager.allocator.can_use_mem_size)
+    monkeypatch.setattr(common.dist, "broadcast_object_list", lambda *args, **kwargs: None)
+    monkeypatch.setattr(common.dist, "barrier", lambda **kwargs: None)
+
+    module = common.MultiLevelKvCacheModule.__new__(common.MultiLevelKvCacheModule)
+    module.args = SimpleNamespace(
+        run_mode=run_mode,
+        page_size=manager.page_size,
+        cpu_cache_token_page_size=page_tokens,
+        linear_att_hash_page_size=granularity,
+        disable_linear_att_small_page_cpu_cache=False,
+    )
+    module.backend = SimpleNamespace(
+        is_master_in_dp=True,
+        dp_world_size=1,
+        is_hybrid_att_model=True,
+        model=SimpleNamespace(att_state_manager=manager.manager, req_manager=requests),
+    )
+    module.cpu_cache_client = client
+    module.offload_tasks = deque()
+    module.load_tasks = deque()
+    module.page_index_buffer = torch.empty(8, dtype=torch.int32, device="cuda")
+    module.page_ready_buffer = torch.empty(8, dtype=torch.bool, device="cuda")
+    module.gloo_group = module.filter_group = module.init_sync_group = None
+    module.need_sync_compute_stream = lambda: False
+
+    assert module.offload_finished_reqs_to_cpu_cache([req]) == []
+    torch.cuda.synchronize()
+    module.update_cpu_cache_offload_task_states()
+    assert module.offload_finished_reqs_to_cpu_cache([req]) == [req]
+
+    # The extended consumer turn has a longer prompt whose canonical page list omits `length`.
+    full_page_count = length // page_tokens
+    extended_end = (full_page_count + 1) * page_tokens
+    extended_ends = [*ends[:full_page_count], extended_end]
+    hybrid_hashes = TokenHashList()
+    hybrid_hashes.fill([10_000 + i for i in range(1, extended_end // granularity + 1)])
+    assert hybrid_hashes.get_range(start=0, end=2) == [10_001, 10_002]
+    assert hybrid_hashes.get_range(start=100, end=200) == []
+
+    destination = requests.alloc()
+    dst = torch.empty(0, dtype=torch.int32, device="cuda")
+    if prefix:
+        dst = manager.alloc(prefix).cuda()
+        requests.req_to_token_indexs[destination, :prefix] = dst
+        manager.operator.copy_mem_to_mem(src[:prefix], dst)
+
+    initial_disk_len = page_tokens if full_page_count > 0 else 0
+    restored = SimpleNamespace(
+        req_idx=destination,
+        cur_kv_len=prefix,
+        hold_kv_len=prefix,
+        mm_input_spans=[],
+        hybrid_cache_len=extended_end,
+        hybrid_len_to_big_page_id={},
+        tail_small_page_buffer_id=None,
+        sampling_param=SimpleNamespace(shm_param=SimpleNamespace(prompt_logprobs=-1, disable_prompt_cache=False)),
+        shm_req=SimpleNamespace(
+            input_len=extended_end + 1,
+            disk_prompt_cache_len=initial_disk_len,
+            cpu_prompt_cache_len=0,
+            cpu_cache_match_page_indexes=SimpleNamespace(get_all=lambda: list(range(1, full_page_count + 1))),
+            token_hash_page_len_list=SimpleNamespace(get_all=lambda: list(extended_ends)),
+            hybrid_token_hash_list=hybrid_hashes,
+        ),
+    )
+    attach_req_token_index(restored, requests, dst.cpu(), mode="pin_mem_cache")
+    if prefix >= page_tokens:
+        slot = manager.big_page_buffers.alloc_one_state_cache()
+        manager.big_page_buffers.buffer[slot].copy_(expected_checkpoints[0])
+        restored.hybrid_len_to_big_page_id[page_tokens] = slot
+
+    module.load_cpu_cache_to_reqs([restored])
+    torch.cuda.synchronize()
+    module.update_cpu_cache_load_task_states()
+
+    assert restored.cur_kv_len == restored.hold_kv_len == length
+    assert released == [*range(1, full_page_count + 1), tail_page_id]
+    assert restored.shm_req.disk_prompt_cache_len == initial_disk_len
+    assert restored.shm_req.cpu_prompt_cache_len == max(0, length - prefix - initial_disk_len)
+    assert restored.tail_small_page_buffer_id is None
+    torch.testing.assert_close(
+        manager.big_page_buffers.buffer[manager.CPU_CACHE_BIG_PAGE_LOAD_TEMP_BUFFER_ID],
+        expected_checkpoints[-1],
+        rtol=0,
+        atol=0,
+    )
+    dst = requests.req_to_token_indexs[destination, :length]
+    for pool in _compressed_kv_pools(manager):
+        torch.testing.assert_close(
+            pool[:, (src[::256] // 256).long()],
+            pool[:, (dst[::256] // 256).long()],
+            rtol=0,
+            atol=0,
+        )
+    check = DeepseekV4StateCacheManager(1, manager.cache_config)
+    _prepare_swa(requests, destination, length, length)
+    requests.save_state(_checkpoint_req(destination, length), 0, check)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(check.buffer[0], expected_checkpoints[-1], rtol=0, atol=0)
+    requests.free([source, destination], torch.cat((src, dst)))
+    manager.big_page_buffers.free_state_cache(
+        list(source_checkpoints.values()) + list(restored.hybrid_len_to_big_page_id.values()) + shared_page_ids
+    )
+    requests.small_page_buffers.free_state_cache([tail])
+
+
+@pytest.mark.parametrize("guard", ["disabled_small_page", "multimodal", "disable_prompt_cache"])
+def test_match_hybrid_cpu_tail_respects_skip_guards(guard):
+    from lightllm.server.core.objs.token_chunck_hash_list import TokenHashList
+    from lightllm.server.router.model_infer.mode_backend.multi_level_kv_cache import MultiLevelKvCacheModule
+
+    queried = []
+    module = MultiLevelKvCacheModule.__new__(MultiLevelKvCacheModule)
+    module.args = SimpleNamespace(
+        page_size=256,
+        cpu_cache_token_page_size=2048,
+        linear_att_hash_page_size=256,
+        disable_linear_att_small_page_cpu_cache=(guard == "disabled_small_page"),
+    )
+    module.cpu_cache_client = SimpleNamespace(
+        lock=SimpleNamespace(acquire_sleep1ms=lambda: None, release=lambda: None),
+        query_one_page=lambda key: queried.append(key) or (1, True),
+    )
+    hashes = TokenHashList()
+    hashes.fill([1, 2, 3, 4, 5, 6, 7, 8])
+    req = SimpleNamespace(
+        cur_kv_len=0,
+        mm_input_spans=[(0, 64)] if guard == "multimodal" else [],
+        sampling_param=SimpleNamespace(
+            shm_param=SimpleNamespace(disable_prompt_cache=(guard == "disable_prompt_cache"))
+        ),
+        shm_req=SimpleNamespace(input_len=2049, hybrid_token_hash_list=hashes),
+    )
+    result = module._match_hybrid_cpu_tail(
+        req=req,
+        full_end=0,
+        next_end=2048,
+        idle_tokens=4096,
+        min_load_tokens=128,
+    )
+    assert result is None
+    assert queried == []
