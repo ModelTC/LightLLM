@@ -826,6 +826,12 @@ DeepSeek 冗余专家参数
 
     是否通过在线专家使用计数器为 deepseekv3 模型更新冗余专家。
 
+    另外，DeepSeek-V4/V4.1 在 Hopper（SM90）FP8-B128 部署下可通过环境变量 ``LIGHTLLM_DSV4_FP8_WO_A`` 开启
+    注意力输出投影 ``wo_a`` 的原生 FP8-B128 分组 DeepGEMM 路径（遵循 ``envs_utils.enable_env_vars`` 约定，
+    取值 ``ON`` / ``TRUE`` / ``1`` 启用，默认关闭，修改后需重启服务生效）。启用后跳过 ``wo_a`` 权重的 BF16 反量化，
+    通过融合转置量化 Triton 核衔接分组 DeepGEMM 与 ``wo_b``，可节省约 1.44 GiB/GPU 显存并降低 Decode 投影延迟；
+    不满足硬件或 128 对齐条件时自动回退原有 BF16 路径。
+
 监控和日志参数
 --------------
 

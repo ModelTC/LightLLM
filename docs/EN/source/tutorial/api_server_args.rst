@@ -890,6 +890,13 @@ DeepSeek Redundant Expert Parameters
 
     Whether to update redundant experts for deepseekv3 models through online expert usage counters.
 
+    Additionally, for DeepSeek-V4/V4.1 FP8-B128 deployments on Hopper (SM90), the environment variable
+    ``LIGHTLLM_DSV4_FP8_WO_A`` enables the native FP8-B128 grouped DeepGEMM path for attention output projection
+    ``wo_a`` (following ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1`` to enable; disabled by
+    default; requires a service restart). When enabled, ``wo_a`` stays in native FP8-B128 instead of dequantizing
+    to BF16 and uses fused transpose-quantization Triton kernels into grouped DeepGEMM and ``wo_b``, saving ~1.44 GiB/GPU
+    VRAM and reducing Decode projection latency; unsupported hardware or non-128-aligned shapes fall back automatically.
+
 Monitoring and Logging Parameters
 ---------------------------------
 
