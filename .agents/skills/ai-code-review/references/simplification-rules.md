@@ -225,3 +225,30 @@ def _call(self, method: str, *args):
 - **Exceptions.** (1) Cross-node RPCs or untrusted external network boundaries; (2) Normal business return values or capacity-protection signals (such as `("busy", (503, msg))` / `ServerBusyError` when `/dev/shm` is full, cache misses or expired write leases), which are still handled per their business contract.
 
 <!-- Add further cases using the format “### S-08. …” -->
+
+### S-08. Order classes and definitions top-down by architectural hierarchy
+
+- **Signals.** A module defines a top-level facade or controller alongside its core sub-components and low-level protocols, specs, or type aliases (e.g., `HardwareBackend`, `HardwareBackendRuntime`, and several `Protocol` definitions), but lays them out bottom-up—burying the main entry class at the bottom of the file behind hundreds of lines of leaf types.
+- **Problem.** With `from __future__ import annotations`, Python evaluates type annotations lazily, so composition relationships do not require leaf types to be declared first. Putting leaf types first forces readers and reviewers to scroll through low-level details before seeing the top-level structure of the module.
+- **Recommendation.** Together with `D-05` (public before private), organize multi-layer modules **top-down**: **top-level facade/controller → core sub-components/abstract bases → low-level contracts/protocols/type aliases → private helpers**, using brief section comments to mark each layer:
+
+```python
+from __future__ import annotations
+
+# --- Top-level facade ---
+class HardwareBackend: ...
+
+# --- Core subsystem ABCs and capabilities ---
+class HardwareBackendRuntime(ABC): ...
+class HardwareBackendGraph(ABC): ...
+class DeviceCapabilities: ...
+
+# --- Low-level device types and cross-hardware protocols ---
+DeviceLike = Union[int, str, torch.device]
+class DeviceStream(Protocol): ...
+```
+
+- **Trade-offs.** Requires `from __future__ import annotations` (or forward string annotations where evaluated at runtime) in exchange for letting readers understand the module's primary abstraction on the first screen.
+- **Exceptions.** (1) Direct inheritance (`class Sub(Base)`) still requires the base class to be defined before its subclass at runtime; (2) Small flat data-only modules, or untouched legacy files (never reorder legacy code outside the current diff).
+
+<!-- Add further cases using the format “### S-09. …” -->

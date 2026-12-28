@@ -225,3 +225,30 @@ def _call(self, method: str, *args):
 - **例外情况**：① 跨节点或外部不可信网络边界的 RPC；② 正常业务返回值或容量保护信号（如 `/dev/shm` 已满时服务端返回的 `("busy", (503, msg))` / `ServerBusyError`、缓存未命中、写租约 `expired` 等），仍按业务契约处理。
 
 <!-- 在此按 “### S-08：...” 格式继续添加简化规则 -->
+
+### S-08：按架构层级自顶向下排布文件内的类与定义
+
+- **识别信号**：单个模块中同时包含顶层门面/主控对象、核心子组件类以及底层协议/数据结构/辅助类型（例如 `HardwareBackend`、`HardwareBackendRuntime` 与多个 `Protocol`），但文件按自底向上排布——将大量底层 `Protocol`、细粒度配置或叶子结构堆在文件前半段，真正的顶层主类被埋在文件末尾。
+- **常见过度设计 / 问题**：Python 文件在开启 `from __future__ import annotations` 后类型注解本身延迟求值，类之间的组合关系并不受定义先后顺序限制；沿用 C/C++ 式的“叶子类型在前、主类垫底”排布，会迫使读者先翻过几百行底层细节才能看到模块的顶层全貌，大幅降低阅读和 review 效率。
+- **推荐处置方案**：与 `D-05`（公开在前、私有在后）协同，按**“总门面 / 主控对象 → 核心子组件 / 抽象基类 → 底层契约 / Protocol / 类型别名 → 私有辅助实现”**的自顶向下顺序组织文件，并用简短块注释清晰分层：
+
+```python
+from __future__ import annotations
+
+# --- 顶层门面 ---
+class HardwareBackend: ...
+
+# --- 核心子系统抽象与能力画像 ---
+class HardwareBackendRuntime(ABC): ...
+class HardwareBackendGraph(ABC): ...
+class DeviceCapabilities: ...
+
+# --- 底层设备类型与跨硬件协议 ---
+DeviceLike = Union[int, str, torch.device]
+class DeviceStream(Protocol): ...
+```
+
+- **允许的权衡**：文件头部需开启 `from __future__ import annotations`（或在少数运行期求值位置使用字符串前向引用），换取读者打开文件第一眼即可掌握核心架构与主控入口。
+- **例外情况**：① 存在直接继承关系时（`class Sub(Base)`），父类在 Python 运行期必须先于子类定义；② 仅包含少量扁平数据结构定义的文件，或未改动的历史旧文件（不要为了顺手调顺序去搬动本次未触碰的老代码）。
+
+<!-- 在此按 “### S-09：...” 格式继续添加简化规则 -->
