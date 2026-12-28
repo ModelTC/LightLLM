@@ -27,7 +27,14 @@ def _make_req(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         sampling_param=SimpleNamespace(
-            shm_param=SimpleNamespace(output_top_logprobs=output_top_logprobs, temperature=temperature)
+            shm_param=SimpleNamespace(
+                output_top_logprobs=output_top_logprobs,
+                temperature=temperature,
+                presence_penalty=0.0,
+                frequency_penalty=0.0,
+                repetition_penalty=1.0,
+                exponential_decay_length_penalty=SimpleNamespace(to_tuple=lambda: (1, 1.0)),
+            )
         ),
         generator=generator,
     )

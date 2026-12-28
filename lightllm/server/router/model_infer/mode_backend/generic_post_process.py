@@ -65,6 +65,10 @@ def sample(
     # 使用int32类型进行计数大概需要600M的空间，这也不是一笔不菲的开销。
     # 所以需要根据具体的显卡，使用场景，来判断使用那种方式，默认情况下 为gpu模式，可以调整args.penalty_counter_mode
     # 参数来控制使用方式。
+    # 启用 LIGHTLLM_BF16_LOGITS 时，若批次含有效 penalty，先升 FP32 避免小额 penalty 在 BF16 下被舍入吞掉。
+    if logits.dtype != torch.float32 and _has_active_penalty(reqs=reqs):
+        logits = logits.float()
+
     if sampling_params_manager.penalty_counter_mode == "cpu_counter":
         (
             p_token_ids,
@@ -120,6 +124,11 @@ def sample(
         # 低温（如 1e-5..0.05）会导致 probs 求和明显偏离 1 并产生正 logprob，低温请求回退旧路径。
         and not any(req.sampling_param.shm_param.temperature < 0.1 for req in reqs)
     )
+    all_temp_one = all(req.sampling_param.shm_param.temperature == 1.0 for req in reqs)
+    # 仅全 greedy 且 temperature == 1.0 且无需 top-k logprobs 时保持原生 BF16 走 local_vocab_greedy_logprob；
+    # 其余路径（非 greedy softmax、温度缩放或 top-k logprobs）先升 FP32 保证采样与 logprob 精度。
+    if logits.dtype != torch.float32 and (not is_all_greedy or not all_temp_one or bool(topk_logprobs_rows)):
+        logits = logits.float()
     if not use_fused_softmax:
         logits.div_(b_temperatures.view((-1, 1)))
     # Apply hard constraints after all penalties. In particular, the EOS length
@@ -404,3 +413,17 @@ def _prepare_output_constraint_mask(request_group, sampling_params_manager) -> b
     # Clear slots reused by ordinary or partial requests as well.
     sampling_params_manager.req_to_bitmask_enabled[req_obj.req_idx] = enabled
     return enabled
+
+
+def _has_active_penalty(reqs: List[InferReq]) -> bool:
+    """判断批次中是否存在非默认惩罚参数，用于在 BF16 logits 路径上按需提升至 FP32。"""
+    for req in reqs:
+        shm_param = req.sampling_param.shm_param
+        if (
+            shm_param.presence_penalty != 0.0
+            or shm_param.frequency_penalty != 0.0
+            or shm_param.repetition_penalty != 1.0
+            or shm_param.exponential_decay_length_penalty.to_tuple()[1] != 1.0
+        ):
+            return True
+    return False

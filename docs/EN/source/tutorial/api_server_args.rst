@@ -829,6 +829,13 @@ Sampling and Generation Parameters
     * ``triton``: Use torch and triton kernel (default)
     * ``sglang_kernel``: Use sglang_kernel implementation
 
+    Additionally, ``LIGHTLLM_BF16_LOGITS`` enables direct contiguous BF16 logits output on the TP1 non-draft
+    ``lm_head`` path (following ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1`` to enable;
+    disabled by default; requires a service restart). This avoids the ``lm_head`` transpose copy and unconditional
+    FP32 promotion (~``100 MiB/GPU`` scratch savings; ~``0.126 ms/round`` faster on H100 decode). Downstream
+    sampling promotes BF16 logits to FP32 on demand when penalties, temperature scaling, non-greedy softmax, or
+    ``output_top_logprobs`` are active; models with logit softcapping (such as ``Gemma4``) automatically disable it.
+
     Additionally, the environment variable ``LIGHTLLM_FUSED_FLASHINFER_SOFTMAX`` controls whether
     temperature scaling and ``softmax`` are fused on the sampling hot path (following
     ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1``, case-insensitive, to enable;
