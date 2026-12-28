@@ -248,7 +248,7 @@ class StartArgs:
     enable_torch_memory_saver: bool = field(default=False)
     enable_weight_cpu_backup: bool = field(default=False)
     offload_ngram_embedding: bool = field(default=False)
-    # 目标硬件平台名（内置 cuda/musa 或已安装的 lightllm.platform_plugins 外部插件），由 lightllm.platform 消费
+    # 目标硬件平台名（内置 cuda/musa 或已安装的 lightllm.plugins 外部插件），由 lightllm.platform 消费
     hardware_platform: str = field(default="cuda")
     enable_torch_fallback: bool = field(default=False)
     enable_triton_fallback: bool = field(default=False)
@@ -266,5 +266,5 @@ class StartArgs:
     linear_att_cache_size: Optional[int] = field(default=None)
     linear_att_ssm_data_type: Optional[str] = field(default="float32", metadata={"choices": ["bfloat16", "float32"]})
 
-    # 启动时额外加载的扩展插件名（逗号分隔，匹配 lightllm.extra_plugins entry point），由 lightllm.platform.plugin 消费
+    # 启动时额外加载的扩展插件名（逗号分隔，匹配 lightllm.plugins entry point），由 lightllm.platform.plugin 消费
     extra_plugins: Optional[str] = field(default=None)

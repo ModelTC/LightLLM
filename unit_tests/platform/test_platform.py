@@ -21,8 +21,8 @@ from lightllm.platform.backend import (
 )
 from lightllm.platform.backends.ascend import AscendBackend
 from lightllm.platform.backends.cuda_like import CudaBackend, MusaBackend
-from lightllm.platform.ops import OpDispatcher, OpRegistry, override_op, platform_op
-from lightllm.platform.plugin import load_extra_plugins, load_platform_plugin
+from lightllm.platform.ops import OpDispatcher, OpRegistry, platform_op
+from lightllm.platform.plugin import load_plugins
 from lightllm.platform.registry import PlatformRegistry
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs.start_args_type import StartArgs
@@ -106,86 +106,70 @@ def test_registry_register_load_and_validation(monkeypatch):
         PlatformRegistry.get_default.cache_clear()
 
 
-def test_op_registry_dispatch_import_order_and_replace():
-    # 直接实例化独立的 OpRegistry，完全隔离且不依赖全局状态
+def test_op_registry_dispatch_register_import_order_and_replace():
+    # 直接实例化独立的 OpRegistry，完全隔离且无需魔法字符串
     ops = OpRegistry()
 
-    with pytest.raises(ValueError, match="non-empty"):
-        ops.platform_op(name="  ")
     with pytest.raises(ValueError, match="default_platforms"):
-        ops.platform_op(name="test.bad_default", default_platforms=())
-    with pytest.raises(ValueError, match="platforms must be non-empty"):
-        ops.override_op(name="test.bad_override", platforms=())
+        ops.platform_op(default_platforms=())
 
-    @ops.platform_op(name="test.rms_norm", default_platforms=("cuda", "musa"))
+    @ops.platform_op(default_platforms=("cuda", "musa"))
     def rms_norm(x: int) -> str:
         return f"default_norm:{x}"
 
-    @ops.platform_op(name="test.cross_platform")
+    @ops.platform_op()
     def cross_platform(x: int) -> str:
         return f"torch_cross:{x}"
 
     # 兼容类似 Triton Autotuner 这类缺少 __name__/__qualname__ 的可调用对象
-    wrapped_callable = ops.platform_op(name="test.autotuned", default_platforms=("cuda",))(_CallableWithoutName())
+    wrapped_callable = ops.platform_op(default_platforms=("cuda",))(_CallableWithoutName())
     assert isinstance(wrapped_callable, OpDispatcher)
     assert wrapped_callable(3) == "callable:3"
 
-    # 重复声明同名算子必须报错
-    with pytest.raises(ValueError, match="already defined"):
-
-        @ops.platform_op(name="test.rms_norm")
-        def _dup_rms_norm(x: int) -> str:
-            return str(x)
+    with pytest.raises(ValueError, match="platforms must be non-empty"):
+        rms_norm.register(platforms=())
 
     # 激活前走默认实现
     assert rms_norm(1) == "default_norm:1"
     assert cross_platform(2) == "torch_cross:2"
 
-    # 注册平台覆盖（装饰器与直接传参调用装饰器均适用）
-    @ops.override_op(name="test.rms_norm", platforms=("ascend",))
+    # 直接在算子对象上注册平台覆写（支持跳转与签名检查）
+    @rms_norm.register(platforms=("ascend",))
     def ascend_rms_norm(x: int) -> str:
         return f"ascend_norm:{x}"
 
-    ops.override_op(name="test.lazy_op", platforms=("ascend",))(lambda x: f"ascend_lazy:{x}")
-
     # 默认禁止重复覆盖，且多平台部分写入必须原子回滚
     with pytest.raises(ValueError, match="already registered"):
-        ops.override_op(name="test.rms_norm", platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
+        rms_norm.register(platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
 
     # 确认 rocm 未被半写入污染
     ops.activate(platform="rocm")
-    with pytest.raises(NotImplementedError, match="test.rms_norm"):
+    with pytest.raises(NotImplementedError, match="rms_norm"):
         rms_norm(1)
 
     # 显式 replace=True 允许替换已有覆盖实现
-    @ops.override_op(name="test.rms_norm", platforms=("ascend",), replace=True)
+    @rms_norm.register(platforms=("ascend",), replace=True)
     def fast_ascend_rms_norm(x: int) -> str:
         return f"fast_ascend_norm:{x}"
 
-    # 激活 ascend：已覆盖的直调覆盖函数，仅 cuda 默认实现的抛 NotImplementedError，跨平台默认保留
+    # 激活 ascend：已覆盖的直调覆写函数，仅 cuda 默认实现的抛 NotImplementedError，跨平台默认保留
     ops.activate(platform="ascend")
     assert rms_norm(5) == "fast_ascend_norm:5"
     assert cross_platform(5) == "torch_cross:5"
-    with pytest.raises(NotImplementedError, match="test.autotuned"):
+    with pytest.raises(NotImplementedError, match="_CallableWithoutName"):
         wrapped_callable(5)
 
-    # 导入顺序无关：activate 之后才导入声明的 @platform_op 也必须立即绑定到已注册的 ascend 覆盖
-    @ops.platform_op(name="test.lazy_op", default_platforms=("cuda",))
+    # 导入顺序无关：activate 之后才声明的 @platform_op 立刻按已激活平台绑定
+    @ops.platform_op(default_platforms=("cuda",))
     def lazy_op(x: int) -> str:
         return f"default_lazy:{x}"
 
-    assert lazy_op(7) == "ascend_lazy:7"
+    with pytest.raises(NotImplementedError, match="lazy_op"):
+        lazy_op(7)
 
-    @ops.platform_op(name="test.lazy_missing", default_platforms=("cuda",))
-    def lazy_missing(x: int) -> str:
-        return f"default_missing:{x}"
-
-    with pytest.raises(NotImplementedError, match="test.lazy_missing"):
-        lazy_missing(7)
-
-    # activate 之后晚注册的 override_op 也必须立即刷新已存在的分派器
-    ops.override_op(name="test.lazy_missing", platforms=("ascend",))(lambda x: f"late_ascend:{x}")
-    assert lazy_missing(7) == "late_ascend:7"
+    # activate 之后晚注册的 register() 也必须立即刷新当前分派器绑定
+    lazy_op.register(platforms=("ascend",))(lambda x: f"late_ascend:{x}")
+    assert lazy_op(7) == "late_ascend:7"
 
     # 切回 cuda 恢复默认实现
     ops.activate(platform="cuda")
@@ -193,130 +177,48 @@ def test_op_registry_dispatch_import_order_and_replace():
     assert wrapped_callable(9) == "callable:9"
 
 
-def test_load_platform_plugin_declarative_imperative_and_errors(monkeypatch):
-    imported: list[str] = []
-    monkeypatch.setattr(
-        target=plugin_mod,
-        name="importlib",
-        value=SimpleNamespace(import_module=lambda name: imported.append(name)),
-    )
-
-    def _declarative_entry():
-        return {
-            "backend": "fake_ascend.backend:AscendBackend",
-            "modules": ["fake_ascend.ops", "fake_ascend.ops", "fake_ascend.att"],
-        }
-
-    def _imperative_entry():
-        PlatformRegistry.get_default().register(name="rocm", backend="fake_rocm.backend:RocmBackend")
-        return None
-
-    def _forgot_register_entry():
-        return None
-
-    fake_eps = _FakeEntryPoints(
-        [
-            _FakeEntryPoint(name="ascend", group="lightllm.platform_plugins", loader=lambda: _declarative_entry),
-            _FakeEntryPoint(name="rocm", group="lightllm.platform_plugins", loader=lambda: _imperative_entry),
-            _FakeEntryPoint(name="broken", group="lightllm.platform_plugins", loader=lambda: _forgot_register_entry),
-            _FakeEntryPoint(name="bad_type", group="lightllm.platform_plugins", loader=lambda: (lambda: [1, 2])),
-            _FakeEntryPoint(name="dup", group="lightllm.platform_plugins", loader=lambda: (lambda: None)),
-            _FakeEntryPoint(name="dup", group="lightllm.platform_plugins", loader=lambda: (lambda: None)),
-        ]
-    )
-    monkeypatch.setattr(target=plugin_mod, name="entry_points", value=lambda: fake_eps)
-
-    PlatformRegistry.get_default.cache_clear()
-    try:
-        # 声明式加载（注入独立 PlatformRegistry）
-        isolated_registry = PlatformRegistry()
-        load_platform_plugin(platform_name="ascend", registry=isolated_registry)
-        assert isolated_registry.has(name="ascend") is True
-        assert imported == ["fake_ascend.ops", "fake_ascend.att"]
-
-        # 命令式加载（通过默认注册表）
-        load_platform_plugin(platform_name="rocm")
-        assert PlatformRegistry.get_default().has(name="rocm") is True
-
-        # 各类异常路径
-        with pytest.raises(RuntimeError, match="did not register platform"):
-            load_platform_plugin(platform_name="broken", registry=isolated_registry)
-        with pytest.raises(TypeError, match="must return a mapping or None"):
-            load_platform_plugin(platform_name="bad_type", registry=isolated_registry)
-        with pytest.raises(RuntimeError, match="Duplicate platform plugin"):
-            load_platform_plugin(platform_name="dup", registry=isolated_registry)
-        with pytest.raises(RuntimeError, match="installed platform plugins"):
-            load_platform_plugin(platform_name="missing_hw", registry=isolated_registry)
-    finally:
-        PlatformRegistry.get_default.cache_clear()
-
-
-def test_load_extra_plugins_order_validation_and_errors(monkeypatch):
+def test_load_plugins_order_dedupe_and_fail_fast(monkeypatch):
     events: list[str] = []
 
-    def _make_loader(tag: str, result):
+    def _make_loader(tag: str):
         def _load():
             events.append(f"load:{tag}")
-            return lambda: result
+
+            def _register() -> None:
+                events.append(f"run:{tag}")
+
+            return _register
 
         return _load
 
-    # 故意以与 CLI 相反顺序返回 entry_points，验证加载严格遵守 CLI 顺序
+    # 故意以与指定顺序相反返回 entry_points，验证严格按入参顺序加载并去重
     fake_eps = _FakeEntryPoints(
         [
-            _FakeEntryPoint(
-                name="plugin_b",
-                group="lightllm.extra_plugins",
-                loader=_make_loader("b", {"modules": ["mod_b", "mod_shared"]}),
-            ),
-            _FakeEntryPoint(
-                name="plugin_a",
-                group="lightllm.extra_plugins",
-                loader=_make_loader("a", {"modules": ["mod_a", "mod_shared"]}),
-            ),
-            _FakeEntryPoint(
-                name="plugin_imperative",
-                group="lightllm.extra_plugins",
-                loader=_make_loader("imp", None),
-            ),
+            _FakeEntryPoint(name="plugin_b", group="lightllm.plugins", loader=_make_loader("b")),
+            _FakeEntryPoint(name="plugin_a", group="lightllm.plugins", loader=_make_loader("a")),
         ]
     )
     monkeypatch.setattr(target=plugin_mod, name="entry_points", value=lambda: fake_eps)
 
-    imported: list[str] = []
-    monkeypatch.setattr(
-        target=plugin_mod,
-        name="importlib",
-        value=SimpleNamespace(import_module=lambda name: imported.append(name)),
-    )
-
-    # 缺少插件时必须在加载任何前序插件之前直接报错
+    # 缺少任一插件时必须在加载任何前序插件之前报错（零副作用）
     with pytest.raises(RuntimeError, match="missing_p"):
-        load_extra_plugins(raw_names="plugin_a,missing_p")
+        load_plugins(names="plugin_a,missing_p")
     assert events == []
-    assert imported == []
 
-    # 合法 CLI 列表严格按 CLI 顺序加载并去重
-    load_extra_plugins(raw_names="plugin_a, plugin_b, plugin_imperative, plugin_a")
-    assert events == ["load:a", "load:b", "load:imp"]
-    assert imported == ["mod_a", "mod_shared", "mod_b"]
+    # 合法列表严格按传入顺序加载并去重
+    load_plugins(names="plugin_a, plugin_b, plugin_a")
+    assert events == ["load:a", "run:a", "load:b", "run:b"]
 
+    # 重名 entry point 必须在加载前拦截
     dup_eps = _FakeEntryPoints(
         [
-            _FakeEntryPoint(name="dup", group="lightllm.extra_plugins", loader=lambda: (lambda: None)),
-            _FakeEntryPoint(name="dup", group="lightllm.extra_plugins", loader=lambda: (lambda: None)),
+            _FakeEntryPoint(name="dup", group="lightllm.plugins", loader=lambda: (lambda: None)),
+            _FakeEntryPoint(name="dup", group="lightllm.plugins", loader=lambda: (lambda: None)),
         ]
     )
     monkeypatch.setattr(target=plugin_mod, name="entry_points", value=lambda: dup_eps)
-    with pytest.raises(RuntimeError, match="Duplicate extra plugin"):
-        load_extra_plugins(raw_names="dup")
-
-    bad_eps = _FakeEntryPoints(
-        [_FakeEntryPoint(name="bad", group="lightllm.extra_plugins", loader=lambda: (lambda: ["bad"]))]
-    )
-    monkeypatch.setattr(target=plugin_mod, name="entry_points", value=lambda: bad_eps)
-    with pytest.raises(TypeError, match="must be a mapping or None"):
-        load_extra_plugins(raw_names="bad")
+    with pytest.raises(RuntimeError, match="Duplicate plugin"):
+        load_plugins(names="dup")
 
 
 def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monkeypatch):
@@ -332,11 +234,11 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
     platform_pkg.get_hardware_backend.cache_clear()
     try:
 
-        @platform_op(name="test.e2e_norm", default_platforms=("cuda",))
+        @platform_op(default_platforms=("cuda",))
         def e2e_norm(x: int) -> str:
             return f"cuda_norm:{x}"
 
-        @platform_op(name="test.e2e_act", default_platforms=("cuda",))
+        @platform_op(default_platforms=("cuda",))
         def e2e_act(x: int) -> str:
             return f"cuda_act:{x}"
 
@@ -364,9 +266,10 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
         fake_backend_mod.AscendBackend = _FakeAscendBackend
         monkeypatch.setitem(dic=sys.modules, name="_test_e2e_ascend_backend", value=fake_backend_mod)
 
-        def _register_ascend_platform():
-            override_op(name="test.e2e_norm", platforms=("ascend",))(lambda x: f"ascend_norm:{x}")
-            override_op(name="test.e2e_act", platforms=("ascend",))(lambda x: f"ascend_act:{x}")
+        def _register_ascend_platform() -> None:
+            PlatformRegistry.get_default().register(name="ascend", backend="_test_e2e_ascend_backend:AscendBackend")
+            e2e_norm.register(platforms=("ascend",))(lambda x: f"ascend_norm:{x}")
+            e2e_act.register(platforms=("ascend",))(lambda x: f"ascend_act:{x}")
             selector.register_attention_backend(
                 att_config_cls=GQAAttConfig,
                 phase="prefill",
@@ -374,29 +277,30 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
                 backend_classes=_FakePrefillAttentionBackend,
                 prepend_auto_priority=True,
             )
-            return {"backend": "_test_e2e_ascend_backend:AscendBackend"}
 
-        def _register_fast_extra():
+        def _register_fast_extra() -> None:
             nonlocal extra_loaded_count
             extra_loaded_count += 1
-            override_op(name="test.e2e_act", platforms=("ascend",), replace=True)(lambda x: f"fast_ascend_act:{x}")
-            return None
+            e2e_act.register(platforms=("ascend",), replace=True)(lambda x: f"fast_ascend_act:{x}")
 
         fake_eps = _FakeEntryPoints(
             [
-                _FakeEntryPoint(
-                    name="ascend",
-                    group="lightllm.platform_plugins",
-                    loader=lambda: _register_ascend_platform,
-                ),
-                _FakeEntryPoint(
-                    name="ascend_fast",
-                    group="lightllm.extra_plugins",
-                    loader=lambda: _register_fast_extra,
-                ),
+                _FakeEntryPoint(name="ascend", group="lightllm.plugins", loader=lambda: _register_ascend_platform),
+                _FakeEntryPoint(name="ascend_fast", group="lightllm.plugins", loader=lambda: _register_fast_extra),
+                _FakeEntryPoint(name="broken", group="lightllm.plugins", loader=lambda: (lambda: None)),
             ]
         )
         monkeypatch.setattr(target=plugin_mod, name="entry_points", value=lambda: fake_eps)
+
+        # 插件入口忘记注册对应平台时直接报错
+        monkeypatch.setattr(
+            target=platform_pkg,
+            name="get_env_start_args",
+            value=lambda: SimpleNamespace(hardware_platform="broken", extra_plugins=None),
+        )
+        with pytest.raises(RuntimeError, match="not registered"):
+            platform_pkg.get_hardware_backend()
+
         monkeypatch.setattr(
             target=platform_pkg,
             name="get_env_start_args",
@@ -422,7 +326,7 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
         assert first.runtime.dist_backend == "hccl"
         assert first.capabilities.default_pd_trans_mode == "hccl"
 
-        # 验证算子覆盖生效：norm 走平台插件，act 被 --extra_plugins 以 replace=True 替换
+        # 验证算子覆写生效：norm 走平台插件，act 被 --extra_plugins 以 replace=True 替换
         assert e2e_norm(4) == "ascend_norm:4"
         assert e2e_act(4) == "fast_ascend_act:4"
 

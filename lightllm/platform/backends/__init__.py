@@ -1,7 +1,7 @@
 """内置硬件平台注册入口。
 
 设计初衷：核心仓库仅内置与 ``torch.cuda`` 接口兼容的 ``cuda`` / ``musa`` 后端；其他异构硬件
-（如 Ascend、ROCm 等）通过 ``lightllm.platform_plugins`` 独立外部插件包接入，避免核心仓库堆积
+（如 Ascend、ROCm 等）通过 ``lightllm.plugins`` 独立外部插件包接入，避免核心仓库堆积
 未验证的硬件分支。
 """
 

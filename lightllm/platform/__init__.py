@@ -19,8 +19,8 @@ from lightllm.platform.backend import (
     HardwareBackendGraph,
     HardwareBackendRuntime,
 )
-from lightllm.platform.ops import OpDispatcher, OpRegistry, override_op, platform_op
-from lightllm.platform.plugin import load_extra_plugins, load_platform_plugin
+from lightllm.platform.ops import OpDispatcher, OpRegistry, platform_op
+from lightllm.platform.plugin import load_plugins
 from lightllm.platform.registry import PlatformRegistry
 from lightllm.utils.envs_utils import get_env_start_args
 
@@ -32,17 +32,18 @@ def get_hardware_backend() -> HardwareBackend:
     设计初衷：
     - 使用 ``@lru_cache(maxsize=1)`` 保证进程内单例且避免维护模块级可变全局状态，
       同时在初始化异常（例如硬件不可用）时不缓存失败结果；
-    - 初始化严格按四步执行：按需加载外部平台插件 -> 构造后端并先校验设备可用性（不可用时快速失败，
-      不触发扩展插件加载） -> 按 CLI 顺序加载 ``--extra_plugins`` -> 一次性激活算子分派绑定。
+    - 初始化严格按四步执行：按需通过 ``lightllm.plugins`` 加载外部硬件插件 -> 构造后端并先校验
+      设备可用性（不可用时快速失败，不触发扩展插件加载） -> 按 CLI 顺序加载 ``--extra_plugins``
+      -> 一次性激活算子分派绑定。
     """
     start_args = get_env_start_args()
     platform_name: str = start_args.hardware_platform
     platform_registry: PlatformRegistry = PlatformRegistry.get_default()
     op_registry: OpRegistry = OpRegistry.get_default()
 
-    # 1. 若不在内置平台表中，按需发现并加载外部硬件平台插件（lightllm.platform_plugins）
+    # 1. 若不在内置平台表中，按需通过 lightllm.plugins 加载外部硬件插件
     if not platform_registry.has(name=platform_name):
-        load_platform_plugin(platform_name=platform_name, registry=platform_registry)
+        load_plugins(names=(platform_name,))
 
     backend_cls: type[HardwareBackend] = platform_registry.load_backend_cls(name=platform_name)
 
@@ -52,7 +53,7 @@ def get_hardware_backend() -> HardwareBackend:
         raise RuntimeError(f"Hardware backend {backend_cls.__name__} is not available.")
 
     # 3. 按 CLI --extra_plugins 顺序加载额外扩展插件
-    load_extra_plugins(raw_names=start_args.extra_plugins)
+    load_plugins(names=start_args.extra_plugins)
 
     # 4. 一次性激活当前平台的算子分发绑定（热路径直调无字典查找）
     op_registry.activate(platform=backend.name)
@@ -73,6 +74,6 @@ __all__ = [
     "OpRegistry",
     "PlatformRegistry",
     "get_hardware_backend",
-    "override_op",
+    "load_plugins",
     "platform_op",
 ]

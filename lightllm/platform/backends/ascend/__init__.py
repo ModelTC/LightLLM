@@ -2,7 +2,7 @@
 
 设计初衷：预先保留 ``lightllm/platform/backends/ascend/`` 目录结构与最小 ``HardwareBackend`` 骨架，
 便于后续逐步补齐 NPU 能力探测、算子覆盖与 Attention 后端；当前暂不在 ``register_builtin_platforms``
-中默认注册，避免抢占外部 ``lightllm.platform_plugins`` 插件入口。
+中默认注册，避免抢占外部 ``lightllm.plugins`` 插件入口。
 """
 
 from __future__ import annotations

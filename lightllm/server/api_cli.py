@@ -1106,7 +1106,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="""Extra plugin(s) to load at startup, comma-separated names.
-                Each name must match an entry point in group 'lightllm.extra_plugins'.""",
+                Each name must match an entry point in group 'lightllm.plugins'.""",
     )
     return parser
 
