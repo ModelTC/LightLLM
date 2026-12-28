@@ -11,8 +11,11 @@ class RotaryEmb(Protocol):
         k: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        partial_rotary_factor: float = 1.0,
-    ) -> None: ...
+        positions: torch.Tensor,
+        rotary_dim: int,
+        is_neox_style: bool = True,
+    ) -> None:
+        ...
 
 
 @dataclass(frozen=True)

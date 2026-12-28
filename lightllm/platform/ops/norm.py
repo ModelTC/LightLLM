@@ -11,7 +11,8 @@ class RmsNorm(Protocol):
         weight: torch.Tensor,
         eps: float,
         out: torch.Tensor | None = None,
-    ) -> torch.Tensor: ...
+    ) -> torch.Tensor:
+        ...
 
 
 class GatedRmsNorm(Protocol):
@@ -26,7 +27,10 @@ class GatedRmsNorm(Protocol):
         group_size: int | None = None,
         norm_before_gate: bool = True,
         run_config: dict[str, Any] | None = None,
-    ) -> torch.Tensor: ...
+        gate_type: str = "silu",
+        round_before_gate: bool = False,
+    ) -> torch.Tensor:
+        ...
 
 
 class LayerNorm(Protocol):
@@ -36,7 +40,8 @@ class LayerNorm(Protocol):
         weight: torch.Tensor,
         bias: torch.Tensor,
         eps: float,
-    ) -> torch.Tensor: ...
+    ) -> torch.Tensor:
+        ...
 
 
 class QkRmsNorm(Protocol):
@@ -45,7 +50,8 @@ class QkRmsNorm(Protocol):
         x: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
-    ) -> torch.Tensor: ...
+    ) -> torch.Tensor:
+        ...
 
 
 class FusedQkRmsNorm(Protocol):
@@ -57,7 +63,8 @@ class FusedQkRmsNorm(Protocol):
         w_k: torch.Tensor,
         eps: float = 1e-6,
         fp32_multiply: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ...
 
 
 @dataclass(frozen=True)

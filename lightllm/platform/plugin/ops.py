@@ -76,7 +76,6 @@ def _lookup(platform: str, group: type, name: str, full_name: str) -> Callable[.
 
 
 def _unsupported_op(platform: str, full_name: str) -> Callable[..., Any]:
-
     def op(*args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError(f"Op {full_name!r} is not implemented for platform {platform!r}.")
 

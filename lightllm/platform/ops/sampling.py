@@ -20,7 +20,8 @@ class ApplyPenalty(Protocol):
         p_cumsum_seq_len: torch.Tensor,
         eos_ids: torch.Tensor,
         sampling_params_manager: "ReqSamplingParamsManager",
-    ) -> None: ...
+    ) -> None:
+        ...
 
 
 class ApplyPenaltyGpuCache(Protocol):
@@ -32,7 +33,8 @@ class ApplyPenaltyGpuCache(Protocol):
         b_mask_eos_reqs: torch.Tensor,
         eos_ids: torch.Tensor,
         sampling_params_manager: "ReqSamplingParamsManager",
-    ) -> None: ...
+    ) -> None:
+        ...
 
 
 class ApplyInvalidTokenIds(Protocol):
@@ -41,7 +43,8 @@ class ApplyInvalidTokenIds(Protocol):
         Logits: torch.Tensor,
         invalid_token_ids: torch.Tensor,
         cu_invalid_token_num: torch.Tensor,
-    ) -> None: ...
+    ) -> None:
+        ...
 
 
 class TokenIdCounter(Protocol):
@@ -49,7 +52,8 @@ class TokenIdCounter(Protocol):
         self,
         prompt_ids: torch.Tensor,
         out_token_id_counter: torch.Tensor,
-    ) -> None: ...
+    ) -> None:
+        ...
 
 
 class UpdateReqToTokenIdCounter(Protocol):
@@ -59,7 +63,8 @@ class UpdateReqToTokenIdCounter(Protocol):
         next_token_ids: torch.Tensor,
         req_to_out_token_id_counter: torch.Tensor,
         mask: torch.Tensor | None = None,
-    ) -> None: ...
+    ) -> None:
+        ...
 
 
 class TopPTopKSample(Protocol):
@@ -70,7 +75,8 @@ class TopPTopKSample(Protocol):
         b_top_ps: torch.Tensor,
         b_top_ks: torch.Tensor,
         exist_req_use_random_seed: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ...
 
 
 @dataclass(frozen=True)

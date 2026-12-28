@@ -5,14 +5,10 @@ import torch
 
 
 class SiluAndMul(Protocol):
-    def __call__(self, input: torch.Tensor, output: torch.Tensor) -> None: ...
-
-
-class GeluAndMul(Protocol):
-    def __call__(self, input: torch.Tensor, output: torch.Tensor) -> torch.Tensor: ...
+    def __call__(self, input: torch.Tensor, output: torch.Tensor) -> None:
+        ...
 
 
 @dataclass(frozen=True)
 class ActOps:
     silu_and_mul: SiluAndMul
-    gelu_and_mul: GeluAndMul

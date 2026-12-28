@@ -12,7 +12,8 @@ class Embedding(Protocol):
         vob_start_id: int,
         vob_end_id: int,
         out: torch.Tensor,
-    ) -> None: ...
+    ) -> None:
+        ...
 
 
 class MultimodalEmb(Protocol):
@@ -29,7 +30,9 @@ class MultimodalEmb(Protocol):
         tp_text_end_token_id: int,
         tp_world_size: int,
         text_embed_scale: float = 1.0,
-    ) -> None: ...
+        skip_text_embeddings: bool = False,
+    ) -> None:
+        ...
 
 
 class OffloadEmbedTensorToCache(Protocol):
@@ -38,7 +41,8 @@ class OffloadEmbedTensorToCache(Protocol):
         embed_tensor: torch.Tensor,
         cache_tensor: torch.Tensor,
         start_index_in_cache: int,
-    ) -> None: ...
+    ) -> None:
+        ...
 
 
 @dataclass(frozen=True)
