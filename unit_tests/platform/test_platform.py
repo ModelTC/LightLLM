@@ -12,6 +12,7 @@ from lightllm.common.attention.backend.backend import DecodeAttentionBackend, Pr
 from lightllm.common.attention.backend.backends.gqa.gqa_intxkv import IntXKVAttConfig
 from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
 import lightllm.platform as platform_pkg
+from lightllm.platform import ops as ops_mod
 from lightllm.platform import plugin as plugin_mod
 from lightllm.platform.backend import (
     DeviceCapabilities,
@@ -21,7 +22,7 @@ from lightllm.platform.backend import (
 )
 from lightllm.platform.backends.ascend import AscendBackend
 from lightllm.platform.backends.cuda_like import CudaBackend, MusaBackend
-from lightllm.platform.ops import OpDispatcher, OpRegistry, platform_op
+from lightllm.platform.ops import OpDispatcher, platform_op
 from lightllm.platform.plugin import load_plugins
 from lightllm.platform.registry import PlatformRegistry
 from lightllm.server.api_cli import make_argument_parser
@@ -106,57 +107,84 @@ def test_registry_register_load_and_validation(monkeypatch):
         PlatformRegistry.get_default.cache_clear()
 
 
-def test_op_registry_dispatch_register_replace_and_post_activate_guard():
-    # 直接实例化独立的 OpRegistry，完全隔离且无需魔法字符串
-    ops = OpRegistry()
+def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(monkeypatch):
+    # 1. 纯声明不可直接运行，未注册任何实现时直接抛 NotImplementedError
+    monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
 
-    @ops.platform_op
+    @platform_op
     def rms_norm(x: int) -> str:
-        return f"default_norm:{x}"
-
-    @ops.platform_op
-    def unoverridden_op(x: int) -> str:
-        return f"default_unoverridden:{x}"
+        raise AssertionError("declaration body must never be called")
 
     assert isinstance(rms_norm, OpDispatcher)
     assert rms_norm.__name__ == "rms_norm"
+    with pytest.raises(NotImplementedError, match="has no implementation registered"):
+        rms_norm(1)
 
     with pytest.raises(ValueError, match="platforms must be non-empty"):
         rms_norm.register(platforms=())
+    with pytest.raises(ValueError, match="alone for universal fallback"):
+        rms_norm.register(platforms=("all", "cuda"))
 
-    # 激活前走默认实现
-    assert rms_norm(1) == "default_norm:1"
+    # 2. 仅注册 "all" 通用回退实现时，不依赖 LIGHTLLM_START_ARGS 即可直接执行
+    @rms_norm.register(platforms=("all",))
+    def generic_rms_norm(x: int) -> str:
+        return f"all_norm:{x}"
 
-    # 直接在算子对象上注册平台覆写（支持跳转与签名检查）
+    assert rms_norm(1) == "all_norm:1"
+
+    # 3. 再注册定制平台实现后，优先匹配当前平台，未命中则回退到 "all"
+    env_calls = 0
+    active_platform = "ascend"
+
+    def _fake_start_args():
+        nonlocal env_calls
+        env_calls += 1
+        return SimpleNamespace(hardware_platform=active_platform)
+
+    monkeypatch.setattr(target=ops_mod, name="get_env_start_args", value=_fake_start_args)
+
     @rms_norm.register(platforms=("ascend",))
     def ascend_rms_norm(x: int) -> str:
         return f"ascend_norm:{x}"
 
-    # 默认禁止重复覆盖，且多平台部分写入必须原子回滚
+    # 默认禁止重复注册，且多平台部分写入必须原子回滚
     with pytest.raises(ValueError, match="already registered"):
         rms_norm.register(platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
 
-    # 显式 replace=True 允许替换已有覆盖实现
+    # 首次调用触发一次 env 读取并绑定，后续热路径直调不再读取 env
+    assert rms_norm(2) == "ascend_norm:2"
+    assert rms_norm(3) == "ascend_norm:3"
+    assert env_calls == 1
+
+    # 显式 replace=True 允许替换已有实现，并自动刷新下一次调用绑定
     @rms_norm.register(platforms=("ascend",), replace=True)
     def fast_ascend_rms_norm(x: int) -> str:
         return f"fast_ascend_norm:{x}"
 
-    # 激活 rocm：确认前面失败的多平台写入未污染 rocm（仍走默认实现）
-    ops.activate(platform="rocm")
-    assert rms_norm(1) == "default_norm:1"
-
-    # 激活后禁止在推理期再注册覆写（fail-fast）
-    with pytest.raises(RuntimeError, match="after activation"):
-        rms_norm.register(platforms=("cuda",))
-
-    # 激活 ascend：已覆写算子直调覆写实现，未覆写算子走默认实现
-    ops.activate(platform="ascend")
+    assert rms_norm(4) == "fast_ascend_norm:4"
     assert rms_norm(5) == "fast_ascend_norm:5"
-    assert unoverridden_op(5) == "default_unoverridden:5"
+    assert env_calls == 2
 
-    # 切回 cuda 恢复默认实现
-    ops.activate(platform="cuda")
-    assert rms_norm(9) == "default_norm:9"
+    # 未定制平台（含失败回滚的 rocm）有 "all" 时回退 "all"，无 "all" 时抛 NotImplementedError
+    @platform_op
+    def op_with_all(x: int) -> str:
+        raise AssertionError("declaration body must never be called")
+
+    op_with_all.register(platforms=("all",))(lambda x: f"all:{x}")
+    op_with_all.register(platforms=("ascend",))(lambda x: f"ascend:{x}")
+    with pytest.raises(ValueError, match="already registered"):
+        op_with_all.register(platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
+
+    @platform_op
+    def op_without_all(x: int) -> str:
+        raise AssertionError("declaration body must never be called")
+
+    op_without_all.register(platforms=("ascend",))(lambda x: f"ascend:{x}")
+
+    active_platform = "rocm"
+    assert op_with_all(7) == "all:7"
+    with pytest.raises(NotImplementedError, match="for platform 'rocm'"):
+        op_without_all(7)
 
 
 def test_load_plugins_order_dedupe_and_fail_fast(monkeypatch):
@@ -212,17 +240,22 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
     available = False
 
     PlatformRegistry.get_default.cache_clear()
-    OpRegistry.get_default.cache_clear()
     platform_pkg.get_hardware_backend.cache_clear()
     try:
 
         @platform_op
         def e2e_norm(x: int) -> str:
-            return f"cuda_norm:{x}"
+            raise NotImplementedError
 
         @platform_op
         def e2e_act(x: int) -> str:
-            return f"cuda_act:{x}"
+            raise NotImplementedError
+
+        @platform_op
+        def e2e_fallback(x: int) -> str:
+            raise NotImplementedError
+
+        e2e_fallback.register(platforms=("all",))(lambda x: f"all_fallback:{x}")
 
         fake_backend_mod = types.ModuleType("_test_e2e_ascend_backend")
 
@@ -288,6 +321,11 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
             name="get_env_start_args",
             value=lambda: SimpleNamespace(hardware_platform="ascend", extra_plugins="ascend_fast"),
         )
+        monkeypatch.setattr(
+            target=ops_mod,
+            name="get_env_start_args",
+            value=lambda: SimpleNamespace(hardware_platform="ascend", extra_plugins="ascend_fast"),
+        )
 
         # 硬件不可用时快速失败且不被 lru_cache 缓存，且不会触发 --extra_plugins 加载
         with pytest.raises(RuntimeError, match="is not available"):
@@ -308,9 +346,10 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
         assert first.runtime.dist_backend == "hccl"
         assert first.capabilities.default_pd_trans_mode == "hccl"
 
-        # 验证算子覆写生效：norm 走平台插件，act 被 --extra_plugins 以 replace=True 替换
+        # 验证算子分发：norm 走平台插件，act 被 --extra_plugins 以 replace=True 替换，fallback 回退 "all"
         assert e2e_norm(4) == "ascend_norm:4"
         assert e2e_act(4) == "fast_ascend_act:4"
+        assert e2e_fallback(4) == "all_fallback:4"
 
         # 验证外部平台插件注册的 Attention Backend 直接进入 BackendSelector
         gqa_cfg = gqa_att(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
@@ -324,7 +363,6 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
     finally:
         platform_pkg.get_hardware_backend.cache_clear()
         PlatformRegistry.get_default.cache_clear()
-        OpRegistry.get_default.cache_clear()
 
 
 def test_register_attention_backend_in_selector(monkeypatch):

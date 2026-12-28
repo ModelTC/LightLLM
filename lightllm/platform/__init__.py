@@ -19,7 +19,7 @@ from lightllm.platform.backend import (
     HardwareBackendGraph,
     HardwareBackendRuntime,
 )
-from lightllm.platform.ops import OpDispatcher, OpRegistry, platform_op
+from lightllm.platform.ops import OpDispatcher, platform_op
 from lightllm.platform.plugin import load_plugins
 from lightllm.platform.registry import PlatformRegistry
 from lightllm.utils.envs_utils import get_env_start_args
@@ -32,14 +32,12 @@ def get_hardware_backend() -> HardwareBackend:
     设计初衷：
     - 使用 ``@lru_cache(maxsize=1)`` 保证进程内单例且避免维护模块级可变全局状态，
       同时在初始化异常（例如硬件不可用）时不缓存失败结果；
-    - 初始化严格按四步执行：按需通过 ``lightllm.plugins`` 加载外部硬件插件 -> 构造后端并先校验
-      设备可用性（不可用时快速失败，不触发扩展插件加载） -> 按 CLI 顺序加载 ``--extra_plugins``
-      -> 一次性激活算子分派绑定。
+    - 初始化按三步执行：按需通过 ``lightllm.plugins`` 加载外部硬件插件 -> 构造后端并先校验
+      设备可用性（不可用时快速失败，不触发扩展插件加载） -> 按 CLI 顺序加载 ``--extra_plugins``。
     """
     start_args = get_env_start_args()
     platform_name: str = start_args.hardware_platform
     platform_registry: PlatformRegistry = PlatformRegistry.get_default()
-    op_registry: OpRegistry = OpRegistry.get_default()
 
     # 1. 若不在内置平台表中，按需通过 lightllm.plugins 加载外部硬件插件
     if not platform_registry.has(name=platform_name):
@@ -54,9 +52,6 @@ def get_hardware_backend() -> HardwareBackend:
 
     # 3. 按 CLI --extra_plugins 顺序加载额外扩展插件
     load_plugins(names=start_args.extra_plugins)
-
-    # 4. 一次性激活当前平台的算子分发绑定（热路径直调无字典查找）
-    op_registry.activate(platform=backend.name)
     return backend
 
 
@@ -71,7 +66,6 @@ __all__ = [
     "HardwareBackendGraph",
     "HardwareBackendRuntime",
     "OpDispatcher",
-    "OpRegistry",
     "PlatformRegistry",
     "get_hardware_backend",
     "load_plugins",
