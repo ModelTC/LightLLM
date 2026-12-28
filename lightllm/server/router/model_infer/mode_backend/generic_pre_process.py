@@ -1,3 +1,4 @@
+import threading
 import torch
 import numpy as np
 from typing import List, Tuple
@@ -60,7 +61,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     max_cache_len = max(b_ready_cache_len, default=0)
     max_q_seq_len = max(b_q_seq_len, default=0)
 
-    token_ids = torch.empty(total_input_token_num, dtype=torch.int64, device="cpu", pin_memory=True)
+    token_ids = _get_prefill_pinned_token_buf(num_tokens=total_input_token_num)
     if input_ids:
         np.concatenate(input_ids, out=token_ids.numpy())
     input_ids = token_ids
@@ -220,3 +221,24 @@ def build_b_position_delta(multimodal_params: List[dict]) -> torch.Tensor:
                 position_delta += grid_thwd[3]
         b_position_delta.append(position_delta)
     return torch.tensor(b_position_delta, dtype=torch.int32, device="cpu")
+
+
+# 线程局部 4 槽 pinned host 环形缓冲区，供 prepare_prefill_inputs 复用，
+# 避免每个 prefill step 触发 cudaHostAlloc 锁页停顿，同时与异步 H2D 拷贝错槽防竞争。
+_PREFILL_PINNED_TLS = threading.local()
+
+
+def _get_prefill_pinned_token_buf(num_tokens: int) -> torch.Tensor:
+    ring = getattr(_PREFILL_PINNED_TLS, "ring", None)
+    idx = getattr(_PREFILL_PINNED_TLS, "idx", 0)
+    if ring is None:
+        ring = [None, None, None, None]
+        _PREFILL_PINNED_TLS.ring = ring
+    slot = idx & 3
+    _PREFILL_PINNED_TLS.idx = idx + 1
+    buf = ring[slot]
+    cap = max(32768, 1 << (max(1, num_tokens) - 1).bit_length())
+    if buf is None or buf.numel() < num_tokens:
+        buf = torch.empty(size=(cap,), dtype=torch.int64, device="cpu", pin_memory=True)
+        ring[slot] = buf
+    return buf[:num_tokens]
