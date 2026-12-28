@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from lightllm.common.triton_utils.autotuner import autotune
-from .configs import post_configs, post_key
+from .configs import post_configs, post_key, sync_mhc_async_proj
 
 
 @triton.jit
@@ -124,6 +124,7 @@ def hc_post(
         矩阵第一个 stream 维 i 是输入，第二个 stream 维 j 是输出。
     """
 
+    sync_mhc_async_proj(layer_output.device)
     tokens, hidden = layer_output.shape
     identity_residual = residual_mix is None
     assert identity_residual or streams == 4, "dense mHC post-mixing requires four streams"
@@ -156,3 +157,58 @@ def hc_post(
         enable_fp_fusion=not identity_residual,
     )
     return output
+
+
+@triton.jit
+def _hc_post_norm_kernel(
+    x_ptr,
+    r_ptr,
+    mix_ptr,
+    post_ptr,
+    pre_ptr,
+    norm_ptr,
+    updated_ptr,
+    out_ptr,
+    HIDDEN: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """单遍融合 shifted mHC post 残差更新、previous_pre 合并及子层 RMSNorm。"""
+    row = tl.program_id(0).to(tl.int64)
+    # 保持列索引向量为 int32，仅把标量行步长转为 int64 防止大批量偏移溢出（D-08）。
+    h = tl.arange(0, BLOCK_H)
+    valid = h < HIDDEN
+    stride_h_i64 = tl.cast(HIDDEN, tl.int64)
+    stride_4h_i64 = tl.cast(4 * HIDDEN, tl.int64)
+    x = tl.load(x_ptr + row * stride_h_i64 + h, mask=valid, other=0.0).to(tl.float32)
+    r_base = r_ptr + row * stride_4h_i64 + h
+    r0 = tl.load(r_base, mask=valid, other=0.0).to(tl.float32)
+    r1 = tl.load(r_base + stride_h_i64, mask=valid, other=0.0).to(tl.float32)
+    r2 = tl.load(r_base + 2 * stride_h_i64, mask=valid, other=0.0).to(tl.float32)
+    r3 = tl.load(r_base + 3 * stride_h_i64, mask=valid, other=0.0).to(tl.float32)
+    r0, r1, r2, r3 = _hc_post_values(
+        layer_value=x,
+        residual_0=r0,
+        residual_1=r1,
+        residual_2=r2,
+        residual_3=r3,
+        mix_base=mix_ptr + row * 16,
+        post_base=post_ptr + row * 4,
+    )
+    r0 = r0.to(tl.bfloat16).to(tl.float32)
+    r1 = r1.to(tl.bfloat16).to(tl.float32)
+    r2 = r2.to(tl.bfloat16).to(tl.float32)
+    r3 = r3.to(tl.bfloat16).to(tl.float32)
+    u_base = updated_ptr + row * stride_4h_i64 + h
+    tl.store(u_base, r0, mask=valid)
+    tl.store(u_base + stride_h_i64, r1, mask=valid)
+    tl.store(u_base + 2 * stride_h_i64, r2, mask=valid)
+    tl.store(u_base + 3 * stride_h_i64, r3, mask=valid)
+    pre_base = pre_ptr + row * 4
+    value = (
+        r0 * tl.load(pre_base) + r1 * tl.load(pre_base + 1) + r2 * tl.load(pre_base + 2) + r3 * tl.load(pre_base + 3)
+    )
+    value = value.to(tl.bfloat16).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(value * value, axis=0) / HIDDEN + EPS)
+    norm = tl.load(norm_ptr + h, mask=valid, other=0.0)
+    tl.store(out_ptr + row * stride_h_i64 + h, value * inv * norm, mask=valid)

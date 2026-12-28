@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import Tuple
 
@@ -11,17 +12,23 @@ import torch
 import triton
 import triton.language as tl
 
-from lightllm.common.triton_utils.autotuner import autotune
+from lightllm.common.triton_utils.autotuner import Autotuner, autotune
+from lightllm.utils.envs_utils import enable_env_vars
 
 from .configs import (
+    arm_mhc_async_proj,
     decode_post_pre_configs,
     decode_post_pre_key,
+    get_mhc_proj_stream,
+    is_mhc_async_armed,
     pre_norm_configs,
     pre_norm_key,
     projection_configs,
     projection_key,
+    set_mhc_pending_event,
+    sync_mhc_async_proj,
 )
-from .post import _hc_post_values, hc_post
+from .post import _hc_post_norm_kernel, _hc_post_values, hc_post
 
 LIGHTLLM_DISABLE_DEEPGEMM_MHC = os.getenv("LIGHTLLM_DISABLE_DEEPGEMM_MHC", "False").upper() in ["ON", "TRUE", "1"]
 
@@ -382,6 +389,7 @@ def _hc_post_pre_norm_decode(
     run_config=None,
     previous_pre=None,
 ):
+    sync_mhc_async_proj(layer_output.device)
     updated, gp, sp = _hc_post_prenorm_projection(
         layer_output, residual, residual_mix, post_mix, fn, run_config=run_config
     )
@@ -461,6 +469,7 @@ def hc_pre_norm(
     LIGHTLLM_DISABLE_DEEPGEMM_MHC=1 禁用 DeepGEMM，改用 PyTorch 计算投影与平方和。
     """
 
+    sync_mhc_async_proj(x.device)
     gemm_partial, sqrsum_partial = _project_pre_norm_inputs(x, fn, streams)
     return _finish_pre_norm(
         x,
@@ -498,6 +507,15 @@ def shifted_hc_pre_norm(
     previous_pre 是连续的 fp32 [T, S] 张量。其他输入与 hc_pre_norm 相同。
     返回 (layer_input, residual_mix, post_mix, next_pre)，其中 next_pre 为 fp32 [T, S]。
     """
+    sync_mhc_async_proj(x.device)
+    if (
+        enable_env_vars("LIGHTLLM_MHC_ASYNC_PROJ")
+        and not LIGHTLLM_DISABLE_DEEPGEMM_MHC
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+    ):
+        get_mhc_proj_stream(x.device)
+        arm_mhc_async_proj(x.device)
     # TODO: Fuse projection, square-sum accumulation and stream mixing to share one read of x.
     gemm_partial, sqrsum_partial = _project_pre_norm_inputs(x, fn, streams)
     next_pre = torch.empty_like(previous_pre)
@@ -545,8 +563,36 @@ def hc_post_pre_norm(
     hc_post and DeepGEMM. Both paths preserve bf16 rounding of the updated residual.
     With previous_pre, use V4.1's shifted mixing and append the next pre coefficients.
     """
-    tokens = layer_output.shape[0]
+    sync_mhc_async_proj(layer_output.device)
+    tokens, hidden = layer_output.shape
     assert streams == 4
+    if (
+        previous_pre is not None
+        and enable_env_vars("LIGHTLLM_MHC_ASYNC_PROJ")
+        and not LIGHTLLM_DISABLE_DEEPGEMM_MHC
+        and not Autotuner.is_autotune_warmup()
+        and layer_output.is_cuda
+        and layer_output.dtype == torch.bfloat16
+        and 32 <= tokens <= 256
+        and hidden >= 4096
+    ):
+        return _hc_shifted_post_pre_norm_async(
+            layer_output=layer_output,
+            residual=residual,
+            residual_mix=residual_mix,
+            post_mix=post_mix,
+            fn=fn,
+            scale=scale,
+            base=base,
+            norm_weight=norm_weight,
+            rms_eps=rms_eps,
+            norm_eps=norm_eps,
+            hc_eps=hc_eps,
+            sinkhorn_iters=sinkhorn_iters,
+            post_multiplier=post_multiplier,
+            previous_pre=previous_pre,
+            use_async_stream=is_mhc_async_armed(layer_output.device),
+        )
     # Shifted mixing saves a launch at small batches; from 16 rows the
     # separate DeepGEMM projection is faster on Hopper.
     fused_token_limit = 8 if previous_pre is not None else 16
@@ -600,3 +646,133 @@ def hc_post_pre_norm(
             post_multiplier,
         )
     return layer_input, updated, next_residual_mix, next_post_mix
+
+
+def _hc_shifted_post_pre_norm_async(
+    layer_output: torch.Tensor,
+    residual: torch.Tensor,
+    residual_mix: torch.Tensor,
+    post_mix: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    norm_weight: torch.Tensor,
+    rms_eps: float,
+    norm_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    post_multiplier: float,
+    previous_pre: torch.Tensor,
+    use_async_stream: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """执行 shifted mHC：主流立刻融合产出下一子层输入；Decode CUDA Graph 捕获期副流异步计算下个边界系数。"""
+    tokens, hidden = layer_output.shape
+    updated = torch.empty_like(residual)
+    output = torch.empty_like(layer_output)
+    post_num_warps = 8 if tokens > 128 else 16
+    _hc_post_norm_kernel[(tokens,)](
+        x_ptr=layer_output,
+        r_ptr=residual,
+        mix_ptr=residual_mix,
+        post_ptr=post_mix,
+        pre_ptr=previous_pre,
+        norm_ptr=norm_weight,
+        updated_ptr=updated,
+        out_ptr=output,
+        HIDDEN=hidden,
+        EPS=norm_eps,
+        BLOCK_H=triton.next_power_of_2(hidden),
+        num_warps=post_num_warps,
+    )
+
+    main_stream = torch.cuda.current_stream(layer_output.device) if use_async_stream else None
+    proj_stream = None
+    if use_async_stream:
+        ev_post = torch.cuda.Event()
+        ev_post.record(main_stream)
+        proj_stream = get_mhc_proj_stream(layer_output.device)
+        updated.record_stream(proj_stream)
+        stream_ctx = torch.cuda.stream(proj_stream)
+    else:
+        # Eager 期在主流同步运行同一对核，确保 CUDA Graph 捕获前完成全部 Triton JIT 预热。
+        stream_ctx = contextlib.nullcontext()
+
+    with stream_ctx:
+        if proj_stream is not None:
+            proj_stream.wait_event(ev_post)
+        gp, sp = _hc_prenorm_projection(updated, fn)
+        next_pre = torch.empty_like(previous_pre)
+        post = torch.empty_like(post_mix)
+        mix = torch.empty_like(residual_mix)
+        _hc_shifted_weights_kernel[(tokens,)](
+            gp_ptr=gp,
+            sp_ptr=sp,
+            scale_ptr=scale,
+            base_ptr=base,
+            post_ptr=post,
+            mix_ptr=mix,
+            pre_ptr=next_pre,
+            tokens=tokens,
+            n_splits=gp.shape[0],
+            HIDDEN=hidden,
+            BLOCK_SPLITS=triton.next_power_of_2(gp.shape[0]),
+            RMS_EPS=rms_eps,
+            HC_EPS=hc_eps,
+            POST_MULTIPLIER=post_multiplier,
+            SINKHORN_ITERS=sinkhorn_iters,
+            num_warps=1,
+        )
+        if proj_stream is not None and main_stream is not None:
+            next_pre.record_stream(main_stream)
+            post.record_stream(main_stream)
+            mix.record_stream(main_stream)
+            ev_done = torch.cuda.Event()
+            ev_done.record(proj_stream)
+            set_mhc_pending_event(layer_output.device, ev_done)
+    return output, updated, mix, post, next_pre
+
+
+@triton.jit(do_not_specialize=["tokens", "n_splits"])
+def _hc_shifted_weights_kernel(
+    gp_ptr,
+    sp_ptr,
+    scale_ptr,
+    base_ptr,
+    post_ptr,
+    mix_ptr,
+    pre_ptr,
+    tokens,
+    n_splits,
+    HIDDEN: tl.constexpr,
+    BLOCK_SPLITS: tl.constexpr,
+    RMS_EPS: tl.constexpr,
+    HC_EPS: tl.constexpr,
+    POST_MULTIPLIER: tl.constexpr,
+    SINKHORN_ITERS: tl.constexpr,
+):
+    """归约 split-K 投影部分和并计算下一边界所需的 pre/post/residual 系数。"""
+    row = tl.program_id(0).to(tl.int64)
+    tokens_i64 = tl.cast(tokens, tl.int64)
+    pre, post, matrix = _hc_mix_weights(
+        gemm_partial=gp_ptr,
+        sqrsum_partial=sp_ptr,
+        scale=scale_ptr,
+        base=base_ptr,
+        token=row,
+        gemm_stride_s=tokens_i64 * 24,
+        gemm_stride_m=24,
+        sqrsum_stride_s=tokens_i64,
+        sqrsum_stride_m=1,
+        FLATTENED_HIDDEN=4 * HIDDEN,
+        RMS_EPS=RMS_EPS,
+        STREAMS=4,
+        HC_EPS=HC_EPS,
+        POST_MULTIPLIER=POST_MULTIPLIER,
+        SINKHORN_ITERS=SINKHORN_ITERS,
+        N_SPLITS=n_splits,
+        BLOCK_SPLITS=BLOCK_SPLITS,
+        UNROLL_SINKHORN=True,
+    )
+    tl.store(pre_ptr + row * 4 + tl.arange(0, 4), pre)
+    tl.store(post_ptr + row * 4 + tl.arange(0, 4), post)
+    tl.store(mix_ptr + row * 16 + tl.arange(0, 16), tl.reshape(matrix, (16,)))

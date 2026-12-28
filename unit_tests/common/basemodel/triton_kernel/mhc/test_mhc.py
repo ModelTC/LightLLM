@@ -358,3 +358,139 @@ def test_shifted_post_pre_norm_preserves_rounding_and_graph_inputs(monkeypatch, 
     y.normal_()
     graph.replay()
     check(captured)
+
+
+@pytest.mark.parametrize("tokens", [32, 64, 128, 160, 256])
+def test_shifted_mhc_async_proj_cuda_graph_matches_sync(tokens, monkeypatch):
+    from lightllm.common.basemodel.triton_kernel.mhc import (
+        hc_combine,
+        hc_post,
+        hc_post_pre_norm,
+        shifted_hc_pre_norm,
+    )
+    from lightllm.utils import envs_utils
+
+    hidden = 5120
+    streams = 4
+    device = torch.device("cuda")
+    torch.manual_seed(17 + tokens)
+    residual = torch.randn((tokens, streams * hidden), dtype=torch.bfloat16, device=device) * 0.2
+    attn_out = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    ffn_out = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    prev_pre = torch.full((tokens, streams), 0.25, dtype=torch.float32, device=device)
+    fn_attn = torch.randn((24, streams * hidden), dtype=torch.float32, device=device) * 0.02
+    fn_ffn = torch.randn((24, streams * hidden), dtype=torch.float32, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    base = torch.zeros((24,), dtype=torch.float32, device=device)
+    norm_w = torch.ones((hidden,), dtype=torch.float32, device=device)
+
+    def _run_two_boundaries(res_in):
+        x0, rm0, pm0, p0 = shifted_hc_pre_norm(
+            res_in, fn_attn, scale, base, norm_w, streams, 1e-6, 1e-6, 1e-6, 20, previous_pre=prev_pre
+        )
+        x1, res1, rm1, pm1, p1 = hc_post_pre_norm(
+            attn_out, res_in, rm0, pm0, fn_ffn, scale, base, norm_w, streams, 1e-6, 1e-6, 1e-6, 20, previous_pre=p0
+        )
+        res2 = hc_post(ffn_out, res1, rm1, pm1, streams=streams)
+        out = hc_combine(res2, p1)
+        return x0, x1, res2, out
+
+    monkeypatch.setenv("LIGHTLLM_MHC_ASYNC_PROJ", "0")
+    envs_utils.enable_env_vars.cache_clear()
+    try:
+        ref_x0, ref_x1, ref_res2, ref_out = _run_two_boundaries(residual)
+
+        monkeypatch.setenv("LIGHTLLM_MHC_ASYNC_PROJ", "1")
+        envs_utils.enable_env_vars.cache_clear()
+        # Eager warmup before CUDA Graph capture.
+        _run_two_boundaries(residual)
+        torch.cuda.synchronize()
+
+        res_buf = residual.clone()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            g_x0, g_x1, g_res2, g_out = _run_two_boundaries(res_buf)
+        g.replay()
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(g_x0, ref_x0, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(g_x1, ref_x1, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(g_res2, ref_res2, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(g_out, ref_out, atol=2e-2, rtol=2e-2)
+    finally:
+        envs_utils.enable_env_vars.cache_clear()
+
+
+def test_shifted_mhc_async_proj_disabled_inside_breakable_prefill_graph_and_stale_recovery(monkeypatch):
+    """P0/P1 regression: Prefill BreakableCudaGraph must never fork unjoined side stream; stale events recover safely."""
+    from lightllm.common.basemodel.prefill_cuda_graph import BreakableCudaGraph
+    from lightllm.common.basemodel.triton_kernel.mhc import (
+        hc_post,
+        hc_post_pre_norm,
+        shifted_hc_pre_norm,
+    )
+    from lightllm.common.basemodel.triton_kernel.mhc.configs import (
+        is_mhc_async_armed,
+        set_mhc_pending_event,
+        sync_mhc_async_proj,
+    )
+    from lightllm.utils import envs_utils
+
+    tokens, hidden, streams = 64, 5120, 4
+    device = torch.device("cuda")
+    residual = torch.randn((tokens, streams * hidden), dtype=torch.bfloat16, device=device) * 0.2
+    attn_out = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    ffn_out = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    prev_pre = torch.full((tokens, streams), 0.25, dtype=torch.float32, device=device)
+    fn_attn = torch.randn((24, streams * hidden), dtype=torch.float32, device=device) * 0.02
+    fn_ffn = torch.randn((24, streams * hidden), dtype=torch.float32, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    base = torch.zeros((24,), dtype=torch.float32, device=device)
+    norm_w = torch.ones((hidden,), dtype=torch.float32, device=device)
+
+    monkeypatch.setenv("LIGHTLLM_MHC_ASYNC_PROJ", "1")
+    envs_utils.enable_env_vars.cache_clear()
+    try:
+        # Warm up kernels eagerly first.
+        _, rm0, pm0, p0 = shifted_hc_pre_norm(
+            residual, fn_attn, scale, base, norm_w, streams, 1e-6, 1e-6, 1e-6, 20, previous_pre=prev_pre
+        )
+        _, res1, rm1, pm1, _ = hc_post_pre_norm(
+            attn_out, residual, rm0, pm0, fn_ffn, scale, base, norm_w, streams, 1e-6, 1e-6, 1e-6, 20, previous_pre=p0
+        )
+        hc_post(ffn_out, res1, rm1, pm1, streams=streams)
+        torch.cuda.synchronize()
+
+        # Inside BreakableCudaGraph, breaking between hc_post_pre_norm and hc_post must NOT crash.
+        mem_pool = torch.cuda.graph_pool_handle()
+        with BreakableCudaGraph(mem_pool=mem_pool) as graph:
+            _, rm0, pm0, p0 = shifted_hc_pre_norm(
+                residual, fn_attn, scale, base, norm_w, streams, 1e-6, 1e-6, 1e-6, 20, previous_pre=prev_pre
+            )
+            assert is_mhc_async_armed(device) is False
+            _, res1, rm1, pm1, _ = hc_post_pre_norm(
+                attn_out,
+                residual,
+                rm0,
+                pm0,
+                fn_ffn,
+                scale,
+                base,
+                norm_w,
+                streams,
+                1e-6,
+                1e-6,
+                1e-6,
+                20,
+                previous_pre=p0,
+            )
+            graph.break_for_eager(lambda _infer_state: None)
+            hc_post(ffn_out, res1, rm1, pm1, streams=streams)
+
+        # P1 recovery: stale unrecorded event left when not capturing must be discarded cleanly.
+        stale_ev = torch.cuda.Event()
+        set_mhc_pending_event(device, stale_ev)
+        sync_mhc_async_proj(device, disarm=True)
+        assert is_mhc_async_armed(device) is False
+    finally:
+        envs_utils.enable_env_vars.cache_clear()

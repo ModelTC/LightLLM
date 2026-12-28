@@ -9,6 +9,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from .configs import sync_mhc_async_proj
+
 
 def hc_expand(x: torch.Tensor, streams: int) -> torch.Tensor:
     """Copy each token to S residual streams.
@@ -28,6 +30,7 @@ def hc_contract(x: torch.Tensor, streams: int) -> torch.Tensor:
     Models with learned gates use hc_head instead.
     """
 
+    sync_mhc_async_proj(x.device, disarm=True)
     assert x.ndim == 2 and x.shape[-1] % streams == 0
     return x.view(x.shape[0], streams, x.shape[1] // streams).mean(dim=1)
 
@@ -67,6 +70,7 @@ def _hc_combine_kernel(
 
 def hc_combine(x: torch.Tensor, gates: torch.Tensor, *, cu_q_lens: torch.Tensor | None = None) -> torch.Tensor:
     """Combine flattened streams, selecting just the final row of each query when given offsets."""
+    sync_mhc_async_proj(x.device, disarm=True)
     tokens, flattened_hidden = x.shape
     streams = gates.shape[1]
     hidden = flattened_hidden // streams
