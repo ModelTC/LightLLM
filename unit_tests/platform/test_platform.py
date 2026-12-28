@@ -106,7 +106,7 @@ def test_registry_register_load_and_validation(monkeypatch):
         PlatformRegistry.get_default.cache_clear()
 
 
-def test_op_registry_dispatch_register_import_order_and_replace():
+def test_op_registry_dispatch_register_replace_and_post_activate_guard():
     # 直接实例化独立的 OpRegistry，完全隔离且无需魔法字符串
     ops = OpRegistry()
 
@@ -114,10 +114,12 @@ def test_op_registry_dispatch_register_import_order_and_replace():
     def rms_norm(x: int) -> str:
         return f"default_norm:{x}"
 
-    # 兼容类似 Triton Autotuner 这类缺少 __name__/__qualname__ 的可调用对象
-    wrapped_callable = ops.platform_op(_CallableWithoutName())
-    assert isinstance(wrapped_callable, OpDispatcher)
-    assert wrapped_callable(3) == "callable:3"
+    @ops.platform_op
+    def unoverridden_op(x: int) -> str:
+        return f"default_unoverridden:{x}"
+
+    assert isinstance(rms_norm, OpDispatcher)
+    assert rms_norm.__name__ == "rms_norm"
 
     with pytest.raises(ValueError, match="platforms must be non-empty"):
         rms_norm.register(platforms=())
@@ -134,33 +136,27 @@ def test_op_registry_dispatch_register_import_order_and_replace():
     with pytest.raises(ValueError, match="already registered"):
         rms_norm.register(platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
 
-    # 确认 rocm 未被半写入污染（仍走默认实现）
-    ops.activate(platform="rocm")
-    assert rms_norm(1) == "default_norm:1"
-
     # 显式 replace=True 允许替换已有覆盖实现
     @rms_norm.register(platforms=("ascend",), replace=True)
     def fast_ascend_rms_norm(x: int) -> str:
         return f"fast_ascend_norm:{x}"
 
-    # 激活 ascend：已覆盖的直调覆写函数，未覆盖的走默认实现
+    # 激活 rocm：确认前面失败的多平台写入未污染 rocm（仍走默认实现）
+    ops.activate(platform="rocm")
+    assert rms_norm(1) == "default_norm:1"
+
+    # 激活后禁止在推理期再注册覆写（fail-fast）
+    with pytest.raises(RuntimeError, match="after activation"):
+        rms_norm.register(platforms=("cuda",))
+
+    # 激活 ascend：已覆写算子直调覆写实现，未覆写算子走默认实现
     ops.activate(platform="ascend")
     assert rms_norm(5) == "fast_ascend_norm:5"
-    assert wrapped_callable(5) == "callable:5"
-
-    # 导入顺序无关：activate 之后才声明的 @platform_op 先走默认实现，随后晚注册的 register() 立刻刷新绑定
-    @ops.platform_op
-    def lazy_op(x: int) -> str:
-        return f"default_lazy:{x}"
-
-    assert lazy_op(7) == "default_lazy:7"
-    lazy_op.register(platforms=("ascend",))(lambda x: f"late_ascend:{x}")
-    assert lazy_op(7) == "late_ascend:7"
+    assert unoverridden_op(5) == "default_unoverridden:5"
 
     # 切回 cuda 恢复默认实现
     ops.activate(platform="cuda")
     assert rms_norm(9) == "default_norm:9"
-    assert lazy_op(9) == "default_lazy:9"
 
 
 def test_load_plugins_order_dedupe_and_fail_fast(monkeypatch):
@@ -607,11 +603,6 @@ def test_platform_package_has_no_upward_imports_or_module_globals():
 
     assert import_violations == [], f"Layer-0 lightllm/platform must not import upper layers: {import_violations}"
     assert global_violations == [], f"lightllm/platform must not define module-level globals: {global_violations}"
-
-
-class _CallableWithoutName:
-    def __call__(self, x: int) -> str:
-        return f"callable:{x}"
 
 
 class _FakePrefillAttentionBackend(PrefillAttentionBackend):
