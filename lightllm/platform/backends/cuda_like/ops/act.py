@@ -3,7 +3,7 @@ from lightllm.platform.ops.act import ActOps
 from lightllm.platform.plugin.ops import register_ops
 
 register_ops(
-    ActOps,
+    group=ActOps,
     platforms=("cuda", "musa"),
     silu_and_mul=silu_and_mul_fwd,
 )

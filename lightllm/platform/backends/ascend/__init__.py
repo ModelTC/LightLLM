@@ -1,4 +1,3 @@
-import lightllm.platform.backends.ascend.ops  # noqa: F401
 from lightllm.platform.base.backend import HardwareBackend
 from lightllm.platform.backends.ascend.graph import AscendGraph
 from lightllm.platform.backends.ascend.runtime import AscendRuntime

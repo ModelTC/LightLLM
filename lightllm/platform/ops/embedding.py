@@ -47,6 +47,9 @@ class OffloadEmbedTensorToCache(Protocol):
 
 @dataclass(frozen=True)
 class EmbeddingOps:
+    # 文本 token 查表嵌入算子，按 TP 分片范围 [vob_start_id, vob_end_id) 写入 out
     embedding: Embedding
+    # 多模态融合嵌入算子，将文本权重与 embed_cache 中视觉/音频特征按位置拼装写入 out
     multimodal_emb: MultimodalEmb
+    # 将多模态嵌入张量拷贝到共享 embed cache 指定起始偏移处的算子
     offload_embed_tensor_to_cache: OffloadEmbedTensorToCache

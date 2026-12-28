@@ -69,8 +69,13 @@ class FusedQkRmsNorm(Protocol):
 
 @dataclass(frozen=True)
 class NormOps:
+    # 标准 RMSNorm 前向算子，输入/输出最后一维为归一化维度，支持可选预分配 out
     rms_norm: RmsNorm
+    # 带门控分支 z 的分组 RMSNorm 前向算子，用于 GDN/混合注意力层，支持 silu/sigmoid 门控
     gated_rms_norm: GatedRmsNorm
+    # 标准 LayerNorm 前向算子，对输入最后一维按 weight/bias 与 eps 归一化
     layer_norm: LayerNorm
+    # 注意力 Q/K 头的单张量 RMSNorm 前向算子
     qk_rms_norm: QkRmsNorm
+    # 融合计算 Q 与 K 两个张量 RMSNorm 的前向算子，返回归一化后的 (q, k)
     fused_qk_rms_norm: FusedQkRmsNorm

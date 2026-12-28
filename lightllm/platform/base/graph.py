@@ -16,7 +16,7 @@ class HardwareBackendGraph(ABC):
     ) -> ContextManager:
         pass
 
-    def replay_graph(self, graph_obj: Any) -> Any:
+    def replay_graph(self, graph_obj: Any) -> None:
         graph_obj.replay()
 
     @abstractmethod

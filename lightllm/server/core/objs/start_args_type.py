@@ -265,5 +265,7 @@ class StartArgs:
     linear_att_cache_size: Optional[int] = field(default=None)
     linear_att_ssm_data_type: Optional[str] = field(default="float32", metadata={"choices": ["bfloat16", "float32"]})
 
+    # 启动时额外加载的算子插件名（逗号分隔，匹配 lightllm.ops_plugin entry point），由 platform.plugin 消费
     extra_ops: Optional[str] = field(default=None)
+    # 启动时额外加载的注意力后端插件名（逗号分隔，匹配 lightllm.att_plugin entry point），由 platform.plugin 消费
     extra_att: Optional[str] = field(default=None)

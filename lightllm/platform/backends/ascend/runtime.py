@@ -42,7 +42,7 @@ class AscendRuntime(HardwareBackendRuntime):
     def set_device(self, device: DeviceLike) -> None:
         torch.npu.set_device(self._parse(device))
 
-    def create_stream(self, **kwargs) -> Any:
+    def create_stream(self, **kwargs: Any) -> Any:
         return torch.npu.Stream(**kwargs)
 
     def stream(self, stream: Any) -> ContextManager[Any]:
@@ -53,7 +53,7 @@ class AscendRuntime(HardwareBackendRuntime):
             device_id = self.current_device()
         return torch.npu.current_stream(device_id)
 
-    def create_event(self, **kwargs) -> Any:
+    def create_event(self, **kwargs: Any) -> Any:
         return torch.npu.Event(**kwargs)
 
     def synchronize(self, device: Optional[DeviceLike] = None) -> None:

@@ -6,7 +6,7 @@ from lightllm.platform.ops.norm import NormOps
 from lightllm.platform.plugin.ops import register_ops
 
 register_ops(
-    NormOps,
+    group=NormOps,
     platforms=("cuda", "musa"),
     rms_norm=rmsnorm_forward,
     gated_rms_norm=gated_rmsnorm_forward,

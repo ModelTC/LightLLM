@@ -5,7 +5,7 @@ from lightllm.platform.plugin.ops import register_ops
 from lightllm.server.embed_cache.copy_to_cache import offload_embed_tensor_to_cache
 
 register_ops(
-    EmbeddingOps,
+    group=EmbeddingOps,
     platforms=("cuda", "musa"),
     embedding=embedding,
     multimodal_emb=multimodal_emb,

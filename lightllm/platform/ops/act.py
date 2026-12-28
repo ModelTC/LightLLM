@@ -11,4 +11,5 @@ class SiluAndMul(Protocol):
 
 @dataclass(frozen=True)
 class ActOps:
+    # 融合 SiLU 与逐元素乘法算子，输入 shape=[num_tokens, 2*inter_dim]，输出 shape=[num_tokens, inter_dim]
     silu_and_mul: SiluAndMul

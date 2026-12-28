@@ -3,7 +3,7 @@ from lightllm.platform.ops.rotary import RotaryOps
 from lightllm.platform.plugin.ops import register_ops
 
 register_ops(
-    RotaryOps,
+    group=RotaryOps,
     platforms=("cuda", "musa"),
     rotary_emb=rope_fwd,
 )

@@ -36,7 +36,7 @@ class CudaLikeRuntime(HardwareBackendRuntime):
     def set_device(self, device: DeviceLike) -> None:
         torch.cuda.set_device(self._parse(device))
 
-    def create_stream(self, **kwargs) -> Any:
+    def create_stream(self, **kwargs: Any) -> Any:
         return torch.cuda.Stream(**kwargs)
 
     def stream(self, stream: Any) -> ContextManager[Any]:
@@ -47,7 +47,7 @@ class CudaLikeRuntime(HardwareBackendRuntime):
             device_id = self.current_device()
         return torch.cuda.current_stream(device_id)
 
-    def create_event(self, **kwargs) -> torch.Event:
+    def create_event(self, **kwargs: Any) -> torch.Event:
         return torch.cuda.Event(**kwargs)
 
     def synchronize(self, device: Optional[DeviceLike] = None) -> None:

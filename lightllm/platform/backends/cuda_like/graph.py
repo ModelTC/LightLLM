@@ -14,7 +14,7 @@ class CudaLikeGraph(HardwareBackendGraph):
         pool: Optional[Any] = None,
         stream: Optional[Any] = None,
     ) -> ContextManager:
-        return torch.cuda.graph(graph_obj, pool=pool, stream=stream)
+        return torch.cuda.graph(cuda_graph=graph_obj, pool=pool, stream=stream)
 
     def graph_pool_handle(self) -> Any:
         return torch.cuda.graph_pool_handle()

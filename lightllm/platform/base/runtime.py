@@ -71,7 +71,41 @@ class HardwareBackendRuntime(ABC):
     def get_device_name(self, device_id: Optional[int] = None) -> str:
         pass
 
+    @abstractmethod
+    def set_device(self, device: DeviceLike) -> None:
+        pass
+
+    @abstractmethod
+    def create_stream(self, **kwargs: Any) -> Any:
+        pass
+
+    @abstractmethod
+    def stream(self, stream: Any) -> ContextManager[Any]:
+        pass
+
+    @abstractmethod
+    def current_stream(self, device_id: Optional[int] = None) -> Any:
+        pass
+
+    @abstractmethod
+    def create_event(self, **kwargs: Any) -> torch.Event:
+        pass
+
+    @abstractmethod
+    def synchronize(self, device: Optional[DeviceLike] = None) -> None:
+        pass
+
+    @abstractmethod
+    def empty_cache(self) -> None:
+        pass
+
+    @abstractmethod
+    def manual_seed_all(self, seed: int) -> None:
+        pass
+
     def _parse(self, device: DeviceLike) -> torch.device:
+        if isinstance(device, bool):
+            raise TypeError(f"Invalid device: {device}")
         if isinstance(device, torch.device):
             _device = device
         elif isinstance(device, int):
@@ -88,35 +122,3 @@ class HardwareBackendRuntime(ABC):
             _device = torch.device(self.device_type, self.current_device())
 
         return _device
-
-    @abstractmethod
-    def set_device(self, device: DeviceLike) -> None:
-        pass
-
-    @abstractmethod
-    def create_stream(self, **kwargs) -> Any:
-        pass
-
-    @abstractmethod
-    def stream(self, stream: Any) -> ContextManager[Any]:
-        pass
-
-    @abstractmethod
-    def current_stream(self, device_id: Optional[int] = None) -> Any:
-        pass
-
-    @abstractmethod
-    def create_event(self, **kwargs) -> torch.Event:
-        pass
-
-    @abstractmethod
-    def synchronize(self, device: Optional[DeviceLike] = None) -> None:
-        pass
-
-    @abstractmethod
-    def empty_cache(self) -> None:
-        pass
-
-    @abstractmethod
-    def manual_seed_all(self, seed: int) -> None:
-        pass

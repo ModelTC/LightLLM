@@ -10,7 +10,7 @@ from lightllm.platform.plugin.ops import register_ops
 from lightllm.server.router.model_infer.mode_backend.generic_post_process import _top_p_top_k_sample
 
 register_ops(
-    SamplingOps,
+    group=SamplingOps,
     platforms=("cuda", "musa"),
     apply_penalty=apply_penalty,
     apply_penalty_gpu_cache=apply_penalty_gpu_cache,

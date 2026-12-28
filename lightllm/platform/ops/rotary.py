@@ -20,4 +20,5 @@ class RotaryEmb(Protocol):
 
 @dataclass(frozen=True)
 class RotaryOps:
+    # 原地旋转位置编码前向算子，按 positions 从 cos/sin 查表并旋转 q（及可选 k）的前 rotary_dim 维
     rotary_emb: RotaryEmb
