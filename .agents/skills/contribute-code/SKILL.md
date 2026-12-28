@@ -23,6 +23,7 @@ Apply these conventions to new and changed code. Follow nearby modules for names
 - **D-15 Direct attribute access.** Access known fields on `args`, `config`, and parameter objects directly (`args.foo`) rather than masking missing fields or typos with `getattr(args, "foo", default)`.
 - **D-16 Prefill graph annotation.** New or modified model prefill paths must explicitly hook into `@eager_on_prefill_graph`: preallocate `out` and reuse `TransformerLayerInferTpl._run_att_backend(...)` for standard attention, or decorate a void in-place helper accepting `infer_state` with `@eager_on_prefill_graph` for dynamic pre-attention or non-attention ops; do not call `backend.forward(...)` bare on prefill paths or add manual stream-capture branches.
 - **D-17 Separate core calls from transforms.** Do not inline core forward calls, side-effectful callbacks/kernels, or key state transitions inside outer wrapper or higher-order transform arguments; assign the core call result on its own line first, then apply post-processing or transforms on the next line.
+- **D-18 Immutable class variables.** Reserve class variables (such as `platform_name`) for permanent constants or metadata that never change after class definition; annotate them with `ClassVar[...]` and use immutable types. Keep mutable runtime state on instances (`self._xxx`), never on class attributes.
 
 ## Specialized rules
 

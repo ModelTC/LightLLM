@@ -576,3 +576,35 @@ with BreakableCudaGraph(mem_pool=self.mempool) as graph:
     graph_out_tensors = prefill_func(graph_input_tensors, infer_state)
     graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
 ```
+
+## D-18. Keep class variables immutable after class definition; do not store mutable runtime state on classes
+
+- **Source.** [Coding convention D-18](../../contribute-code/SKILL.md) (complements `D-04`).
+- **Scope.** Added or modified class definitions and class attributes in this change (leave untouched legacy code alone).
+- **Checks**
+  - **Immutable after class definition.** Class variables such as `HardwareBackend.platform_name` should represent permanent class-level metadata or constants that are never reassigned or mutated at runtime after the class is defined.
+  - **Do not use class variables as disguised globals.** Never store mutable runtime state—such as dictionaries, lists, sets, counters, caches, or runtime flags—on class attributes (e.g., `class Foo: _cache = {}`). Mutable class variables share the same hazards as module-level globals (`D-04`): cross-instance and subclass state leakage, concurrency races, and test pollution. Keep runtime state on instances initialized in `__init__` (`self._xxx`).
+  - **Signal intent with `ClassVar` and immutable types.** Annotate read-only class constants with `typing.ClassVar[...]` and prefer immutable types (`str`, `int`, `float`, `bool`, `tuple`, `frozenset`). When process-wide shared state is needed, encapsulate it in an instantiable class held explicitly or exposed via `@lru_cache(maxsize=1)` rather than storing mutable containers on class attributes.
+  - **Reasonable boundaries and exemptions.** Instance field declarations on `@dataclass`, `NamedTuple`, `TypedDict`, and `Enum` members are not shared mutable class variables (though mutable `@dataclass` defaults must still use `field(default_factory=...)`). If mutable class-level state is genuinely required, obtain explicit user confirmation as under `D-04`.
+
+```python
+# Avoid: storing mutable runtime state on class variables or mutating class attributes at runtime.
+class PlatformOpRegistry:
+    _dispatchers: dict[str, object] = {}  # Shared across all instances and subclasses like a global.
+    active_platform: Optional[str] = None
+
+
+# Prefer: reserve class variables for immutable constants (ClassVar) and keep mutable state on instances.
+class HardwareBackend:
+    platform_name: ClassVar[str]
+
+
+class CudaBackend(HardwareBackend):
+    platform_name: ClassVar[str] = "cuda"
+
+
+class OpRegistry:
+    def __init__(self) -> None:
+        self._dispatchers: dict[str, OpDispatcher] = {}
+        self._active_platform: Optional[str] = None
+```
