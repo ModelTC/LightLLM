@@ -110,19 +110,12 @@ def test_op_registry_dispatch_register_import_order_and_replace():
     # 直接实例化独立的 OpRegistry，完全隔离且无需魔法字符串
     ops = OpRegistry()
 
-    with pytest.raises(ValueError, match="default_platforms"):
-        ops.platform_op(default_platforms=())
-
-    @ops.platform_op(default_platforms=("cuda", "musa"))
+    @ops.platform_op
     def rms_norm(x: int) -> str:
         return f"default_norm:{x}"
 
-    @ops.platform_op()
-    def cross_platform(x: int) -> str:
-        return f"torch_cross:{x}"
-
     # 兼容类似 Triton Autotuner 这类缺少 __name__/__qualname__ 的可调用对象
-    wrapped_callable = ops.platform_op(default_platforms=("cuda",))(_CallableWithoutName())
+    wrapped_callable = ops.platform_op(_CallableWithoutName())
     assert isinstance(wrapped_callable, OpDispatcher)
     assert wrapped_callable(3) == "callable:3"
 
@@ -131,7 +124,6 @@ def test_op_registry_dispatch_register_import_order_and_replace():
 
     # 激活前走默认实现
     assert rms_norm(1) == "default_norm:1"
-    assert cross_platform(2) == "torch_cross:2"
 
     # 直接在算子对象上注册平台覆写（支持跳转与签名检查）
     @rms_norm.register(platforms=("ascend",))
@@ -142,39 +134,33 @@ def test_op_registry_dispatch_register_import_order_and_replace():
     with pytest.raises(ValueError, match="already registered"):
         rms_norm.register(platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
 
-    # 确认 rocm 未被半写入污染
+    # 确认 rocm 未被半写入污染（仍走默认实现）
     ops.activate(platform="rocm")
-    with pytest.raises(NotImplementedError, match="rms_norm"):
-        rms_norm(1)
+    assert rms_norm(1) == "default_norm:1"
 
     # 显式 replace=True 允许替换已有覆盖实现
     @rms_norm.register(platforms=("ascend",), replace=True)
     def fast_ascend_rms_norm(x: int) -> str:
         return f"fast_ascend_norm:{x}"
 
-    # 激活 ascend：已覆盖的直调覆写函数，仅 cuda 默认实现的抛 NotImplementedError，跨平台默认保留
+    # 激活 ascend：已覆盖的直调覆写函数，未覆盖的走默认实现
     ops.activate(platform="ascend")
     assert rms_norm(5) == "fast_ascend_norm:5"
-    assert cross_platform(5) == "torch_cross:5"
-    with pytest.raises(NotImplementedError, match="_CallableWithoutName"):
-        wrapped_callable(5)
+    assert wrapped_callable(5) == "callable:5"
 
-    # 导入顺序无关：activate 之后才声明的 @platform_op 立刻按已激活平台绑定
-    @ops.platform_op(default_platforms=("cuda",))
+    # 导入顺序无关：activate 之后才声明的 @platform_op 先走默认实现，随后晚注册的 register() 立刻刷新绑定
+    @ops.platform_op
     def lazy_op(x: int) -> str:
         return f"default_lazy:{x}"
 
-    with pytest.raises(NotImplementedError, match="lazy_op"):
-        lazy_op(7)
-
-    # activate 之后晚注册的 register() 也必须立即刷新当前分派器绑定
+    assert lazy_op(7) == "default_lazy:7"
     lazy_op.register(platforms=("ascend",))(lambda x: f"late_ascend:{x}")
     assert lazy_op(7) == "late_ascend:7"
 
     # 切回 cuda 恢复默认实现
     ops.activate(platform="cuda")
     assert rms_norm(9) == "default_norm:9"
-    assert wrapped_callable(9) == "callable:9"
+    assert lazy_op(9) == "default_lazy:9"
 
 
 def test_load_plugins_order_dedupe_and_fail_fast(monkeypatch):
@@ -234,11 +220,11 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
     platform_pkg.get_hardware_backend.cache_clear()
     try:
 
-        @platform_op(default_platforms=("cuda",))
+        @platform_op
         def e2e_norm(x: int) -> str:
             return f"cuda_norm:{x}"
 
-        @platform_op(default_platforms=("cuda",))
+        @platform_op
         def e2e_act(x: int) -> str:
             return f"cuda_act:{x}"
 
