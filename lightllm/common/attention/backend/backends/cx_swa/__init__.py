@@ -42,11 +42,21 @@ class NVFP4CxSWAAttConfig(CxSWAAttConfig):
 
     # 末尾保留 BF16 精度的 RoPE 通道数；当前融合写入与稀疏反量化内核固定要求 (512, 64)。
     rope_dim: int = 64
+    # 单条 NVFP4 共享 KV 的编码字节数（224B NVFP4 数据 + 128B BF16 RoPE + 32B scale = 384B）。
+    entry_bytes: int = 384
+    # 反量化选中 KV 使用的有界临时区大小（字节），调用方可按显存与上下文预算覆盖。
+    staged_bytes: int = 64 * 1024 * 1024
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if (self.v_head_dim, self.rope_dim) != (512, 64):
             raise ValueError("V4 NVFP4 requires 512 KV channels including 64 RoPE channels")
+        nope_dim = self.v_head_dim - self.rope_dim
+        expected_entry_bytes = nope_dim // 2 + self.rope_dim * 2 + (nope_dim // 16 + 7) // 8 * 8
+        if self.entry_bytes != expected_entry_bytes:
+            raise ValueError(f"NVFP4 CxSWA entry_bytes must be {expected_entry_bytes}, got {self.entry_bytes}")
+        if self.staged_bytes < self.v_head_dim * torch.bfloat16.itemsize:
+            raise ValueError(f"NVFP4 CxSWA staged_bytes is too small: {self.staged_bytes}")
         if self.compress_ratio not in (0, 4, 128):
             raise ValueError("V4 NVFP4 supports only SWA, C4 and C128")
         if self.dtype != torch.bfloat16:

@@ -1,6 +1,7 @@
 import torch
 import triton
 
+from lightllm.common.attention.state.full_att import NVFP4CompressedAttentionState
 from lightllm.common.basemodel import BaseLayerInfer
 from ..infer_struct import DeepseekV4InferStateInfo
 from ..layer_weights.transformer_layer_weight import DeepseekV4TransformerLayerWeight
@@ -106,7 +107,7 @@ def fused_compress(
         infer_state.mem_index.reshape(-1) // compress_ratio,
         -1,
     )
-    nvfp4 = False
+    kv_quant_mode = "none"
     if is_in_indexer:
         if out_buffer is None:
             out_buffer = torch.empty(
@@ -119,7 +120,7 @@ def fused_compress(
         compressed = infer_state.get_compressed_kv_state(logical_layer_id=layer_idx)
         out_page_size = compressed.config.block_token_size // compress_ratio
         out_buffer = compressed.get_layer_view(logical_layer_id=layer_idx).kv
-        nvfp4 = compressed.config.kv_format == "nvfp4_block16"
+        kv_quant_mode = "nvfp4" if isinstance(compressed, NVFP4CompressedAttentionState) else "fp8"
 
     if kv_score.shape[0] == 0:
         return out_buffer
@@ -187,7 +188,7 @@ def fused_compress(
             BYTES_PER_PAGE=out_buffer.stride(0),
             BLOCK=block_head,
             IS_IN_INDEXER=is_in_indexer,
-            NVFP4=nvfp4,
+            KV_QUANT_MODE=kv_quant_mode,
             num_warps=4,
         )
     else:
@@ -231,7 +232,7 @@ def fused_compress(
             BYTES_PER_PAGE=out_buffer.stride(0),
             BLOCK=block_head,
             IS_IN_INDEXER=is_in_indexer,
-            NVFP4=nvfp4,
+            KV_QUANT_MODE=kv_quant_mode,
             num_warps=4,
         )
 

@@ -6,6 +6,9 @@ from typing import ClassVar
 from lightllm.common.attention.state.bounded_att.sliding_window.fp8_e8m0_swa_state import FP8E8M0SlidingWindowConfig
 from lightllm.common.attention.state.bounded_att.sliding_window.nvfp4_swa_state import NVFP4SlidingWindowConfig
 from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import CompressedAttentionConfig
+from lightllm.common.attention.state.full_att.compressed_att.nvfp4_compressed_att_state import (
+    NVFP4CompressedAttentionConfig,
+)
 
 
 @dataclass(frozen=True)
@@ -16,7 +19,7 @@ class DSV4AttentionConfig:
     compress_ratios: tuple[int, ...]
     # 未编码的共享 KV 向量宽度，包含以 BF16 存储的 RoPE 部分。
     head_dim: int
-    # 保留 BF16 的 RoPE 特征宽度；其余特征按 kv_format 编码。
+    # RoPE 特征宽度；其余特征按每 64 个元素一组编码为 FP8。
     rope_head_dim: int
     # C4 indexer key 的特征宽度；每个 key 另有一个 FP32 scale。
     indexer_head_dim: int
@@ -24,16 +27,13 @@ class DSV4AttentionConfig:
     sliding_window: int
     # 存储在各 TP rank 完整复制，只有 rank 0 向共享的 CPU/PD 区域写出。
     tp_rank: int = 0
+    # 所属模型 TP 组的 rank 总数，仅描述复制关系。
     tp_world_size: int = 1
-    # 滑窗和压缩页共用的非 RoPE 编码格式。
-    kv_format: str = "fp8_group64_e8m0"
 
     # 压缩 KV 按原始 token 的 256-token 块存储，KV 与 indexer 不得跨块拆开。
     compressed_kv_token_alignment: ClassVar[int] = 256
 
     def __post_init__(self) -> None:
-        if self.kv_format == "nvfp4_block16" and (self.head_dim, self.rope_head_dim) != (512, 64):
-            raise ValueError("V4 NVFP4 requires 512 KV channels including 64 RoPE channels")
         assert self.logical_layer_ids and len(set(self.logical_layer_ids)) == len(self.logical_layer_ids)
         assert len(self.logical_layer_ids) == len(self.compress_ratios)
         assert all(ratio in (0, 4, 128) for ratio in self.compress_ratios)
@@ -42,7 +42,7 @@ class DSV4AttentionConfig:
         assert 0 <= self.tp_rank < self.tp_world_size
 
     def create_compressed_config(self, compress_ratio: int) -> CompressedAttentionConfig:
-        """按模型层组合创建一种压缩历史配置，供 State 创建和 backend 使用。"""
+        """按模型层组合创建一种 FP8/E8M0 压缩历史配置，供 State 创建和 backend 使用。"""
         return CompressedAttentionConfig(
             logical_layer_groups=tuple(
                 (layer,)
@@ -54,29 +54,45 @@ class DSV4AttentionConfig:
             rope_dim=self.rope_head_dim,
             block_token_size=self.compressed_kv_token_alignment,
             indexer_dim=self.indexer_head_dim if compress_ratio == 4 else 0,
-            kv_format=self.kv_format,
             tp_rank=self.tp_rank,
             tp_world_size=self.tp_world_size,
         )
 
 
-def dsv4_kv_format(kv_type: str) -> str:
-    """将启动参数 --llm_kv_type 映射为 DeepSeek-V4 内部 packed KV 编码格式。"""
-    formats = {
-        "None": "fp8_group64_e8m0",
-        "fp8kv_dsa": "fp8_group64_e8m0",
-        "nvfp4kv": "nvfp4_block16",
-    }
-    if kv_type not in formats:
-        raise ValueError(f"unsupported V4 KV encoding: {kv_type}")
-    return formats[kv_type]
+@dataclass(frozen=True)
+class NVFP4DSV4AttentionConfig(DSV4AttentionConfig):
+    """DeepSeek V4 NVFP4 注意力配置，固定 512 维共享 KV（448 维 block16 NVFP4 + 64 维 BF16 RoPE）。"""
+
+    def __post_init__(self) -> None:
+        if (self.head_dim, self.rope_head_dim) != (512, 64):
+            raise ValueError("V4 NVFP4 requires 512 KV channels including 64 RoPE channels")
+        super().__post_init__()
+
+    def create_compressed_config(self, compress_ratio: int) -> NVFP4CompressedAttentionConfig:
+        """按模型层组合创建一种 NVFP4 压缩历史配置，供 State 创建和 backend 使用。"""
+        return NVFP4CompressedAttentionConfig(
+            logical_layer_groups=tuple(
+                (layer,)
+                for layer, ratio in zip(self.logical_layer_ids, self.compress_ratios)
+                if ratio == compress_ratio
+            ),
+            compress_ratio=compress_ratio,
+            kv_dim=self.head_dim,
+            rope_dim=self.rope_head_dim,
+            block_token_size=self.compressed_kv_token_alignment,
+            indexer_dim=self.indexer_head_dim if compress_ratio == 4 else 0,
+            tp_rank=self.tp_rank,
+            tp_world_size=self.tp_world_size,
+        )
 
 
 def attention_query_heads(local_heads: int, kv_type: str) -> int:
     """返回当前 CxSWA 实现要求的 query 头数（FlashMLA 补齐 64，NVFP4 用实际头数）。"""
-    if dsv4_kv_format(kv_type=kv_type) == "nvfp4_block16":
+    if kv_type == "nvfp4kv":
         return local_heads
-    return ((local_heads + 63) // 64) * 64
+    if kv_type in ("None", "fp8kv_dsa"):
+        return ((local_heads + 63) // 64) * 64
+    raise ValueError(f"unsupported V4 KV encoding: {kv_type}")
 
 
 def create_swa_config(
@@ -86,9 +102,12 @@ def create_swa_config(
     tp_world_size: int = 1,
     kv_type: str = "fp8kv_dsa",
 ) -> FP8E8M0SlidingWindowConfig | NVFP4SlidingWindowConfig:
-    config_class = (
-        NVFP4SlidingWindowConfig if dsv4_kv_format(kv_type=kv_type) == "nvfp4_block16" else FP8E8M0SlidingWindowConfig
-    )
+    if kv_type == "nvfp4kv":
+        config_class = NVFP4SlidingWindowConfig
+    elif kv_type in ("None", "fp8kv_dsa"):
+        config_class = FP8E8M0SlidingWindowConfig
+    else:
+        raise ValueError(f"unsupported V4 KV encoding: {kv_type}")
     return config_class(
         logical_layer_ids=model_logical_layer_ids,
         window_size=model_config["sliding_window"],
@@ -106,11 +125,15 @@ def create_attention_config(
     tp_world_size: int = 1,
     kv_type: str = "fp8kv_dsa",
 ) -> DSV4AttentionConfig:
-    kv_format = dsv4_kv_format(kv_type=kv_type)
+    if kv_type == "nvfp4kv":
+        config_class = NVFP4DSV4AttentionConfig
+    elif kv_type in ("None", "fp8kv_dsa"):
+        config_class = DSV4AttentionConfig
+    else:
+        raise ValueError(f"unsupported V4 KV encoding: {kv_type}")
     ratios = model_config["compress_ratios"]
-    return DSV4AttentionConfig(
+    return config_class(
         logical_layer_ids=model_logical_layer_ids,
-        kv_format=kv_format,
         compress_ratios=tuple(ratios[layer] if layer < len(ratios) else 0 for layer in model_logical_layer_ids),
         head_dim=model_config["head_dim"],
         rope_head_dim=model_config["qk_rope_head_dim"],

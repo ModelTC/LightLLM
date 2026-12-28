@@ -3,6 +3,8 @@
 # Triton implementation of the DSV4 math adapted from SGLang commit
 # 8cea0473ea5299bc04885f8f6ba71269415a39b5.
 
+from typing import Literal
+
 import torch
 import triton
 import triton.language as tl
@@ -218,7 +220,7 @@ def fused_kv_norm_rope_to_swa(
     swa_runtime_write_slots=None,
     req_to_swa=None,
     bf16_rounding=False,
-    kv_format: str = "fp8_group64_e8m0",
+    kv_quant_mode: Literal["fp8", "nvfp4"] = "fp8",
 ):
     """Normalize BF16 KV, apply RoPE, and write packed SWA pages.
 
@@ -234,7 +236,7 @@ def fused_kv_norm_rope_to_swa(
         else:
             num_warps = 1 if kv.shape[0] >= 512 else 8
         flat = swa_kv_buffer.view(-1)
-        if kv_format == "nvfp4_block16":
+        if kv_quant_mode == "nvfp4":
             _kv_norm_rope_to_swa_nvfp4_kernel[(kv.shape[0],)](
                 kv=kv,
                 kv_stride_t=kv.stride(0),
@@ -256,6 +258,8 @@ def fused_kv_norm_rope_to_swa(
                 **get_pdl_launch_kwargs(kv.device),
             )
             return
+        if kv_quant_mode != "fp8":
+            raise ValueError(f"unsupported SWA KV quant mode: {kv_quant_mode}")
         _kv_norm_rope_to_swa_kernel[(kv.shape[0],)](
             kv=kv,
             kv_norm_weight=kv_norm_weight,

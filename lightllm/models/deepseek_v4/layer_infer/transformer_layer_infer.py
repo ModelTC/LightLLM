@@ -17,9 +17,10 @@ from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight import DeepseekV4TransformerLayerWeight
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.common.basemodel.prefill_cuda_graph import eager_on_prefill_graph
+from lightllm.common.attention.state.bounded_att import NVFP4SlidingWindowState
 from .compressor import CompressorInfer
 from .indexer import DeepseekV4IndexInfer
-from ..config import attention_query_heads, dsv4_kv_format, select_rope_params
+from ..config import attention_query_heads, select_rope_params
 from ..triton_kernel.rotary_emb import inverse_rotary_emb
 from ..infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.triton_kernel.topk_softplus_sqrt import topk_softplus_sqrt
@@ -78,10 +79,12 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             compress_ratio=self.compress_ratio,
             has_sinks=True,
         )
-        if dsv4_kv_format(kv_type=model.args.llm_kv_type) == "nvfp4_block16":
+        if model.args.llm_kv_type == "nvfp4kv":
             config = NVFP4CxSWAAttConfig(**common, rope_dim=self.qk_rope_head_dim)
-        else:
+        elif model.args.llm_kv_type in ("None", "fp8kv_dsa"):
             config = CxSWAAttConfig(**common)
+        else:
+            raise ValueError(f"unsupported V4 KV encoding: {model.args.llm_kv_type}")
         return LayerAttentionConfig(prefill=config, decode=config)
 
     def init_rope(self):
@@ -190,6 +193,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
 
         state = infer_state.swa_state
         swa, _ = infer_state.get_att_kv(self.layer_num_)
+        kv_quant_mode = "nvfp4" if isinstance(state, NVFP4SlidingWindowState) else "fp8"
         # 一次完成 RMSNorm、RoPE、KV 打包和 SWA 写入。
         fused_kv_norm_rope_to_swa(
             kv,
@@ -202,7 +206,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             swa_runtime_write_slots=infer_state.dsv4_swa_runtime_write_slots,
             swa_kv_buffer=swa,
             swa_page_token_num=state.config.page_token_size,
-            kv_format=state.config.kv_format,
+            kv_quant_mode=kv_quant_mode,
             req_to_swa=state.get_layer_view(logical_layer_id=self.layer_num_),
         )
 

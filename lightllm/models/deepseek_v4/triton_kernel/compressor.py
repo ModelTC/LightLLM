@@ -111,7 +111,7 @@ def _fused_compress_norm_rope_kernel(
     BYTES_PER_PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
     IS_IN_INDEXER: tl.constexpr,
-    NVFP4: tl.constexpr = False,
+    KV_QUANT_MODE: tl.constexpr = "fp8",
 ):
     token_idx = tl.program_id(0)
     out_slot = tl.load(compressed_kv_slots + token_idx).to(tl.int64)
@@ -206,7 +206,7 @@ def _fused_compress_norm_rope_kernel(
         tl.store(out_buffer + token_idx * HEAD_DIM + offs, rotated.to(tl.bfloat16), mask=dim_mask)
         return
 
-    if NVFP4:
+    if KV_QUANT_MODE == "nvfp4":
         store_packed_nvfp4(
             value=normed.to(tl.bfloat16).to(tl.float32),
             rotated=rotated,
@@ -370,7 +370,7 @@ def _compress_norm_rope_pack_kernel(
     BYTES_PER_PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
     IS_IN_INDEXER: tl.constexpr,
-    NVFP4: tl.constexpr = False,
+    KV_QUANT_MODE: tl.constexpr = "fp8",
 ):
     token_idx = tl.program_id(0)
     out_slot = tl.load(compressed_kv_slots + token_idx).to(tl.int64)
@@ -409,7 +409,7 @@ def _compress_norm_rope_pack_kernel(
         tl.store(out_buffer + token_idx * HEAD_DIM + offs, rotated.to(tl.bfloat16), mask=dim_mask)
         return
 
-    if NVFP4:
+    if KV_QUANT_MODE == "nvfp4":
         store_packed_nvfp4(
             value=normed.to(tl.bfloat16).to(tl.float32),
             rotated=rotated,

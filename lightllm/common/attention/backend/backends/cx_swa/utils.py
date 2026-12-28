@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+
 if TYPE_CHECKING:
     from lightllm.common.attention.backend.backend import (
         AttentionBackend,
@@ -174,13 +175,7 @@ def _supports_flashmla_out(kernel: Callable[..., tuple[torch.Tensor, torch.Tenso
     return "out" in signature(kernel).parameters
 
 
-# --- NVFP4 CxSWA 共用常量与无状态辅助函数 ---
-
-# V4 NVFP4 单条共享 KV 的固定字节布局：448 维 E2M1(224B) + 64 维 BF16 RoPE(128B) + 32B scale = 384B。
-NVFP4_KV_DIM = 512
-NVFP4_ROPE_DIM = 64
-NVFP4_ENTRY_BYTES = 384
-NVFP4_STAGED_BYTES = 64 * 1024 * 1024
+# --- NVFP4 CxSWA 无状态辅助函数 ---
 
 
 def require_nvfp4_cx_swa_device() -> None:
@@ -192,10 +187,9 @@ def require_nvfp4_cx_swa_device() -> None:
 def check_nvfp4_cx_swa_config(
     att_config: NVFP4CxSWAAttConfig,
     build_info: AttentionBuildInfo,
-    staged_bytes: int = NVFP4_STAGED_BYTES,
 ) -> None:
     """纯 CPU 静态校验：确认有界临时区至少能容纳单条 query 的滑窗与最宽压缩索引。"""
-    staged_capacity = staged_bytes // (att_config.v_head_dim * torch.bfloat16.itemsize)
+    staged_capacity = att_config.staged_bytes // (att_config.v_head_dim * torch.bfloat16.itemsize)
     if att_config.compress_ratio == 128:
         c128_entries = max(1, build_info.max_seq_len // 128)
         c128_cap = ((c128_entries + 63) // 64) * 64
@@ -236,6 +230,7 @@ def packed_sparse_attention(
     extra_lengths: torch.Tensor | None,
     first_page: int,
     extra_page: int,
+    rope_dim: int,
     scale: float,
     sink: torch.Tensor | None,
     workspace: dict[str, torch.Tensor],
@@ -276,7 +271,7 @@ def packed_sparse_attention(
             count=count,
             first_page=first_page,
             extra_page=extra_page,
-            rope_dim=NVFP4_ROPE_DIM,
+            rope_dim=rope_dim,
         )
         # only_qv 忽略 Q/K。传入已有切片视图避免 FA3 额外分配占位张量，结果直接写入 out_tile。
         query = q[begin : begin + count]
@@ -315,8 +310,8 @@ def check_nvfp4_cx_swa_runtime(backend: AttentionBackend) -> None:
     att_config = backend.att_config
     scratch = torch.empty(backend.get_scratch_buffer_bytes(), dtype=torch.uint8, device="cuda")
     infer = SimpleNamespace(attention_backend_manager=SimpleNamespace(scratch_tensor=lambda nbytes: scratch[:nbytes]))
-    q = torch.zeros(1, att_config.num_heads, NVFP4_KV_DIM, dtype=att_config.dtype, device="cuda")
-    pages = torch.zeros(1, 1, 1, NVFP4_ENTRY_BYTES, dtype=torch.uint8, device="cuda")
+    q = torch.zeros(1, att_config.num_heads, att_config.v_head_dim, dtype=att_config.dtype, device="cuda")
+    pages = torch.zeros(1, 1, 1, att_config.entry_bytes, dtype=torch.uint8, device="cuda")
     indices = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
     lengths = torch.ones(1, dtype=torch.int32, device="cuda")
     infer.dsv4_swa_lengths = lengths

@@ -9,14 +9,15 @@ import triton
 import triton.language as tl
 
 if TYPE_CHECKING:
-    from .packed_swa_state import PackedSlidingWindowConfig
+    from .fp8_e8m0_swa_state import FP8E8M0SlidingWindowConfig
+    from .nvfp4_swa_state import NVFP4SlidingWindowConfig
 
 
 def copy_swa_window(
     local: torch.Tensor,
     external: torch.Tensor,
     state_token_len: int,
-    config: PackedSlidingWindowConfig,
+    config: FP8E8M0SlidingWindowConfig | NVFP4SlidingWindowConfig,
     write: bool,
 ) -> None:
     """按绝对长度在 packed SWA ring 和 [layer, window, byte] 快照间双向复制。

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from lightllm.common.attention.state import AttentionStateManager
-from lightllm.common.attention.state.bounded_att import PackedSlidingWindowState
+from lightllm.common.attention.state.bounded_att import FP8E8M0SlidingWindowState, NVFP4SlidingWindowState
 from lightllm.common.attention.backend.manager import AttentionBackendManager
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
@@ -65,7 +65,7 @@ def cache(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
     )
     for state in bounded:
         manager.register_state("main", state)
-    window = next(state for state in bounded if isinstance(state, PackedSlidingWindowState))
+    window = next(state for state in bounded if isinstance(state, (FP8E8M0SlidingWindowState, NVFP4SlidingWindowState)))
     manager.finish_state_registration()
     manager.allocate_storage(token_capacity=8192, page_size=256, big_page_tokens=2048, small_page_capacity=2)
 
@@ -267,7 +267,7 @@ def test_long_prefill_keeps_swa_prefix_and_runtime_tail(cache, v41):
             swa_kv_buffer=reference,
             swa_page_token_num=128,
             bf16_rounding=v41,
-            kv_format=window.config.kv_format,
+            kv_quant_mode="nvfp4" if isinstance(window, NVFP4SlidingWindowState) else "fp8",
         )
         visible = torch.arange(max(0, start - 127), end, device="cuda")
         offset = prefill.swa_prefill_workspace_offsets[0] + visible - max(0, start - 127) // 128 * 128
@@ -383,7 +383,7 @@ def test_models_prepare_owned_states_in_one_manager(cache, draft_kind, monkeypat
             layer.compress_ratio = config["compress_ratios"][layer.layer_num_] if model is main else 0
         model._init_att_backend()
         states = manager.get_bounded_attention_states(model.att_state_role)
-        state = next(item for item in states if isinstance(item, PackedSlidingWindowState))
+        state = next(item for item in states if isinstance(item, (FP8E8M0SlidingWindowState, NVFP4SlidingWindowState)))
         from lightllm.models.deepseek_v4.config import create_swa_config
 
         assert state.config == create_swa_config(

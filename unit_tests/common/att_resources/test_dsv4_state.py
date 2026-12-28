@@ -6,15 +6,16 @@ import pytest
 import torch
 
 from lightllm.models.deepseek_v4.config import DSV4AttentionConfig, create_swa_config
-from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import (
+from lightllm.common.attention.state.full_att.compressed_att import (
     CompressedAttentionConfig,
     CompressedAttentionState,
+    NVFP4CompressedAttentionConfig,
+    NVFP4CompressedAttentionState,
 )
 from lightllm.common.attention.state.bounded_att import (
     BoundedAttentionState,
     NVFP4SlidingWindowConfig,
     NVFP4SlidingWindowState,
-    PackedSlidingWindowState,
     FP8E8M0SlidingWindowConfig,
     FP8E8M0SlidingWindowState,
     WindowCompressorStateConfig,
@@ -34,18 +35,22 @@ def make_config() -> DSV4AttentionConfig:
     )
 
 
-def make_full(ratio: int, device: str = "meta", kv_format: str = "fp8_group64_e8m0") -> CompressedAttentionState:
+def make_full(
+    ratio: int,
+    device: str = "meta",
+    config_class: type[CompressedAttentionConfig] | type[NVFP4CompressedAttentionConfig] = CompressedAttentionConfig,
+    state_class: type[CompressedAttentionState] | type[NVFP4CompressedAttentionState] = CompressedAttentionState,
+) -> CompressedAttentionState | NVFP4CompressedAttentionState:
     config = make_config()
-    layout = CompressedAttentionConfig(
+    layout = config_class(
         logical_layer_groups=((5 if ratio == 4 else 8,),),
         compress_ratio=ratio,
         kv_dim=config.head_dim,
         rope_dim=config.rope_head_dim,
         block_token_size=config.compressed_kv_token_alignment,
         indexer_dim=config.indexer_head_dim if ratio == 4 else 0,
-        kv_format=kv_format,
     )
-    return CompressedAttentionState(layout_config=layout, page_size=256, device=device)
+    return state_class(layout_config=layout, page_size=256, device=device)
 
 
 def pd_layout(state: BoundedAttentionState | CompressedAttentionState) -> StateTransferLayout:
@@ -216,12 +221,25 @@ def test_atomic_compressed_config_controls_layout(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("ratio", [4, 128])
-@pytest.mark.parametrize(argnames="kv_format", argvalues=["fp8_group64_e8m0", "nvfp4_block16"])
-def test_pd_compressed_kv_preserves_partial_block(ratio: int, kv_format: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    argnames="config_class,state_class",
+    argvalues=[
+        (CompressedAttentionConfig, CompressedAttentionState),
+        (NVFP4CompressedAttentionConfig, NVFP4CompressedAttentionState),
+    ],
+)
+def test_pd_compressed_kv_preserves_partial_block(
+    ratio: int,
+    config_class: type[CompressedAttentionConfig] | type[NVFP4CompressedAttentionConfig],
+    state_class: type[CompressedAttentionState] | type[NVFP4CompressedAttentionState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from lightllm.utils.envs_utils import get_env_start_args
 
     monkeypatch.setattr(get_env_start_args(), "pd_kv_page_size", 256)
-    source, target = (make_full(ratio=ratio, device="cuda", kv_format=kv_format) for _ in range(2))
+    source, target = (
+        make_full(ratio=ratio, device="cuda", config_class=config_class, state_class=state_class) for _ in range(2)
+    )
     source.allocate_storage(token_capacity=512)
     target.allocate_storage(token_capacity=512)
     source.storage.random_(0, 256)
@@ -238,12 +256,25 @@ def test_pd_compressed_kv_preserves_partial_block(ratio: int, kv_format: str, mo
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("ratio", [4, 128])
-@pytest.mark.parametrize(argnames="kv_format", argvalues=["fp8_group64_e8m0", "nvfp4_block16"])
-def test_compressed_cpu_and_token_copy(ratio: int, kv_format: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    argnames="config_class,state_class",
+    argvalues=[
+        (CompressedAttentionConfig, CompressedAttentionState),
+        (NVFP4CompressedAttentionConfig, NVFP4CompressedAttentionState),
+    ],
+)
+def test_compressed_cpu_and_token_copy(
+    ratio: int,
+    config_class: type[CompressedAttentionConfig] | type[NVFP4CompressedAttentionConfig],
+    state_class: type[CompressedAttentionState] | type[NVFP4CompressedAttentionState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from lightllm.utils.envs_utils import get_env_start_args
 
     monkeypatch.setattr(get_env_start_args(), "cpu_cache_token_page_size", 256)
-    source, target = (make_full(ratio=ratio, device="cuda", kv_format=kv_format) for _ in range(2))
+    source, target = (
+        make_full(ratio=ratio, device="cuda", config_class=config_class, state_class=state_class) for _ in range(2)
+    )
     source.allocate_storage(token_capacity=512)
     target.allocate_storage(token_capacity=768)
     source.storage.random_(0, 256)
@@ -339,7 +370,7 @@ def make_atomic_state(kind: str, mtp_step: int = 0, device: str = "meta") -> Bou
 
 
 def runtime_buffer(state: BoundedAttentionState) -> torch.Tensor:
-    return state.swa_buffer if isinstance(state, PackedSlidingWindowState) else state.buffer
+    return state.swa_buffer if isinstance(state, (FP8E8M0SlidingWindowState, NVFP4SlidingWindowState)) else state.buffer
 
 
 @pytest.mark.parametrize("kind", ["swa", "swa_fp4", "kv_w8", "indexer_w8", "kv_w128", "generic_w12"])
@@ -381,7 +412,7 @@ def test_atomic_pd_windows_ignore_mtp_capacity(kind: str, length: int, source_st
     source.write_to_pd_page(req_idx=0, pd_page_buffers=pages, pd_page_index=1, state_token_len=length, layout=layout)
     target.read_from_pd_page(pd_page_buffers=pages, req_idx=1, pd_page_index=1, state_token_len=length, layout=layout)
     torch.cuda.synchronize()
-    if isinstance(source, PackedSlidingWindowState):
+    if isinstance(source, (FP8E8M0SlidingWindowState, NVFP4SlidingWindowState)):
         assert torch.equal(gather_swa_reference(source, 0, length), gather_swa_reference(target, 1, length))
     else:
         src, dst = runtime_buffer(source), runtime_buffer(target)
@@ -434,7 +465,7 @@ def test_atomic_page_cpu_and_dp_roundtrip(kind: str) -> None:
     assert torch.equal(source.big_pages_pool.buffer[0], target.big_pages_pool.buffer[2])
     assert torch.equal(runtime_buffer(source)[:, 0], runtime_buffer(target)[:, 1])
     assert (pages[:2] == 53).all() and (pages[2, :64] == 53).all() and (pages[2, layout.byte_end :] == 53).all()
-    if isinstance(source, PackedSlidingWindowState):
+    if isinstance(source, (FP8E8M0SlidingWindowState, NVFP4SlidingWindowState)):
         assert torch.equal(gather_swa_reference(source, 0, 512), gather_swa_reference(target, 0, 512))
     else:
         for position in range(512 - source.config.overlap_tokens, 512):

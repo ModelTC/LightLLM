@@ -6,7 +6,16 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.infer_struct import InferStateInfo
-from lightllm.common.attention.state.bounded_att import NVFP4SlidingWindowState, PackedSlidingWindowState
+from lightllm.common.attention.state.bounded_att import (
+    BoundedAttentionState,
+    FP8E8M0SlidingWindowState,
+    NVFP4SlidingWindowState,
+)
+from lightllm.common.attention.state.full_att import (
+    CompressedAttentionState,
+    FullAttentionState,
+    NVFP4CompressedAttentionState,
+)
 from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttInputs, NVFP4CxSWAAttConfig
 from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_decode import NVFP4CxSWADecodeBackend
 from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_prefill import NVFP4CxSWAPrefillBackend
@@ -51,13 +60,17 @@ def test_main_and_draft_factories_select_nvfp4(model_class: type):
     bounded = model_class.create_bounded_att_states(
         model_config=config, args=args, model_logical_layer_ids=ids, request_capacity=3, device="meta"
     )
-    swa = next(s for s in bounded if isinstance(s, PackedSlidingWindowState))
-    assert isinstance(swa, NVFP4SlidingWindowState)
+    swa = next(s for s in bounded if isinstance(s, NVFP4SlidingWindowState))
+    assert swa.__class__.__bases__ == (BoundedAttentionState,)
+    assert FP8E8M0SlidingWindowState.__bases__ == (BoundedAttentionState,)
     assert swa.config.kv_bytes == 384
     assert swa.config.logical_layer_ids == ids
     assert swa.swa_buffer.shape[-1] == 384
     assert swa.get_state_type().endswith("nvfp4_block16")
     for state in full:
+        assert isinstance(state, NVFP4CompressedAttentionState)
+        assert state.__class__.__bases__ == (FullAttentionState,)
+        assert CompressedAttentionState.__bases__ == (FullAttentionState,)
         assert state.get_state_type().endswith("nvfp4_block16")
         state.allocate_storage(token_capacity=512)
         assert (
@@ -196,7 +209,7 @@ def test_compressor_packing_matches_independent_bytes(ratio: int):
         BYTES_PER_PAGE=stride,
         BLOCK=512,
         IS_IN_INDEXER=False,
-        NVFP4=True,
+        KV_QUANT_MODE="nvfp4",
     )
     packed, _ = pack_reference(raw=weight.repeat(3 * page, 1), page_tokens=page)
     expected = torch.full_like(actual, 171)
@@ -410,7 +423,7 @@ def test_fused_swa_nvfp4_bytes_and_runtime_tail_match_independent_encoder():
         swa_page_token_num=128,
         swa_runtime_write_slots=runtime_slots,
         req_to_swa=runtime,
-        kv_format="nvfp4_block16",
+        kv_quant_mode="nvfp4",
     )
     # Codes, scales and padding are exact. RoPE keeps the existing fused-FMA
     # numerical tolerance; a separate PyTorch rotation can round one BF16 ULP
@@ -614,7 +627,7 @@ def test_nvfp4_large_byte_offsets_above_int32_max():
         swa_write_slots=slots,
         swa_kv_buffer=buf,
         swa_page_token_num=page_tokens,
-        kv_format="nvfp4_block16",
+        kv_quant_mode="nvfp4",
     )
     # Reference encoded on a 1-page buffer at slot 7 must match byte-for-byte.
     ref_buf = torch.zeros((1, page_bytes), dtype=torch.uint8, device="cuda")
@@ -628,7 +641,7 @@ def test_nvfp4_large_byte_offsets_above_int32_max():
         swa_write_slots=torch.tensor([7], dtype=torch.int32, device="cuda"),
         swa_kv_buffer=ref_buf,
         swa_page_token_num=page_tokens,
-        kv_format="nvfp4_block16",
+        kv_quant_mode="nvfp4",
     )
     assert torch.equal(buf[target_page], ref_buf[0])
     # Now gather back from >2 GiB offset via stage_selected_kv and compare to 1-page gather.

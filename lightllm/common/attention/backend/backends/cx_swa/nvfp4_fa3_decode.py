@@ -11,7 +11,6 @@ import torch
 from lightllm.common.attention.backend.backend import AttentionBuildInfo, DecodeAttentionBackend
 from . import CxSWAAttInputs, NVFP4CxSWAAttConfig
 from .utils import (
-    NVFP4_STAGED_BYTES,
     build_nvfp4_cx_swa_workspace,
     check_nvfp4_cx_swa_config,
     check_nvfp4_cx_swa_runtime,
@@ -50,7 +49,7 @@ class NVFP4CxSWADecodeBackend(DecodeAttentionBackend[NVFP4CxSWAAttConfig, NVFP4C
             att_config=att_config,
             build_info=build_info,
         )
-        self.staged_bytes = NVFP4_STAGED_BYTES
+        self.staged_bytes = att_config.staged_bytes
         self.capacity = self.staged_bytes // (att_config.v_head_dim * torch.bfloat16.itemsize)
         self.workspace: Optional[dict[str, torch.Tensor]] = None
         self.query_tile = 32
@@ -112,6 +111,7 @@ class NVFP4CxSWADecodeBackend(DecodeAttentionBackend[NVFP4CxSWAAttConfig, NVFP4C
             extra_lengths=att_inputs.compressed_lengths,
             first_page=first.shape[1],
             extra_page=extra.shape[1] if extra is not None else 1,
+            rope_dim=config.rope_dim,
             scale=config.softmax_scale,
             sink=att_inputs.sink_logits,
             workspace=self.workspace,
@@ -127,7 +127,7 @@ class NVFP4CxSWADecodeBackend(DecodeAttentionBackend[NVFP4CxSWAAttConfig, NVFP4C
         att_config: NVFP4CxSWAAttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
-        check_nvfp4_cx_swa_config(att_config=att_config, build_info=build_info, staged_bytes=NVFP4_STAGED_BYTES)
+        check_nvfp4_cx_swa_config(att_config=att_config, build_info=build_info)
 
     # --- 机器检查 ---
     @classmethod
