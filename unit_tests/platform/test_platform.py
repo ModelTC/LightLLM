@@ -111,7 +111,7 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
     # 1. 纯声明不可直接运行，未注册任何实现时直接抛 NotImplementedError
     monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
 
-    @platform_op
+    @platform_op()
     def rms_norm(x: int) -> str:
         raise AssertionError("declaration body must never be called")
 
@@ -166,16 +166,19 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
     assert env_calls == 2
 
     # 未定制平台（含失败回滚的 rocm）有 "all" 时回退 "all"，无 "all" 时抛 NotImplementedError
-    @platform_op
+    @platform_op(register_as_all=True)
     def op_with_all(x: int) -> str:
-        raise AssertionError("declaration body must never be called")
+        return f"all:{x}"
 
-    op_with_all.register(platforms=("all",))(lambda x: f"all:{x}")
+    # register_as_all=True 已占 "all" 槽位：再次注册 "all" 默认报错，replace=True 可替换
+    with pytest.raises(ValueError, match="already registered"):
+        op_with_all.register(platforms=("all",))(lambda x: f"dup_all:{x}")
+
     op_with_all.register(platforms=("ascend",))(lambda x: f"ascend:{x}")
     with pytest.raises(ValueError, match="already registered"):
         op_with_all.register(platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
 
-    @platform_op
+    @platform_op()
     def op_without_all(x: int) -> str:
         raise AssertionError("declaration body must never be called")
 
@@ -185,6 +188,10 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
     assert op_with_all(7) == "all:7"
     with pytest.raises(NotImplementedError, match="for platform 'rocm'"):
         op_without_all(7)
+
+    # register_as_all=True 允许用 replace=True 替换 "all" 回退实现
+    op_with_all.register(platforms=("all",), replace=True)(lambda x: f"all_v2:{x}")
+    assert op_with_all(8) == "all_v2:8"
 
 
 def test_load_plugins_order_dedupe_and_fail_fast(monkeypatch):
@@ -243,19 +250,17 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
     platform_pkg.get_hardware_backend.cache_clear()
     try:
 
-        @platform_op
+        @platform_op()
         def e2e_norm(x: int) -> str:
             raise NotImplementedError
 
-        @platform_op
+        @platform_op()
         def e2e_act(x: int) -> str:
             raise NotImplementedError
 
-        @platform_op
+        @platform_op(register_as_all=True)
         def e2e_fallback(x: int) -> str:
-            raise NotImplementedError
-
-        e2e_fallback.register(platforms=("all",))(lambda x: f"all_fallback:{x}")
+            return f"all_fallback:{x}"
 
         fake_backend_mod = types.ModuleType("_test_e2e_ascend_backend")
 

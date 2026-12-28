@@ -4,9 +4,10 @@
 1. 本包同时承载算子分发器（本文件）与按算子类型划分的公共算子声明（后续按需渐进新增
    ``norm.py``、``activation.py``、``embedding.py``、``sampling.py``、``moe/`` 等，遵循 S-09 不提前堆砌空壳），
    作为全仓跨硬件算子契约与签名的唯一真源；
-2. ``@platform_op`` 装饰的原函数**仅作纯接口签名与文档声明，不可直接运行**（顶层严禁导入 ``triton``、
-   ``flash_attn``、``sgl_kernel`` 等硬件专属库）；所有实际实现均通过 ``@my_op.register(platforms=(...))``
-   注册（支持 ``platforms=("all",)`` 注册跨平台通用回退实现），IDE 可直接跳转并校验签名；
+2. ``@platform_op()`` 默认装饰的原函数**仅作纯接口签名与文档声明，不可直接运行**（顶层严禁导入
+   ``triton``、``flash_attn``、``sgl_kernel`` 等硬件专属库）；若声明函数本身就是纯 PyTorch 跨平台实现，
+   可传 ``@platform_op(register_as_all=True)`` 一步注册为 ``"all"`` 通用回退实现；各硬件定制实现统一
+   通过 ``@my_op.register(platforms=(...))`` 注册，IDE 可直接跳转并校验签名；
 3. ``OpDispatcher`` 在首次调用时按“当前平台定制实现 -> ``"all"`` 通用实现 -> 抛 ``NotImplementedError``”
    一次性绑定 ``_active``，后续推理热路径零查表直调。
 """
@@ -31,8 +32,10 @@ class OpDispatcher(Generic[_P, _R]):
     # 特殊平台标记：注册所有硬件均可尝试执行的通用回退实现（仅在无当前平台定制实现时生效）
     ALL_PLATFORMS: ClassVar[str] = "all"
 
-    def __init__(self, *, decl_fn: Callable[_P, _R]) -> None:
+    def __init__(self, *, decl_fn: Callable[_P, _R], register_as_all: bool = False) -> None:
         self._overrides: dict[str, Callable[_P, _R]] = {}
+        if register_as_all:
+            self._overrides[self.ALL_PLATFORMS] = decl_fn
         self._active: Callable[_P, _R] = self._bind_and_call
         functools.update_wrapper(self, decl_fn)
 
@@ -105,6 +108,18 @@ class OpDispatcher(Generic[_P, _R]):
 
 
 # --- 高频装饰器便捷入口 ---
-def platform_op(decl_fn: Callable[_P, _R]) -> OpDispatcher[_P, _R]:
-    """在算子声明文件原地声明纯算子契约入口（不可直接运行，须通过 ``.register`` 注册实现）。"""
-    return OpDispatcher(decl_fn=decl_fn)
+def platform_op(
+    *,
+    register_as_all: bool = False,
+) -> Callable[[Callable[_P, _R]], OpDispatcher[_P, _R]]:
+    """在算子声明文件原地声明算子契约入口。
+
+    Args:
+        register_as_all: 为 ``False``（默认）时仅作纯契约声明，不可直接运行；为 ``True`` 时同时将
+            被装饰的跨平台实现函数注册为 ``"all"`` 通用回退实现。
+    """
+
+    def decorator(decl_fn: Callable[_P, _R]) -> OpDispatcher[_P, _R]:
+        return OpDispatcher(decl_fn=decl_fn, register_as_all=register_as_all)
+
+    return decorator
