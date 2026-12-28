@@ -33,6 +33,12 @@ class OpRegistry:
         self._overrides: dict[tuple[str, str], Callable[..., Any]] = {}
         self._active_platform: Optional[str] = None
 
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def get_default() -> OpRegistry:
+        """获取进程级默认 ``OpRegistry`` 单例，供模块级装饰器与启动初始化共用。"""
+        return OpRegistry()
+
     def platform_op(
         self,
         name: str,
@@ -158,20 +164,14 @@ class OpDispatcher(Generic[_P, _R]):
         return self._active(*args, **kwargs)
 
 
-# --- 进程级默认注册表与便捷入口 ---
-@lru_cache(maxsize=1)
-def get_op_registry() -> OpRegistry:
-    """获取进程级默认 ``OpRegistry`` 单例，供模块级装饰器与启动初始化共用。"""
-    return OpRegistry()
-
-
+# --- 高频装饰器便捷入口 ---
 def platform_op(
     name: str,
     *,
     default_platforms: Optional[tuple[str, ...]] = None,
 ) -> Callable[[Callable[_P, _R]], OpDispatcher[_P, _R]]:
     """使用进程级默认 ``OpRegistry`` 原地声明可覆写算子。"""
-    return get_op_registry().platform_op(name=name, default_platforms=default_platforms)
+    return OpRegistry.get_default().platform_op(name=name, default_platforms=default_platforms)
 
 
 def override_op(
@@ -181,7 +181,7 @@ def override_op(
     replace: bool = False,
 ) -> Callable[[_FuncT], _FuncT]:
     """向进程级默认 ``OpRegistry`` 注册平台算子覆盖。"""
-    return get_op_registry().override_op(name=name, platforms=platforms, replace=replace)
+    return OpRegistry.get_default().override_op(name=name, platforms=platforms, replace=replace)
 
 
 # --- 私有占位实现 ---

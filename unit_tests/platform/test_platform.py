@@ -21,9 +21,9 @@ from lightllm.platform.backend import (
 )
 from lightllm.platform.backends.ascend import AscendBackend
 from lightllm.platform.backends.cuda_like import CudaBackend, MusaBackend
-from lightllm.platform.ops import OpDispatcher, OpRegistry, get_op_registry, override_op, platform_op
-from lightllm.platform.plugin import discover_platform_plugins, load_extra_plugins, load_platform_plugin
-from lightllm.platform.registry import PlatformRegistry, get_platform_registry, register_platform
+from lightllm.platform.ops import OpDispatcher, OpRegistry, override_op, platform_op
+from lightllm.platform.plugin import load_extra_plugins, load_platform_plugin
+from lightllm.platform.registry import PlatformRegistry
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs.start_args_type import StartArgs
 from unit_tests.common.attention.build_info import build_info, gqa_att
@@ -53,10 +53,9 @@ def test_cli_hardware_platform_and_extra_plugins_roundtrip():
     assert start_args.extra_plugins == "fast_ops,custom_att"
 
 
-def test_registry_register_load_list_and_validation(monkeypatch):
+def test_registry_register_load_and_validation(monkeypatch):
     # 直接实例化独立的 PlatformRegistry，无需 monkeypatch 全局状态
     registry = PlatformRegistry()
-    assert registry.list_names() == ()
     assert registry.has(name="fake") is False
 
     mod = types.ModuleType("_test_platform_reg_mod")
@@ -78,7 +77,6 @@ def test_registry_register_load_list_and_validation(monkeypatch):
 
     registry.register(name="fake", backend="_test_platform_reg_mod:GoodBackend")
     assert registry.has(name="fake") is True
-    assert registry.list_names() == ("fake",)
     assert registry.load_backend_cls(name="fake") is _GoodBackend
 
     with pytest.raises(ValueError, match="already registered"):
@@ -99,11 +97,13 @@ def test_registry_register_load_list_and_validation(monkeypatch):
         registry.load_backend_cls(name="wrong_name")
 
     # 验证默认注册表内置包含 cuda 与 musa
-    get_platform_registry.cache_clear()
+    PlatformRegistry.get_default.cache_clear()
     try:
-        assert get_platform_registry().list_names() == ("cuda", "musa")
+        default_registry = PlatformRegistry.get_default()
+        assert default_registry.has(name="cuda") is True
+        assert default_registry.has(name="musa") is True
     finally:
-        get_platform_registry.cache_clear()
+        PlatformRegistry.get_default.cache_clear()
 
 
 def test_op_registry_dispatch_import_order_and_replace():
@@ -208,7 +208,7 @@ def test_load_platform_plugin_declarative_imperative_and_errors(monkeypatch):
         }
 
     def _imperative_entry():
-        register_platform(name="rocm", backend="fake_rocm.backend:RocmBackend")
+        PlatformRegistry.get_default().register(name="rocm", backend="fake_rocm.backend:RocmBackend")
         return None
 
     def _forgot_register_entry():
@@ -226,13 +226,8 @@ def test_load_platform_plugin_declarative_imperative_and_errors(monkeypatch):
     )
     monkeypatch.setattr(target=plugin_mod, name="entry_points", value=lambda: fake_eps)
 
-    get_platform_registry.cache_clear()
+    PlatformRegistry.get_default.cache_clear()
     try:
-        # 仅发现元数据，不触发模块导入
-        discovered = discover_platform_plugins()
-        assert set(discovered.keys()) == {"ascend", "rocm", "broken", "bad_type", "dup"}
-        assert imported == []
-
         # 声明式加载（注入独立 PlatformRegistry）
         isolated_registry = PlatformRegistry()
         load_platform_plugin(platform_name="ascend", registry=isolated_registry)
@@ -241,7 +236,7 @@ def test_load_platform_plugin_declarative_imperative_and_errors(monkeypatch):
 
         # 命令式加载（通过默认注册表）
         load_platform_plugin(platform_name="rocm")
-        assert get_platform_registry().has(name="rocm") is True
+        assert PlatformRegistry.get_default().has(name="rocm") is True
 
         # 各类异常路径
         with pytest.raises(RuntimeError, match="did not register platform"):
@@ -253,7 +248,7 @@ def test_load_platform_plugin_declarative_imperative_and_errors(monkeypatch):
         with pytest.raises(RuntimeError, match="installed platform plugins"):
             load_platform_plugin(platform_name="missing_hw", registry=isolated_registry)
     finally:
-        get_platform_registry.cache_clear()
+        PlatformRegistry.get_default.cache_clear()
 
 
 def test_load_extra_plugins_order_validation_and_errors(monkeypatch):
@@ -332,8 +327,8 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
     extra_loaded_count = 0
     available = False
 
-    get_platform_registry.cache_clear()
-    get_op_registry.cache_clear()
+    PlatformRegistry.get_default.cache_clear()
+    OpRegistry.get_default.cache_clear()
     platform_pkg.get_hardware_backend.cache_clear()
     try:
 
@@ -442,8 +437,8 @@ def test_get_hardware_backend_end_to_end_external_platform_and_extra_plugin(monk
         assert isinstance(selected, _FakePrefillAttentionBackend)
     finally:
         platform_pkg.get_hardware_backend.cache_clear()
-        get_platform_registry.cache_clear()
-        get_op_registry.cache_clear()
+        PlatformRegistry.get_default.cache_clear()
+        OpRegistry.get_default.cache_clear()
 
 
 def test_register_attention_backend_in_selector(monkeypatch):

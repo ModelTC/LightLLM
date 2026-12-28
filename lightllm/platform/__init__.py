@@ -19,9 +19,9 @@ from lightllm.platform.backend import (
     HardwareBackendGraph,
     HardwareBackendRuntime,
 )
-from lightllm.platform.ops import OpDispatcher, OpRegistry, get_op_registry, override_op, platform_op
-from lightllm.platform.plugin import discover_platform_plugins, load_extra_plugins, load_platform_plugin
-from lightllm.platform.registry import PlatformRegistry, get_platform_registry, register_platform
+from lightllm.platform.ops import OpDispatcher, OpRegistry, override_op, platform_op
+from lightllm.platform.plugin import load_extra_plugins, load_platform_plugin
+from lightllm.platform.registry import PlatformRegistry
 from lightllm.utils.envs_utils import get_env_start_args
 
 
@@ -37,8 +37,8 @@ def get_hardware_backend() -> HardwareBackend:
     """
     start_args = get_env_start_args()
     platform_name: str = start_args.hardware_platform
-    platform_registry: PlatformRegistry = get_platform_registry()
-    op_registry: OpRegistry = get_op_registry()
+    platform_registry: PlatformRegistry = PlatformRegistry.get_default()
+    op_registry: OpRegistry = OpRegistry.get_default()
 
     # 1. 若不在内置平台表中，按需发现并加载外部硬件平台插件（lightllm.platform_plugins）
     if not platform_registry.has(name=platform_name):
@@ -72,11 +72,7 @@ __all__ = [
     "OpDispatcher",
     "OpRegistry",
     "PlatformRegistry",
-    "discover_platform_plugins",
     "get_hardware_backend",
-    "get_op_registry",
-    "get_platform_registry",
     "override_op",
     "platform_op",
-    "register_platform",
 ]

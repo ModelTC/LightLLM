@@ -2,7 +2,7 @@
 
 设计初衷：以 ``"module.path:ClassName"`` 字符串而非类对象本身登记硬件后端，实现按需延迟导入——
 在纯 CUDA 机器上即使注册了其他平台，也绝不会提前触发 ``torch_npu`` 等异构依赖的 import。
-所有注册状态内聚在 ``PlatformRegistry`` 实例中，通过 ``get_platform_registry()`` 提供进程级默认实例。
+所有注册状态内聚在 ``PlatformRegistry`` 实例中，通过 ``PlatformRegistry.get_default()`` 提供进程级默认实例。
 """
 
 from __future__ import annotations
@@ -19,6 +19,16 @@ class PlatformRegistry:
 
     def __init__(self) -> None:
         self._backends: dict[str, str] = {}
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def get_default() -> PlatformRegistry:
+        """获取进程级默认 ``PlatformRegistry`` 单例，并在首次访问时自动灌入内置平台（cuda / musa）。"""
+        from lightllm.platform.backends import register_builtin_platforms
+
+        registry = PlatformRegistry()
+        register_builtin_platforms(registry=registry)
+        return registry
 
     def register(self, name: str, backend: str) -> None:
         """登记一个硬件平台及其延迟加载后端路径，禁止重复注册同名平台或非法路径格式。"""
@@ -52,23 +62,3 @@ class PlatformRegistry:
                 f"{backend_cls.__name__}.platform_name {platform_name!r}."
             )
         return backend_cls
-
-    def list_names(self) -> tuple[str, ...]:
-        """返回当前已注册的全部平台名（按字典序排序的不可变元组）。"""
-        return tuple(sorted(self._backends.keys()))
-
-
-# --- 进程级默认注册表与便捷入口 ---
-@lru_cache(maxsize=1)
-def get_platform_registry() -> PlatformRegistry:
-    """获取进程级默认 ``PlatformRegistry`` 单例，并在首次访问时自动灌入内置平台（cuda / musa）。"""
-    from lightllm.platform.backends import register_builtin_platforms
-
-    registry = PlatformRegistry()
-    register_builtin_platforms(registry=registry)
-    return registry
-
-
-def register_platform(name: str, backend: str) -> None:
-    """向进程级默认平台注册表登记硬件平台，供外部平台插件命令式调用。"""
-    get_platform_registry().register(name=name, backend=backend)

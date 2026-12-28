@@ -13,15 +13,10 @@ import importlib
 from importlib.metadata import EntryPoint, entry_points
 from typing import Any, Iterable, Mapping, Optional
 
-from lightllm.platform.registry import PlatformRegistry, get_platform_registry
+from lightllm.platform.registry import PlatformRegistry
 
 
-# --- 插件发现与加载入口 ---
-def discover_platform_plugins() -> dict[str, list[EntryPoint]]:
-    """仅读取 ``lightllm.platform_plugins`` entry point 元数据，不提前导入任何插件模块。"""
-    return _select_entry_points(group="lightllm.platform_plugins")
-
-
+# --- 插件加载入口 ---
 def load_platform_plugin(
     *,
     platform_name: str,
@@ -32,15 +27,13 @@ def load_platform_plugin(
     插件入口函数可采用声明式（返回包含可选 ``"backend"`` / ``"modules"`` 的 Mapping）
     或命令式（函数内部自行注册后返回 ``None``）两种风格。
     """
-    target_registry: PlatformRegistry = get_platform_registry() if registry is None else registry
-    discovered: dict[str, list[EntryPoint]] = discover_platform_plugins()
+    target_registry: PlatformRegistry = PlatformRegistry.get_default() if registry is None else registry
+    discovered: dict[str, list[EntryPoint]] = _select_entry_points(group="lightllm.platform_plugins")
     matches: Optional[list[EntryPoint]] = discovered.get(platform_name)
     if not matches:
-        builtin: tuple[str, ...] = target_registry.list_names()
         available_plugins: tuple[str, ...] = tuple(sorted(discovered))
         raise RuntimeError(
-            f"Platform {platform_name!r} is not registered. "
-            f"Builtin platforms: {builtin}; installed platform plugins: {available_plugins}."
+            f"Platform {platform_name!r} is not registered; installed platform plugins: {available_plugins}."
         )
     if len(matches) > 1:
         raise RuntimeError(
