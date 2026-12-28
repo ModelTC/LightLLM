@@ -12,6 +12,7 @@ def _rms_norm_fwd_fused(
     X,  # pointer to the input
     Y,  # pointer to the output
     W,  # pointer to the weights
+    w_stride0: int,
     x_stride0,  # how much to increase the pointer when moving by 1 row
     x_stride1,
     y_stride0,
@@ -38,7 +39,7 @@ def _rms_norm_fwd_fused(
         cols = off + tl.arange(0, BLOCK_SIZE)
         mask = cols < N
         if HAS_WEIGHT:
-            w = tl.load(W + cols, mask=mask).to(tl.float32)
+            w = tl.load(W + cols * tl.cast(w_stride0, tl.int64), mask=mask).to(tl.float32)
         x = tl.load(X + cols, mask=mask, other=0.0).to(tl.float32)
         x_hat = x * rstd
         y = x_hat
@@ -70,15 +71,16 @@ def rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, eps: float, out=None)
         BLOCK_SIZE = 16384
     # enqueue kernel
     _rms_norm_fwd_fused[(M,)](
-        x_arg,
-        y_arg,
-        weight,
-        x_arg.stride(0),
-        x_arg.stride(1),
-        y_arg.stride(0),
-        y_arg.stride(1),
-        N,
-        eps,
+        X=x_arg,
+        Y=y_arg,
+        W=weight,
+        w_stride0=weight.stride(0) if weight is not None else 1,
+        x_stride0=x_arg.stride(0),
+        x_stride1=x_arg.stride(1),
+        y_stride0=y_arg.stride(0),
+        y_stride1=y_arg.stride(1),
+        N=N,
+        eps=eps,
         HAS_WEIGHT=weight is not None,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=rmsnorm_num_warps,
