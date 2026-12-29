@@ -188,13 +188,15 @@ def test_fp8_b128_grouped_wo_a_wo_b_cuda_graph_capture_and_dispatch(monkeypatch)
     [
         "lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight:DeepseekV4TransformerLayerWeight",
         "lightllm.models.deepseek_v41.layer_weights.transformer_layer_weight:DeepseekV41TransformerLayerWeight",
-        "lightllm.models.deepseek_v4_dspark.layer_weights.transformer_layer_weight:DeepseekV4DSparkTransformerLayerWeight",
-        "lightllm.models.deepseek_v41_dspark.layer_weights.transformer_layer_weight:DeepseekV41DSparkTransformerLayerWeight",
+        "lightllm.models.deepseek_v4_dspark.layer_weights.transformer_layer_weight:"
+        "DeepseekV4DSparkTransformerLayerWeight",
+        "lightllm.models.deepseek_v41_dspark.layer_weights.transformer_layer_weight:"
+        "DeepseekV41DSparkTransformerLayerWeight",
         "lightllm.models.deepseek_v4_mtp.layer_weights.transformer_layer_weight:DeepseekV4MTPTransformerLayerWeight",
     ],
 )
 def test_all_deepseek_v4_family_layer_weights_define_wo_a_fp8_flag(weight_cls_path, monkeypatch, runtime_start_args):
-    """P0 regression: every v4* layer weight sharing DeepseekV4TransformerLayerInfer._get_o must expose wo_a_is_fp8_grouped."""
+    """Every v4* layer weight sharing DeepseekV4TransformerLayerInfer._get_o must expose wo_a_is_fp8_grouped."""
     import importlib
     from lightllm.utils import envs_utils
 
