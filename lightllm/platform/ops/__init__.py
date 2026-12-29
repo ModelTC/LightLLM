@@ -1,8 +1,8 @@
 """多硬件算子分发机制与公共算子统一声明包（``lightllm/platform/ops/``）。
 
 设计初衷：
-1. 本包同时承载算子分发器（本文件）与按算子类型划分的公共算子声明（后续按需渐进新增
-   ``norm.py``、``activation.py``、``embedding.py``、``sampling.py``、``moe/`` 等，遵循 S-09 不提前堆砌空壳），
+1. 本包同时承载算子分发器（本文件）与按算子类型划分的公共算子声明（如 ``norm.py`` 及后续按需渐进
+   新增的 ``activation.py``、``embedding.py``、``sampling.py``、``moe/`` 等，遵循 S-09 不提前堆砌空壳），
    作为全仓跨硬件算子契约与签名的唯一真源；
 2. ``@platform_op()`` 默认装饰的原函数**仅作纯接口签名与文档声明，不可直接运行**（顶层严禁导入
    ``triton``、``flash_attn``、``sgl_kernel`` 等硬件专属库）；若声明函数本身就是纯 PyTorch 跨平台实现，
