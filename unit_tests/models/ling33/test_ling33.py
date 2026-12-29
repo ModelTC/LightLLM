@@ -320,3 +320,28 @@ def test_moe_correction_bias_and_layer_limits(limit: int, monkeypatch):
     torch.testing.assert_close(
         actual.float(), expected(0.5) + 1.25 * (expected(2.0) + expected(4.0)), atol=1, rtol=0.02
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_local_expert_dispatch(monkeypatch):
+    monkeypatch.setenv("LIGHTLLM_GLOBAL_WORLD_SIZE", "1")
+    monkeypatch.setenv("LIGHTLLM_DP_SIZE", "1")
+    layer = LingLayer(1, config())
+    layer.swiglu_limit = 10.0
+    x = torch.full((3, 128), 2.0, dtype=torch.bfloat16, device="cuda")
+    eye = torch.eye(128, device="cuda", dtype=x.dtype)
+    ids = torch.tensor([[0, 1], [0, 3], [2, 3]], device="cuda", dtype=torch.int32)
+    weights = torch.tensor([[0.25, 0.75], [0.5, 0.5], [0.75, 0.25]], device="cuda")
+    monkeypatch.setattr(layer, "_ffn_tp", lambda **kwargs: torch.zeros_like(x))
+    output = torch.zeros_like(x)
+    for rank in range(3):
+        layer.tp_rank_ = rank
+        gates = [eye * (rank * 2 + 1), eye * (rank * 2 + 2)]
+        experts = SimpleNamespace(
+            local_n_routed_experts=2,
+            w13=SimpleNamespace(weight=torch.stack([torch.cat([g, eye]) for g in gates]), weight_scale=None),
+            w2=SimpleNamespace(weight=torch.stack([eye, eye]), weight_scale=None),
+        )
+        output += layer._moe_ffn_ep(x, None, SimpleNamespace(experts=experts), weights, ids)
+    expected = (F.silu((ids.float() + 1) * 2) * 2 * weights).sum(1, keepdim=True)
+    torch.testing.assert_close(output.float(), expected.expand_as(output), atol=0.1, rtol=0.01)

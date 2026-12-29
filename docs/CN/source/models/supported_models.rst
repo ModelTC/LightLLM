@@ -64,7 +64,7 @@ lightllm 支持大多数的主流的开源大语言模型以及多模态模型�
   * - `Qwen-VL-Chat <https://huggingface.co/Qwen/Qwen-VL-Chat>`_
     -  :code:`--trust_remote_code `
   * - `Ling-3.3-flash <https://huggingface.co/inclusionAI/Ling-3.3-flash>`_
-    - 实验性文本和图片推理。使用 ``--data_type bfloat16 --disable_cudagraph`` 以及未量化的 KV。每个专家的 1280 个通道包含 10 个 FP8 块，TP8 需启用 ``--enable_ep_moe``。CSA 使用 PyTorch eager 并缓存原始池化特征，每个 TP rank 每个 token 需要 16128 字节全注意力缓存，另计 KDA 状态。视频、MTP、混合 TP/SP 及长上下文性能未验证。
+    - 实验性文本和图片推理。使用 ``--data_type bfloat16 --disable_cudagraph`` 以及未量化的 KV。每个专家的 1280 个通道包含 10 个 FP8 块，TP8 需启用 ``--enable_ep_moe``。专家并行要求 DP1 且无冗余专家，各卡计算本地专家后通过 all-reduce 求和。CSA 使用 PyTorch eager 并缓存原始池化特征，每个 TP rank 每个 token 需要 16128 字节全注意力缓存，另计 KDA 状态。视频、MTP、混合 TP/SP 及长上下文性能未验证。
   * - `Qwen2-VL <https://huggingface.co/Qwen/Qwen2-VL-7B-Instruct>`_
     - 
   * - `Google Gemma3 <https://huggingface.co/google/gemma-3-12b-it>`_

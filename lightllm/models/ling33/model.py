@@ -2,6 +2,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+import triton
 
 from lightllm.common.attention.state.bounded_att import ConvSSMStateConfig, create_kda_state
 from lightllm.common.attention.state.full_att import MLAConfig, create_mla_state
@@ -10,6 +11,7 @@ from lightllm.models.glm5_next.model import Glm5NextTpPartModel
 from lightllm.models.qwen2_vl.infer_struct import Qwen2VLInferStateInfo
 from lightllm.models.qwen_vl.layer_infer.pre_layer_infer import LlamaMultimodalPreLayerInfer
 from lightllm.utils.torch_dtype_utils import get_torch_dtype
+from lightllm.utils.envs_utils import get_redundancy_expert_num
 from .weights import LingLayerWeight, LingEmbeddingWeight
 from .layer import LingLayer
 
@@ -136,11 +138,14 @@ class LingTpPartModel(Glm5NextTpPartModel):
             block = self.config["quantization_config"]["weight_block_size"][0]
             if self.config["moe_intermediate_size"] % (block * self.tp_world_size_):
                 raise ValueError("Ling FP8 expert blocks cannot split over this TP group. Set --enable_ep_moe")
+        if self.args.enable_ep_moe and (self.args.dp != 1 or get_redundancy_expert_num()):
+            raise ValueError("Ling EP requires one TP group without redundant experts")
         if not self.args.disable_cudagraph:
             raise ValueError("Ling CSA uses variable request boundaries. Set --disable_cudagraph")
 
     def _init_custom(self) -> None:
-        super()._init_custom()
+        # Local expert dispatch does not need a DeepEP communication buffer.
+        triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device="cuda", dtype=torch.int8))
         dim = self.config["qk_rope_head_dim"]
         time, height, width = self.config["mrope_section"]
         assert height == width and 2 * (time + height + width) == dim

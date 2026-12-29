@@ -4,6 +4,7 @@ import torch
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.attention.backend.backends.sparse_mla.ling import LingCSAConfig, LingCSAInputs, rotate_pairs
 from lightllm.common.basemodel import TpPartBaseModel
+from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe import fused_experts
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.models.glm5_next.layer_infer.transformer_layer_infer import Glm5NextTransformerLayerInfer
 from .weights import LingLayerWeight
@@ -45,6 +46,34 @@ class LingLayer(Glm5NextTransformerLayerInfer):
                 input_embeddings=input_embeddings, infer_state=infer_state, layer_weight=layer_weight
             )
         return self._csa(hidden=input_embeddings, infer_state=infer_state, w=layer_weight, phase="decode")
+
+    def _moe_ffn_ep(self, input, infer_state, layer_weight, topk_weights, topk_ids):
+        # A single TP group already holds identical inputs. Each rank owns whole
+        # experts, so only their weighted contributions need to be all-reduced.
+        experts = layer_weight.experts
+        local_count = experts.local_n_routed_experts
+        local_ids = topk_ids - self.tp_rank_ * local_count
+        rows, slots = torch.where((local_ids >= 0) & (local_ids < local_count))
+        partial = torch.zeros_like(input, dtype=torch.float32)
+        if rows.numel():
+            w13, w2 = experts.w13, experts.w2
+            result = fused_experts(
+                hidden_states=input.index_select(0, rows),
+                inplace=True,
+                w1=w13.weight,
+                w2=w2.weight,
+                topk_weights=topk_weights[rows, slots, None],
+                topk_ids=local_ids[rows, slots, None],
+                use_fp8_w8a8=w13.weight.dtype == torch.float8_e4m3fn,
+                w1_scale=w13.weight_scale,
+                w2_scale=w2.weight_scale,
+                alpha=1.0,
+                limit=self.swiglu_limit,
+                clamp_up_add_one=False,
+            )
+            partial.index_add_(0, rows, result.float())
+        routed = self._tpsp_reduce(input=partial.to(input.dtype), infer_state=infer_state)
+        return routed + self._ffn_tp(input=input, infer_state=infer_state, layer_weight=layer_weight)
 
     def _kda_projections(
         self, hidden_states: torch.Tensor, infer_state: InferStateInfo, layer_weight: LingLayerWeight

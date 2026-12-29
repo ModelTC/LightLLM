@@ -63,7 +63,7 @@ Multimodal Models
   * - `Qwen-VL-Chat <https://huggingface.co/Qwen/Qwen-VL-Chat>`_
     -  :code:`--trust_remote_code`
   * - `Ling-3.3-flash <https://huggingface.co/inclusionAI/Ling-3.3-flash>`_
-    - Experimental text and image inference. Use ``--data_type bfloat16 --disable_cudagraph`` with unquantized KV. Enable ``--enable_ep_moe`` for TP8 because a 1,280-channel expert contains ten FP8 blocks. CSA uses eager PyTorch and caches raw pooling features. Budget 16,128 bytes of full-attention storage per token per TP rank plus KDA state. Video, MTP, mixed TP/SP and long-context performance remain unverified.
+    - Experimental text and image inference. Use ``--data_type bfloat16 --disable_cudagraph`` with unquantized KV. Enable ``--enable_ep_moe`` for TP8 because a 1,280-channel expert contains ten FP8 blocks. Expert parallelism requires DP1 and no redundant experts. Each rank computes its local experts and sums routed outputs with all-reduce. CSA uses eager PyTorch and caches raw pooling features. Budget 16,128 bytes of full-attention storage per token per TP rank plus KDA state. Video, MTP, mixed TP/SP and long-context performance remain unverified.
   * - `Qwen2-VL <https://huggingface.co/Qwen/Qwen2-VL-7B-Instruct>`_
     - 
   * - `Google Gemma3 <https://huggingface.co/google/gemma-3-12b-it>`_
