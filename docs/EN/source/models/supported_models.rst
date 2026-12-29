@@ -58,6 +58,8 @@ Multimodal Models
 
   * - Model
     - Notes
+  * - `Muse Glimmer 1.5 <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B>`_
+    - Experimental BF16 text and image inference with ``transformers==5.20.2`` and TP 1 or 2. Use one ``<|patch|>`` per image. Video and DFlash are unsupported.
   * - `Qwen-VL <https://huggingface.co/Qwen/Qwen-VL>`_
     -  :code:`--trust_remote_code`
   * - `Qwen-VL-Chat <https://huggingface.co/Qwen/Qwen-VL-Chat>`_

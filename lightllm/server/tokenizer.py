@@ -145,6 +145,10 @@ def get_tokenizer(
         from ..models.gemma3.model import Gemma3Tokenizer
 
         tokenizer = Gemma3Tokenizer(tokenizer, model_cfg)
+    elif model_type == "muse_glimmer":
+        from ..models.muse_glimmer.vision import MuseTokenizer
+
+        tokenizer = MuseTokenizer(tokenizer=tokenizer, model_path=tokenizer_name)
     elif model_type == "gemma4":
         from ..models.gemma4.tokenizer import Gemma4Tokenizer
 

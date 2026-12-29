@@ -279,8 +279,10 @@ def get_hidden_size(model_path: str) -> Optional[int]:
 
 
 def get_eos_token_ids(model_path: str) -> Optional[List[int]]:
-    # Gemma4 and Qwen4 publish their stop IDs in generation_config.json.
-    if get_model_type(model_path) in ("gemma4", "qwen4_moe", "qwen4_exp", "qwen4_moe_text", "qwen4_exp_text"):
+    # These models publish their stop IDs in generation_config.json.
+    if get_model_type(model_path) in (
+        "muse_glimmer", "gemma4", "qwen4_moe", "qwen4_exp", "qwen4_moe_text", "qwen4_exp_text"
+    ):
         try:
             generation_config_path = os.path.join(model_path, "generation_config.json")
             with open(generation_config_path, "r") as file:

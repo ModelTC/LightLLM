@@ -110,6 +110,10 @@ class VisualModelRpcServer(rpyc.Service):
                 self.model = VisionTransformer(kvargs)
             elif self.model_type == "gemma3":
                 self.model = Gemma3VisionModel()
+            elif self.model_type == "muse_glimmer":
+                from lightllm.models.muse_glimmer.vision import MuseVision
+
+                self.model = MuseVision(data_type=kvargs["data_type"])
             elif self.model_type == "gemma4":
                 self.model = Gemma4VisionModel(data_type=kvargs["data_type"])
             elif (

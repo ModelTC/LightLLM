@@ -59,6 +59,8 @@ lightllm 支持大多数的主流的开源大语言模型以及多模态模型�
 
   * - 模型
     - 备注
+  * - `Muse Glimmer 1.5 <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B>`_
+    - 实验性 BF16 文本和图像输入，使用 ``transformers==5.20.2``，TP 为 1 或 2。使用 ``<|patch|>`` 标记图像位置。暂不支持视频或 DFlash。
   * - `Qwen-VL <https://huggingface.co/Qwen/Qwen-VL>`_
     -  :code:`--trust_remote_code `
   * - `Qwen-VL-Chat <https://huggingface.co/Qwen/Qwen-VL-Chat>`_

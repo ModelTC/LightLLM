@@ -23,6 +23,7 @@ ModelRegistry.register(
 )
 ModelRegistry.register("gemma3", "lightllm.models.gemma3.model:Gemma3TpPartModel")
 ModelRegistry.register("gemma4", "lightllm.models.gemma4.model:Gemma4TpPartModel", is_multimodal=True)
+ModelRegistry.register("muse_glimmer", "lightllm.models.muse_glimmer.model:MuseGlimmerModel", is_multimodal=True)
 ModelRegistry.register("glm4_moe_lite", "lightllm.models.glm4_moe_lite.model:Glm4MoeLiteTpPartModel")
 ModelRegistry.register("glm5_next", "lightllm.models.glm5_next.model:Glm5NextTpPartModel", is_multimodal=True)
 ModelRegistry.register("glm5_next_text", "lightllm.models.glm5_next.model:Glm5NextTpPartModel")
