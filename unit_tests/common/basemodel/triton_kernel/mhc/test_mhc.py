@@ -422,7 +422,7 @@ def test_shifted_mhc_async_proj_cuda_graph_matches_sync(tokens, monkeypatch):
 
 
 def test_shifted_mhc_async_proj_disabled_inside_breakable_prefill_graph_and_stale_recovery(monkeypatch):
-    """P0/P1 regression: Prefill BreakableCudaGraph must never fork unjoined side stream; stale events recover safely."""
+    """Prefill BreakableCudaGraph must never fork unjoined side stream; stale events recover safely."""
     from lightllm.common.basemodel.prefill_cuda_graph import BreakableCudaGraph
     from lightllm.common.basemodel.triton_kernel.mhc import (
         hc_post,
