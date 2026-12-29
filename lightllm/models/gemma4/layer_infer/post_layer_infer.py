@@ -11,7 +11,7 @@ class Gemma4PostLayerInfer(LlamaPostLayerInfer):
     def __init__(self, network_config):
         super().__init__(network_config)
         self.final_logit_softcapping = float(network_config.get("final_logit_softcapping"))
-        if self.final_logit_softcapping is not None and self.final_logit_softcapping > 0:
+        if self.final_logit_softcapping > 0:
             self.enable_bf16_logits_ = False
 
     def token_forward(self, input_embdings, infer_state, layer_weight):

@@ -219,7 +219,7 @@ def _greedy_vocab_partial(
 ):
     b = tl.program_id(0)
     v = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    scores = tl.load(logits + b * stride_b + v, v < vocab, -float("inf")).to(tl.float32)
+    scores = tl.load(logits + b * tl.cast(stride_b, tl.int64) + v, mask=v < vocab, other=-float("inf")).to(tl.float32)
     maximum = tl.reduce(scores, axis=0, combine_fn=_maximum_propagating_nan)
     # Fully masked chunks contribute zero instead of exp(-inf - -inf) = NaN.
     total = tl.sum(tl.exp(scores - maximum), axis=0)

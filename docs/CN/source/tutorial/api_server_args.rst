@@ -769,10 +769,11 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
     * ``sglang_kernel``: 使用 sglang_kernel 实现
 
     另外，可通过环境变量 ``LIGHTLLM_BF16_LOGITS`` 控制是否在 TP1 非 draft 推理路径中直接输出连续
-    BF16 logits（遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1`` 启用，
+    BF16 logits（遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1`` 启用，大小写不敏感，
     默认关闭，修改后需重启服务生效）。启用后可省去 ``lm_head`` 转置拷贝与无条件 FP32 提升（节省约
     ``100 MiB/GPU`` 临时显存，H100 Decode 实测约 ``0.126 ms/round``）；存在有效 penalty、温度缩放、
-    非 greedy softmax 或 ``output_top_logprobs`` 时自动按需升 FP32，``Gemma4`` 等启用 logit softcap 的模型自动关闭。
+    非 greedy softmax 或 ``output_top_logprobs`` 时自动按需升 FP32，开启 ``--enable_rl`` 或 ``Gemma4`` 等启用
+    logit softcap 的模型自动关闭。
 
     另外，可通过环境变量 ``LIGHTLLM_FUSED_FLASHINFER_SOFTMAX`` 控制是否在采样热路径中融合温度缩放与
     ``softmax``（遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1`` 启用，大小写不敏感，

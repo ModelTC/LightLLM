@@ -127,7 +127,9 @@ def sample(
     all_temp_one = all(req.sampling_param.shm_param.temperature == 1.0 for req in reqs)
     # 仅全 greedy 且 temperature == 1.0 且无需 top-k logprobs 时保持原生 BF16 走 local_vocab_greedy_logprob；
     # 其余路径（非 greedy softmax、温度缩放或 top-k logprobs）先升 FP32 保证采样与 logprob 精度。
-    if logits.dtype != torch.float32 and (not is_all_greedy or not all_temp_one or bool(topk_logprobs_rows)):
+    if logits.dtype != torch.float32 and (
+        logits.dtype != torch.bfloat16 or not is_all_greedy or not all_temp_one or bool(topk_logprobs_rows)
+    ):
         logits = logits.float()
     if not use_fused_softmax:
         logits.div_(b_temperatures.view((-1, 1)))
