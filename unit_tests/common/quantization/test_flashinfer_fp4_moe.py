@@ -28,40 +28,6 @@ from lightllm.common.quantization.flashinfer_fp4_moe import (
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
-def _make_fp8_b128_matrix(m: int, k: int, *, seed: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    w_f32 = torch.randn((m, k), generator=gen, dtype=torch.float32).to(device)
-    blocks = w_f32.reshape(m // 128, 128, k // 128, 128)
-    amax = blocks.abs().amax(dim=(1, 3)).clamp_min(1e-6)
-    exp = torch.ceil(torch.log2(amax / 448.0)).clamp(-127.0, 127.0)
-    scale_u8 = (exp + 127.0).to(torch.uint8)
-    scale_f32 = torch.exp2(scale_u8.float() - 127.0)
-    w_fp8 = (blocks / scale_f32[:, None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(m, k)
-    return w_fp8.contiguous(), scale_u8.contiguous()
-
-
-def _dequant_mxfp4(payload: torch.Tensor, scale_e8m0: torch.Tensor) -> torch.Tensor:
-    m, half_k = payload.shape
-    k = half_k * 2
-    codes = torch.empty((m, k), dtype=torch.uint8, device=payload.device)
-    codes[..., 0::2] = payload & 0x0F
-    codes[..., 1::2] = payload >> 4
-    vals = _e2m1_lut(payload.device)[codes.to(torch.int32)]
-    scale = torch.exp2(scale_e8m0.float() - 127.0)
-    return (vals.reshape(m, k // 32, 32) * scale.unsqueeze(-1)).reshape(m, k)
-
-
-def _dequant_nvfp4(payload: torch.Tensor, scale_e4m3_u8: torch.Tensor, global_scale: torch.Tensor) -> torch.Tensor:
-    m, half_k = payload.shape
-    k = half_k * 2
-    codes = torch.empty((m, k), dtype=torch.uint8, device=payload.device)
-    codes[..., 0::2] = payload & 0x0F
-    codes[..., 1::2] = payload >> 4
-    vals = _e2m1_lut(payload.device)[codes.to(torch.int32)]
-    scale_f32 = scale_e4m3_u8.view(torch.float8_e4m3fn).float() * global_scale.float()
-    return (vals.reshape(m, k // 16, 16) * scale_f32.unsqueeze(-1)).reshape(m, k)
-
-
 def test_fp8_b128_to_mxfp4_roundtrip_accuracy() -> None:
     device = torch.device("cuda")
     w_fp8, s_u8 = _make_fp8_b128_matrix(m=256, k=512, seed=7, device=device)
@@ -454,3 +420,37 @@ def test_flashinfer_gin_prefill_cluster_scale_validation(monkeypatch: pytest.Mon
         monkeypatch.setenv("LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE", bad)
         with pytest.raises(ValueError, match="LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE"):
             get_flashinfer_gin_prefill_cluster_scale()
+
+
+def _make_fp8_b128_matrix(m: int, k: int, *, seed: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    w_f32 = torch.randn((m, k), generator=gen, dtype=torch.float32).to(device)
+    blocks = w_f32.reshape(m // 128, 128, k // 128, 128)
+    amax = blocks.abs().amax(dim=(1, 3)).clamp_min(1e-6)
+    exp = torch.ceil(torch.log2(amax / 448.0)).clamp(-127.0, 127.0)
+    scale_u8 = (exp + 127.0).to(torch.uint8)
+    scale_f32 = torch.exp2(scale_u8.float() - 127.0)
+    w_fp8 = (blocks / scale_f32[:, None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(m, k)
+    return w_fp8.contiguous(), scale_u8.contiguous()
+
+
+def _dequant_mxfp4(payload: torch.Tensor, scale_e8m0: torch.Tensor) -> torch.Tensor:
+    m, half_k = payload.shape
+    k = half_k * 2
+    codes = torch.empty((m, k), dtype=torch.uint8, device=payload.device)
+    codes[..., 0::2] = payload & 0x0F
+    codes[..., 1::2] = payload >> 4
+    vals = _e2m1_lut(payload.device)[codes.to(torch.int32)]
+    scale = torch.exp2(scale_e8m0.float() - 127.0)
+    return (vals.reshape(m, k // 32, 32) * scale.unsqueeze(-1)).reshape(m, k)
+
+
+def _dequant_nvfp4(payload: torch.Tensor, scale_e4m3_u8: torch.Tensor, global_scale: torch.Tensor) -> torch.Tensor:
+    m, half_k = payload.shape
+    k = half_k * 2
+    codes = torch.empty((m, k), dtype=torch.uint8, device=payload.device)
+    codes[..., 0::2] = payload & 0x0F
+    codes[..., 1::2] = payload >> 4
+    vals = _e2m1_lut(payload.device)[codes.to(torch.int32)]
+    scale_f32 = scale_e4m3_u8.view(torch.float8_e4m3fn).float() * global_scale.float()
+    return (vals.reshape(m, k // 16, 16) * scale_f32.unsqueeze(-1)).reshape(m, k)

@@ -22,15 +22,6 @@ from lightllm.common.quantization.quantize_method import WeightPack
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
-def _reference_stage_fp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    x_f32 = x.float()
-    amax = x_f32.abs().amax(dim=-1, keepdim=True)
-    scale = (amax / 448.0).clamp_min(1.0e-30)
-    q = (x_f32 / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    sf = scale.expand(-1, 4).contiguous()
-    return q, sf
-
-
 def test_builtin_h100_ep8_mxfp4_knob_cache_json_exists_and_parses() -> None:
     p = resolve_knob_cache_path(fp4_mode="mxfp4")
     assert p is not None and p.name == "h100_ep8_mxfp4.json" and p.is_file()
@@ -196,3 +187,12 @@ def test_init_flashinfer_gin_fp4_normal_mode_uses_max_capacity(monkeypatch: pyte
     )
     assert exclusive is True
     assert created == [(768, "normal", "mxfp4"), (768, "draft", "mxfp4")]
+
+
+def _reference_stage_fp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    x_f32 = x.float()
+    amax = x_f32.abs().amax(dim=-1, keepdim=True)
+    scale = (amax / 448.0).clamp_min(1.0e-30)
+    q = (x_f32 / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    sf = scale.expand(-1, 4).contiguous()
+    return q, sf

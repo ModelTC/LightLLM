@@ -885,10 +885,12 @@ def _stage_fp4_megamoe_inputs_5120_kernel(
         tail_idx = pid - tl.cast(num_tokens, tl.int64)
         # 保持 tail_offs 向量为 int32，仅把标量行基址与步长保持为 int64（D-08）。
         tail_base = tl.cast(num_tokens, tl.int64) + tail_idx * TAIL_ROWS
-        r = tail_base + tl.arange(0, TAIL_ROWS)
-        rmask = r < capacity
+        tail_offs = tl.arange(0, TAIL_ROWS)
+        tail_rem = tl.minimum(tl.cast(capacity, tl.int64) - tail_base, TAIL_ROWS).to(tl.int32)
+        rmask = tail_offs < tail_rem
+        tail_base_ptr = topk_idx_out_ptr + tail_base * topk_idx_out_stride_m_i64
         tl.store(
-            topk_idx_out_ptr + r[:, None] * topk_idx_out_stride_m_i64 + topk_offs[None, :],
+            tail_base_ptr + tail_offs[:, None] * topk_idx_out_stride_m_i64 + topk_offs[None, :],
             tl.full((TAIL_ROWS, BLOCK_TOPK), -1, dtype=tl.int64),
             mask=rmask[:, None] & topk_mask[None, :],
         )
