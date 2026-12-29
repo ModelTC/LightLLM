@@ -12,6 +12,7 @@ from lightllm.common.basemodel.layer_weights.meta_weights import (
     TpAttSinkWeight,
 )
 from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight.mm_weight import BMMWeightTpl
+from lightllm.common.quantization.flashinfer_fp4_moe import FLASHINFER_SM90_FP4_MOE_METHODS
 from lightllm.utils.envs_utils import get_env_start_args
 
 from .quant_utils import prepare_fp8_weights
@@ -51,7 +52,7 @@ class DeepseekV41DSparkTransformerLayerWeight(TransformerLayerWeight):
         self.num_fused_shared_experts = 0
         if args.enable_fused_shared_experts and not args.enable_ep_moe:
             moe_quant = self.quant_cfg.get_quant_method(self.layer_num_, "fused_moe")
-            if moe_quant.method_name != "fp4fp8-b32-deepgemm":
+            if moe_quant.method_name not in ({"fp4fp8-b32-deepgemm"} | FLASHINFER_SM90_FP4_MOE_METHODS):
                 self.num_fused_shared_experts = int(cfg.get("n_shared_experts", 1))
 
         self._init_qkvo()
@@ -59,6 +60,7 @@ class DeepseekV41DSparkTransformerLayerWeight(TransformerLayerWeight):
             self._init_compressor()
         if self.has_indexer:
             self._init_indexer()
+        self._pending_fp4_experts = {}
         self._init_moe()
         self._init_norm()
         self._init_hyper_connection()
@@ -312,6 +314,17 @@ class DeepseekV41DSparkTransformerLayerWeight(TransformerLayerWeight):
         )
         if self.num_fused_shared_experts > 0:
             self._rename_shared_experts(weights)
+
+        quant_config = self.network_config_.get("quantization_config") or {}
+        if self.experts.quant_method.method_name in FLASHINFER_SM90_FP4_MOE_METHODS:
+            self.experts.quant_method.convert_fp8_b128_expert_weights(
+                experts_weight=self.experts,
+                weight_prefix=f"{self.prefix}.ffn.experts",
+                weights=weights,
+                pending=self._pending_fp4_experts,
+                lock=self.lock,
+                fp8_block_size=quant_config.get("weight_block_size", [128, 128])[0],
+            )
 
         # MXFP4 loads expert .scale unchanged; FP8 expert kernels expect their own suffix.
         expert_scale_suffix = self.experts.quant_method.weight_scale_suffix

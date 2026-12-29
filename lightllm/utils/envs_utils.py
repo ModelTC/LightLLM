@@ -1,3 +1,4 @@
+import math
 import os
 from typing import Optional
 import json
@@ -550,6 +551,43 @@ def get_model_grammar_cache_max_entry_bytes() -> int:
     实际生效值为与 ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES`` 的较小值。
     """
     return _parse_int_env(name="LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES", default=32 * 1024 * 1024, min_value=0)
+
+
+def get_flashinfer_gin_fp4_mode() -> Optional[str]:
+    """解析 ``LIGHTLLM_FLASHINFER_GIN_FP4`` 环境变量，返回 ``'mxfp4'``、``'nvfp4'`` 或 ``None``（默认关闭，重启生效）。
+
+    作用：配合 ``LIGHTLLM_FLASHINFER_GIN=1`` 在 Hopper 单机 EP2/4/8 上将 FP8-B128 路由专家在加载期
+    流式转换为紧凑 E2M1 FP4（MXFP4 block-32 UE8M0 或 NVFP4 block-16 E4M3 + global scale）。
+    价值：在 8×H100 80GB EP8 下将路由专家权重显存由 ~68 GB/卡降至 ~36.1 GB/卡（MXFP4），释放更多 KV Cache 空间。
+    约束：合法取值为空/``0``/``false``/``off``/``none``（关闭）、``mxfp4``/``1``/``true``/``on``、``nvfp4``，非法值抛出 ``ValueError``。
+    """
+    raw = os.getenv("LIGHTLLM_FLASHINFER_GIN_FP4", "").strip().lower()
+    if raw in ("", "0", "false", "off", "none"):
+        return None
+    if raw in ("mxfp4", "1", "true", "on"):
+        return "mxfp4"
+    if raw == "nvfp4":
+        return "nvfp4"
+    raise ValueError(f"Unsupported LIGHTLLM_FLASHINFER_GIN_FP4={raw!r}; expected one of 'mxfp4', 'nvfp4', or unset.")
+
+
+def get_flashinfer_gin_prefill_cluster_scale() -> float:
+    """Prefill 阶段 SM90 FP4 MegaMoE 集群占用比例（默认 ``0.95``，取值范围 ``(0, 1]``，重启生效）。
+
+    作用：通过 ``LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE`` 控制 Prefill 阶段持久 MegaMoE kernel 占用的 SM 集群比例。
+    价值：在 Prefill 阶段为并发 KV cache 传输与辅助流预留少量 SM，降低跨流争用并保持高吞吐。
+    约束：须为有限浮点数且满足 ``0 < value <= 1.0``；未设置或空白返回默认 ``0.95``；非法或越界值抛出 ``ValueError``。
+    """
+    raw = os.getenv("LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE", "").strip()
+    if not raw:
+        return 0.95
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE must be a float in (0, 1], got {raw!r}") from exc
+    if not math.isfinite(val) or not (0.0 < val <= 1.0):
+        raise ValueError(f"LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE must be in (0, 1], got {val}")
+    return val
 
 
 def get_flashinfer_moe_tree() -> Optional[str]:

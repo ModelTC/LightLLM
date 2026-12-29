@@ -1,0 +1,408 @@
+{
+ "version": 2,
+ "entries": [
+  {
+   "device": "NVIDIA H100 80GB HBM3",
+   "dtype": "sm90_w_mxfp4_e2m1_k32_a_fp8_e4m3_per_token_full_hidden_humming_v1_fold_m64_k128_gateup8_packedk2_residual64_swapab_fused_layout_v2_fused_local_v2",
+   "fp8_scale_mode": "mxfp4_hybrid",
+   "world_size": 8,
+   "hidden": 5120,
+   "intermediate": 2304,
+   "num_experts": 384,
+   "topk": 6,
+   "max_tokens": 128,
+   "live_tokens": 128,
+   "gate_up_clamp": 10.0,
+   "knobs": {
+    "active_dispatch_warps": 2,
+    "cluster_shape_mnk": [
+     1,
+     1,
+     1
+    ],
+    "combine_format": "bf16",
+    "dedup_dispatch": false,
+    "fc1_early_done_publish": false,
+    "fc1_store_offload": true,
+    "fold_producer_warps": false,
+    "fp8_accum_mode": "1xacc",
+    "group_hint": 1048576,
+    "grouped_token_back": false,
+    "in_kernel_fc2_reduce": false,
+    "load_balance_mode": "atomic_counter",
+    "mma_tiler_mnk": [
+     256,
+     32,
+     256
+    ],
+    "num_sched_stages": 1,
+    "pingpong": false,
+    "swap_ab": true,
+    "token_back_mode": "epi_warps",
+    "fc2_tail_n8": false,
+    "fc1_ready_mode": "tile",
+    "tail_split_pairs": false,
+    "early_cta_exit": true,
+    "warpgroup_reg_budget": [
+     192,
+     80,
+     48
+    ],
+    "dispatch_choose_unroll": 0,
+    "dispatch_count_loop": true
+   },
+   "p50_us": 407.90557861328125,
+   "source": "ep8_h100_p4_autotune:N32_gh1M_reg192_80_48",
+   "tuned_at": "2026-12-24T07:30:00",
+   "compute_capability": [
+    9,
+    0
+   ],
+   "sm_count": 132,
+   "tuning_provenance_sha256": "e4b490c3e1bcb3111a8b8e171cc4c814d2bab3466a0995ef837f41aa93d249e9",
+   "routing_profile": "block_permutation_v1"
+  },
+  {
+   "device": "NVIDIA H100 80GB HBM3",
+   "dtype": "sm90_w_mxfp4_e2m1_k32_a_fp8_e4m3_per_token_full_hidden_humming_v1_fold_m64_k128_gateup8_packedk2_residual64_swapab_fused_layout_v2_fused_local_v2",
+   "fp8_scale_mode": "mxfp4_hybrid",
+   "world_size": 8,
+   "hidden": 5120,
+   "intermediate": 2304,
+   "num_experts": 384,
+   "topk": 6,
+   "max_tokens": 384,
+   "live_tokens": 384,
+   "gate_up_clamp": 10.0,
+   "knobs": {
+    "active_dispatch_warps": 2,
+    "cluster_shape_mnk": [
+     1,
+     1,
+     1
+    ],
+    "combine_format": "bf16",
+    "dedup_dispatch": false,
+    "fc1_early_done_publish": false,
+    "fc1_store_offload": true,
+    "fold_producer_warps": false,
+    "fp8_accum_mode": "1xacc",
+    "group_hint": 1048576,
+    "grouped_token_back": false,
+    "in_kernel_fc2_reduce": false,
+    "load_balance_mode": "atomic_counter",
+    "mma_tiler_mnk": [
+     256,
+     32,
+     256
+    ],
+    "num_sched_stages": 1,
+    "pingpong": false,
+    "swap_ab": true,
+    "token_back_mode": "epi_warps",
+    "fc2_tail_n8": false,
+    "fc1_ready_mode": "tile",
+    "tail_split_pairs": false,
+    "early_cta_exit": true,
+    "warpgroup_reg_budget": [
+     192,
+     80,
+     48
+    ],
+    "dispatch_choose_unroll": 0,
+    "dispatch_count_loop": true
+   },
+   "p50_us": 407.90557861328125,
+   "source": "ep8_h100_p4_autotune:N32_gh1M_reg192_80_48",
+   "tuned_at": "2026-12-24T07:30:00",
+   "compute_capability": [
+    9,
+    0
+   ],
+   "sm_count": 132,
+   "tuning_provenance_sha256": "e4b490c3e1bcb3111a8b8e171cc4c814d2bab3466a0995ef837f41aa93d249e9",
+   "routing_profile": "block_permutation_v1"
+  },
+  {
+   "device": "NVIDIA H100 80GB HBM3",
+   "dtype": "sm90_w_mxfp4_e2m1_k32_a_fp8_e4m3_per_token_full_hidden_humming_v1_fold_m64_k128_gateup8_packedk2_residual64_swapab_fused_layout_v2_fused_local_v2",
+   "fp8_scale_mode": "mxfp4_hybrid",
+   "world_size": 8,
+   "hidden": 5120,
+   "intermediate": 2304,
+   "num_experts": 384,
+   "topk": 6,
+   "max_tokens": 768,
+   "live_tokens": 768,
+   "gate_up_clamp": 10.0,
+   "knobs": {
+    "active_dispatch_warps": 2,
+    "cluster_shape_mnk": [
+     1,
+     1,
+     1
+    ],
+    "combine_format": "bf16",
+    "dedup_dispatch": false,
+    "fc1_early_done_publish": false,
+    "fc1_store_offload": true,
+    "fold_producer_warps": false,
+    "fp8_accum_mode": "1xacc",
+    "group_hint": 1048576,
+    "grouped_token_back": false,
+    "in_kernel_fc2_reduce": false,
+    "load_balance_mode": "atomic_counter",
+    "mma_tiler_mnk": [
+     256,
+     32,
+     256
+    ],
+    "num_sched_stages": 1,
+    "pingpong": false,
+    "swap_ab": true,
+    "token_back_mode": "epi_warps",
+    "fc2_tail_n8": false,
+    "fc1_ready_mode": "tile",
+    "tail_split_pairs": false,
+    "early_cta_exit": true,
+    "warpgroup_reg_budget": [
+     192,
+     80,
+     48
+    ],
+    "dispatch_choose_unroll": 0,
+    "dispatch_count_loop": true
+   },
+   "p50_us": 407.90557861328125,
+   "source": "ep8_h100_p4_autotune:N32_gh1M_reg192_80_48",
+   "tuned_at": "2026-12-24T07:30:00",
+   "compute_capability": [
+    9,
+    0
+   ],
+   "sm_count": 132,
+   "tuning_provenance_sha256": "e4b490c3e1bcb3111a8b8e171cc4c814d2bab3466a0995ef837f41aa93d249e9",
+   "routing_profile": "block_permutation_v1"
+  },
+  {
+   "device": "NVIDIA H100 80GB HBM3",
+   "dtype": "sm90_w_mxfp4_e2m1_k32_a_fp8_e4m3_per_token_full_hidden_humming_v1_fold_m64_k128_gateup8_packedk2_residual64_swapab_fused_layout_v2_fused_local_v2",
+   "fp8_scale_mode": "mxfp4_hybrid",
+   "world_size": 8,
+   "hidden": 5120,
+   "intermediate": 2304,
+   "num_experts": 128,
+   "topk": 3,
+   "max_tokens": 384,
+   "live_tokens": 384,
+   "gate_up_clamp": 10.0,
+   "knobs": {
+    "active_dispatch_warps": 1,
+    "cluster_shape_mnk": [
+     1,
+     1,
+     1
+    ],
+    "combine_format": "bf16",
+    "dedup_dispatch": false,
+    "fc1_early_done_publish": true,
+    "fc1_store_offload": false,
+    "fold_producer_warps": true,
+    "fp8_accum_mode": "1xacc",
+    "group_hint": 1048576,
+    "grouped_token_back": false,
+    "in_kernel_fc2_reduce": false,
+    "load_balance_mode": "atomic_counter",
+    "mma_tiler_mnk": [
+     256,
+     64,
+     256
+    ],
+    "num_sched_stages": 1,
+    "pingpong": false,
+    "swap_ab": true,
+    "token_back_mode": "epi_warps",
+    "fc2_tail_n8": false,
+    "fc1_ready_mode": "tile",
+    "tail_split_pairs": false,
+    "compact_pull_buffer": true,
+    "dispatch_choose_unroll": 0,
+    "dispatch_count_loop": true
+   },
+   "p50_us": 273.1096029281616,
+   "source": "ep8_h100_p4_autotune:Draft_N64_fold_cl111_cpb_k64",
+   "tuned_at": "2026-12-24T07:30:00",
+   "compute_capability": [
+    9,
+    0
+   ],
+   "sm_count": 132,
+   "tuning_provenance_sha256": "7ce8762b219a1095ea746c98d2a6402ff6e07c25a6d9b659147a4594f2310d72",
+   "routing_profile": "block_permutation_v1"
+  },
+  {
+   "device": "NVIDIA H100 80GB HBM3",
+   "dtype": "sm90_w_mxfp4_e2m1_k32_a_fp8_e4m3_per_token_full_hidden_humming_v1_fold_m64_k128_gateup8_packedk2_residual64_swapab_fused_layout_v2_fused_local_v2",
+   "fp8_scale_mode": "mxfp4_hybrid",
+   "world_size": 8,
+   "hidden": 5120,
+   "intermediate": 2304,
+   "num_experts": 128,
+   "topk": 3,
+   "max_tokens": 768,
+   "live_tokens": 768,
+   "gate_up_clamp": 10.0,
+   "knobs": {
+    "active_dispatch_warps": 1,
+    "cluster_shape_mnk": [
+     1,
+     1,
+     1
+    ],
+    "combine_format": "bf16",
+    "dedup_dispatch": false,
+    "fc1_early_done_publish": true,
+    "fc1_store_offload": false,
+    "fold_producer_warps": true,
+    "fp8_accum_mode": "1xacc",
+    "group_hint": 1048576,
+    "grouped_token_back": false,
+    "in_kernel_fc2_reduce": false,
+    "load_balance_mode": "atomic_counter",
+    "mma_tiler_mnk": [
+     256,
+     64,
+     256
+    ],
+    "num_sched_stages": 1,
+    "pingpong": false,
+    "swap_ab": true,
+    "token_back_mode": "epi_warps",
+    "fc2_tail_n8": false,
+    "fc1_ready_mode": "tile",
+    "tail_split_pairs": false,
+    "compact_pull_buffer": true,
+    "dispatch_choose_unroll": 0,
+    "dispatch_count_loop": true
+   },
+   "p50_us": 273.1096029281616,
+   "source": "ep8_h100_p4_autotune:Draft_N64_fold_cl111_cpb_k64",
+   "tuned_at": "2026-12-24T07:30:00",
+   "compute_capability": [
+    9,
+    0
+   ],
+   "sm_count": 132,
+   "tuning_provenance_sha256": "7ce8762b219a1095ea746c98d2a6402ff6e07c25a6d9b659147a4594f2310d72",
+   "routing_profile": "block_permutation_v1"
+  },
+  {
+   "device": "NVIDIA H100 80GB HBM3",
+   "dtype": "sm90_w_mxfp4_e2m1_k32_a_fp8_e4m3_per_token_full_hidden_humming_v1_fold_m64_k128_gateup8_packedk2_residual64_swapab_fused_layout_v2_fused_local_v2",
+   "fp8_scale_mode": "mxfp4_hybrid",
+   "world_size": 8,
+   "hidden": 5120,
+   "intermediate": 2304,
+   "num_experts": 384,
+   "topk": 6,
+   "max_tokens": 4096,
+   "live_tokens": 4096,
+   "gate_up_clamp": 10.0,
+   "knobs": {
+    "active_dispatch_warps": 1,
+    "cluster_shape_mnk": [
+     2,
+     1,
+     1
+    ],
+    "combine_format": "bf16",
+    "dedup_dispatch": false,
+    "fc1_early_done_publish": true,
+    "fc1_store_offload": false,
+    "fold_producer_warps": true,
+    "fp8_accum_mode": "1xacc",
+    "group_hint": 1048576,
+    "grouped_token_back": false,
+    "in_kernel_fc2_reduce": false,
+    "load_balance_mode": "atomic_counter",
+    "mma_tiler_mnk": [
+     256,
+     80,
+     256
+    ],
+    "num_sched_stages": 1,
+    "pingpong": false,
+    "swap_ab": true,
+    "token_back_mode": "epi_warps",
+    "fc2_tail_n8": false,
+    "fc1_ready_mode": "tile",
+    "tail_split_pairs": false,
+    "compact_pull_buffer": true
+   },
+   "p50_us": 2666.2,
+   "source": "ep8_h100_autotune:N80_cpb_ghONE",
+   "tuned_at": "2026-12-24T07:30:00",
+   "compute_capability": [
+    9,
+    0
+   ],
+   "sm_count": 132,
+   "tuning_provenance_sha256": "e4b490c3e1bcb3111a8b8e171cc4c814d2bab3466a0995ef837f41aa93d249e9",
+   "routing_profile": "block_permutation_v1"
+  },
+  {
+   "device": "NVIDIA H100 80GB HBM3",
+   "dtype": "sm90_w_mxfp4_e2m1_k32_a_fp8_e4m3_per_token_full_hidden_humming_v1_fold_m64_k128_gateup8_packedk2_residual64_swapab_fused_layout_v2_fused_local_v2",
+   "fp8_scale_mode": "mxfp4_hybrid",
+   "world_size": 8,
+   "hidden": 5120,
+   "intermediate": 2304,
+   "num_experts": 384,
+   "topk": 6,
+   "max_tokens": 8192,
+   "live_tokens": 8192,
+   "gate_up_clamp": 10.0,
+   "knobs": {
+    "active_dispatch_warps": 1,
+    "cluster_shape_mnk": [
+     2,
+     1,
+     1
+    ],
+    "combine_format": "bf16",
+    "dedup_dispatch": false,
+    "fc1_early_done_publish": true,
+    "fc1_store_offload": false,
+    "fold_producer_warps": true,
+    "fp8_accum_mode": "1xacc",
+    "group_hint": 1048576,
+    "grouped_token_back": false,
+    "in_kernel_fc2_reduce": false,
+    "load_balance_mode": "atomic_counter",
+    "mma_tiler_mnk": [
+     256,
+     80,
+     256
+    ],
+    "num_sched_stages": 1,
+    "pingpong": false,
+    "swap_ab": true,
+    "token_back_mode": "epi_warps",
+    "fc2_tail_n8": false,
+    "fc1_ready_mode": "tile",
+    "tail_split_pairs": false,
+    "compact_pull_buffer": true
+   },
+   "p50_us": 5330.0,
+   "source": "ep8_h100_autotune:N80_cpb_ghONE",
+   "tuned_at": "2026-12-24T07:30:00",
+   "compute_capability": [
+    9,
+    0
+   ],
+   "sm_count": 132,
+   "tuning_provenance_sha256": "e4b490c3e1bcb3111a8b8e171cc4c814d2bab3466a0995ef837f41aa93d249e9",
+   "routing_profile": "block_permutation_v1"
+  }
+ ]
+}

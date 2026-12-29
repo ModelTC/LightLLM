@@ -7,8 +7,21 @@ from .w8a8gx import *
 from .deepgemm import *
 from .awq import *
 from .no_quant import *
+from .flashinfer_fp4_moe import (
+    FLASHINFER_SM90_FP4_MOE_METHODS,
+    FLASHINFER_SM90_MXFP4_MOE_METHOD,
+    FLASHINFER_SM90_NVFP4_MOE_METHOD,
+    FlashInferSm90Fp4MoeQuantizationMethod,
+    FlashInferSm90Mxfp4MoeQuantizationMethod,
+    FlashInferSm90Nvfp4MoeQuantizationMethod,
+)
 from lightllm.utils.log_utils import init_logger
-from lightllm.utils.device_utils import is_sm100_gpu
+from lightllm.utils.device_utils import is_sm90_gpu, is_sm100_gpu
+from lightllm.utils.envs_utils import (
+    enable_env_vars,
+    get_env_start_args,
+    get_flashinfer_gin_fp4_mode,
+)
 
 logger = init_logger(__name__)
 
@@ -22,6 +35,7 @@ SUPPORTED_EXPERT_DTYPES = tuple(EXPERT_DTYPE_TO_QUANT_TYPE)
 class Quantcfg:
     def __init__(self, network_config, quant_type="none", custom_cfg_path=None, expert_dtype=None):
         self.layer_num = network_config["n_layer"]
+        self.model_type = network_config.get("model_type", None)
         self.quant_type = quant_type
         self.start_args_expert_dtype = expert_dtype
         self.config_expert_dtype = network_config.get("expert_dtype", None)
@@ -31,6 +45,17 @@ class Quantcfg:
         self._parse_network_config(network_config)
 
     def _get_expert_quant_type(self, expert_dtype):
+        # 环境变量 LIGHTLLM_FLASHINFER_GIN（默认 False，重启生效）配合 LIGHTLLM_FLASHINFER_GIN_FP4
+        # 在 Hopper（SM90）DeepSeek-V4/V4.1 EP 部署下启用加载期 FP8-B128 -> MXFP4/NVFP4 转换。
+        fp4_gin_mode = get_flashinfer_gin_fp4_mode() if enable_env_vars("LIGHTLLM_FLASHINFER_GIN") else None
+        if (
+            fp4_gin_mode is not None
+            and expert_dtype == "fp8"
+            and get_env_start_args().enable_ep_moe
+            and is_sm90_gpu()
+            and self.model_type in ("deepseek_v4", "deepseek_v41")
+        ):
+            return FLASHINFER_SM90_NVFP4_MOE_METHOD if fp4_gin_mode == "nvfp4" else FLASHINFER_SM90_MXFP4_MOE_METHOD
         quant_type = EXPERT_DTYPE_TO_QUANT_TYPE.get(expert_dtype)
         if quant_type is None:
             raise ValueError(

@@ -10,6 +10,10 @@ class WeightPack:
     weight: Optional[torch.Tensor] = None
     weight_scale: Optional[torch.Tensor] = None
     weight_zero_point: Optional[torch.Tensor] = None
+    # NVFP4 每专家二级全局缩放因子，shape=[num_experts], dtype=float32，由 SM90 FlashInfer NVFP4 MegaMoE 加载与预处理消费
+    global_scale: Optional[torch.Tensor] = None
+    # 记录各本地专家 global_scale 是否已加载完成，len=num_experts，供 finalize_moe_weight 完整性校验消费
+    global_scale_loaded: Optional[List[bool]] = None
 
     def __post_init__(self):
         self.load_ok = [False, self.weight_scale is None, self.weight_zero_point is None]
