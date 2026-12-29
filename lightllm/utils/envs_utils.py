@@ -559,7 +559,10 @@ def get_flashinfer_moe_tree() -> Optional[str]:
 
 
 def get_flashinfer_gin_symm_arena_mb() -> Optional[int]:
-    """单机无 nvshmem4py 时，PyTorch ``_symmetric_memory`` NVLink 内存池容量（MB），由 ``LIGHTLLM_FI_GIN_SYMM_ARENA_MB`` 控制（默认按容量自动选择，重启生效）。"""
+    """单机无 nvshmem4py 时，PyTorch ``_symmetric_memory`` NVLink 内存池容量（MB）。
+
+    由 ``LIGHTLLM_FI_GIN_SYMM_ARENA_MB`` 控制（默认按容量自动选择，重启生效）。
+    """
     raw = os.getenv("LIGHTLLM_FI_GIN_SYMM_ARENA_MB", "").strip()
     if not raw:
         return None
