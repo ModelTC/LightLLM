@@ -418,6 +418,7 @@ def _apply_active_constraint_mask(
     if (
         not isinstance(req_to_bitmask, torch.Tensor)
         or not isinstance(req_to_bitmask_enabled, torch.Tensor)
+        or req_to_bitmask.is_cuda
         or req_to_bitmask_enabled.is_cuda
     ):
         apply_constraint_mask(
@@ -433,8 +434,6 @@ def _apply_active_constraint_mask(
     slot_map = {}
     active_req_ids: List[int] = []
     for req in reqs:
-        if req is None:
-            continue
         req_idx = req.req_idx
         if req_idx not in slot_map and enabled_np[req_idx]:
             slot_map[req_idx] = len(active_req_ids)
@@ -474,7 +473,7 @@ def _apply_active_constraint_mask(
 
     compact_req_idx = g_pin_mem_manager.gen_from_list(
         key="xgrammar_compact_req_idx",
-        data=[slot_map.get(req.req_idx, num_active) if req is not None else num_active for req in reqs],
+        data=[slot_map.get(req.req_idx, num_active) for req in reqs],
         dtype=torch.int32,
     ).cuda(non_blocking=True)
     compact_enabled = g_pin_mem_manager.gen_from_list(
