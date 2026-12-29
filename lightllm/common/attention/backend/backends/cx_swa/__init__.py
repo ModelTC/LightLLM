@@ -5,7 +5,7 @@ x 为 0 时只有滑窗。V4 用 C4、C128，V4.1 用 C1、C2。
 近处读滑窗里的原文 KV，远处读选出的压缩行。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
@@ -29,11 +29,29 @@ class CxSWAAttConfig:
     compress_ratio: int = 0
     # 为真时每个头有一个可学习的 sink logit。
     has_sinks: bool = False
+    # None 表示读取全部压缩历史，正整数表示每行最多选择的压缩 KV 数。与压缩倍率独立。
+    index_topk: Optional[int] = field(default=None, kw_only=True)
+
+    @property
+    def has_compressed_cache(self) -> bool:
+        return self.compress_ratio > 0
+
+    @property
+    def use_topk(self) -> bool:
+        return self.index_topk is not None
+
+    @property
+    def use_shared_compressed_indices(self) -> bool:
+        return self.has_compressed_cache and not self.use_topk
 
     def __post_init__(self) -> None:
         require_positive(self, "num_heads", "v_head_dim")
         if self.compress_ratio < 0:
             raise ValueError(f"compress_ratio must be >= 0, got {self.compress_ratio}")
+        if self.use_topk:
+            require_positive(self, "index_topk")
+            if not self.has_compressed_cache:
+                raise ValueError("index_topk requires a compressed cache")
 
 
 @dataclass(frozen=True)

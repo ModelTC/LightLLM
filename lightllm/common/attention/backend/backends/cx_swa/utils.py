@@ -190,13 +190,15 @@ def check_nvfp4_cx_swa_config(
 ) -> None:
     """纯 CPU 静态校验：确认有界临时区至少能容纳单条 query 的滑窗与最宽压缩索引。"""
     staged_capacity = att_config.staged_bytes // (att_config.v_head_dim * torch.bfloat16.itemsize)
-    if att_config.compress_ratio == 128:
-        c128_entries = max(1, build_info.max_seq_len // 128)
-        c128_cap = ((c128_entries + 63) // 64) * 64
-        # 滑窗宽度至少 128，需确保 128 + c128_cap 不超过临时区单行上限。
-        if c128_cap + 128 > staged_capacity:
+    if att_config.has_compressed_cache:
+        entries = max(1, build_info.max_seq_len // att_config.compress_ratio)
+        # 全量索引按 64 对齐。TopK 的短序列也可能使用全量索引。
+        if att_config.index_topk is not None:
+            entries = min(entries, att_config.index_topk)
+        width = ((entries + 63) // 64) * 64
+        if width + 128 > staged_capacity:
             raise NotImplementedError(
-                f"NVFP4 CxSWA staged capacity {staged_capacity} cannot fit SWA + C128 width {128 + c128_cap} "
+                f"NVFP4 CxSWA staged capacity {staged_capacity} cannot fit SWA + compressed width {128 + width} "
                 f"for max_seq_len={build_info.max_seq_len}"
             )
 
@@ -314,17 +316,15 @@ def check_nvfp4_cx_swa_runtime(backend: AttentionBackend) -> None:
     pages = torch.zeros(1, 1, 1, att_config.entry_bytes, dtype=torch.uint8, device="cuda")
     indices = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
     lengths = torch.ones(1, dtype=torch.int32, device="cuda")
-    infer.dsv4_swa_lengths = lengths
-    infer.dsv4_c128_indices = indices
-    infer.dsv4_c128_lengths = lengths
+    infer.get_cx_swa_shared_lengths = lambda compress_ratio: lengths + lengths
     inputs = CxSWAAttInputs(
         q=q,
         swa_cache=pages,
         swa_indices=indices,
         swa_lengths=lengths,
-        compressed_cache=pages if att_config.compress_ratio else None,
-        compressed_indices=indices if att_config.compress_ratio else None,
-        compressed_lengths=lengths if att_config.compress_ratio else None,
+        compressed_cache=pages if att_config.has_compressed_cache else None,
+        compressed_indices=indices if att_config.has_compressed_cache else None,
+        compressed_lengths=lengths if att_config.has_compressed_cache else None,
         sink_logits=(
             torch.zeros(att_config.num_heads, dtype=torch.float32, device="cuda") if att_config.has_sinks else None
         ),

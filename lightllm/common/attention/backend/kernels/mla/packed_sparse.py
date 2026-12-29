@@ -201,17 +201,17 @@ def _gather_packed_nvfp4(
     if selected is not None:
         index = tl.load(selected + query * width + token, valid, 0)
     else:
-        # SWA and C128 builders guarantee a contiguous prefix of valid slots.
+        # SWA and full-history builders guarantee a contiguous prefix of valid slots.
         source_row = (query + begin).to(tl.int64)
         window = tl.load(window_lengths + source_row)
         index = tl.load(indices + source_row * indices_stride_r + token, valid & (token < window), 0)
         if HAS_EXTRA:
-            c128 = tl.load(
+            extra_slot = tl.load(
                 extra_indices + source_row * extra_indices_stride_r + token - window,
                 valid & (token >= window),
                 0,
             )
-            index = tl.where(token < window, index, c128 + first_tokens)
+            index = tl.where(token < window, index, extra_slot + first_tokens)
     first_stride_i64 = tl.cast(first_stride_p, tl.int64)
     first_page_base = (index // FIRST_PAGE) * first_stride_i64
     first_token_in_page = index % FIRST_PAGE

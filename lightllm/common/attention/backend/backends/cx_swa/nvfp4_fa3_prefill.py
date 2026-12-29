@@ -24,10 +24,9 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class NVFP4CxSWAPrefillMetadata:
-    """NVFP4 CxSWA prefill 步级元数据，同 compress_ratio 各层共用。"""
+    """NVFP4 CxSWA prefill 步级元数据，同配置各层共用。"""
 
-    # C128 各层共用的每行有效 KV 总长度（滑窗长度 + 非空 C128 长度），shape=[rows], dtype=int32，
-    # 由 packed_sparse_attention 消费；纯 SWA 直接使用 att_inputs.swa_lengths，C4 每层单独压缩，均为 None。
+    # 全量读取压缩历史时共享每行有效 KV 总长度。纯 SWA 直接使用滑窗长度，TopK 逐层压紧。
     shared_lengths: Optional[torch.Tensor]
 
 
@@ -69,7 +68,7 @@ class NVFP4CxSWAPrefillBackend(PrefillAttentionBackend[NVFP4CxSWAAttConfig, NVFP
         return self.staged_bytes + (self.capacity + self.query_tile) * torch.int32.itemsize
 
     def create_att_metadata(self, infer_state: InferStateInfo) -> NVFP4CxSWAPrefillMetadata:
-        # 共享 scratch 归 manager 在单流上统一复用；C128 只额外保存步级合并长度。
+        # 共享 scratch 归 manager 在单流上统一复用；全量读取时只额外保存步级合并长度。
         if self.workspace is None:
             packed = infer_state.attention_backend_manager.scratch_tensor(nbytes=self.get_scratch_buffer_bytes())
             self.workspace = build_nvfp4_cx_swa_workspace(
@@ -80,11 +79,13 @@ class NVFP4CxSWAPrefillBackend(PrefillAttentionBackend[NVFP4CxSWAAttConfig, NVFP
                 pages=self.pages,
                 cu_q=self.cu_q,
             )
-        if self.att_config.compress_ratio != 128:
-            return NVFP4CxSWAPrefillMetadata(shared_lengths=None)
-        # 共享索引构建器以首列 -1 标记空的 C128 历史。
-        extra = torch.where(infer_state.dsv4_c128_indices[:, 0] >= 0, infer_state.dsv4_c128_lengths, 0)
-        return NVFP4CxSWAPrefillMetadata(shared_lengths=infer_state.dsv4_swa_lengths + extra)
+        config = self.att_config
+        shared_lengths = (
+            infer_state.get_cx_swa_shared_lengths(config.compress_ratio)
+            if config.use_shared_compressed_indices
+            else None
+        )
+        return NVFP4CxSWAPrefillMetadata(shared_lengths=shared_lengths)
 
     def forward(
         self,
@@ -96,9 +97,8 @@ class NVFP4CxSWAPrefillBackend(PrefillAttentionBackend[NVFP4CxSWAAttConfig, NVFP
     ) -> torch.Tensor:
         config = self.att_config
         assert att_inputs.q.shape[1] == config.num_heads, "q does not match the att_config"
-        assert (att_inputs.compressed_cache is not None) == (config.compress_ratio != 0)
+        assert (att_inputs.compressed_cache is not None) == config.has_compressed_cache
         assert (att_inputs.sink_logits is not None) == config.has_sinks
-        # SWA 和 C128 的索引沿最后一维连续，有效项从列 0 开始。C128 空行由首列 -1 标记。
         first = att_inputs.swa_cache
         extra = att_inputs.compressed_cache
         return packed_sparse_attention(
@@ -115,7 +115,7 @@ class NVFP4CxSWAPrefillBackend(PrefillAttentionBackend[NVFP4CxSWAAttConfig, NVFP
             scale=config.softmax_scale,
             sink=att_inputs.sink_logits,
             workspace=self.workspace,
-            shared_lengths=att_inputs.swa_lengths if config.compress_ratio == 0 else att_metadata.shared_lengths,
+            shared_lengths=att_inputs.swa_lengths if not config.has_compressed_cache else att_metadata.shared_lengths,
             out=out,
         )
 

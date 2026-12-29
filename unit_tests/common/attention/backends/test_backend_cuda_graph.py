@@ -140,6 +140,7 @@ def nvfp4_cx_swa():
         softmax_scale=0.0625,
         dtype=torch.bfloat16,
         compress_ratio=4,
+        index_topk=512,
         has_sinks=True,
     )
     return ready(backend_cls=NVFP4CxSWADecodeBackend, att_config=config)

@@ -77,6 +77,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             softmax_scale=self.softmax_scale,
             dtype=model.data_type,
             compress_ratio=self.compress_ratio,
+            index_topk=self.index_infer.index_topk if self.compress_ratio else None,
             has_sinks=True,
         )
         if model.args.llm_kv_type == "nvfp4kv":

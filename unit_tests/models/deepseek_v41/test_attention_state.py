@@ -36,6 +36,12 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(
             "sliding_window": 128,
             "compress_ratios": [0, 2, 2, 2, 1, 1],
             "kv_source_layer_ids": [1, 3, 4],
+            "index_source_layer_ids": [1, 3, 4],
+            "index_topk": 512,
+            "index_n_heads": 8,
+            "rms_norm_eps": 1e-6,
+            "candidate_source_layer_id": 1,
+            "candidate_topk_blocks": 64,
         },
     }
     model = get_model_class(model_config)
@@ -85,6 +91,9 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(
     for layer_id, ratio in enumerate(config["compress_ratios"]):
         layer = layer_type.__new__(layer_type)
         layer.layer_num_, layer.compress_ratio = layer_id, ratio
+        layer.network_config_ = config
+        layer.rope = None
+        layer._init_compress_and_index()
         layer.v_head_dim = config["head_dim"]
         layer.softmax_scale = layer.v_head_dim ** -0.5
         layer.flashmla_q_head_num_ = ((config["num_attention_heads"] + 63) // 64) * 64
@@ -98,6 +107,8 @@ def test_consumers_share_global_kv_and_only_pair_producers_keep_pending_tokens(
                 "main", phase, layer.layer_num_, microbatch_index=0
             )
             assert backend.att_config.compress_ratio == layer.compress_ratio
+            assert backend.att_config.index_topk == (config["index_topk"] if layer.compress_ratio else None)
+            assert not backend.att_config.use_shared_compressed_indices
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

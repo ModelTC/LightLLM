@@ -1,5 +1,6 @@
 """V4 NVFP4 storage and attention against independent byte/numerical oracles."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,7 @@ from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_decode import N
 from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_prefill import NVFP4CxSWAPrefillBackend
 from lightllm.common.attention.backend.manager import AttentionBackendManager
 from unit_tests.common.attention.build_info import build_info
+from lightllm.models.deepseek_v4.infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4_mtp.model import DeepseekV4MTPModel
 from lightllm.models.deepseek_v4_dspark.model import DeepseekV4DSparkModel
@@ -79,6 +81,59 @@ def test_main_and_draft_factories_select_nvfp4(model_class: type):
         )
 
 
+@pytest.mark.parametrize("layer_id,expected_topk", [(0, 512), (1, None), (2, None)])
+def test_v4_layer_reports_index_selection(layer_id, expected_topk):
+    from lightllm.models.deepseek_v4.layer_infer.indexer import DeepseekV4IndexInfer
+    from lightllm.models.deepseek_v4.layer_infer.transformer_layer_infer import DeepseekV4TransformerLayerInfer
+
+    cfg = dict(model_config(), index_topk=512, index_n_heads=8, rms_norm_eps=1e-6)
+    layer = DeepseekV4TransformerLayerInfer.__new__(DeepseekV4TransformerLayerInfer)
+    layer.layer_num_ = layer_id
+    layer.index_infer = DeepseekV4IndexInfer(layer_id, cfg, tp_world_size=1)
+    layer.compress_ratio = cfg["compress_ratios"][layer_id]
+    layer.flashmla_q_head_num_ = 16
+    layer.v_head_dim = 512
+    layer.qk_rope_head_dim = 64
+    layer.softmax_scale = 512 ** -0.5
+    model = SimpleNamespace(args=SimpleNamespace(llm_kv_type="nvfp4kv"), data_type=torch.bfloat16)
+    configs = layer.attention_config(model)
+    assert configs.prefill.index_topk == configs.decode.index_topk == expected_topk
+
+
+@pytest.mark.parametrize("backend_type", [NVFP4CxSWAPrefillBackend, NVFP4CxSWADecodeBackend])
+@pytest.mark.parametrize("ratio", [4, 128])
+def test_nvfp4_index_selection_is_independent_of_ratio(backend_type, ratio):
+    full = NVFP4CxSWAAttConfig(16, 512, 512 ** -0.5, torch.bfloat16, compress_ratio=ratio)
+    topk = replace(full, index_topk=512)
+    assert len({full, topk}) == 2
+    info = build_info(page_size=256, max_seq_len=16 * 1024 * 1024)
+    with pytest.raises(NotImplementedError, match="staged capacity"):
+        backend_type.check_att_config_supported("main", full, info)
+    backend_type.check_att_config_supported("main", topk, info)
+
+    # 只测试步级元数据，跳过设备初始化和 scratch 分配。
+    lengths = torch.tensor([127, 129], dtype=torch.int32)
+    state = SimpleNamespace(get_cx_swa_shared_lengths={ratio: lengths}.__getitem__)
+    backend = SimpleNamespace(att_config=full, workspace={})
+    assert backend_type.create_att_metadata(backend, state).shared_lengths is lengths
+    backend.att_config = topk
+    assert backend_type.create_att_metadata(backend, SimpleNamespace()).shared_lengths is None
+
+
+def test_v4_c128_shared_lengths_ignore_empty_history():
+    state = DeepseekV4InferStateInfo()
+    state.dsv4_swa_lengths = torch.tensor([127, 128, 128], dtype=torch.int32)
+    state.dsv4_c128_indices = torch.tensor([[-1, -1], [0, -1], [8, 3]], dtype=torch.int32)
+    state.dsv4_c128_lengths = torch.tensor([1, 1, 2], dtype=torch.int32)
+    assert state.get_cx_swa_shared_lengths(128).tolist() == [127, 129, 130]
+
+
+@pytest.mark.parametrize("ratio,topk", [(0, 512), (4, 0), (128, -1)])
+def test_invalid_index_topk(ratio, topk):
+    with pytest.raises(ValueError, match="index_topk"):
+        NVFP4CxSWAAttConfig(16, 512, 0.0625, torch.bfloat16, compress_ratio=ratio, index_topk=topk)
+
+
 def make_backend(
     heads: int,
     ratio: int,
@@ -91,6 +146,7 @@ def make_backend(
         softmax_scale=512 ** -0.5,
         dtype=torch.bfloat16,
         compress_ratio=ratio,
+        index_topk=512 if ratio == 4 else None,
         has_sinks=True,
     )
     return backend_type(
@@ -102,12 +158,14 @@ def make_runtime(backend: NVFP4CxSWAPrefillBackend | NVFP4CxSWADecodeBackend):
     manager = AttentionBackendManager()
     manager.finish_backend_registration()
     manager._scratch = torch.empty(backend.get_scratch_buffer_bytes(), dtype=torch.uint8, device="cuda")
-    return SimpleNamespace(attention_backend_manager=manager)
+    infer = DeepseekV4InferStateInfo()
+    infer.attention_backend_manager = manager
+    return infer
 
 
 def metadata_for(
     backend: NVFP4CxSWAPrefillBackend | NVFP4CxSWADecodeBackend,
-    infer: SimpleNamespace | InferStateInfo,
+    infer: DeepseekV4InferStateInfo,
     params: dict[str, torch.Tensor | int | float | None],
 ):
     infer.dsv4_swa_lengths = params["swa_lengths"]
@@ -317,6 +375,24 @@ def test_prefill_and_decode_match_reference(heads: int, ratio: int, rows: int):
 
 
 @CUDA
+@HOPPER
+def test_c128_topk_compacts_selected_indices_without_shared_history():
+    # 模拟逐层 TopK 的输出，首列和中间都可能有 -1，不能按全量历史的前缀读取。
+    q, pool, decoded, extra_decoded, params = attention_case(heads=16, ratio=128)
+    params["extra_indices"][:, :, ::3] = -1
+    config = NVFP4CxSWAAttConfig(
+        16, 512, params["softmax_scale"], q.dtype, compress_ratio=128, index_topk=128, has_sinks=True
+    )
+    backend = NVFP4CxSWADecodeBackend(
+        role="main", microbatch_index=0, att_config=config, build_info=build_info(page_size=256)
+    )
+    infer = make_runtime(backend)
+    out = backend.forward(infer, backend.create_att_metadata(infer), inputs(q, pool, params), torch.empty_like(q))
+    expected = reference(q, decoded, extra_decoded, params, heads=16)
+    torch.testing.assert_close(out, expected, rtol=0.02, atol=0.002)
+
+
+@CUDA
 @pytest.mark.parametrize(argnames="ratio", argvalues=[0, 4, 128])
 @HOPPER
 def test_two_microbatch_graphs_replay_serially_with_shared_scratch(ratio: int):
@@ -326,7 +402,7 @@ def test_two_microbatch_graphs_replay_serially_with_shared_scratch(ratio: int):
         backend: NVFP4CxSWAPrefillBackend | NVFP4CxSWADecodeBackend,
         params: dict[str, torch.Tensor | int | float | None],
     ):
-        step = InferStateInfo()
+        step = DeepseekV4InferStateInfo()
         step.attention_backend_manager = manager
         step.input_ids = torch.zeros(5, dtype=torch.int64, device="cuda")
         step.att_metadata = {backend.att_config: metadata_for(backend=backend, infer=step, params=params)}
@@ -555,6 +631,7 @@ def test_inplace_strided_out_and_no_sink_match_reference(ratio: int):
         softmax_scale=512 ** -0.5,
         dtype=torch.bfloat16,
         compress_ratio=ratio,
+        index_topk=512 if ratio == 4 else None,
         has_sinks=False,
     )
     backend = NVFP4CxSWAPrefillBackend(

@@ -165,6 +165,13 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             self.dsv4_c128_lengths,
         )
 
+    def get_cx_swa_shared_lengths(self, compress_ratio: int) -> torch.Tensor:
+        """V4 只为 C128 预建全量索引。空行长度被补到 1，按首列 -1 排除。"""
+        if compress_ratio != 128 or self.dsv4_c128_indices is None:
+            raise ValueError(f"No shared compressed indices for ratio {compress_ratio}")
+        extra = torch.where(self.dsv4_c128_indices[:, 0] >= 0, self.dsv4_c128_lengths, 0)
+        return self.dsv4_swa_lengths + extra
+
     def _init_swa_metadata(self, model):
         """Build the sliding-window metadata once for this forward."""
         from lightllm.models.deepseek_v4.triton_kernel.build_swa_indices import (
