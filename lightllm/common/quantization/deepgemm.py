@@ -276,7 +276,7 @@ def apply_fp8_b128_wo_a_wo_b(
     tokens = o.shape[0]
     out_dim = wo_b.mm_param.weight.shape[0]
     if tokens == 0:
-        return alloc_func((0, out_dim), dtype=o.dtype, device=o.device)
+        return alloc_func(shape=(0, out_dim), dtype=o.dtype, device=o.device)
 
     o_contig = o.contiguous()
     wa_w = wo_a.mm_param.weight
@@ -294,10 +294,10 @@ def apply_fp8_b128_wo_a_wo_b(
         if m_indices_cache is not None and not torch.cuda.is_current_stream_capturing() and tokens_padded <= 4096:
             m_indices_cache[tokens_padded] = m_indices
 
-    ac_fp8 = alloc_func((num_groups * tokens_padded, per_group_in), dtype=wa_w.dtype, device=o.device)
-    ac_sf_cm = alloc_func((per_group_in // 128, num_groups * tokens_padded), dtype=torch.float32, device=o.device)
+    ac_fp8 = alloc_func(shape=(num_groups * tokens_padded, per_group_in), dtype=wa_w.dtype, device=o.device)
+    ac_sf_cm = alloc_func(shape=(per_group_in // 128, num_groups * tokens_padded), dtype=torch.float32, device=o.device)
     ac_sf = ac_sf_cm.transpose(0, 1)
-    dc_bf16 = alloc_func((num_groups * tokens_padded, o_lora), dtype=o.dtype, device=o.device)
+    dc_bf16 = alloc_func(shape=(num_groups * tokens_padded, o_lora), dtype=o.dtype, device=o.device)
 
     qm_a = wo_a.quant_method
     qm_b = wo_b.quant_method
@@ -317,12 +317,17 @@ def apply_fp8_b128_wo_a_wo_b(
         USE_UE8M0=qm_a.use_ue8m0_scales,
         num_warps=num_warps_a,
     )
-    deep_gemm.m_grouped_fp8_gemm_nt_contiguous((ac_fp8, ac_sf), (w_a_3d, s_a_3d), dc_bf16, m_indices)
+    _deepgemm_grouped_fp8_nt_contiguous(
+        a_tuple=(ac_fp8, ac_sf),
+        b_tuple=(w_a_3d, s_a_3d),
+        out=dc_bf16,
+        m_indices=m_indices,
+    )
 
     tokens_aligned = (tokens + 3) // 4 * 4
     wo_b_in = num_groups * o_lora
-    bq = alloc_func((tokens, wo_b_in), dtype=wo_b.mm_param.weight.dtype, device=o.device)
-    bs_cm = alloc_func((wo_b_in // 128, tokens_aligned), dtype=torch.float32, device=o.device)
+    bq = alloc_func(shape=(tokens, wo_b_in), dtype=wo_b.mm_param.weight.dtype, device=o.device)
+    bs_cm = alloc_func(shape=(wo_b_in // 128, tokens_aligned), dtype=torch.float32, device=o.device)
     bs = bs_cm.transpose(0, 1)[:tokens]
     total_blocks_b = tokens * (wo_b_in // 128)
     groups_per_cta_b = 8 if total_blocks_b >= 1024 else 1
@@ -341,18 +346,44 @@ def apply_fp8_b128_wo_a_wo_b(
         USE_UE8M0=qm_b.use_ue8m0_scales,
         num_warps=num_warps_b,
     )
-    out = alloc_func((tokens, out_dim), dtype=o.dtype, device=o.device)
+    out = alloc_func(shape=(tokens, out_dim), dtype=o.dtype, device=o.device)
     _deepgemm_fp8_nt(a_tuple=(bq, bs), b_tuple=(wo_b.mm_param.weight, wo_b.mm_param.weight_scale), out=out)
     return out
 
 
+def _deepgemm_grouped_fp8_nt_contiguous(
+    a_tuple: Tuple[torch.Tensor, torch.Tensor],
+    b_tuple: Tuple[torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    m_indices: torch.Tensor,
+) -> None:
+    if HAS_DEEPGEMM:
+        if hasattr(deep_gemm, "m_grouped_gemm_fp8_fp8_bf16_nt_contiguous"):
+            deep_gemm.m_grouped_gemm_fp8_fp8_bf16_nt_contiguous(
+                lhs=a_tuple,
+                rhs=b_tuple,
+                out=out,
+                m_indices=m_indices,
+            )
+            return
+        if hasattr(deep_gemm, "m_grouped_fp8_gemm_nt_contiguous"):
+            deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+                a=a_tuple,
+                b=b_tuple,
+                d=out,
+                grouped_layout=m_indices,
+            )
+            return
+    raise RuntimeError("deep_gemm does not provide grouped fp8 NT contiguous GEMM kernel in this version")
+
+
 @triton.jit(do_not_specialize=["tokens", "tokens_padded"])
 def _wo_a_quant_for_contig_kernel(
-    x_ptr,
-    xq_ptr,
-    xs_ptr,
-    tokens,
-    tokens_padded,
+    x_ptr: tl.tensor,
+    xq_ptr: tl.tensor,
+    xs_ptr: tl.tensor,
+    tokens: int,
+    tokens_padded: int,
     GROUPS: tl.constexpr,
     K: tl.constexpr,
     GROUPS_PER_CTA: tl.constexpr,
@@ -388,12 +419,12 @@ def _wo_a_quant_for_contig_kernel(
 
 @triton.jit(do_not_specialize=["tokens", "tokens_padded", "tokens_aligned"])
 def _wo_b_untranspose_quant_fp8_b128_kernel(
-    x_ptr,
-    xq_ptr,
-    xs_ptr,
-    tokens,
-    tokens_padded,
-    tokens_aligned,
+    x_ptr: tl.tensor,
+    xq_ptr: tl.tensor,
+    xs_ptr: tl.tensor,
+    tokens: int,
+    tokens_padded: int,
+    tokens_aligned: int,
     GROUPS: tl.constexpr,
     N: tl.constexpr,
     GROUPS_PER_CTA: tl.constexpr,
