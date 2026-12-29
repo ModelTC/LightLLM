@@ -1,0 +1,107 @@
+{
+  "version": 2,
+  "entries": [
+    {
+      "device": "NVIDIA H100 80GB HBM3",
+      "dtype": "fp8_e4m3",
+      "fp8_scale_mode": "blockwise",
+      "world_size": 16,
+      "hidden": 5120,
+      "intermediate": 2304,
+      "num_experts": 128,
+      "topk": 3,
+      "max_tokens": 768,
+      "live_tokens": 768,
+      "gate_up_clamp": 10.0,
+      "knobs": {
+        "swap_ab": false,
+        "pingpong": false,
+        "mma_tiler_mnk": [
+          64,
+          256,
+          128
+        ],
+        "cluster_shape_mnk": [
+          2,
+          1,
+          1
+        ],
+        "fp8_accum_mode": "1xacc",
+        "token_back_mode": "epi_warps",
+        "group_hint": null,
+        "tail_split_pairs": true
+      },
+      "p50_us": 601.5300750732422,
+      "source": "autotune",
+      "tuned_at": "2026-12-16T04:14:55"
+    },
+    {
+      "device": "NVIDIA H100 80GB HBM3",
+      "dtype": "fp8_e4m3",
+      "fp8_scale_mode": "blockwise",
+      "world_size": 16,
+      "hidden": 5120,
+      "intermediate": 2304,
+      "num_experts": 384,
+      "topk": 6,
+      "max_tokens": 768,
+      "live_tokens": 768,
+      "gate_up_clamp": 10.0,
+      "knobs": {
+        "swap_ab": false,
+        "pingpong": false,
+        "mma_tiler_mnk": [
+          64,
+          256,
+          128
+        ],
+        "cluster_shape_mnk": [
+          2,
+          1,
+          1
+        ],
+        "fp8_accum_mode": "1xacc",
+        "token_back_mode": "epi_warps",
+        "group_hint": null,
+        "tail_split_pairs": true
+      },
+      "p50_us": 933.5875511169434,
+      "source": "autotune",
+      "tuned_at": "2026-12-16T04:06:41"
+    },
+    {
+      "device": "NVIDIA H100 80GB HBM3",
+      "dtype": "fp8_e4m3",
+      "fp8_scale_mode": "blockwise",
+      "world_size": 16,
+      "hidden": 5120,
+      "intermediate": 2304,
+      "num_experts": 384,
+      "topk": 6,
+      "max_tokens": 8192,
+      "live_tokens": 8192,
+      "gate_up_clamp": 10.0,
+      "knobs": {
+        "swap_ab": false,
+        "pingpong": false,
+        "mma_tiler_mnk": [
+          64,
+          256,
+          128
+        ],
+        "cluster_shape_mnk": [
+          2,
+          1,
+          1
+        ],
+        "fp8_accum_mode": "1xacc",
+        "token_back_mode": "epi_warps",
+        "group_hint": null,
+        "tail_split_pairs": true
+      },
+      "p50_us": 6383.300758898258,
+      "source": "autotune",
+      "tuned_at": "2026-12-16T04:12:57"
+    }
+  ]
+}

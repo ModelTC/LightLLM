@@ -26,6 +26,7 @@ from typing import List, Dict, Optional, Set, Union
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.device_utils import has_nvlink
 from lightllm.utils.envs_utils import (
+    enable_env_vars,
     get_env_start_args,
     get_deepep_num_max_dispatch_tokens_per_rank,
     get_redundancy_expert_num,
@@ -105,6 +106,8 @@ class DistributeGroupManager:
         self.ep_mega_moe_buffer = None
         self.ep_num_sms = None
         self.ep_non_overlap_num_sms = None
+        self.fi_gin = None
+        self.fi_gin_draft = None
 
     def __len__(self):
         return len(self.groups)
@@ -163,13 +166,40 @@ class DistributeGroupManager:
         DeepEP Elastic 路径。这里只为实际存在的执行路径分配 buffer，
         避免为未使用的路径长期占用显存。
         """
-        enable_ep_moe = get_env_start_args().enable_ep_moe
+        args = get_env_start_args()
+        self.fi_gin = None
+        self.fi_gin_draft = None
+        enable_ep_moe = args.enable_ep_moe
         if not enable_ep_moe:
             self.ep_buffer = None
             self.ep_mega_moe_buffer = None
             self.ep_num_sms = None
             self.ep_non_overlap_num_sms = None
             return
+
+        global_world_size = get_global_world_size()
+        # 环境变量 LIGHTLLM_FLASHINFER_GIN（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1）：
+        # 作用：在 Hopper（SM90）DeepSeek-V4/V4.1 EP16 部署下启用 FlashInfer CuTeDSL MegaMoE + NCCL GIN 后端。
+        # 价值：融合 dispatch / FC1 / SwiGLU / FC2 / combine，DSpark 模式下跳过冗余 DeepEP buffer 显存占用。
+        # 约束：依赖支持 flashinfer.moe_ep.shims.sm90.cutedsl_megamoe 的 FlashInfer 包（可用 LIGHTLLM_FLASHINFER_MOE_TREE 指定）。
+        if enable_env_vars("LIGHTLLM_FLASHINFER_GIN"):
+            from lightllm.common.basemodel.triton_kernel.fused_moe.flashinfer_gin import (
+                init_flashinfer_gin_for_ep,
+            )
+
+            is_exclusive_gin = init_flashinfer_gin_for_ep(
+                group_manager=self,
+                args=args,
+                global_world_size=global_world_size,
+                n_routed_experts=n_routed_experts,
+                num_experts_per_tok=num_experts_per_tok,
+                hidden_size=hidden_size,
+                moe_intermediate_size=moe_intermediate_size,
+                expert_quant_method_names=expert_quant_method_names,
+            )
+            if is_exclusive_gin:
+                return
+
         assert HAS_DEEPEP, "deep_ep is required for expert parallelism"
 
         # ElasticBuffer 按当前服务真正会执行的阶段选择容量。
@@ -182,7 +212,6 @@ class DistributeGroupManager:
         # 读取它，避免通信布局与 GEMM 分块不一致。
         grouped_fused_moe_ep.set_mk_alignment_for_contiguous_layout(128)
 
-        global_world_size = get_global_world_size()
         deepep_group = dist.new_group(list(range(global_world_size)))
         # DeepEP reuses this group's NCCL communicator via _comm_ptr(). Because the
         # group is created without device_id, warm it up first to avoid reading a null

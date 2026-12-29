@@ -826,6 +826,15 @@ DeepSeek 冗余专家参数
 
     是否通过在线专家使用计数器为 deepseekv3 模型更新冗余专家。
 
+    此外，在 Hopper（SM90）GPU 的 DeepSeek-V4/V4.1 EP16 场景下，可通过以下环境变量启用 FlashInfer
+    CuTeDSL MegaMoE + NCCL GIN 后端（均默认关闭，修改后需重启服务生效）：
+
+    - ``LIGHTLLM_FLASHINFER_GIN``：遵循 ``envs_utils.enable_env_vars`` 约定（``ON`` / ``TRUE`` / ``1`` 启用）。
+      启用后在双机 16 卡 EP16 下使用 FP8-B128 CuTeDSL MegaMoE + NCCL GIN，DSpark 模式下自动跳过冗余 DeepEP buffer。
+    - ``LIGHTLLM_FLASHINFER_MOE_TREE``：可选，指定外部 SM90 FlashInfer MegaMoE 包覆盖路径。
+    - ``LIGHTLLM_FI_GIN_SYMM_ARENA_MB``：可选，单机缺少 ``nvshmem4py`` 时 PyTorch ``_symmetric_memory`` NVLink
+      对称内存池大小（MB，默认按容量自动选择 256/512/1024 MB）。
+
 监控和日志参数
 --------------
 

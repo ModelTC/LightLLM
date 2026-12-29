@@ -1,6 +1,6 @@
 import os
 import torch
-from typing import Optional, List, Union, Tuple
+from typing import Any, Optional, List, Union, Tuple
 
 from lightllm.common.quantization.quantize_method import QuantizationMethod, WeightPack
 from lightllm.common.quantization.registry import QUANTMETHODS
@@ -61,6 +61,13 @@ class DeepGEMMFP8w8a8B128QuantizationMethod(DeepGEMMBaseQuantizationMethod):
     @property
     def method_name(self):
         return "fp8w8a8-b128-deepgemm"
+
+    def finalize_moe_weight(self, moe_weight: Any) -> None:
+        from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import (
+            prepare_ep_moe_weights,
+        )
+
+        prepare_ep_moe_weights(w13=moe_weight.w13, w2=moe_weight.w2, quant_method=self)
 
     def quantize(self, weight: torch.Tensor, output: WeightPack):
         from lightllm.common.basemodel.triton_kernel.quantization.fp8w8a8_block_quant_kernel import weight_quant

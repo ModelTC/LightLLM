@@ -890,6 +890,15 @@ DeepSeek Redundant Expert Parameters
 
     Whether to update redundant experts for deepseekv3 models through online expert usage counters.
 
+    Additionally, on Hopper (SM90) GPUs with DeepSeek-V4/V4.1 EP16 deployments, the following environment variables
+    enable the opt-in FlashInfer CuTeDSL MegaMoE + NCCL GIN backend (all disabled by default; require a service restart):
+
+    - ``LIGHTLLM_FLASHINFER_GIN``: follows ``envs_utils.enable_env_vars`` (``ON`` / ``TRUE`` / ``1`` to enable).
+      Enables dual-node EP16 FP8-B128 CuTeDSL MegaMoE with NCCL GIN, omitting redundant DeepEP buffers when running DSpark.
+    - ``LIGHTLLM_FLASHINFER_MOE_TREE``: optional overlay path for an external SM90 FlashInfer MegaMoE package tree.
+    - ``LIGHTLLM_FI_GIN_SYMM_ARENA_MB``: optional PyTorch ``_symmetric_memory`` NVLink arena size in MB when ``nvshmem4py``
+      is unavailable (auto-sized to 256/512/1024 MB by capacity by default).
+
 Monitoring and Logging Parameters
 ---------------------------------
 
