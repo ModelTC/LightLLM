@@ -30,7 +30,7 @@ Apply these conventions to new and changed code. Follow nearby modules for names
 
 - For ZMQ channels between processes in one service, follow [D-06 on internal communication](references/service-internal-ipc.md).
 - For Triton kernels, parameters, or call sites, check [D-08 through D-11 on addressing and specialization](references/triton.md).
-- For optimized paths, attention backends, protocols, polymorphic interfaces, intra-node RPyC calls, top-down module layout, or pruning unused APIs, consult [design rules S-01 through S-09](references/design.md).
+- For optimized paths, attention backends, hardware backends, protocols, polymorphic interfaces, intra-node RPyC calls, top-down module layout, or pruning unused APIs, consult [design rules S-01 through S-10](references/design.md).
 
 ## Verification
 

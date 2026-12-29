@@ -283,4 +283,36 @@ class HardwareBackendRuntime(ABC):
 - **Trade-offs.** Prefer YAGNI: adding a 3-line method later when a real caller appears is cheaper than carrying dead API surface today.
 - **Exceptions.** (1) Methods required to satisfy an ABC or `Protocol` contract; (2) External protocol, CLI, HTTP, or entry-point callbacks; (3) Untouched legacy code outside the current diff.
 
-<!-- Add further cases using the format “### S-10. …” -->
+### S-10. Decouple hardware platform backends; allow inheriting from CUDA classes only for fully CUDA-compatible hardware
+
+- **Signals.** Under `lightllm/platform/backends/`, a backend implementation exhibits any of the following patterns:
+  - Creating a generic intermediate base class or directory such as `cuda_like` / `CudaLikeBackend` to share code across multiple hardware platforms;
+  - A non-CUDA-compatible hardware backend (such as Ascend NPU or another distinct accelerator stack) inherits from `CudaBackend`, `CudaRuntime`, `CudaGraph`, or from another concrete hardware backend to reuse boilerplate.
+- **Problem.** Different hardware ecosystems (runtime APIs, collective libraries, device graphs, capability models, and memory semantics) evolve independently. Introducing cross-backend inheritance or intermediate base classes couples unrelated hardware platforms together, hides platform-specific differences behind MRO overrides, and turns changes to one backend into regressions on others.
+- **Recommendation**
+  1. **Decouple backends by default.** Each hardware platform implements its own `HardwareBackend`, `HardwareBackendRuntime`, and `HardwareBackendGraph` subclasses independently (inheriting directly from the abstract bases in `lightllm/platform/backend.py`), with zero cross-backend inheritance.
+  2. **Keep `cuda/` concrete and direct.** Implement `CudaBackend`, `CudaRuntime`, and `CudaGraph` directly under `lightllm/platform/backends/cuda/` without an extra `cuda_like` abstraction layer.
+  3. **Narrow exception for fully CUDA-compatible hardware.** Only hardware that is genuinely drop-in compatible with the `torch.cuda` runtime/graph ecosystem (such as MUSA) may inherit from the `cuda` backend classes (`CudaBackend` / `CudaRuntime` / `CudaGraph`) to make small, targeted overrides (e.g., `platform_name` and `_detect_capabilities`). No other cross-backend inheritance is permitted.
+
+```python
+# Avoid: creating an intermediate cuda_like base, or letting non-CUDA hardware inherit from CUDA/another backend.
+class CudaLikeBackend(HardwareBackend): ...
+class AscendBackend(CudaBackend): ...
+
+# Prefer: decoupled concrete backends; only fully CUDA-compatible hardware may inherit from CudaBackend for small tweaks.
+# backends/cuda/__init__.py
+class CudaBackend(HardwareBackend): ...
+
+# backends/musa/__init__.py (fully CUDA-compatible hardware -> small override on CudaBackend is allowed)
+class MusaBackend(CudaBackend):
+    platform_name: ClassVar[str] = "musa"
+    def _detect_capabilities(self, runtime: CudaRuntime) -> DeviceCapabilities: ...
+
+# backends/ascend/__init__.py (non-CUDA hardware -> completely independent implementation)
+class AscendBackend(HardwareBackend): ...
+```
+
+- **Trade-offs.** Accept modest boilerplate duplication across non-CUDA hardware backends (`runtime.py`, `graph.py`, capability probing) in exchange for clean hardware isolation and independent evolution, while avoiding pointless full duplication for hardware that is genuinely CUDA-drop-in compatible.
+- **Exceptions.** Only hardware backends that are **fully CUDA-compatible** may inherit from the `cuda` backend classes for minor adjustments; all other backends must remain strictly decoupled from `cuda` and from one another.
+
+<!-- Add further cases using the format “### S-11. …” -->

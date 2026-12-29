@@ -283,4 +283,36 @@ class HardwareBackendRuntime(ABC):
 - **允许的权衡**：坚持 YAGNI（用到再加），宁可未来需要时再补一个 3 行方法，也不要提前堆积无人调用的接口。
 - **例外情况**：① 实现抽象基类或 `Protocol` 契约所必需的方法；② 外部标准协议、CLI/HTTP/entry-point 回调入口；③ 本次未改动的老代码。
 
-<!-- 在此按 “### S-10：...” 格式继续添加简化规则 -->
+### S-10：硬件后端实现须完全解耦禁止相互继承，仅完全兼容 CUDA 的硬件允许继承 CUDA 类做小幅修改
+
+- **识别信号**：在 `lightllm/platform/backends/` 下新增或修改硬件后端实现时出现以下任一模式：
+  - 为了在多个硬件间复用代码，抽象出 `cuda_like` / `CudaLikeBackend` 等中间基类或宽泛目录；
+  - 非完全兼容 CUDA 的硬件后端（例如昇腾 Ascend NPU 或其他异构加速卡）为了复用模板代码，继承 `CudaBackend` / `CudaRuntime` / `CudaGraph` 或继承另一个具体硬件后端类。
+- **常见过度设计 / 问题**：不同硬件生态的运行时 API、通信库、设备图机制、能力模型与演进节奏差异很大；引入中间基类或跨硬件后端相互继承会把原本独立的硬件实现强耦合在一起，改动一个硬件后端极易误伤另一个硬件，阅读时也必须跳多个父类才能还原完整行为。
+- **推荐处置方案**：
+  1. **各硬件后端默认完全解耦、各自独立实现**：不同硬件的 `HardwareBackend`、`HardwareBackendRuntime`、`HardwareBackendGraph` 直接继承 `lightllm/platform/backend.py` 中的抽象基类，禁止不同 backends 之间相互继承。
+  2. **`cuda/` 直接落地具体实现**：在 `lightllm/platform/backends/cuda/` 下直接实现 `CudaBackend`、`CudaRuntime`、`CudaGraph`，不额外包一层 `cuda_like` 中间抽象。
+  3. **唯一例外（完全兼容 CUDA 的硬件）**：仅对完全兼容 `torch.cuda` 生态的硬件（例如通过 `torchada` 兼容层运行的 MUSA），允许在各自后端目录中直接继承 `cuda/` 中的具体类（如 `CudaBackend` / `CudaRuntime` / `CudaGraph`）做小幅度覆写（例如仅调整 `platform_name` 与 `_detect_capabilities`）；其余硬件一律不允许跨后端继承。
+
+```python
+# 避免：抽取 cuda_like 中间基类，或让非 CUDA 兼容硬件继承 CUDA / 其他硬件后端
+class CudaLikeBackend(HardwareBackend): ...
+class AscendBackend(CudaBackend): ...
+
+# 推荐：除完全兼容 CUDA 的硬件外，各硬件后端完全解耦、各自独立实现
+# backends/cuda/__init__.py
+class CudaBackend(HardwareBackend): ...
+
+# backends/musa/__init__.py（完全兼容 CUDA 的硬件，允许继承 CudaBackend 做小幅修改）
+class MusaBackend(CudaBackend):
+    platform_name: ClassVar[str] = "musa"
+    def _detect_capabilities(self, runtime: CudaRuntime) -> DeviceCapabilities: ...
+
+# backends/ascend/__init__.py（非 CUDA 兼容硬件，必须完全独立解耦实现）
+class AscendBackend(HardwareBackend): ...
+```
+
+- **允许的权衡**：接受不同非 CUDA 兼容硬件之间保留适度的模板代码重复（如 `runtime.py`、`graph.py` 与能力探测框架），换取清晰的硬件边界与独立演进能力；同时对真正完全兼容 CUDA 的硬件免去整套 CUDA 封装的机械复制。
+- **例外情况**：仅**完全兼容 CUDA 的硬件**允许继承 `cuda` 后端类做小幅修改，其他任何硬件后端均禁止继承 `cuda` 或相互继承。
+
+<!-- 在此按 “### S-11：...” 格式继续添加简化规则 -->
