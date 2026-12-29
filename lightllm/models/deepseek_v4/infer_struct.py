@@ -4,10 +4,17 @@ from typing import Literal
 
 import torch
 from lightllm.common.basemodel import InferStateInfo
-from lightllm.common.attention.state.bounded_att import FP8E8M0SlidingWindowState, WindowCompressorState
-from lightllm.common.attention.state.full_att.compressed_att.compressed_att_state import (
-    CompressedAttentionState,
+from lightllm.common.attention.state.bounded_att import (
+    BoundedAttentionState,
+    FP8E8M0SlidingWindowState,
+    NVFP4SlidingWindowState,
+    WindowCompressorState,
+)
+from lightllm.common.attention.state.full_att import (
     CompressedAttentionLayerView,
+    CompressedAttentionState,
+    FullAttentionState,
+    NVFP4CompressedAttentionState,
 )
 
 C4_PREFILL_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
@@ -32,12 +39,12 @@ class DeepseekV4InferStateInfo(InferStateInfo):
     """
 
     @property
-    def swa_state(self) -> FP8E8M0SlidingWindowState:
+    def swa_state(self) -> FP8E8M0SlidingWindowState | NVFP4SlidingWindowState:
         return self.att_state_manager.get_state(
             model_role=self.att_state_role,
             state_type_filter="swa_",
             logical_layer_id=self.first_logical_layer_id,
-            state_class=FP8E8M0SlidingWindowState,
+            state_class=BoundedAttentionState,
         )
 
     def get_compressor_state(
@@ -51,12 +58,14 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             state_class=WindowCompressorState,
         )
 
-    def get_compressed_kv_state(self, logical_layer_id: int) -> CompressedAttentionState:
+    def get_compressed_kv_state(
+        self, logical_layer_id: int
+    ) -> CompressedAttentionState | NVFP4CompressedAttentionState:
         return self.att_state_manager.get_state(
             model_role=self.att_state_role,
             state_type_filter="compressed",
             logical_layer_id=logical_layer_id,
-            state_class=CompressedAttentionState,
+            state_class=FullAttentionState,
         )
 
     def get_compressed_kv_view(self, logical_layer_id: int) -> CompressedAttentionLayerView:
@@ -155,6 +164,13 @@ class DeepseekV4InferStateInfo(InferStateInfo):
             self.dsv4_c128_indices,
             self.dsv4_c128_lengths,
         )
+
+    def get_cx_swa_shared_lengths(self, compress_ratio: int) -> torch.Tensor:
+        """V4 只为 C128 预建全量索引。空行长度被补到 1，按首列 -1 排除。"""
+        if compress_ratio != 128 or self.dsv4_c128_indices is None:
+            raise ValueError(f"No shared compressed indices for ratio {compress_ratio}")
+        extra = torch.where(self.dsv4_c128_indices[:, 0] >= 0, self.dsv4_c128_lengths, 0)
+        return self.dsv4_swa_lengths + extra
 
     def _init_swa_metadata(self, model):
         """Build the sliding-window metadata once for this forward."""

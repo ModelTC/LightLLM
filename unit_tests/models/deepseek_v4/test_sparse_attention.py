@@ -67,7 +67,7 @@ assert not any(name == 'vllm' or name.startswith('vllm.') for name in sys.module
 @pytest.mark.parametrize("run_mode", ["normal", "prefill", "decode"])
 def test_swa_workspace_includes_decode_padding_prefill(monkeypatch: pytest.MonkeyPatch, run_mode: str) -> None:
     model = SimpleNamespace(
-        args=SimpleNamespace(run_mode=run_mode, enable_prefill_microbatch_overlap=False),
+        args=SimpleNamespace(run_mode=run_mode, enable_prefill_microbatch_overlap=False, llm_kv_type="fp8kv_dsa"),
         tp_world_size_=4,
         batch_max_tokens=4096,
         max_req_num=8,
@@ -93,7 +93,7 @@ def test_draft_models_reuse_the_main_swa_workspace_of_the_same_layout(
 
     def allocate(layers, batch_max_tokens=512):
         model = SimpleNamespace(
-            args=SimpleNamespace(run_mode="normal", enable_prefill_microbatch_overlap=False),
+            args=SimpleNamespace(run_mode="normal", enable_prefill_microbatch_overlap=False, llm_kv_type="fp8kv_dsa"),
             tp_world_size_=4,
             batch_max_tokens=batch_max_tokens,
             max_req_num=8,

@@ -48,6 +48,7 @@ Documentation List
    :caption: Deployment Tutorials
 
    DeepSeek R1 Deployment <tutorial/deepseek_deployment>
+   DeepSeek-V4 NVFP4 KV <tutorial/nvfp4_v4>
    FP8 KV Quantization and Calibration <tutorial/fp8_kv_quantization>
    NVFP4 KV Cache <tutorial/nvfp4_kv>
    Multi-Level Cache Deployment <tutorial/multi_level_cache_deployment>

@@ -3,10 +3,16 @@
 # Triton implementation of the DSV4 math adapted from SGLang commit
 # 8cea0473ea5299bc04885f8f6ba71269415a39b5.
 
+from typing import Literal
+
 import torch
 import triton
 import triton.language as tl
 
+from lightllm.common.basemodel.triton_kernel.kv_copy.packed_nvfp4 import (
+    quantize_packed_nvfp4,
+    write_packed_nvfp4,
+)
 from lightllm.models.deepseek3_2.triton_kernel.hadamard_transform import _butterfly_stage
 from lightllm.utils.custom_kernel_utis import get_pdl_launch_kwargs
 
@@ -214,10 +220,12 @@ def fused_kv_norm_rope_to_swa(
     swa_runtime_write_slots=None,
     req_to_swa=None,
     bf16_rounding=False,
+    kv_quant_mode: Literal["fp8", "nvfp4"] = "fp8",
 ):
     """Normalize BF16 KV, apply RoPE, and write packed SWA pages.
 
-    Each slot uses 576 bytes for FP8 NoPE and BF16 RoPE plus 8 bytes for scales.
+    Each page stores data and scales separately. A slot uses 576 + 8 bytes for FP8
+    or 352 + 32 bytes for NVFP4, including BF16 RoPE.
     Optional runtime slots retain the prefill tail in req_to_swa. A slot of -1 skips the write.
     """
     if kv.shape[0]:
@@ -228,17 +236,41 @@ def fused_kv_norm_rope_to_swa(
         else:
             num_warps = 1 if kv.shape[0] >= 512 else 8
         flat = swa_kv_buffer.view(-1)
+        if kv_quant_mode == "nvfp4":
+            _kv_norm_rope_to_swa_nvfp4_kernel[(kv.shape[0],)](
+                kv=kv,
+                kv_stride_t=kv.stride(0),
+                kv_norm_weight=kv_norm_weight,
+                cos_table=cos_table,
+                sin_table=sin_table,
+                position_ids=position_ids,
+                swa_write_slots=swa_write_slots,
+                swa_runtime_write_slots=swa_runtime_write_slots,
+                swa_kv_buffer=flat,
+                req_to_swa=req_to_swa,
+                swa_page_bytes=swa_kv_buffer.shape[-1],
+                EPS=float(eps),
+                SWA_PAGE_TOKEN_NUM=swa_page_token_num,
+                WRITE_SWA_RUNTIME=swa_runtime_write_slots is not None,
+                BF16_ROUNDING=bf16_rounding,
+                num_warps=num_warps,
+                num_stages=1,
+                **get_pdl_launch_kwargs(kv.device),
+            )
+            return
+        if kv_quant_mode != "fp8":
+            raise ValueError(f"unsupported SWA KV quant mode: {kv_quant_mode}")
         _kv_norm_rope_to_swa_kernel[(kv.shape[0],)](
-            kv,
-            kv_norm_weight,
-            cos_table,
-            sin_table,
-            position_ids,
-            swa_write_slots,
-            swa_runtime_write_slots,
-            flat,
-            req_to_swa,
-            kv.stride(0),
+            kv=kv,
+            kv_norm_weight=kv_norm_weight,
+            cos_table=cos_table,
+            sin_table=sin_table,
+            position_ids=position_ids,
+            swa_write_slots=swa_write_slots,
+            swa_runtime_write_slots=swa_runtime_write_slots,
+            swa_kv_buffer=flat,
+            req_to_swa=req_to_swa,
+            kv_stride=kv.stride(0),
             EPS=float(eps),
             SWA_PAGE_TOKEN_NUM=swa_page_token_num,
             PAGE_BYTES=swa_kv_buffer.shape[-1],
@@ -293,3 +325,66 @@ def fused_q_indexer_rope_hadamard_quant(
             **get_pdl_launch_kwargs(q_input.device),
         )
     return q_fp8, weights_out
+
+
+@triton.jit(do_not_specialize=["kv_stride_t"])
+def _kv_norm_rope_to_swa_nvfp4_kernel(
+    kv: tl.tensor,
+    kv_stride_t: int,
+    kv_norm_weight: tl.tensor,
+    cos_table: tl.tensor,
+    sin_table: tl.tensor,
+    position_ids: tl.tensor,
+    swa_write_slots: tl.tensor,
+    swa_runtime_write_slots: tl.tensor,
+    swa_kv_buffer: tl.tensor,
+    req_to_swa: tl.tensor,
+    swa_page_bytes: tl.constexpr,
+    EPS: tl.constexpr,
+    SWA_PAGE_TOKEN_NUM: tl.constexpr,
+    WRITE_SWA_RUNTIME: tl.constexpr,
+    BF16_ROUNDING: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    row = tl.program_id(0)
+    dim = tl.arange(0, 512)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    x = tl.load(kv + row.to(tl.int64) * kv_stride_t + dim).to(tl.float32)
+    w = tl.load(kv_norm_weight + dim).to(tl.float32)
+    norm = (
+        1 / tl.sqrt(tl.sum(x * x, axis=0) / 512 + EPS) if BF16_ROUNDING else tl.rsqrt(tl.sum(x * x, axis=0) / 512 + EPS)
+    )
+    x = x * norm * w
+    if BF16_ROUNDING:
+        x = x.to(tl.bfloat16).to(tl.float32)
+    packed, scale_u8 = quantize_packed_nvfp4(value=x, BLOCK=512)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    real, imag = tl.split(tl.reshape(x, (8, 32, 2)))
+    pair = tl.arange(0, 32)
+    pos = tl.load(position_ids + row)
+    offsets = pos * 32 + pair
+    cos = tl.load(cos_table + offsets)
+    sin = tl.load(sin_table + offsets)
+    rope = tl.reshape(
+        tl.join(real * cos[None, :] - imag * sin[None, :], real * sin[None, :] + imag * cos[None, :]), (512,)
+    )
+    if BF16_ROUNDING:
+        rope = rope.to(tl.bfloat16).to(tl.float32)
+    for destination in tl.static_range(2 if WRITE_SWA_RUNTIME else 1):
+        slot = tl.load(swa_write_slots + row) if destination == 0 else tl.load(swa_runtime_write_slots + row)
+        valid_slot = True if destination == 0 else slot >= 0
+        write_packed_nvfp4(
+            packed=packed,
+            scale_u8=scale_u8,
+            rotated=rope,
+            out=swa_kv_buffer if destination == 0 else req_to_swa,
+            page_bytes=swa_page_bytes,
+            slot=slot,
+            valid=valid_slot,
+            DIM=512,
+            ROPE=64,
+            PAGE_TOKENS=SWA_PAGE_TOKEN_NUM,
+            BLOCK=512,
+        )

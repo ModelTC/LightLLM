@@ -57,9 +57,11 @@ from .backends.sparse_mla.rope import RopeSparseMLAAttConfig
 from .backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeBackend
 from .backends.sparse_mla.rope.flashmla_decode import RopeFP8SparseMLADecodeBackend
 from .backends.sparse_mla.rope.flashmla_prefill import RopeFlashMLASparsePrefillBackend
-from .backends.cx_swa import CxSWAAttConfig
+from .backends.cx_swa import CxSWAAttConfig, NVFP4CxSWAAttConfig
 from .backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
 from .backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
+from .backends.cx_swa.nvfp4_fa3_decode import NVFP4CxSWADecodeBackend
+from .backends.cx_swa.nvfp4_fa3_prefill import NVFP4CxSWAPrefillBackend
 from .backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
 from .backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
 from .backends.gdn.native.triton_decode import TritonGDNDecodeBackend
@@ -231,6 +233,19 @@ _REGISTRY: dict[type, Family] = {
         decode_auto_priority=("flashmla_sparse", "fa3", "flashmla"),
     ),
     # CxSWA：x 是 compress_ratio。命令行用 cx_swa.prefill / cx_swa.decode。
+    NVFP4CxSWAAttConfig: Family(
+        "cx_swa",
+        {
+            "prefill": {
+                "fa3": (NVFP4CxSWAPrefillBackend,),
+            },
+            "decode": {
+                "fa3": (NVFP4CxSWADecodeBackend,),
+            },
+        },
+        prefill_auto_priority=("fa3",),
+        decode_auto_priority=("fa3",),
+    ),
     CxSWAAttConfig: Family(
         "cx_swa",
         {

@@ -128,6 +128,24 @@ def flashinfer_gqa():
     return ready(FlashInferGQADecodeBackend, gqa_config(), page_size=1)
 
 
+def nvfp4_cx_swa():
+    from lightllm.common.attention.backend.backends.cx_swa import NVFP4CxSWAAttConfig
+    from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_decode import NVFP4CxSWADecodeBackend
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("NVFP4 CxSWA requires Hopper FA3")
+    config = NVFP4CxSWAAttConfig(
+        num_heads=16,
+        v_head_dim=512,
+        softmax_scale=0.0625,
+        dtype=torch.bfloat16,
+        compress_ratio=4,
+        index_topk=512,
+        has_sinks=True,
+    )
+    return ready(backend_cls=NVFP4CxSWADecodeBackend, att_config=config)
+
+
 def flashinfer_mla():
     pytest.importorskip("flashinfer")
     from lightllm.common.attention.backend.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
@@ -255,6 +273,7 @@ CASES = {
     "triton_mla": (triton_mla, ["one_row"], no_extra, set()),
     "flashinfer_mla": (flashinfer_mla, ["one_row"], no_extra, set()),
     "fa3_sparse_mla": (fa3_sparse_mla, ["one_row"], no_extra, set()),
+    "nvfp4_cx_swa": (nvfp4_cx_swa, list(LAYOUTS), no_extra, set()),
     "gdn_native": (
         recurrent(False),
         ["one_row", "fixed_rows", "dynamic_rows"],
