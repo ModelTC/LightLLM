@@ -3,6 +3,7 @@
 import json
 import sys
 from types import SimpleNamespace
+from typing import Any, Callable, Optional
 
 import pytest
 import torch
@@ -102,20 +103,28 @@ def test_prepare_and_fused_experts_dispatch_and_exclusive_draft_guard(monkeypatc
     calls = []
 
     class _FakeGin:
-        def __init__(self, name: str, local_experts: int, world_size: int = 16):
+        def __init__(self, name: str, local_experts: int, world_size: int = 16) -> None:
             self.name = name
             self.local_experts = local_experts
             self.world_size = world_size
 
-        def prepare(self, w13, w2):
+        def prepare(self, w13: Any, w2: Any) -> None:
             calls.append(("prepare", self.name, w13.weight.shape[0]))
 
-        def run(self, x, w13, ids, weights, limit, alloc):
+        def run(
+            self,
+            x: torch.Tensor,
+            w13: Any,
+            ids: torch.Tensor,
+            weights: torch.Tensor,
+            limit: Optional[float],
+            alloc: Callable,
+        ) -> torch.Tensor:
             calls.append(("run", self.name, x.shape[0], limit))
             return torch.ones_like(x) * (2.0 if self.name == "main" else 3.0)
 
-    main_gin = _FakeGin("main", local_experts=24, world_size=16)
-    draft_gin = _FakeGin("draft", local_experts=8, world_size=16)
+    main_gin = _FakeGin(name="main", local_experts=24, world_size=16)
+    draft_gin = _FakeGin(name="draft", local_experts=8, world_size=16)
     monkeypatch.setattr(ep_entry.dist_group_manager, "fi_gin", main_gin, raising=False)
     monkeypatch.setattr(ep_entry.dist_group_manager, "fi_gin_draft", draft_gin, raising=False)
     monkeypatch.setattr(ep_entry.dist_group_manager, "ep_buffer", None, raising=False)
@@ -211,3 +220,81 @@ def test_missing_flashinfer_sm90_package_raises_clear_error(monkeypatch: pytest.
     monkeypatch.setitem(sys.modules, "flashinfer.moe_ep.shims.sm90", None)
     with pytest.raises(RuntimeError, match="LIGHTLLM_FLASHINFER_MOE_TREE"):
         _import_sm90_cutedsl_megamoe()
+
+
+def test_flashinfer_gin_fp8_prepare_preserves_dequant_values_and_interleave() -> None:
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    gin = FlashInferGin.__new__(FlashInferGin)
+    gin.local_experts = 1
+    orig_w13 = (torch.randn((1, 4608, 5120), dtype=torch.float32, device=device) * 4.0).to(torch.float8_e4m3fn)
+    orig_s13 = torch.rand((1, 36, 40), dtype=torch.float32, device=device) + 0.5
+    # Reference dequantized gate (2304, 5120) and up (2304, 5120), interleaved 8 gate / 8 up.
+    ref = orig_w13[0].view(2, 18, 128, 40, 128).float() * orig_s13[0].view(2, 18, 1, 40, 1)
+    ref_interleaved = ref.view(2, 18, 16, 8, 40, 128).permute(1, 2, 0, 3, 4, 5).reshape(4608, 5120)
+
+    w13 = WeightPack(weight=orig_w13.clone(), weight_scale=orig_s13.clone())
+    w2 = WeightPack(
+        weight=torch.zeros((1, 5120, 2304), dtype=torch.float8_e4m3fn, device=device),
+        weight_scale=torch.ones((1, 40, 18), dtype=torch.float32, device=device),
+    )
+    gin.prepare(w13=w13, w2=w2)
+    (fc1_w, fc1_s, _, _), _ = w13._fi_gin_weights
+    actual_w = fc1_w[0].transpose(0, 1)
+    actual_dequant = actual_w.view(36, 128, 40, 128).float() * fc1_s[0].view(36, 1, 40, 1)
+    # Pair-rescaling quantizes the smaller-scale leg onto the paired scale (FP8 E4M3 relative error <= ~12%).
+    max_err = (actual_dequant.reshape(4608, 5120) - ref_interleaved).abs().max().item()
+    assert max_err < 1.5
+    cos = torch.nn.functional.cosine_similarity(actual_dequant.reshape(-1), ref_interleaved.reshape(-1), dim=0).item()
+    assert cos > 0.999
+
+
+def test_flashinfer_gin_fp8_run_idle_rank_zero_tokens() -> None:
+    device = torch.device("cuda")
+    cap, hidden, topk = 8, 5120, 6
+    gin = FlashInferGin.__new__(FlashInferGin)
+    gin.rank = 0
+    gin.world_size = 16
+    gin.role = "decode"
+    gin.capacity = cap
+    gin.topk = topk
+    gin.launched = True
+    launched = []
+    gin.launch = lambda out, w1, w2, buf, num_tokens, sync: launched.append((out, num_tokens, sync))
+    gin.buf = SimpleNamespace(
+        x=torch.empty((cap, hidden), dtype=torch.float8_e4m3fn, device=device),
+        x_sf=torch.empty((cap, hidden // 128), dtype=torch.float32, device=device),
+        topk_idx=torch.zeros((cap, topk), dtype=torch.int64, device=device),
+        topk_weights=torch.zeros((cap, topk), dtype=torch.float32, device=device),
+    )
+    x = torch.empty((0, hidden), dtype=torch.bfloat16, device=device)
+    ids = torch.empty((0, topk), dtype=torch.int64, device=device)
+    wts = torch.empty((0, topk), dtype=torch.float32, device=device)
+    w13 = SimpleNamespace(_fi_gin_weights=("w1", "w2"))
+
+    out = gin.run(x=x, w13=w13, ids=ids, weights=wts, limit=10.0, alloc=torch.empty)
+    assert out.shape == (0, hidden)
+    assert launched == [(None, cap, False)]
+    assert bool((gin.buf.topk_idx == -1).all())
+
+
+def test_flashinfer_gin_env_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils.envs_utils import get_flashinfer_gin_symm_arena_mb, get_flashinfer_moe_tree
+
+    monkeypatch.delenv("LIGHTLLM_FLASHINFER_MOE_TREE", raising=False)
+    monkeypatch.delenv("LIGHTLLM_FI_GIN_SYMM_ARENA_MB", raising=False)
+    assert get_flashinfer_moe_tree() is None
+    assert get_flashinfer_gin_symm_arena_mb() is None
+
+    monkeypatch.setenv("LIGHTLLM_FLASHINFER_MOE_TREE", "  /opt/fi_moe  ")
+    monkeypatch.setenv("LIGHTLLM_FI_GIN_SYMM_ARENA_MB", "512")
+    assert get_flashinfer_moe_tree() == "/opt/fi_moe"
+    assert get_flashinfer_gin_symm_arena_mb() == 512
+
+    monkeypatch.setenv("LIGHTLLM_FI_GIN_SYMM_ARENA_MB", "0")
+    with pytest.raises(ValueError, match="LIGHTLLM_FI_GIN_SYMM_ARENA_MB must be > 0"):
+        get_flashinfer_gin_symm_arena_mb()
+
+    monkeypatch.setenv("LIGHTLLM_FI_GIN_SYMM_ARENA_MB", "bad")
+    with pytest.raises(ValueError, match="LIGHTLLM_FI_GIN_SYMM_ARENA_MB must be a positive integer"):
+        get_flashinfer_gin_symm_arena_mb()

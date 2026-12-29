@@ -187,7 +187,7 @@ class DistributeGroupManager:
                 init_flashinfer_gin_for_ep,
             )
 
-            if init_flashinfer_gin_for_ep(
+            is_exclusive_gin = init_flashinfer_gin_for_ep(
                 group_manager=self,
                 args=args,
                 global_world_size=global_world_size,
@@ -196,7 +196,8 @@ class DistributeGroupManager:
                 hidden_size=hidden_size,
                 moe_intermediate_size=moe_intermediate_size,
                 expert_quant_method_names=expert_quant_method_names,
-            ):
+            )
+            if is_exclusive_gin:
                 return
 
         assert HAS_DEEPEP, "deep_ep is required for expert parallelism"

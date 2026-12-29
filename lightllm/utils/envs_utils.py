@@ -577,20 +577,33 @@ def get_flashinfer_gin_prefill_cluster_scale() -> float:
 
 
 def get_flashinfer_moe_tree() -> Optional[str]:
-    """可选覆盖 SM90 FlashInfer MegaMoE 包搜索路径 ``LIGHTLLM_FLASHINFER_MOE_TREE``（默认不覆盖，重启生效）。"""
+    """可选覆盖 SM90 FlashInfer MegaMoE 包搜索路径（默认 None 不覆盖，重启生效）。
+
+    作用：通过 ``LIGHTLLM_FLASHINFER_MOE_TREE`` 将外部 SM90 FlashInfer MegaMoE 包目录插入
+    ``flashinfer.__path__`` 首位，而不替换主环境已安装的 FlashInfer sampling 组件。
+    价值：支持在不覆盖容器全局 FlashInfer wheel 的前提下启用 SM90 CuTeDSL MegaMoE 后端。
+    约束：未设置或为空白字符串时返回 ``None``；仅在 ``LIGHTLLM_FLASHINFER_GIN`` 启用时生效。
+    """
     raw = os.getenv("LIGHTLLM_FLASHINFER_MOE_TREE", "").strip()
     return raw or None
 
 
 def get_flashinfer_gin_symm_arena_mb() -> Optional[int]:
-    """单机无 nvshmem4py 时，PyTorch ``_symmetric_memory`` NVLink 内存池容量（MB）。
+    """单机无 nvshmem4py 时，PyTorch ``_symmetric_memory`` NVLink 对称内存池容量（MB，默认 None 按容量自动选择，重启生效）。
 
-    由 ``LIGHTLLM_FI_GIN_SYMM_ARENA_MB`` 控制（默认按容量自动选择，重启生效）。
+    作用：通过 ``LIGHTLLM_FI_GIN_SYMM_ARENA_MB`` 显式指定单机 NVLink 对称内存 slab 大小，
+    供 SM90 FlashInfer MegaMoE 跨 rank 共享统一 ``peer_offsets``。
+    价值：在缺少 ``nvshmem4py`` 的单机环境下避免对称内存池过小导致 OOM 或过大挤占 KV cache。
+    约束：单位为 MB，须为正整数（> 0）；未设置或空白返回 ``None``（自动按容量选用 256/512/1024 MB）；
+    非整数或 <= 0 时抛出 ``ValueError``。
     """
     raw = os.getenv("LIGHTLLM_FI_GIN_SYMM_ARENA_MB", "").strip()
     if not raw:
         return None
-    val = int(raw)
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"LIGHTLLM_FI_GIN_SYMM_ARENA_MB must be a positive integer, got {raw!r}") from exc
     if val <= 0:
         raise ValueError(f"LIGHTLLM_FI_GIN_SYMM_ARENA_MB must be > 0, got {val}")
     return val

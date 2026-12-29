@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Set, Tuple
 
@@ -40,17 +39,6 @@ from lightllm.utils.envs_utils import (
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
-
-
-@dataclass
-class _SymmShimState:
-    """进程级单机 NVLink 对称内存池状态：供 FlashInfer SM90 MegaMoE 跨 rank 共享统一 peer_offsets。"""
-
-    arena: Optional["_SingleNodeSymmArena"] = None
-    installed: bool = False
-
-
-_SYMM_SHIM_STATE = _SymmShimState()
 
 
 def resolve_knob_cache_path(fp4_mode: Optional[str] = None) -> Optional[Path]:
@@ -138,6 +126,7 @@ def init_flashinfer_gin_for_ep(
     if args.mtp_mode == "dspark":
         group_manager.ep_buffer = None
         group_manager.ep_mega_moe_buffer = None
+        group_manager.ep_non_overlap_num_sms = None
         group_manager._set_num_sms_for_deep_gemm(0)
         group_manager.fi_gin = FlashInferGin(capacity=capacity, role=args.run_mode)
         if args.run_mode == "decode":
@@ -227,7 +216,8 @@ class FlashInferGin:
     nvfp4_kperm: int = 0
 
     # All EP ranks must use the same capacity, even on an empty local microbatch.
-    def __init__(self, capacity: int, role: str, fp4_mode: Optional[str] = None):
+    def __init__(self, capacity: int, role: str, fp4_mode: Optional[str] = None) -> None:
+        assert capacity > 0, f"capacity must be positive, got {capacity}"
         # Overlay an optional SM90 MegaMoE FlashInfer tree without replacing FlashInfer sampling.
         import flashinfer
 
@@ -242,6 +232,9 @@ class FlashInferGin:
         self.fp4_mode = fp4_mode
         self.nvfp4_kperm = 64 if fp4_mode == "nvfp4" else 0
         self.experts, self.topk = (128, 3) if role == "draft" else (384, 6)
+        assert (
+            self.experts % self.world_size == 0
+        ), f"experts={self.experts} must be divisible by world_size={self.world_size}"
         self.local_experts = self.experts // self.world_size
         self.launched = False
 
@@ -617,9 +610,15 @@ class _SingleNodeSymmArena:
     peer address deltas across all local GPUs without requiring ``nvshmem4py``.
     """
 
-    def __init__(self, size_bytes: int):
+    # 进程级单机 NVLink 对称内存池实例，供所有 SM90 MegaMoE 实例共享同一 peer_offsets
+    _arena: Optional["_SingleNodeSymmArena"] = None
+    # 是否已完成单机对称内存 shim 安装（含已检测到 nvshmem4py 的情况）
+    _installed: bool = False
+
+    def __init__(self, size_bytes: int) -> None:
         import torch.distributed._symmetric_memory as symm_mem
 
+        assert size_bytes > 0, f"size_bytes must be positive, got {size_bytes}"
         self.size_bytes = size_bytes
         self.slab = symm_mem.empty((size_bytes,), dtype=torch.uint8, device="cuda")
         self.slab.zero_()
@@ -687,12 +686,12 @@ class _SingleNodeSymmArena:
 
 def _ensure_single_node_symm_shim(capacity: int) -> None:
     """Install a repo-local single-node NVLink symmetric-memory adapter when nvshmem4py is absent."""
-    if _SYMM_SHIM_STATE.installed:
+    if _SingleNodeSymmArena._installed:
         return
     try:
         import nvshmem.core  # noqa: F401
 
-        _SYMM_SHIM_STATE.installed = True
+        _SingleNodeSymmArena._installed = True
         return
     except ImportError:
         pass
@@ -707,8 +706,8 @@ def _ensure_single_node_symm_shim(capacity: int) -> None:
     else:
         arena_mb = 1024
 
-    if _SYMM_SHIM_STATE.arena is None:
-        _SYMM_SHIM_STATE.arena = _SingleNodeSymmArena(arena_mb * 1024 * 1024)
+    if _SingleNodeSymmArena._arena is None:
+        _SingleNodeSymmArena._arena = _SingleNodeSymmArena(size_bytes=arena_mb * 1024 * 1024)
         if dist.get_rank() == 0:
             logger.info("FI_GIN installed PyTorch _symmetric_memory NVLink arena (%d MB)", arena_mb)
 
@@ -716,14 +715,14 @@ def _ensure_single_node_symm_shim(capacity: int) -> None:
     from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import comm, hopper_fp8, hopper_mxfp4, hopper_nvfp4
 
     def _sym_zeros(shape: Tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-        return _SYMM_SHIM_STATE.arena.alloc(shape=shape, dtype=dtype)
+        return _SingleNodeSymmArena._arena.alloc(shape=shape, dtype=dtype)
 
     def _free_sym(tensor: Optional[torch.Tensor]) -> None:
-        if _SYMM_SHIM_STATE.arena is not None:
-            _SYMM_SHIM_STATE.arena.free(tensor=tensor)
+        if _SingleNodeSymmArena._arena is not None:
+            _SingleNodeSymmArena._arena.free(tensor=tensor)
 
     def _peer_offsets(sym_tensor: torch.Tensor, world_size: int) -> Tuple[int, Tuple[int, ...]]:
-        return _SYMM_SHIM_STATE.arena.compute_peer_offsets(sym_tensor=sym_tensor, world_size=world_size)
+        return _SingleNodeSymmArena._arena.compute_peer_offsets(sym_tensor=sym_tensor, world_size=world_size)
 
     for mod in (comm, hopper_fp8, hopper_mxfp4, hopper_nvfp4, cutedsl_megamoe):
         if hasattr(mod, "sym_zeros"):
@@ -733,7 +732,7 @@ def _ensure_single_node_symm_shim(capacity: int) -> None:
         if hasattr(mod, "_compute_peer_offsets"):
             mod._compute_peer_offsets = _peer_offsets
 
-    _SYMM_SHIM_STATE.installed = True
+    _SingleNodeSymmArena._installed = True
 
 
 @triton.jit(do_not_specialize=["num_tokens", "capacity"])
