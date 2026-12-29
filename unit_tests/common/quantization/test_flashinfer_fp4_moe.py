@@ -142,7 +142,6 @@ def test_nvfp4_kperm_interleave_and_scale_folding():
 
 @pytest.mark.parametrize("mode", ["mxfp4", "nvfp4"])
 def test_convert_fp8_b128_expert_weights_split_shards_and_redundant_slot(mode, monkeypatch):
-    device = torch.device("cuda")
     qmethod = (
         FlashInferSm90Mxfp4MoeQuantizationMethod() if mode == "mxfp4" else FlashInferSm90Nvfp4MoeQuantizationMethod()
     )

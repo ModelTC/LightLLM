@@ -55,7 +55,7 @@ def quantize_mxfp4_matrix(w_f32: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
     m, k = w_f32.shape
     blocks = w_f32.reshape(m, k // 32, 32)
     amax = blocks.abs().amax(-1)
-    ratio = (amax / 6.0).clamp_min(2.0**-127)
+    ratio = (amax / 6.0).clamp_min(2.0 ** -127)
     exp = torch.ceil(torch.log2(ratio)).clamp(-127.0, 127.0)
     scale_e8m0 = (exp + 127.0).to(torch.uint8)
     scale_f32 = torch.exp2(scale_e8m0.float() - 127.0)
