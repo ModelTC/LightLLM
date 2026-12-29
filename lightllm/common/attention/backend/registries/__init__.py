@@ -41,8 +41,9 @@ class Family:
     name: str
     # 阶段 → 实现名 → 实现类。一个名字下的类按顺序试。算子在这些类的函数里导入。
     backend_paths: dict[str, dict[str, tuple[type, ...]]]
-    # 靠前的优先。没实现的阶段是空元组。只有顺序要看 config 时才写成函数。
+    # Prefill 阶段自动选择优先级，靠前的优先；未实现时为空元组；依赖配置动态排序时写为函数。
     prefill_auto_priority: AutoPriority
+    # Decode 阶段自动选择优先级，靠前的优先；未实现时为空元组；依赖配置动态排序时写为函数。
     decode_auto_priority: AutoPriority
     # mtp_step > 0 时替换 decode 顺序。None 表示仍用 decode_auto_priority。
     mtp_decode_auto_priority: Optional[AutoPriority] = None

@@ -55,11 +55,13 @@ class CudaRuntime(HardwareBackendRuntime):
         assert address > 0, f"address must be positive, got {address}"
         assert size_bytes > 0, f"size_bytes must be positive, got {size_bytes}"
         # cudaHostRegister 标志位：1 (PORTABLE) | 2 (MAPPED)，允许进程内多上下文与设备直接映射访问
-        torch.cuda.check_error(torch.cuda.cudart().cudaHostRegister(address, size_bytes, 1 | 2))
+        err: int = torch.cuda.cudart().cudaHostRegister(address, size_bytes, 1 | 2)
+        torch.cuda.check_error(err)
 
     def unregister_host_memory(self, address: int) -> None:
         assert address > 0, f"address must be positive, got {address}"
-        torch.cuda.check_error(torch.cuda.cudart().cudaHostUnregister(address))
+        err: int = torch.cuda.cudart().cudaHostUnregister(address)
+        torch.cuda.check_error(err)
 
     def get_host_device_pointer(self, address: int) -> int:
         assert address > 0, f"address must be positive, got {address}"

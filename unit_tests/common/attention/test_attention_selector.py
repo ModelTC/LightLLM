@@ -642,7 +642,7 @@ def test_platform_registry_mapping_is_decoupled_and_cli_order_independent(monkey
     with pytest.raises(ValueError, match="unknown attention backend key 'gqa.prefill'"):
         selector.validate_backend_overrides({"gqa.prefill": "fa3"}, platform_name="ascend")
 
-    # 2. 在 Ascend 静态表中登记独立实现及专属兜底，验证解耦选择与 CLI 参数顺序无关
+    # 2. 在 Ascend 静态表中登记独立实现，验证解耦选择与 CLI 参数顺序无关
     class _FakeAscendPrefillBackend(PrefillAttentionBackend):
         def create_att_metadata(self, infer_state):
             return None

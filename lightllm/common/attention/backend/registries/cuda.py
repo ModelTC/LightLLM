@@ -303,3 +303,5 @@ REGISTRY: dict[type, Family] = {
         decode_auto_priority=("fa3",),
     ),
 }
+
+__all__ = ["REGISTRY"]

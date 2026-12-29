@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Optional
 
 import torch
+import torch.nn.functional as F
 
 from lightllm.platform.ops import platform_op
 
@@ -67,8 +68,8 @@ def grouped_gemma_rms_norm(
         return torch.empty_like(x)
 
     dim: int = x.shape[-1] // branches
-    x_fp32: torch.Tensor = x.to(torch.float32).reshape(-1, branches, dim)
-    w_fp32: torch.Tensor = weight.to(torch.float32).reshape(1, branches, dim)
+    x_fp32: torch.Tensor = x.to(torch.float32).reshape((-1, branches, dim))
+    w_fp32: torch.Tensor = weight.to(torch.float32).reshape((1, branches, dim))
     inv: torch.Tensor = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + eps)
     res: torch.Tensor = ((x_fp32 * inv) * (1.0 + w_fp32)).to(x.dtype).reshape(x.shape)
     return res
@@ -111,9 +112,9 @@ def gated_rms_norm(
         return torch.empty_like(x) if out is None else out
 
     ngroups: int = n // effective_group_size
-    x_fp32: torch.Tensor = x.to(torch.float32).reshape(-1, ngroups, effective_group_size)
-    z_fp32: torch.Tensor = z.to(torch.float32).reshape(-1, ngroups, effective_group_size)
-    w_fp32: torch.Tensor = weight.to(torch.float32).reshape(1, ngroups, effective_group_size)
+    x_fp32: torch.Tensor = x.to(torch.float32).reshape((-1, ngroups, effective_group_size))
+    z_fp32: torch.Tensor = z.to(torch.float32).reshape((-1, ngroups, effective_group_size))
+    w_fp32: torch.Tensor = weight.to(torch.float32).reshape((1, ngroups, effective_group_size))
 
     gate: torch.Tensor = torch.sigmoid(z_fp32)
     if gate_type == "silu":
@@ -129,7 +130,7 @@ def gated_rms_norm(
 
     y_fp32: torch.Tensor = x_hat * w_fp32
     if bias is not None:
-        y_fp32 = y_fp32 + bias.to(torch.float32).reshape(1, ngroups, effective_group_size)
+        y_fp32 = y_fp32 + bias.to(torch.float32).reshape((1, ngroups, effective_group_size))
 
     if norm_before_gate:
         if round_before_gate:
@@ -160,7 +161,13 @@ def layer_norm(
     if out is not None:
         assert out.shape == x.shape, f"out shape {tuple(out.shape)} must match x shape {tuple(x.shape)}"
 
-    res: torch.Tensor = torch.layer_norm(x, (x.shape[-1],), weight, bias, eps)
+    res: torch.Tensor = F.layer_norm(
+        input=x,
+        normalized_shape=(x.shape[-1],),
+        weight=weight,
+        bias=bias,
+        eps=eps,
+    )
     if out is not None:
         out.copy_(res)
         return out
