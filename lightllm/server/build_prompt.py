@@ -178,6 +178,8 @@ async def build_prompt(request, tools) -> str | list[int]:
     # 上判断能支持的思考模式种类，再进行设置，才能具备更完备的处理。
 
     try:
+        if get_model_type_v1() == "mistral5_nano":
+            return tokenizer.chat_ids(messages=messages, tools=tools, reasoning_effort=request.reasoning_effort)
         input_str = tokenizer.apply_chat_template(**kwargs, tokenize=False, add_generation_prompt=True, tools=tools)
     except Exception as e:
         raise ValueError(f"Failed to build prompt: {e}") from None

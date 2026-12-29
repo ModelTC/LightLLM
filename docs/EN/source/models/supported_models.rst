@@ -58,6 +58,8 @@ Multimodal Models
 
   * - Model
     - Notes
+  * - `Mistral 5 Nano (NemoChonk Preview) <https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview>`_
+    - Experimental text and image inference with ``transformers==5.20.2`` and ``mistral-common==1.13.0``. Run ``python -m lightllm.models.mistral5.prepare SOURCE TARGET`` to create a new directory with config and symlinks to the original export. Use ``--model_dir TARGET --tp 1 --data_type bf16 --disable_cudagraph --disable_dynamic_prompt_cache`` without prefill graphs or MTP. Start with short requests and small batches. This eager implementation uses BF16 KV and unpacks MXFP4 experts on demand.
   * - `Qwen-VL <https://huggingface.co/Qwen/Qwen-VL>`_
     -  :code:`--trust_remote_code`
   * - `Qwen-VL-Chat <https://huggingface.co/Qwen/Qwen-VL-Chat>`_

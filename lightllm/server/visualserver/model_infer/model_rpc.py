@@ -108,6 +108,10 @@ class VisualModelRpcServer(rpyc.Service):
                 self.model = DeepseekV41VisionModel(kvargs, **model_cfg).eval()
             elif self.model_type == "internvl_chat":
                 self.model = VisionTransformer(kvargs)
+            elif self.model_type == "mistral5_nano":
+                from lightllm.models.mistral5.vision import NanoVision
+
+                self.model = NanoVision()
             elif self.model_type == "gemma3":
                 self.model = Gemma3VisionModel()
             elif self.model_type == "gemma4":

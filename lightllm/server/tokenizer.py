@@ -56,6 +56,10 @@ def get_tokenizer(
 
     model_cfg, _ = PretrainedConfig.get_config_dict(tokenizer_name)
     model_type = model_cfg.get("model_type", "")
+    if model_type == "mistral5_nano":
+        from ..models.mistral5.vision import NanoTokenizer
+
+        return NanoTokenizer(model_path=tokenizer_name)
     if model_type == "deepseek_v32":
         # Register the custom config for HuggingFace metadata loading.
         from ..models import deepseek3_2  # noqa: F401

@@ -21,6 +21,7 @@ ModelRegistry.register(
     is_multimodal=True,
     condition=lambda cfg: (cfg.get("vision_config") or {}).get("num_hidden_layers", 0) > 0,
 )
+ModelRegistry.register("mistral5_nano", "lightllm.models.mistral5.model:NanoModel", is_multimodal=True)
 ModelRegistry.register("gemma3", "lightllm.models.gemma3.model:Gemma3TpPartModel")
 ModelRegistry.register("gemma4", "lightllm.models.gemma4.model:Gemma4TpPartModel", is_multimodal=True)
 ModelRegistry.register("glm4_moe_lite", "lightllm.models.glm4_moe_lite.model:Glm4MoeLiteTpPartModel")

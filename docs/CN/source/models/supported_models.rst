@@ -59,6 +59,8 @@ lightllm 支持大多数的主流的开源大语言模型以及多模态模型�
 
   * - 模型
     - 备注
+  * - `Mistral 5 Nano (NemoChonk Preview) <https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview>`_
+    - 实验性文本和图像输入。使用 ``transformers==5.20.2`` 和 ``mistral-common==1.13.0``。执行 ``python -m lightllm.models.mistral5.prepare SOURCE TARGET`` 在新目录生成配置并链接原始权重。指定 ``--model_dir TARGET --tp 1 --data_type bf16 --disable_cudagraph --disable_dynamic_prompt_cache``，关闭预填充图和 MTP。逐请求计算，使用 BF16 KV 和按需解包的 MXFP4 专家，建议先测短请求和小批次。
   * - `Qwen-VL <https://huggingface.co/Qwen/Qwen-VL>`_
     -  :code:`--trust_remote_code `
   * - `Qwen-VL-Chat <https://huggingface.co/Qwen/Qwen-VL-Chat>`_
