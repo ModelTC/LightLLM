@@ -17,7 +17,7 @@ from lightllm.platform.backends.cuda.runtime import CudaRuntime
 
 
 class CudaBackend(HardwareBackend):
-    """NVIDIA CUDA 平台后端实现，构造时自动探测当前设备的能力画像。"""
+    """NVIDIA CUDA 平台后端实现，首次访问 ``capabilities`` 时按需探测当前设备的能力画像。"""
 
     platform_name: ClassVar[str] = "cuda"
     runtime_cls: ClassVar[type[CudaRuntime]] = CudaRuntime

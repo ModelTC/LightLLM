@@ -27,7 +27,8 @@ class HardwareBackend(ABC):
 
     设计初衷：对外提供统一入口 ``backend.runtime``、``backend.graph`` 与 ``backend.capabilities``，
     避免调用方同时感知多个分散的平台子对象；每个具体子类声明不可变类变量 ``platform_name``、
-    ``runtime_cls``、``graph_cls`` 并实现 ``_detect_capabilities``，由基类统一完成三件套构造。
+    ``runtime_cls``、``graph_cls`` 并实现 ``_detect_capabilities``，由基类统一构造 ``runtime``/``graph``，
+    并在首次访问 ``capabilities`` 时延迟探测与缓存（避免构造期提前触发设备/驱动查询）。
     """
 
     platform_name: ClassVar[str]
@@ -35,12 +36,9 @@ class HardwareBackend(ABC):
     graph_cls: ClassVar[type[HardwareBackendGraph]]
 
     def __init__(self) -> None:
-        runtime: HardwareBackendRuntime = self.runtime_cls()
-        graph: HardwareBackendGraph = self.graph_cls()
-        capabilities: DeviceCapabilities = self._detect_capabilities(runtime=runtime)
-        self._runtime = runtime
-        self._graph = graph
-        self._capabilities = capabilities
+        self._runtime: HardwareBackendRuntime = self.runtime_cls()
+        self._graph: HardwareBackendGraph = self.graph_cls()
+        self._capabilities: Optional[DeviceCapabilities] = None
 
     @property
     def name(self) -> str:
@@ -59,12 +57,14 @@ class HardwareBackend(ABC):
 
     @property
     def capabilities(self) -> DeviceCapabilities:
-        """返回当前平台的只读硬件能力画像。"""
+        """返回当前平台的只读硬件能力画像（首次访问时按需探测并缓存）。"""
+        if self._capabilities is None:
+            self._capabilities = self._detect_capabilities(runtime=self._runtime)
         return self._capabilities
 
     @abstractmethod
     def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
-        """构造期按当前硬件运行时探测只读能力画像。"""
+        """按当前硬件运行时探测只读能力画像（由 ``capabilities`` 属性首次访问时延迟调用）。"""
 
 
 # --- 核心子系统抽象与能力画像 ---
@@ -281,7 +281,7 @@ class HardwareBackendGraph(ABC):
 class DeviceCapabilities:
     """当前硬件平台的能力画像（只读）。
 
-    设计初衷：将“是否支持 FP8 / TMA / NVFP4 / 设备图”等能力判断统一收敛到后端构造期探测，
+    设计初衷：将“是否支持 FP8 / TMA / NVFP4 / 设备图”等能力判断统一收敛到后端延迟探测并缓存，
     避免上层模型与算子通过 ``if hardware_platform == "cuda"`` 或卡名字符串散落判断。
     """
 

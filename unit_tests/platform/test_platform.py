@@ -262,12 +262,26 @@ def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
     assert issubclass(MusaGraph, CudaGraph)
     assert not issubclass(AscendBackend, CudaBackend)
 
-    # 1. 设备不可用时安全返回全 False
+    # 1. 构造期不触发 _detect_capabilities，首次访问 capabilities 时才探测且后续命中缓存
+    detect_calls = 0
+    orig_detect = CudaBackend._detect_capabilities
+
+    def _counting_detect(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+        nonlocal detect_calls
+        detect_calls += 1
+        return orig_detect(self, runtime=runtime)
+
+    monkeypatch.setattr(target=CudaBackend, name="_detect_capabilities", value=_counting_detect)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     unavail_cuda = CudaBackend()
+    assert detect_calls == 0
     assert type(unavail_cuda.runtime) is CudaRuntime
     assert type(unavail_cuda.graph) is CudaGraph
-    assert unavail_cuda.capabilities == DeviceCapabilities(
+    first_caps = unavail_cuda.capabilities
+    second_caps = unavail_cuda.capabilities
+    assert detect_calls == 1
+    assert first_caps is second_caps
+    assert first_caps == DeviceCapabilities(
         supports_bf16=False,
         supports_fp8=False,
         supports_nvfp4=False,
@@ -275,6 +289,7 @@ def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
         supports_graph=False,
         default_pd_trans_mode="nccl",
     )
+    monkeypatch.setattr(target=CudaBackend, name="_detect_capabilities", value=orig_detect)
     unavail_musa = MusaBackend()
     assert isinstance(unavail_musa.runtime, MusaRuntime)
     assert isinstance(unavail_musa.graph, MusaGraph)
