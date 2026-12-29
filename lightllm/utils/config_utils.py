@@ -232,6 +232,7 @@ def auto_set_fused_shared_experts(args) -> None:
         "qwen3_next",
         "qwen3_5",
         "qwen3_5_text",
+        "minicpmo",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
         "qwen4_moe",
@@ -435,7 +436,7 @@ def has_vision_module(model_path: str) -> bool:
             return True
         elif model_type in ("qwen4_moe", "qwen4_exp"):
             return model_cfg.get("vision_config") is not None
-        elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe"]:
+        elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe", "minicpmo"]:
             return True
         else:
             raise Exception("unknown vision model type")
@@ -478,6 +479,7 @@ def is_linear_att_mixed_model(model_path: str) -> bool:
             "qwen3_next",
             "qwen3_5",
             "sensenova_loop",
+            "minicpmo",
             "qwen3_5_moe",
             "qwen3_5_text",
             "qwen3_5_moe_text",
@@ -530,6 +532,7 @@ def get_tool_call_parser_for_model(model_path: str) -> Optional[str]:
     if model_type in [
         "qwen3_5",
         "sensenova_loop",
+        "minicpmo",
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
@@ -590,6 +593,7 @@ def get_reasoning_parser_for_model(model_path: str) -> Optional[str]:
         "qwen3_omni_moe",
         "qwen3_5",
         "sensenova_loop",
+        "minicpmo",
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",

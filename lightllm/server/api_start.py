@@ -805,6 +805,7 @@ def _validate_and_normalize_ssm_config(args: StartArgs):
         "glm5_next_text",
         "qwen3_next",
         "qwen3_5",
+        "minicpmo",
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",

@@ -75,6 +75,12 @@ class Qwen3NextResourceConfig:
         llm_config = model_cfg.get("text_config", model_cfg)
         n_layer = llm_config["num_hidden_layers"]
 
+        if llm_config.get("model_type") == "minicpmo":
+            from lightllm.models.minicpmo.config import full_attention_interval
+
+            interval = full_attention_interval(config=llm_config)
+        else:
+            interval = llm_config["full_attention_interval"]
         tp_world_size = args.tp // args.dp
         return cls(
             tp_world_size=tp_world_size,
@@ -87,7 +93,7 @@ class Qwen3NextResourceConfig:
             conv_kernel_size=llm_config["linear_conv_kernel_dim"],
             conv_state_dtype=get_torch_dtype(args.data_type),
             ssm_state_dtype=get_torch_dtype(args.linear_att_ssm_data_type),
-            full_attention_interval=llm_config["full_attention_interval"],
+            full_attention_interval=interval,
             all_layer_num=n_layer,
             layer_types=tuple(llm_config.get("layer_types", ())),
         )

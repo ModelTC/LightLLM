@@ -42,7 +42,11 @@ class AudioModelRpcServer(rpyc.Service):
         model_kvargs = {"cache_port": self.cache_port, "data_type": self.data_type}
         try:
             self.model_type = audio_config["model_type"]
-            if self.model_type == "clap_audio_model" or self.model_type == "whisper":
+            if model_cfg.get("model_type") == "minicpmo":
+                from lightllm.models.minicpmo.encoders import MiniCPMOAudio
+
+                self.model = MiniCPMOAudio()
+            elif self.model_type == "clap_audio_model" or self.model_type == "whisper":
                 self.model = WhisperAudioModel(model_kvargs)
             elif self.model_type == "qwen3_omni_moe_audio_encoder":
                 self.model = Qwen3OmniMoeAudioEncoder(model_kvargs).eval().bfloat16()

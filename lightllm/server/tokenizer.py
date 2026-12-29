@@ -56,6 +56,13 @@ def get_tokenizer(
 
     model_cfg, _ = PretrainedConfig.get_config_dict(tokenizer_name)
     model_type = model_cfg.get("model_type", "")
+    if model_type == "minicpmo":
+        from ..models.minicpmo.tokenizer import MiniCPMOTokenizer
+
+        if tokenizer_mode == "slow":
+            raise ValueError("MiniCPM-o 5.5 requires the fast tokenizer")
+        tokenizer = PreTrainedTokenizerFast.from_pretrained(tokenizer_name, *args, **kwargs)
+        return MiniCPMOTokenizer(tokenizer=tokenizer, config=model_cfg)
     if model_type == "deepseek_v32":
         # Register the custom config for HuggingFace metadata loading.
         from ..models import deepseek3_2  # noqa: F401
