@@ -441,7 +441,7 @@
       </div>
       <h1>LightLLM 多硬件后端与算子接入开发指南</h1>
       <p class="muted">
-        面向单进程单硬件的极简多设备扩展框架：硬件后端（<code class="inline-code">lightllm/platform/backends/</code>）、公共算子契约（<code class="inline-code">lightllm/platform/ops/</code>）、加速插件（<code class="inline-code">extra_plugins/</code>）与按硬件静态 Attention 登记表（<code class="inline-code">registries/</code>）全仓显式可读、热路径零查表。
+        面向单进程单硬件的极简多设备扩展框架：硬件后端（<code class="inline-code">lightllm/platform/backends/</code>）、公共算子契约（<code class="inline-code">lightllm/platform/ops/</code>）与按硬件静态 Attention 登记表（<code class="inline-code">registries/</code>）全仓显式可读、热路径零查表。
       </p>
 
       <div class="grid-4">
@@ -469,7 +469,7 @@
       <button type="button" class="tab-btn" data-tab="overview" data-active="true">1. 整体架构与目录</button>
       <button type="button" class="tab-btn" data-tab="backend" data-active="false">2. 添加硬件后端</button>
       <button type="button" class="tab-btn" data-tab="ops" data-active="false">3. 添加算子与覆写</button>
-      <button type="button" class="tab-btn" data-tab="attention" data-active="false">4. 加速插件与 Attention</button>
+      <button type="button" class="tab-btn" data-tab="attention" data-active="false">4. Attention 静态登记表</button>
       <button type="button" class="tab-btn" data-tab="checklist" data-active="false">5. 规范红线与自检</button>
     </nav>
 
@@ -540,45 +540,38 @@
             <text x="487" y="202" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">OpDispatcher + norm.py</text>
 
             <rect x="32" y="244" width="540" height="128" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
-            <text x="48" y="266" font-size="12" font-weight="700" fill="var(--foreground)">platform/backends/（按 --hardware_platform / --extra_plugins 显式懒导入）</text>
+            <text x="48" y="266" font-size="12" font-weight="700" fill="var(--foreground)">platform/backends/（按 --hardware_platform 显式懒导入）</text>
 
-            <rect x="48" y="280" width="118" height="76" rx="7" fill="var(--content)" stroke="var(--chart-1)" stroke-width="1.5" />
-            <text x="107" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">cuda/</text>
-            <text x="107" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Backend/Runtime</text>
-            <text x="107" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Graph / ops/</text>
+            <rect x="48" y="280" width="156" height="76" rx="7" fill="var(--content)" stroke="var(--chart-1)" stroke-width="1.5" />
+            <text x="126" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">cuda/</text>
+            <text x="126" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Backend / Runtime</text>
+            <text x="126" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Graph / ops/</text>
 
-            <rect x="178" y="280" width="118" height="76" rx="7" fill="var(--content)" stroke="var(--chart-4)" stroke-width="1.5" />
-            <text x="237" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">musa/</text>
-            <text x="237" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">继承 cuda/ (S-10)</text>
-            <text x="237" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">ops/</text>
+            <rect x="224" y="280" width="156" height="76" rx="7" fill="var(--content)" stroke="var(--chart-4)" stroke-width="1.5" />
+            <text x="302" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">musa/</text>
+            <text x="302" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">继承 cuda/ (S-10)</text>
+            <text x="302" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">ops/</text>
 
-            <rect x="308" y="280" width="118" height="76" rx="7" fill="var(--content)" stroke="var(--chart-5)" stroke-width="1.5" />
-            <text x="367" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">ascend/</text>
-            <text x="367" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">完全独立 (S-10)</text>
-            <text x="367" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Graph / ops/</text>
+            <rect x="400" y="280" width="156" height="76" rx="7" fill="var(--content)" stroke="var(--chart-5)" stroke-width="1.5" />
+            <text x="478" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">ascend/</text>
+            <text x="478" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">完全独立解耦 (S-10)</text>
+            <text x="478" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Graph / ops/</text>
 
-            <rect x="438" y="280" width="120" height="76" rx="7" fill="var(--content)" stroke="var(--chart-6)" stroke-width="1.5" stroke-dasharray="4 2" />
-            <text x="498" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">extra_plugins/</text>
-            <text x="498" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">可选加速覆写</text>
-            <text x="498" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">replace=True</text>
-
-            <line x1="178" y1="318" x2="168" y2="318" stroke="var(--chart-4)" stroke-width="1.5" marker-end="url(#arrow)" />
+            <line x1="224" y1="318" x2="206" y2="318" stroke="var(--chart-4)" stroke-width="1.5" marker-end="url(#arrow)" />
 
             <!-- Runtime flow -->
             <rect x="608" y="244" width="296" height="144" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
             <text x="624" y="268" font-size="12" font-weight="700" fill="var(--foreground)">启动与热路径执行顺序</text>
-            <text x="624" y="292" font-size="12" fill="var(--muted-foreground)">1. StartArgs.__post_init__ 按平台校验 --att_backend</text>
-            <text x="624" y="314" font-size="12" fill="var(--muted-foreground)">2. get_hardware_backend() 懒导入后端 + 验活</text>
-            <text x="624" y="336" font-size="12" fill="var(--muted-foreground)">3. 按顺序懒导入 --extra_plugins 覆写算子</text>
-            <text x="624" y="358" font-size="12" fill="var(--muted-foreground)">4. 算子首次调用绑定 _active，后续零查表直调</text>
-            <text x="624" y="378" font-size="12" fill="var(--primary)">5. .capabilities 首次访问才延迟探测并缓存</text>
+            <text x="624" y="294" font-size="12" fill="var(--muted-foreground)">1. StartArgs.__post_init__ 按平台校验 --att_backend</text>
+            <text x="624" y="318" font-size="12" fill="var(--muted-foreground)">2. get_hardware_backend() 懒导入后端 + 验活</text>
+            <text x="624" y="342" font-size="12" fill="var(--muted-foreground)">3. 算子首次调用绑定 _active，后续零查表直调</text>
+            <text x="624" y="366" font-size="12" fill="var(--primary)">4. .capabilities 首次访问才延迟探测并缓存</text>
 
             <!-- Vertical arrows -->
             <line x1="115" y1="84" x2="115" y2="158" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrow-primary)" />
             <line x1="487" y1="84" x2="487" y2="158" stroke="var(--muted-foreground)" stroke-width="1.5" marker-end="url(#arrow)" />
             <line x1="754" y1="84" x2="754" y2="124" stroke="var(--muted-foreground)" stroke-width="1.5" marker-end="url(#arrow)" />
             <line x1="115" y1="220" x2="115" y2="241" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrow-primary)" />
-            <line x1="498" y1="280" x2="498" y2="223" stroke="var(--chart-6)" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arrow)" />
           </svg>
         </div>
       </div>
@@ -721,8 +714,8 @@
                 <span><code class="inline-code">"ascend"</code> 定制 CANN/NPU kernel</span>
               </label>
               <label style="display:flex;gap:8px;align-items:center;cursor:pointer;">
-                <input id="sim-has-plugin" type="checkbox" />
-                <span><code class="inline-code">--extra_plugins</code> 对当前平台覆写（<code class="inline-code">replace=True</code>）</span>
+                <input id="sim-has-replace" type="checkbox" />
+                <span>当前平台以 <code class="inline-code">replace=True</code> 覆写定制实现</span>
               </label>
             </div>
           </div>
@@ -856,7 +849,7 @@ out = rms_norm(x=hidden_states, weight=self.weight, eps=eps, out=out)</code></pr
               <tr><td><code>rms_norm</code></td><td><code>rmsnorm_forward</code></td><td>PyTorch ("all")</td><td class="muted">支持 <code>weight=None</code>（Gemma4）、原位 <code>out is x</code>、非连续切片</td></tr>
               <tr><td><code>grouped_gemma_rms_norm</code></td><td><code>grouped_gemma_rmsnorm</code></td><td>PyTorch ("all")</td><td class="muted">按 <code>branches</code> 分组 + <code>(1 + weight)</code>（Qwen4 MoE/MTP）</td></tr>
               <tr><td><code>gated_rms_norm</code></td><td><code>gated_rmsnorm_forward</code></td><td>PyTorch ("all")</td><td class="muted"><code>silu</code>/<code>sigmoid</code>、<code>group_size</code>、<code>norm_before_gate</code>、<code>round_before_gate</code>、非连续 3D <code>z</code></td></tr>
-              <tr><td><code>layer_norm</code></td><td><code>layernorm_forward</code></td><td>PyTorch ("all")</td><td class="muted">标准 <code>torch.layer_norm</code>，支持可选 <code>weight</code>/<code>bias</code>/<code>out</code></td></tr>
+              <tr><td><code>layer_norm</code></td><td><code>layernorm_forward</code></td><td>PyTorch ("all")</td><td class="muted">标准 <code>F.layer_norm</code>，支持可选 <code>weight</code>/<code>bias</code>/<code>out</code></td></tr>
               <tr><td><code>qk_rms_norm</code></td><td><code>qk_rmsnorm_forward</code></td><td>PyTorch ("all")</td><td class="muted">按 <code>head_dim = weight.shape[0]</code> 原位逐头归一化，兼容非连续切片</td></tr>
               <tr><td><code>fused_qk_rms_norm</code></td><td><code>qk_rmsnorm_fused_forward</code></td><td>PyTorch ("all")</td><td class="muted">GQA Q/K 原位融合，<code>fp32_multiply</code> 区分 Llama/Qwen 与 Gemma 精度</td></tr>
             </tbody>
@@ -866,64 +859,12 @@ out = rms_norm(x=hidden_states, weight=self.weight, eps=eps, out=out)</code></pr
     </section>
 
     <!-- ========================================================= -->
-    <!-- TAB 4: EXTRA PLUGINS & ATTENTION -->
+    <!-- TAB 4: ATTENTION REGISTRIES -->
     <!-- ========================================================= -->
     <section id="tab-attention" class="tab-panel hidden stack-md">
       <div class="card stack-sm">
         <div class="row-between">
-          <h2>一、添加可选加速插件（<code>--extra_plugins</code>）</h2>
-          <span class="small muted">目录：lightllm/platform/backends/extra_plugins/</span>
-        </div>
-        <p class="small muted">
-          适用于基于第三方加速库的可选算子覆写。启动时由 <code class="inline-code">get_hardware_backend()</code> 在<strong>硬件验活通过之后</strong>，按 CLI 顺序显式导入对应仓内模块；硬件不可用时快速失败，不加载任何插件。
-        </p>
-
-        <div class="grid-2">
-          <div class="stack-xs">
-            <div class="small" style="font-weight:600;">1. 新建插件模块（内部懒导入第三方库 + <code class="inline-code">replace=True</code>）</div>
-            <div class="code-wrap">
-              <button type="button" class="copy-btn">复制</button>
-              <pre class="code-box"><code># lightllm/platform/backends/extra_plugins/fast_ops.py
-from typing import Optional
-import torch
-from lightllm.platform.ops.norm import rms_norm
-
-@rms_norm.register(platforms=("cuda",), replace=True)
-def fast_cuda_rms_norm(
-    x: torch.Tensor,
-    weight: Optional[torch.Tensor],
-    eps: float,
-    out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    import sgl_kernel  # 第三方算子库在插件模块内懒导入
-    ...</code></pre>
-            </div>
-          </div>
-
-          <div class="stack-xs">
-            <div class="small" style="font-weight:600;">2. 在 <code class="inline-code">platform/__init__.py</code> 添加显式 <code class="inline-code">if</code> 分支</div>
-            <div class="code-wrap">
-              <button type="button" class="copy-btn">复制</button>
-              <pre class="code-box"><code># lightllm/platform/__init__.py -> _load_extra_plugins
-def _load_extra_plugins(*, raw_names: Optional[str]) -> None:
-    if not raw_names:
-        return
-    plugin_names: tuple[str, ...] = tuple(
-        dict.fromkeys(item.strip() for item in raw_names.split(",") if item.strip())
-    )
-    for name in plugin_names:
-        if name == "fast_ops":
-            import lightllm.platform.backends.extra_plugins.fast_ops  # noqa: F401
-            continue
-        raise ValueError(f"Unknown extra plugin {name!r}...")</code></pre>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="card stack-sm">
-        <div class="row-between">
-          <h2>二、添加硬件专属 Attention Backend（静态分表 · 按需懒导入）</h2>
+          <h2>添加硬件专属 Attention Backend（静态分表 · 按需懒导入）</h2>
           <span class="small muted">目录：lightllm/common/attention/backend/registries/</span>
         </div>
         <p class="small muted">
@@ -976,9 +917,29 @@ REGISTRY: dict[type, Family] = {
         decode_auto_priority=("ascend_fa",),
     ),
 }
+
+__all__ = ["REGISTRY"]
 # 启动命令（参数先后顺序任意）：
 # --hardware_platform ascend --att_backend gqa.prefill=ascend_fa</code></pre>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <h2>各硬件登记表组织策略（对齐 S-10）</h2>
+        <div class="grid-3">
+          <div class="subcard">
+            <div class="subcard-title">cuda.py（标准全量表）</div>
+            <p class="small muted">保留全部 16 组 <code class="inline-code">AttConfig</code> 登记（GQA / INTX / FP8 / NVFP4 / MLA / Sparse MLA / CxSWA / GDN / KDA / QSA），与 <code class="inline-code">origin/main</code> 完全等价。</p>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">musa.py（CUDA 兼容复用）</div>
+            <p class="small muted">默认直接复用 <code class="inline-code">cuda.REGISTRY</code>；后续若需为 MUSA 收窄候选或调整优先级，可直接在 <code class="inline-code">musa.py</code> 内做小幅覆写，不污染 <code class="inline-code">cuda.py</code>。</p>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">ascend.py（完全解耦独立表）</div>
+            <p class="small muted">不导入任何 CUDA Attention Backend；查询 <code class="inline-code">ascend</code> 平台表时完全不会触发 <code class="inline-code">registries/cuda.py</code> 导入（由子进程单测门禁保障）。</p>
           </div>
         </div>
       </div>
@@ -1077,9 +1038,9 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD pytest \
         details: [
           "get_hardware_backend() 使用 @lru_cache(maxsize=1) 保证单例且初始化失败不缓存。",
           "_resolve_backend_cls() 通过显式 if / elif 按 --hardware_platform 懒导入后端类。",
-          "先校验 backend.runtime.is_available()，可用后再按 CLI 顺序执行 _load_extra_plugins()。",
+          "构造后端后立即校验 backend.runtime.is_available()，硬件不可用时快速失败。",
         ],
-        symbols: ["get_hardware_backend", "_resolve_backend_cls", "_load_extra_plugins"],
+        symbols: ["get_hardware_backend", "_resolve_backend_cls"],
       },
       {
         id: "platform-backend",
@@ -1158,19 +1119,6 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD pytest \
           "锁页主机内存接口默认继承基类 NotImplementedError，待 CANN ACL 适配时直接覆写。",
         ],
         symbols: ["AscendBackend", "AscendRuntime", "AscendGraph"],
-      },
-      {
-        id: "backends-extra",
-        label: "lightllm/platform/backends/extra_plugins/",
-        indent: 1,
-        badge: "加速插件",
-        role: "仓内可选加速插件模块目录（--extra_plugins）",
-        details: [
-          "仅在硬件验活通过后由 _load_extra_plugins 按 CLI 顺序显式 if/elif 导入。",
-          "模块内懒导入第三方加速库，通过 @op.register(platforms=(...), replace=True) 覆写算子。",
-          "不篡改 Attention Backend 静态登记表。",
-        ],
-        symbols: ["--extra_plugins", "replace=True"],
       },
       {
         id: "att-registries",
@@ -1431,7 +1379,7 @@ if platform_name == "musa":
     const simHasAll = document.getElementById("sim-has-all");
     const simHasCuda = document.getElementById("sim-has-cuda");
     const simHasAscend = document.getElementById("sim-has-ascend");
-    const simHasPlugin = document.getElementById("sim-has-plugin");
+    const simHasReplace = document.getElementById("sim-has-replace");
     const simOutput = document.getElementById("sim-output");
 
     function updateSim() {
@@ -1440,7 +1388,7 @@ if platform_name == "musa":
       if (simHasAll.checked) overrides["all"] = "rms_norm (PyTorch 通用实现)";
       if (simHasCuda.checked) overrides["cuda"] = "cuda_rms_norm (Triton)";
       if (simHasAscend.checked) overrides["ascend"] = "ascend_rms_norm (CANN)";
-      if (simHasPlugin.checked) overrides[p] = `fast_${p}_rms_norm (extra_plugin, replace=True)`;
+      if (simHasReplace.checked) overrides[p] = `fast_${p}_rms_norm (replace=True)`;
 
       const keys = Object.keys(overrides);
       let statusBadge = "";
@@ -1462,8 +1410,8 @@ if platform_name == "musa":
         statusBadge = `<span class="badge badge-ok">命中平台定制实现</span>`;
         resolvedName = overrides[p];
         envReads = "仅首次调用读 1 次，之后永久直调";
-        explanation = simHasPlugin.checked
-          ? `加速插件使用 replace=True 覆盖了 '${p}' 槽位并自动重置 self._active；首次调用读取 hardware_platform='${p}' 后绑定到加速实现。`
+        explanation = simHasReplace.checked
+          ? `通过 register(platforms=('${p}',), replace=True) 覆盖了 '${p}' 槽位并自动重置 self._active；首次调用读取 hardware_platform='${p}' 后绑定到新实现。`
           : `首次调用读取 hardware_platform='${p}'，命中 _overrides['${p}'] 并覆盖 self._active，后续推理热路径零查表。`;
       } else if ("all" in overrides) {
         statusBadge = `<span class="badge badge-warn">回退到 "all" 通用实现</span>`;
@@ -1505,7 +1453,7 @@ if platform_name == "musa":
       `;
     }
 
-    [simPlatform, simHasAll, simHasCuda, simHasAscend, simHasPlugin].forEach((el) =>
+    [simPlatform, simHasAll, simHasCuda, simHasAscend, simHasReplace].forEach((el) =>
       el.addEventListener("change", updateSim)
     );
     updateSim();

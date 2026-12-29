@@ -266,9 +266,6 @@ class StartArgs:
     linear_att_cache_size: Optional[int] = field(default=None)
     linear_att_ssm_data_type: Optional[str] = field(default="float32", metadata={"choices": ["bfloat16", "float32"]})
 
-    # 启动时额外加载的仓内加速插件名（逗号分隔，对应 lightllm/platform/backends/extra_plugins/），由 lightllm.platform 消费
-    extra_plugins: Optional[str] = field(default=None)
-
     def __post_init__(self) -> None:
         if self.att_backend:
             from lightllm.common.attention.backend.selector import validate_backend_overrides

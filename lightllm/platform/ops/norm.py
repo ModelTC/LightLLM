@@ -9,7 +9,7 @@
    - ``qk_rms_norm``：单张量按 head_dim 原位 QK RMSNorm；
    - ``fused_qk_rms_norm``：Q/K 融合按 head_dim 原位 RMSNorm（支持 Llama/Qwen 与 Gemma 乘权精度）。
 2. 所有算子均以 ``@platform_op(register_as_all=True)`` 注册纯 PyTorch 跨平台基础实现作为 ``"all"``
-   通用回退，确保任意新硬件在尚未编写专属算子前即可正确跑通；各硬件后端与加速插件通过
+   通用回退，确保任意新硬件在尚未编写专属算子前即可正确跑通；各硬件后端通过
    ``@<op>.register(platforms=(...,))`` 注入定制 kernel 覆写。
 """
 

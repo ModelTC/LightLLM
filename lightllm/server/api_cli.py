@@ -1102,12 +1102,6 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                 (you should set it up by yourself).
                 A NVTX range named 'LIGHTLLM_PROFILE' will be added within the profiling range.""",
     )
-    parser.add_argument(
-        "--extra_plugins",
-        type=str,
-        default=None,
-        help="""Extra acceleration plugin name(s) to load at startup, comma-separated.""",
-    )
     return parser
 
 

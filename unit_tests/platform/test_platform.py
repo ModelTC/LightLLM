@@ -25,27 +25,17 @@ from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs.start_args_type import StartArgs
 
 
-def test_cli_hardware_platform_and_extra_plugins_roundtrip():
+def test_cli_hardware_platform_roundtrip():
     parser = make_argument_parser()
 
     default_parsed = parser.parse_args(["--model_dir", "/tmp/dummy"])
     default_args = StartArgs(**vars(default_parsed))
     assert default_args.hardware_platform == "cuda"
-    assert default_args.extra_plugins is None
 
-    parsed = parser.parse_args(
-        [
-            "--model_dir",
-            "/tmp/dummy",
-            "--hardware_platform",
-            "ascend",
-            "--extra_plugins",
-            "fast_ops,custom_att",
-        ]
-    )
-    start_args = StartArgs(**vars(parsed))
-    assert start_args.hardware_platform == "ascend"
-    assert start_args.extra_plugins == "fast_ops,custom_att"
+    for platform_name in ("musa", "ascend"):
+        parsed = parser.parse_args(["--model_dir", "/tmp/dummy", "--hardware_platform", platform_name])
+        start_args = StartArgs(**vars(parsed))
+        assert start_args.hardware_platform == platform_name
 
     with pytest.raises(SystemExit):
         parser.parse_args(["--model_dir", "/tmp/dummy", "--hardware_platform", "unsupported_hw"])
@@ -58,16 +48,6 @@ def test_resolve_backend_cls_and_unknown_platform():
 
     with pytest.raises(ValueError, match="Unsupported hardware platform"):
         platform_pkg._resolve_backend_cls(platform_name="missing")
-
-
-def test_load_extra_plugins_noop_and_unknown_name():
-    # 未传或仅空白时不报错
-    platform_pkg._load_extra_plugins(raw_names=None)
-    platform_pkg._load_extra_plugins(raw_names=" , ")
-
-    # 未知插件名直接报错
-    with pytest.raises(ValueError, match="Unknown extra plugin"):
-        platform_pkg._load_extra_plugins(raw_names="unknown_p")
 
 
 def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(monkeypatch):
@@ -157,9 +137,8 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
     assert op_with_all(8) == "all_v2:8"
 
 
-def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugins(monkeypatch):
+def test_get_hardware_backend_end_to_end(monkeypatch):
     init_count = 0
-    extra_loaded_count = 0
     available = False
 
     platform_pkg.get_hardware_backend.cache_clear()
@@ -167,10 +146,6 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugins(monkeypa
 
         @platform_op()
         def e2e_norm(x: int) -> str:
-            raise NotImplementedError
-
-        @platform_op()
-        def e2e_act(x: int) -> str:
             raise NotImplementedError
 
         @platform_op(register_as_all=True)
@@ -201,14 +176,7 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugins(monkeypa
                     default_pd_trans_mode="hccl",
                 )
 
-        def _fake_load_extra_plugins(*, raw_names) -> None:
-            nonlocal extra_loaded_count
-            assert raw_names == "ascend_fast"
-            extra_loaded_count += 1
-            e2e_act.register(platforms=("ascend",), replace=True)(lambda x: f"fast_ascend_act:{x}")
-
         e2e_norm.register(platforms=("ascend",))(lambda x: f"ascend_norm:{x}")
-        e2e_act.register(platforms=("ascend",))(lambda x: f"ascend_act:{x}")
 
         monkeypatch.setattr(
             target=platform_pkg,
@@ -217,41 +185,33 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugins(monkeypa
         )
         monkeypatch.setattr(
             target=platform_pkg,
-            name="_load_extra_plugins",
-            value=_fake_load_extra_plugins,
-        )
-        monkeypatch.setattr(
-            target=platform_pkg,
             name="get_env_start_args",
-            value=lambda: SimpleNamespace(hardware_platform="ascend", extra_plugins="ascend_fast"),
+            value=lambda: SimpleNamespace(hardware_platform="ascend"),
         )
         monkeypatch.setattr(
             target=ops_mod,
             name="get_env_start_args",
-            value=lambda: SimpleNamespace(hardware_platform="ascend", extra_plugins="ascend_fast"),
+            value=lambda: SimpleNamespace(hardware_platform="ascend"),
         )
 
-        # 硬件不可用时快速失败且不被 lru_cache 缓存，且不会触发 --extra_plugins 加载
+        # 硬件不可用时快速失败且不被 lru_cache 缓存
         with pytest.raises(RuntimeError, match="is not available"):
             platform_pkg.get_hardware_backend()
         assert init_count == 1
-        assert extra_loaded_count == 0
 
-        # 硬件可用时成功初始化、加载 extra plugin 模块并缓存单例
+        # 硬件可用时成功初始化并缓存单例
         available = True
         first = platform_pkg.get_hardware_backend()
         second = platform_pkg.get_hardware_backend()
         assert first is second
         assert init_count == 2
-        assert extra_loaded_count == 1
         assert first.name == "ascend"
         assert first.runtime.device_type == "npu"
         assert first.runtime.dist_backend == "hccl"
         assert first.capabilities.default_pd_trans_mode == "hccl"
 
-        # 验证算子分发：norm 走平台实现，act 被加速插件替换，fallback 回退 "all"
+        # 验证算子分发：norm 走平台实现，fallback 回退 "all"
         assert e2e_norm(4) == "ascend_norm:4"
-        assert e2e_act(4) == "fast_ascend_act:4"
         assert e2e_fallback(4) == "all_fallback:4"
     finally:
         platform_pkg.get_hardware_backend.cache_clear()
