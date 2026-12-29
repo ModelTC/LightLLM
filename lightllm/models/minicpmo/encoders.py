@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from lightllm.server.embed_cache.utils import get_shm_name_data, read_shm
 from lightllm.server.multimodal_params import AudioItem, ImageItem
-from lightllm.models.minicpmo.tokenizer import image_grid
+from lightllm.models.minicpmo.layout import ImageLayout
 
 
 def load_tower(module: nn.Module, weight_dir: str) -> None:
@@ -47,7 +47,7 @@ class MiniCPMOVision(nn.Module):
         self.vpm = MiniCPMV4_7VisionModel(config=cfg.vision_config)
         self.resampler = MiniCPMV4_7Merger(config=cfg)
         self.patch = cfg.vision_config.patch_size
-        self.scale = config["slice_config"]["scale_resolution"]
+        self.slice_config = config["slice_config"]
 
     def load_model(self, weight_dir: str) -> None:
         load_tower(module=self, weight_dir=weight_dir)
@@ -68,14 +68,33 @@ class MiniCPMOVision(nn.Module):
         return torch.cat(embeddings), [item.uuid for item in images], bounds
 
     def forward(self, image: Image.Image) -> torch.Tensor:
+        layout = ImageLayout.from_image(width=image.width, height=image.height, config=self.slice_config)
+        image = image.convert("RGB")
+        h, w = layout.thumbnail
+        factor = self.patch * 4
+        thumb = image.resize((w * factor, h * factor), resample=Image.Resampling.BICUBIC)
+        thumbnail = self._encode_view(resized=thumb)
+        rows, cols = layout.grid
+        if not rows:
+            return thumbnail
+        sh, sw = layout.tile
+        height, width = sh * factor, sw * factor
+        full = image.resize((cols * width, rows * height), resample=Image.Resampling.BICUBIC)
+        parts = [thumbnail]
+        for y in range(0, full.height, height):
+            for x in range(0, full.width, width):
+                view = full.crop((x, y, x + width, y + height))
+                embedding = self._encode_view(resized=view)
+                parts.append(embedding)
+        return torch.cat(parts)
+
+    def _encode_view(self, resized: Image.Image) -> torch.Tensor:
         p = self.patch
-        rows, cols = image_grid(width=image.width, height=image.height, scale=self.scale, patch_width=p * 4)
-        resized = image.convert("RGB").resize((cols * p * 4, rows * p * 4), resample=Image.Resampling.BICUBIC)
         pixels = torch.from_numpy(np.array(resized)).permute(2, 0, 1).float() / 255
         patches = F.unfold(input=pixels * 2 - 1, kernel_size=p, stride=p)
         packed = patches.reshape(3, p, p, -1).transpose(2, 3).reshape(1, 3, p, -1)
         packed = packed.to(next(self.vpm.parameters()))
-        sizes = torch.tensor([[rows * 4, cols * 4]], dtype=torch.int32, device=packed.device)
+        sizes = torch.tensor([[resized.height // p, resized.width // p]], dtype=torch.int32, device=packed.device)
         features = self.vpm(pixel_values=packed, target_sizes=sizes, use_vit_merger=True)
         outputs = self.resampler(hidden_states=features.last_hidden_state, target_sizes=sizes // 2)
         return outputs[0]

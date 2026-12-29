@@ -1,5 +1,3 @@
-import math
-
 import numpy as np
 from transformers import PreTrainedTokenizerFast
 
@@ -7,6 +5,7 @@ from lightllm.common.basemodel.multimodal_tokenizer import BaseMultiModalTokeniz
 from lightllm.server.core.objs.sampling_params import SamplingParams
 from lightllm.server.multimodal_params import AudioItem, ImageItem, MultimodalParams
 from lightllm.server.tokenizer import encode_to_numpy
+from lightllm.models.minicpmo.layout import ImageLayout
 from lightllm.utils.error_utils import InvalidRequestError
 
 
@@ -19,8 +18,9 @@ class MiniCPMOTokenizer(BaseMultiModalTokenizer):
         self.image_end = tokenizer.convert_tokens_to_ids("</image>")
         self.audio_start = tokenizer.convert_tokens_to_ids("<|audio_start|>")
         self.audio_end = tokenizer.convert_tokens_to_ids("<|audio_end|>")
-        self.patch_width = config["slice_config"]["patch_size"] * 4
-        self.scale = config["slice_config"]["scale_resolution"]
+        self.slice_config = config["slice_config"]
+        self.slice_start = tokenizer.convert_tokens_to_ids("<slice>")
+        self.slice_end = tokenizer.convert_tokens_to_ids("</slice>")
         self.pool_step = config["audio_pool_step"]
         if config["downsample_mode"] != "16x" or config["mrope_mode"] != "canvas":
             raise ValueError("MiniCPM-o 5.5 requires 16x downsampling and canvas positions")
@@ -36,12 +36,10 @@ class MiniCPMOTokenizer(BaseMultiModalTokenizer):
         return
 
     def get_image_token_length(self, img: ImageItem) -> int:
-        # Match the official single-view processor (max_slice_nums=1), including its rounding order.
-        rows, cols = image_grid(width=img.image_w, height=img.image_h, scale=self.scale, patch_width=self.patch_width)
-        length = rows * cols
-        # Canvas includes the opening and closing image tags in its position span.
-        img.grid_thwd = (1, rows, cols, max(rows, cols) + 1 - (length + 2))
-        return length
+        layout = ImageLayout.from_image(width=img.image_w, height=img.image_h, config=self.slice_config)
+        # The scheduler reads index 3 for decode. Prefill also needs the two-dimensional slice layout.
+        img.grid_thwd = (1, *layout.thumbnail, layout.delta, *layout.grid, *layout.tile)
+        return layout.tokens
 
     def get_audio_token_length(self, audio: AudioItem) -> int:
         if audio.audio_length > 30 * 16000:
@@ -81,17 +79,26 @@ class MiniCPMOTokenizer(BaseMultiModalTokenizer):
                 ids = self.tokenizer.encode(f"<image_id>{image_index}</image_id>", add_special_tokens=False)
                 parts.append(np.asarray(ids, dtype=np.int64))
                 write += len(ids)
-            parts.append(prompt_ids[pos : pos + 1])
             item.start_idx = write + 1
-            parts.append(np.arange(item.token_id, item.token_id + item.token_num, dtype=np.int64))
-            write = item.start_idx + item.token_num
-            read = pos + 1
+            virtual = np.arange(item.token_id, item.token_id + item.token_num, dtype=np.int64)
+            if image_index is None:
+                block = np.concatenate(([self.audio_start], virtual, [self.audio_end]))
+            else:
+                block = self._image_block(virtual=virtual, grid=item.grid_thwd)
+            parts.append(block)
+            write += len(block)
+            read = pos + 2
         parts.append(prompt_ids[read:])
         return np.concatenate(parts)
 
-
-def image_grid(width: int, height: int, scale: int, patch_width: int) -> tuple[int, int]:
-    ratio = width / height
-    h = int(scale / math.sqrt(ratio))
-    w = int(h * ratio)
-    return max(1, round(h / patch_width)), max(1, round(w / patch_width))
+    def _image_block(self, virtual: np.ndarray, grid: tuple[int, ...]) -> np.ndarray:
+        _, height, width, _, rows, cols, sh, sw = grid
+        cursor = height * width
+        parts = [[self.image_start], virtual[:cursor], [self.image_end]]
+        for row in range(rows):
+            if row:
+                parts.append(self.tokenizer.encode("\n", add_special_tokens=False))
+            for _ in range(cols):
+                parts.extend(([self.slice_start], virtual[cursor : cursor + sh * sw], [self.slice_end]))
+                cursor += sh * sw
+        return np.concatenate(parts)

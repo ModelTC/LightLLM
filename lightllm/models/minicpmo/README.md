@@ -6,11 +6,11 @@ Use an isolated environment with `transformers==5.27.0` for the MiniCPM-V 4.7 vi
 
 ## Input and output
 
-The decoder accepts text and interleaved images and audio clips and produces text. Use the checkpoint chat template with `image_url`, `audio_url` and `text` parts in the desired order. Each image uses the single-view 16x downsampling path (`max_slice_nums=1`). A square image contributes 64 visual embeddings. Audio is resampled to mono 16 kHz, with 10 embeddings per second and a maximum of 30 seconds per clip. Submit individual frames as images for video inputs. Use `--disable_vision --disable_audio` for text-only operation.
+The decoder accepts text and interleaved images and audio clips and produces text. Use the checkpoint chat template with `image_url`, `audio_url` and `text` parts in the desired order. Images use the 16x downsampling path with up to nine additional high-resolution tiles. A 448×448 image contributes 64 visual embeddings. Audio is resampled to mono 16 kHz, with 10 embeddings per second and a maximum of 30 seconds per clip. Submit individual frames as images for video inputs. Use `--disable_vision --disable_audio` for text-only operation.
 
 The server uses the existing Qwen3.5 MoE GDN and full-attention kernels, including the existing prefill and decode caches. The checkpoint stores the schedule in `layer_types`. The adapter verifies the periodic schedule and maps `llm.model.*` and `llm.lm_head.*` to the decoder's weight names. Visual positions include the image boundary tokens when computing the canvas and the subsequent decode offset.
 
-The text generation interface does not run the TTS head, synthesize speech, accept a continuous duplex session or perform multi-slice image tiling.
+The text generation interface does not run the TTS head, synthesize speech or accept a continuous duplex session.
 
 ## Offline checks
 
