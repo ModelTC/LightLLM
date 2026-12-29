@@ -19,6 +19,7 @@ from lightllm.platform.backend import (
 class AscendRuntime(HardwareBackendRuntime):
     """基于 ``torch.npu`` 的硬件运行时适配骨架，通信后端默认使用 ``hccl``。"""
 
+    # --- 平台标识与分布式通信 ---
     @property
     def device_type(self) -> str:
         return "npu"
@@ -27,15 +28,7 @@ class AscendRuntime(HardwareBackendRuntime):
     def dist_backend(self) -> str:
         return "hccl"
 
-    def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
-        return torch.npu.mem_get_info(self._parse(device))
-
-    def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
-        return torch.npu.get_device_properties(self._parse(device))
-
-    def device_count(self) -> int:
-        return torch.npu.device_count()
-
+    # --- 设备探测与上下文管理 ---
     def is_available(self) -> bool:
         try:
             importlib.import_module("torch_npu")
@@ -43,17 +36,31 @@ class AscendRuntime(HardwareBackendRuntime):
             return False
         return hasattr(torch, "npu") and bool(torch.npu.is_available())
 
+    def device_count(self) -> int:
+        return torch.npu.device_count()
+
     def current_device(self) -> int:
         return torch.npu.current_device()
+
+    def set_device(self, device: DeviceLike) -> None:
+        torch.npu.set_device(self._parse(device))
 
     def get_device_name(self, device_id: Optional[int] = None) -> str:
         if device_id is None:
             device_id = self.current_device()
         return torch.npu.get_device_name(device_id)
 
-    def set_device(self, device: DeviceLike) -> None:
-        torch.npu.set_device(self._parse(device))
+    def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
+        return torch.npu.get_device_properties(self._parse(device))
 
+    # --- 显存管理 ---
+    def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
+        return torch.npu.mem_get_info(self._parse(device))
+
+    def empty_cache(self) -> None:
+        torch.npu.empty_cache()
+
+    # --- 流、事件与同步 ---
     def create_stream(self, **kwargs: Any) -> DeviceStream:
         return torch.npu.Stream(**kwargs)
 
@@ -74,8 +81,6 @@ class AscendRuntime(HardwareBackendRuntime):
             return
         torch.npu.synchronize(self._parse(device))
 
-    def empty_cache(self) -> None:
-        torch.npu.empty_cache()
-
+    # --- 随机数状态 ---
     def manual_seed_all(self, seed: int) -> None:
         torch.npu.manual_seed_all(seed)

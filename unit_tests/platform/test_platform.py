@@ -18,7 +18,12 @@ from lightllm.platform.backend import (
     HardwareBackendRuntime,
 )
 from lightllm.platform.backends.ascend import AscendBackend
-from lightllm.platform.backends.cuda_like import CudaBackend, MusaBackend
+from lightllm.platform.backends.cuda import CudaBackend
+from lightllm.platform.backends.cuda.graph import CudaGraph
+from lightllm.platform.backends.cuda.runtime import CudaRuntime
+from lightllm.platform.backends.musa import MusaBackend
+from lightllm.platform.backends.musa.graph import MusaGraph
+from lightllm.platform.backends.musa.runtime import MusaRuntime
 from lightllm.platform.ops import OpDispatcher, platform_op
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs.start_args_type import StartArgs
@@ -409,10 +414,19 @@ def test_register_attention_backend_in_selector(monkeypatch):
         )
 
 
-def test_cuda_like_capabilities_and_runtime_parse(monkeypatch):
+def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
+    # S-10：CUDA 直接继承抽象基类；完全兼容 CUDA 的 MUSA 可直接继承 CUDA 后端/运行时/图类做小幅覆写
+    assert CudaBackend.__bases__ == (HardwareBackend,)
+    assert issubclass(MusaBackend, CudaBackend)
+    assert issubclass(MusaRuntime, CudaRuntime)
+    assert issubclass(MusaGraph, CudaGraph)
+    assert not issubclass(AscendBackend, CudaBackend)
+
     # 1. 设备不可用时安全返回全 False
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     unavail_cuda = CudaBackend()
+    assert type(unavail_cuda.runtime) is CudaRuntime
+    assert type(unavail_cuda.graph) is CudaGraph
     assert unavail_cuda.capabilities == DeviceCapabilities(
         supports_bf16=False,
         supports_fp8=False,
@@ -422,6 +436,8 @@ def test_cuda_like_capabilities_and_runtime_parse(monkeypatch):
         default_pd_trans_mode="nccl",
     )
     unavail_musa = MusaBackend()
+    assert isinstance(unavail_musa.runtime, MusaRuntime)
+    assert isinstance(unavail_musa.graph, MusaGraph)
     assert unavail_musa.capabilities.supports_graph is False
 
     # 2. Ada SM 8.9 -> FP8 True, TMA False, NVFP4 False
@@ -578,6 +594,7 @@ class _FakeRuntime(HardwareBackendRuntime):
         self._device_type = device_type
         self._dist_backend = dist_backend
 
+    # --- 平台标识与分布式通信 ---
     @property
     def device_type(self) -> str:
         return self._device_type
@@ -586,27 +603,33 @@ class _FakeRuntime(HardwareBackendRuntime):
     def dist_backend(self) -> str:
         return self._dist_backend
 
-    def mem_get_info(self, device) -> tuple[int, int]:
-        return (0, 0)
-
-    def get_device_properties(self, device):
-        return None
+    # --- 设备探测与上下文管理 ---
+    def is_available(self) -> bool:
+        return self._available
 
     def device_count(self) -> int:
         return 1
 
-    def is_available(self) -> bool:
-        return self._available
-
     def current_device(self) -> int:
         return 0
-
-    def get_device_name(self, device_id=None) -> str:
-        return "fake"
 
     def set_device(self, device) -> None:
         return None
 
+    def get_device_name(self, device_id=None) -> str:
+        return "fake"
+
+    def get_device_properties(self, device):
+        return None
+
+    # --- 显存管理 ---
+    def mem_get_info(self, device) -> tuple[int, int]:
+        return (0, 0)
+
+    def empty_cache(self) -> None:
+        return None
+
+    # --- 流、事件与同步 ---
     def create_stream(self, **kwargs):
         return None
 
@@ -622,9 +645,7 @@ class _FakeRuntime(HardwareBackendRuntime):
     def synchronize(self, device=None) -> None:
         return None
 
-    def empty_cache(self) -> None:
-        return None
-
+    # --- 随机数状态 ---
     def manual_seed_all(self, seed: int) -> None:
         return None
 

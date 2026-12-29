@@ -56,11 +56,11 @@ def get_hardware_backend() -> HardwareBackend:
 def _resolve_backend_cls(*, platform_name: str) -> type[HardwareBackend]:
     """按平台名显式按需导入对应的 ``HardwareBackend`` 子类（新增硬件后端时在此添加分支）。"""
     if platform_name == "cuda":
-        from lightllm.platform.backends.cuda_like import CudaBackend
+        from lightllm.platform.backends.cuda import CudaBackend
 
         return CudaBackend
     if platform_name == "musa":
-        from lightllm.platform.backends.cuda_like import MusaBackend
+        from lightllm.platform.backends.musa import MusaBackend
 
         return MusaBackend
     if platform_name == "ascend":

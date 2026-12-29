@@ -71,6 +71,7 @@ class HardwareBackendRuntime(ABC):
     NPU、MUSA、ROCm 等多硬件后端。
     """
 
+    # --- 平台标识与分布式通信 ---
     @property
     @abstractmethod
     def device_type(self) -> str:
@@ -119,13 +120,22 @@ class HardwareBackendRuntime(ABC):
         kwargs.update(self.dist_init_kwargs(target_device))
         dist.init_process_group(**kwargs)
 
+    # --- 设备探测与上下文管理 ---
     @abstractmethod
-    def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
-        """返回指定设备的 ``(free_bytes, total_bytes)`` 显存字节数，供 KV cache 容量估算使用。"""
+    def is_available(self) -> bool:
+        """探测当前进程中该硬件驱动与运行时是否可用，由 ``get_hardware_backend`` 启动期强校验。"""
 
     @abstractmethod
-    def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
-        """返回底层运行时提供的设备属性对象（用于查询设备名、总显存等硬件信息）。"""
+    def device_count(self) -> int:
+        """返回当前进程可见的物理加速器数量。"""
+
+    @abstractmethod
+    def current_device(self) -> int:
+        """返回当前线程绑定的默认设备索引（``int`` 序号，而非 ``torch.device``；对应 ``torch.cuda.current_device()``）。"""
+
+    @abstractmethod
+    def set_device(self, device: DeviceLike) -> None:
+        """将当前线程的默认计算设备切换到指定卡。"""
 
     def target_device(self, device_id: Optional[int] = None) -> torch.device:
         """构造归属当前平台的 ``torch.device`` 对象；``device_id`` 为 ``None`` 时取当前活动卡号。"""
@@ -134,25 +144,23 @@ class HardwareBackendRuntime(ABC):
         return torch.device(self.device_type, device_id)
 
     @abstractmethod
-    def device_count(self) -> int:
-        """返回当前进程可见的物理加速器数量。"""
-
-    @abstractmethod
-    def is_available(self) -> bool:
-        """探测当前进程中该硬件驱动与运行时是否可用，由 ``get_hardware_backend`` 启动期强校验。"""
-
-    @abstractmethod
-    def current_device(self) -> int:
-        """返回当前线程绑定的默认设备索引（``int`` 序号，而非 ``torch.device``；对应 ``torch.cuda.current_device()``）。"""
-
-    @abstractmethod
     def get_device_name(self, device_id: Optional[int] = None) -> str:
         """返回指定设备的型号名称字符串（如 ``"NVIDIA H200"``），用于日志与能力探测。"""
 
     @abstractmethod
-    def set_device(self, device: DeviceLike) -> None:
-        """将当前线程的默认计算设备切换到指定卡。"""
+    def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
+        """返回底层运行时提供的设备属性对象（用于查询设备名、总显存等硬件信息）。"""
 
+    # --- 显存管理 ---
+    @abstractmethod
+    def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
+        """返回指定设备的 ``(free_bytes, total_bytes)`` 显存字节数，供 KV cache 容量估算使用。"""
+
+    @abstractmethod
+    def empty_cache(self) -> None:
+        """释放当前平台缓存分配器中未占用的空闲显存块。"""
+
+    # --- 流、事件与同步 ---
     @abstractmethod
     def create_stream(self, **kwargs: Any) -> DeviceStream:
         """创建一条新的设备异步执行流（用于计算/通信/拷贝重叠）。"""
@@ -173,14 +181,12 @@ class HardwareBackendRuntime(ABC):
     def synchronize(self, device: Optional[DeviceLike] = None) -> None:
         """阻塞等待指定设备（或当前设备）上的全部已提交任务执行完成。"""
 
-    @abstractmethod
-    def empty_cache(self) -> None:
-        """释放当前平台缓存分配器中未占用的空闲显存块。"""
-
+    # --- 随机数状态 ---
     @abstractmethod
     def manual_seed_all(self, seed: int) -> None:
         """为当前平台下所有可见设备统一设置随机数种子，保证采样可复现。"""
 
+    # --- 内部辅助方法 ---
     def _parse(self, device: DeviceLike) -> torch.device:
         """将 ``int`` / ``str`` / ``torch.device`` 统一规范为带索引的本平台 ``torch.device``。
 
