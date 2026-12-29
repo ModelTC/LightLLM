@@ -1,3 +1,4 @@
+from functools import lru_cache
 import torch
 import triton
 from lightllm.common.types import GraphMode
@@ -123,13 +124,18 @@ class InferStateInfo:
         """Prepare model metadata inside the decode forward and its CUDA Graph."""
 
     def copy_for_cuda_graph(self, new_infer_state: "InferStateInfo"):
+        pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        tensor_cls = torch.Tensor
+        self_get = vars(self).get
+        append_pair = pairs.append
         for attr_name, attr_value in vars(new_infer_state).items():
-            if isinstance(attr_value, torch.Tensor):
-                attr_ = getattr(self, attr_name, None)
-                if attr_ is not None and attr_.data_ptr() != attr_value.data_ptr():
-                    attr_.copy_(attr_value, non_blocking=True)
+            if isinstance(attr_value, tensor_cls):
+                attr_ = self_get(attr_name)
+                if isinstance(attr_, tensor_cls) and attr_.data_ptr() != attr_value.data_ptr():
+                    append_pair((attr_, attr_value))
             elif attr_name == "att_metadata":
-                self._copy_att_metadata(attr_value)
+                self._collect_att_metadata_copies(new_metadata=attr_value, pairs=pairs)
+        self._batch_copy_tensors(pairs=pairs)
         return
 
     def _copy_att_metadata(self, new_metadata: dict) -> None:
@@ -138,9 +144,15 @@ class InferStateInfo:
         A replay builds a new metadata, the same way a decode state is initialized on main, then this
         copies each tensor field into the captured metadata.
         """
-        old_metadata = getattr(self, "att_metadata", None)
+        pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._collect_att_metadata_copies(new_metadata=new_metadata, pairs=pairs)
+        self._batch_copy_tensors(pairs=pairs)
+
+    def _collect_att_metadata_copies(self, new_metadata: dict, pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        old_metadata = vars(self).get("att_metadata")
         if not isinstance(old_metadata, dict) or not isinstance(new_metadata, dict):
             return
+        tensor_cls, append_pair = torch.Tensor, pairs.append
         for key, new_state in new_metadata.items():
             old_state = old_metadata.get(key)
             if old_state is None or new_state is None or old_state is new_state:
@@ -149,16 +161,238 @@ class InferStateInfo:
             if not isinstance(new_fields, dict):
                 continue
             for name, value in new_fields.items():
-                if not isinstance(value, torch.Tensor):
+                if not isinstance(value, tensor_cls):
                     continue
                 kept = getattr(old_state, name, None)
-                if isinstance(kept, torch.Tensor) and kept.data_ptr() != value.data_ptr():
-                    kept.copy_(value, non_blocking=True)
+                if isinstance(kept, tensor_cls) and kept.data_ptr() != value.data_ptr():
+                    append_pair((kept, value))
 
     def copy_for_prefill_cuda_graph(self, new_infer_state: "InferStateInfo"):
+        pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        tensor_cls, self_get, append_pair = torch.Tensor, vars(self).get, pairs.append
         for attr_name, attr_value in vars(new_infer_state).items():
-            if isinstance(attr_value, torch.Tensor):
-                attr_ = getattr(self, attr_name, None)
-                if attr_ is not None and attr_.data_ptr() != attr_value.data_ptr() and attr_.shape == attr_value.shape:
-                    attr_.copy_(attr_value, non_blocking=True)
+            if isinstance(attr_value, tensor_cls):
+                attr_ = self_get(attr_name)
+                if (
+                    isinstance(attr_, tensor_cls)
+                    and attr_.data_ptr() != attr_value.data_ptr()
+                    and attr_.shape == attr_value.shape
+                ):
+                    append_pair((attr_, attr_value))
+        self._batch_copy_tensors(pairs=pairs)
         return
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _foreach_view_dtypes() -> dict[torch.dtype, tuple[torch.dtype, int]]:
+        """返回允许批拷贝的非复数/非量化 dtype 到 (等宽整数视图 dtype, 对齐掩码) 的映射。"""
+        u8 = ("bool", "uint8", "int8", "float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu", "float4_e2m1fn_x2")
+        specs = (
+            (torch.uint8, 0, u8),
+            (torch.int16, 1, ("int16", "uint16", "float16", "bfloat16")),
+            (torch.int32, 3, ("int32", "uint32", "float32")),
+            (torch.int64, 7, ("int64", "uint64", "float64")),
+        )
+        return {
+            dt: (view_dt, mask)
+            for view_dt, mask, names in specs
+            for name in names
+            if (dt := getattr(torch, name, None)) is not None
+        }
+
+    @staticmethod
+    def _launch_grouped_copies(batched: dict[Any, tuple[list[torch.Tensor], list[torch.Tensor]]]) -> None:
+        for dsts, srcs in batched.values():
+            if len(dsts) == 1:
+                dsts[0].copy_(srcs[0], non_blocking=True)
+            else:
+                torch._foreach_copy_(dsts, srcs, non_blocking=True)
+
+    @staticmethod
+    def _has_dev_conflict(events: list[tuple[int, int]]) -> bool:
+        events.sort()
+        max_w, max_r = -1, -1
+        for lo, hi in events:
+            if hi > 0:
+                if lo < max_w or lo < max_r:
+                    return True
+                if hi > max_w:
+                    max_w = hi
+            elif lo < max_w:
+                return True
+            else:
+                r_end = -hi
+                if r_end > max_r:
+                    max_r = r_end
+        return False
+
+    @staticmethod
+    def _is_fast_cuda_batch(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> bool:
+        tensor_cls = torch.Tensor
+        first_dst = pairs[0][0]
+        if type(first_dst) is not tensor_cls or not first_dst.is_cuda:
+            return False
+        dev = first_dst.device
+        for dst, src in pairs:
+            if not (
+                type(dst) is tensor_cls is type(src)
+                and dst.device == dev == src.device
+                and dst.dtype is src.dtype
+                and dst.shape == src.shape
+                and dst.is_contiguous()
+                and src.is_contiguous()
+                and not dst.is_neg()
+                and not src.is_neg()
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _upgrade_prefix_entry(
+        batched: dict[Any, Any],
+        events: list[tuple[int, int]],
+        dst: torch.Tensor,
+        src: torch.Tensor,
+        view_dtype: torch.dtype,
+        span: tuple[int, int, int, int],
+    ) -> bool:
+        dp, de, sp, se = span
+        dsts, srcs = batched.get(view_dtype, ((), ()))
+        for i, prev_dst in enumerate(dsts):
+            if prev_dst.data_ptr() == dp:
+                dsts[i], srcs[i] = dst.view(view_dtype), src.view(view_dtype)
+                for j in range(0, len(events), 2):
+                    if events[j][0] == dp and events[j + 1][0] == sp:
+                        events[j], events[j + 1] = (dp, de), (sp, -se)
+                        return True
+        return False
+
+    @classmethod
+    def _try_batch_single_device(cls, pairs: list[tuple[torch.Tensor, torch.Tensor]], view_map: dict[Any, Any]) -> bool:
+        view_map_get = view_map.get
+        batched: dict[torch.dtype, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+        events: list[tuple[int, int]] = []
+        ev_append = events.append
+        seen: dict[int, tuple[int, int]] = {}
+        for dst, src in pairs:
+            info = view_map_get(dst.dtype)
+            if info is None:
+                return False
+            dp, sp = dst.data_ptr(), src.data_ptr()
+            if (dp | sp) & info[1]:
+                return False
+            nbytes = dst.nbytes
+            if nbytes == 0 or dp == sp:
+                continue
+            de, se, view_dtype = dp + nbytes, sp + nbytes, info[0]
+            prev_sp, prev_end = seen.get(dp, (-1, -1))
+            if prev_sp == sp:
+                if prev_end >= de:
+                    continue
+                if cls._upgrade_prefix_entry(
+                    batched=batched, events=events, dst=dst, src=src, view_dtype=view_dtype, span=(dp, de, sp, se)
+                ):
+                    seen[dp] = (sp, de)
+                    continue
+            seen[dp] = (sp, de)
+            ev_append((dp, de))
+            ev_append((sp, -se))
+            if dst.dtype is not view_dtype:
+                dst, src = dst.view(view_dtype), src.view(view_dtype)
+            group = batched.get(view_dtype)
+            if group is None:
+                batched[view_dtype] = ([dst], [src])
+            else:
+                group[0].append(dst)
+                group[1].append(src)
+        if cls._has_dev_conflict(events=events):
+            return False
+        cls._launch_grouped_copies(batched=batched)
+        return True
+
+    @staticmethod
+    def _is_general_cuda_pair(dst: torch.Tensor, src: torch.Tensor, grad_enabled: bool) -> bool:
+        if not (type(dst) is torch.Tensor is type(src) and dst.is_cuda and dst.dtype is src.dtype):
+            return False
+        if dst.shape != src.shape or not (dst.is_contiguous() and src.is_contiguous()):
+            return False
+        if dst.is_neg() or src.is_neg() or (grad_enabled and (dst.requires_grad or src.requires_grad)):
+            return False
+        return dst.device == src.device
+
+    @classmethod
+    def _resolve_general_pair(
+        cls, dst: torch.Tensor, src: torch.Tensor, view_map: dict[Any, Any], grad_enabled: bool
+    ) -> Optional[tuple[torch.device, torch.dtype, int, int]]:
+        info = view_map.get(dst.dtype)
+        if info is None or not cls._is_general_cuda_pair(dst=dst, src=src, grad_enabled=grad_enabled):
+            return None
+        dp, sp = dst.data_ptr(), src.data_ptr()
+        return None if (dp | sp) & info[1] else (dst.device, info[0], dp, sp)
+
+    @staticmethod
+    def _has_range_hazard(d_list: Any, s_list: Any, dp: int, de: int, sp: int, se: int) -> bool:
+        return (
+            any(dp < b1 and b0 < de for b0, b1 in d_list)
+            or any(dp < b1 and b0 < de for b0, b1 in s_list)
+            or any(sp < b1 and b0 < se for b0, b1 in d_list)
+        )
+
+    @classmethod
+    def _batch_copy_general(cls, pairs: list[tuple[torch.Tensor, torch.Tensor]], view_map: dict[Any, Any]) -> None:
+        grad_enabled = torch.is_grad_enabled()
+        batched, ranges, seen = {}, {}, {}
+        for dst, src in pairs:
+            resolved = cls._resolve_general_pair(dst=dst, src=src, view_map=view_map, grad_enabled=grad_enabled)
+            if resolved is None:
+                if dst.is_cuda or src.is_cuda:
+                    cls._launch_grouped_copies(batched=batched)
+                    batched, ranges, seen = {}, {}, {}
+                dst.copy_(src, non_blocking=True)
+                continue
+            dev, view_dtype, dp, sp = resolved
+            nbytes = dst.nbytes
+            if nbytes == 0 or dp == sp:
+                continue
+            de, se = dp + nbytes, sp + nbytes
+            prev_src, prev_end = seen.get((dev, dp), (-1, -1))
+            if prev_src == sp and prev_end >= de:
+                continue
+            d_list, s_list = ranges.get(dev, ((), ()))
+            is_self = abs(dp - sp) < nbytes
+            if is_self or cls._has_range_hazard(d_list=d_list, s_list=s_list, dp=dp, de=de, sp=sp, se=se):
+                cls._launch_grouped_copies(batched=batched)
+                batched, ranges, seen = {}, {}, {}
+            if is_self:
+                dst.copy_(src, non_blocking=True)
+                continue
+            dev_ranges = ranges.setdefault(dev, ([], []))
+            dev_ranges[0].append((dp, de))
+            dev_ranges[1].append((sp, se))
+            seen[(dev, dp)] = (sp, de)
+            group = batched.setdefault((dev, view_dtype), ([], []))
+            group[0].append(dst.view(view_dtype))
+            group[1].append(src.view(view_dtype))
+        cls._launch_grouped_copies(batched=batched)
+
+    @classmethod
+    def _batch_copy_tensors(cls, pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        """按设备与元素字节宽合并连续 CUDA 张量拷贝，严格保持逐张量顺序与逐位一致。
+
+        仅对同设备、同 dtype/shape、双侧连续、按元素字节宽对齐且非复数/量化/``neg`` 的原生
+        ``torch.Tensor`` 经等宽整数视图调用 ``torch._foreach_copy_``；按设备对绝对字节区间
+        ``[data_ptr, data_ptr + nbytes)`` 校验读写依赖（覆盖切片、DLPack、``set_`` 与跨 dtype 别名），
+        无冲突时单设备快路径一次提交，其余场景逐段落盘并回退 ``copy_``；空/单张量走 O(1) 快路径。
+        """
+        if len(pairs) <= 1:
+            if pairs:
+                pairs[0][0].copy_(pairs[0][1], non_blocking=True)
+            return
+        view_map = cls._foreach_view_dtypes()
+        if (
+            cls._is_fast_cuda_batch(pairs=pairs)
+            and not (torch.is_grad_enabled() and any(d.requires_grad or s.requires_grad for d, s in pairs))
+            and cls._try_batch_single_device(pairs=pairs, view_map=view_map)
+        ):
+            return
+        cls._batch_copy_general(pairs=pairs, view_map=view_map)
