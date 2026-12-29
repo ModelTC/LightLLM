@@ -299,7 +299,7 @@ def test_auto_falls_back_to_triton_without_validation(monkeypatch):
 
 def test_decode_priority_puts_fa3_first_with_mtp():
     config = gqa()
-    family = selector._REGISTRY[type(config)]
+    family = selector.get_platform_registry()[type(config)]
     assert family.decode_auto_priority == ("flashinfer", "fa3", "triton")
     assert family.mtp_decode_auto_priority == ("fa3", "flashinfer", "triton")
     assert family.prefill_auto_priority(config) == ("fa3", "flashinfer", "triton")
@@ -365,7 +365,7 @@ def test_every_rank_handles_missing_flashqla(tmp_path, backend):
 
 
 def test_every_registered_backend_runs_in_the_phase_it_is_registered_for():
-    for family in selector._REGISTRY.values():
+    for family in selector.get_platform_registry().values():
         for phase, implementations in family.backend_paths.items():
             for backend_classes in implementations.values():
                 for backend_cls in backend_classes:
@@ -374,9 +374,9 @@ def test_every_registered_backend_runs_in_the_phase_it_is_registered_for():
 
 
 def test_a_backend_registered_for_the_other_phase_is_rejected(monkeypatch):
-    family = selector._REGISTRY[GQAAttConfig]
+    family = selector.get_platform_registry()[GQAAttConfig]
     swapped = dataclasses.replace(family, backend_paths={"decode": family.backend_paths["prefill"]})
-    monkeypatch.setitem(selector._REGISTRY, GQAAttConfig, swapped)
+    monkeypatch.setitem(selector.get_platform_registry(), GQAAttConfig, swapped)
     with pytest.raises(
         TypeError,
         match="TritonGQAPrefillBackend is a prefill backend, registered for decode",
@@ -417,10 +417,10 @@ def test_mla_phases_have_their_own_att_config_types():
     triton = select_backend(decode, "decode", "triton", build_info=build_info(), microbatch_index=0)
     assert type(triton).__name__ == "TritonMLADecodeBackend"
     assert triton.att_config is decode
-    decode_family = selector._REGISTRY[type(decode)]
+    decode_family = selector.get_platform_registry()[type(decode)]
     assert decode_family.mtp_decode_auto_priority == ("fa3", "flashinfer", "triton")
-    assert selector._REGISTRY[type(prefill)].decode_auto_priority == ()
-    assert selector._REGISTRY[type(prefill)].mtp_decode_auto_priority is None
+    assert selector.get_platform_registry()[type(prefill)].decode_auto_priority == ()
+    assert selector.get_platform_registry()[type(prefill)].mtp_decode_auto_priority is None
     with pytest.raises(AssertionError):
         select_backend(prefill, "decode", "triton", build_info=build_info(), microbatch_index=0)
 
@@ -480,7 +480,7 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
         for phase in selector.PHASES
     )
     assert names == expected
-    sparse = selector._REGISTRY[type(config)]
+    sparse = selector.get_platform_registry()[type(config)]
     if rope:
         assert sparse.prefill_auto_priority == ("flashmla_sparse", "flashmla")
     else:
@@ -522,7 +522,7 @@ def test_att_backend_names_each_family_and_phase():
     )
 
     def chosen(phase, att_config):
-        family = selector._REGISTRY[type(att_config)]
+        family = selector.get_platform_registry()[type(att_config)]
         return args.att_backend.get(f"{family.name}.{phase}", "auto")
 
     assert chosen("prefill", gqa()) == "flashinfer"
@@ -578,7 +578,7 @@ def test_gqa_configs_share_the_family_name():
         gqa(kv_quant="int8_group", kv_quant_group_size=32),
         gqa(kv_quant="fp8_per_tensor"),
     )
-    assert {selector._REGISTRY[type(config)].name for config in configs} == {"gqa"}
+    assert {selector.get_platform_registry()[type(config)].name for config in configs} == {"gqa"}
     selector.validate_backend_overrides({"gqa.prefill": "fa3", "gqa.decode": "triton"})
     intx = configs[1]
     with pytest.raises(ValueError, match="not available"):
@@ -625,7 +625,6 @@ def test_platform_registry_mapping_is_decoupled_and_cli_order_independent(monkey
     cuda_registry = selector.get_platform_registry(platform_name="cuda")
     musa_registry = selector.get_platform_registry(platform_name="musa")
     ascend_registry = selector.get_platform_registry(platform_name="ascend")
-    assert cuda_registry is selector._REGISTRY
     assert musa_registry is cuda_registry
     assert ascend_registry is not cuda_registry
 
@@ -694,7 +693,7 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
         dtype=torch.bfloat16,
     )
     args = SimpleNamespace(att_backend={"gdn.prefill": "triton"})
-    family = selector._REGISTRY[type(config)]
+    family = selector.get_platform_registry()[type(config)]
     assert args.att_backend.get(f"{family.name}.prefill", "auto") == "triton"
     assert args.att_backend.get(f"{family.name}.decode", "auto") == "auto"
     validated = record_runtime(monkeypatch, passing=())

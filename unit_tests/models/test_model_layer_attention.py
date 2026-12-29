@@ -30,11 +30,11 @@ def make_model(state, backend="fa3", draft=False):
     from lightllm.common.attention.backend import selector
 
     offered: dict[str, set[str]] = {}
-    for family in selector._REGISTRY.values():
+    for family in selector.get_platform_registry().values():
         for phase, implementations in family.backend_paths.items():
             offered.setdefault(f"{family.name}.{phase}", set()).update(implementations)
     att_backend = {}
-    for family in {item.name for item in selector._REGISTRY.values()} - {"gdn", "kda"}:
+    for family in {item.name for item in selector.get_platform_registry().values()} - {"gdn", "kda"}:
         for phase in ("prefill", "decode"):
             key = f"{family}.{phase}"
             if backend in offered.get(key, ()):
@@ -413,5 +413,5 @@ def test_glm5_kda_layers_follow_the_linear_backend_and_state_mode(
         ssm_dtype=torch.bfloat16,
     )
     assert att_configs(model, layer) == (expected, expected)
-    family = selector._REGISTRY[type(expected)]
+    family = selector.get_platform_registry()[type(expected)]
     assert model.args.att_backend.get(f"{family.name}.prefill", "auto") == prefill_kernel

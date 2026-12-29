@@ -26,11 +26,11 @@ from unit_tests.common.attention.build_info import build_info
 def attention_backends(prefill: str, decode: str | None = None, *, linear: str | None = None) -> dict[str, str]:
     decode_name = prefill if decode is None else decode
     offered: dict[str, set[str]] = {}
-    for family in selector._REGISTRY.values():
+    for family in selector.get_platform_registry().values():
         for phase, implementations in family.backend_paths.items():
             offered.setdefault(f"{family.name}.{phase}", set()).update(implementations)
     names = {}
-    for family_name in {family.name for family in selector._REGISTRY.values()} - {"gdn", "kda"}:
+    for family_name in {family.name for family in selector.get_platform_registry().values()} - {"gdn", "kda"}:
         for phase, name in (("prefill", prefill), ("decode", decode_name)):
             key = f"{family_name}.{phase}"
             if name in offered.get(key, ()):
@@ -262,7 +262,7 @@ def test_layer_family_selects_its_command_line_argument():
     model = fake_model(att_backend={"gqa.prefill": "fa3", "gdn.prefill": "flashqla"})
 
     def chosen(phase, att_config):
-        family = selector._REGISTRY[type(att_config)]
+        family = selector.get_platform_registry()[type(att_config)]
         return model.args.att_backend.get(f"{family.name}.{phase}", "auto")
 
     assert chosen("prefill", gqa()) == "fa3"
@@ -377,7 +377,7 @@ def model_with_fake_backends(monkeypatch):
         "decode": {"fake": (FakeDecode,)},
     }
     monkeypatch.setitem(
-        selector._REGISTRY,
+        selector.get_platform_registry(),
         FakeConfig,
         selector.Family(
             name="fake",

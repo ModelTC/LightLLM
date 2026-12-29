@@ -269,10 +269,3 @@ def validate_backend_overrides(overrides: dict[str, str], *, platform_name: str 
             raise ValueError(f"unknown attention backend key {key!r}; choose from {', '.join(offered)}")
         if name not in offered[key]:
             raise ValueError(f"invalid attention backend {name!r} for {key}; choose from {', '.join(offered[key])}")
-
-
-def __getattr__(name: str) -> Any:
-    """兼容既有单测直接访问 ``selector._REGISTRY``，按需懒加载 CUDA 静态登记表。"""
-    if name == "_REGISTRY":
-        return get_platform_registry(platform_name="cuda")
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
