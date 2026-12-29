@@ -826,12 +826,15 @@ DeepSeek 冗余专家参数
 
     是否通过在线专家使用计数器为 deepseekv3 模型更新冗余专家。
 
-    另外，DeepSeek-V4.1 的 shifted mHC 路径支持通过环境变量 ``LIGHTLLM_MHC_ASYNC_PROJ`` 开启 Decode CUDA Graph
-    内的副流异步投影重叠（遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1`` 启用，默认关闭，
-    修改后需重启服务生效）。启用后，在 ``32 <= tokens <= 256`` 且 ``hidden >= 4096`` 的完整 Decode 捕获图内，主流
-    单遍完成 ``hc_post + pre-mix + RMSNorm`` 并立即启动下一子层计算，同时在独立副流异步执行 DeepGEMM 投影与
-    Sinkhorn 系数计算并在下一 mHC 边界自动汇合（Prefill 分段图与微批交错模式下自动回退同步；8×H100 Decode 实测每轮
-    净省约 ``0.30~0.38 ms``）。
+DeepSeek-V4 环境变量
+--------------------
+
+* ``LIGHTLLM_MHC_ASYNC_PROJ``: 控制 DeepSeek-V4.1 shifted mHC 路径是否在 Decode CUDA Graph 内开启副流异步投影重叠
+  （遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1`` 启用，默认关闭，修改后需重启服务生效）。
+  启用后，在 ``32 <= tokens <= 256`` 且 ``hidden >= 4096`` 的完整 Decode 捕获图内，主流单遍完成
+  ``hc_post + pre-mix + RMSNorm`` 并立即启动下一子层计算，同时在独立副流异步执行 DeepGEMM 投影与 Sinkhorn 系数计算
+  并在下一 mHC 边界自动汇合（Prefill 分段图与微批交错模式下自动回退同步；8×H100 Decode 实测每轮净省约
+  ``0.30~0.38 ms``）。
 
 监控和日志参数
 --------------

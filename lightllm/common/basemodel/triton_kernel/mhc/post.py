@@ -161,14 +161,14 @@ def hc_post(
 
 @triton.jit
 def _hc_post_norm_kernel(
-    x_ptr,
-    r_ptr,
-    mix_ptr,
-    post_ptr,
-    pre_ptr,
-    norm_ptr,
-    updated_ptr,
-    out_ptr,
+    x_ptr: tl.tensor,
+    r_ptr: tl.tensor,
+    mix_ptr: tl.tensor,
+    post_ptr: tl.tensor,
+    pre_ptr: tl.tensor,
+    norm_ptr: tl.tensor,
+    updated_ptr: tl.tensor,
+    out_ptr: tl.tensor,
     HIDDEN: tl.constexpr,
     EPS: tl.constexpr,
     BLOCK_H: tl.constexpr,
