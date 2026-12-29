@@ -15,28 +15,31 @@ def rms_norm_kernel(
     out_row_stride: tl.constexpr,
     out_col_stride: tl.constexpr,
     eps: tl.constexpr,
+    rows,
+    BLOCK_M: tl.constexpr,
     N_COLS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ROUND_NORM_BEFORE_WEIGHT: tl.constexpr,
 ):
     """Rms norm kernel."""
-    prog_id = tl.program_id(0)
+    prog_id = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     offsets = tl.arange(0, BLOCK_N)
+    mask = (prog_id[:, None] < rows) & (offsets[None, :] < N_COLS)
 
     w = tl.load(weight + offsets, mask=offsets < N_COLS, other=0.0)
 
-    x_ptr = input + prog_id * in_row_stride
-    x = tl.load(x_ptr + offsets * in_col_stride, mask=offsets < N_COLS, other=0.0)
+    x_ptr = input + prog_id[:, None] * in_row_stride
+    x = tl.load(x_ptr + offsets[None, :] * in_col_stride, mask=mask, other=0.0)
     xf = x.to(tl.float32)
 
-    var = tl.sum(xf * xf, 0) * float(1.0 / N_COLS)
-    out = xf / tl.sqrt(var + eps)
+    var = tl.sum(xf * xf, 1) * float(1.0 / N_COLS)
+    out = xf / tl.sqrt(var[:, None] + eps)
     if ROUND_NORM_BEFORE_WEIGHT:
         out = out.to(x.dtype)
-    out = (w * out).to(x.dtype)
+    out = (w[None, :] * out).to(x.dtype)
 
-    out_ptr = output + prog_id * out_row_stride
-    tl.store(out_ptr + offsets * out_col_stride, out, mask=offsets < N_COLS)
+    out_ptr = output + prog_id[:, None] * out_row_stride
+    tl.store(out_ptr + offsets[None, :] * out_col_stride, out, mask=mask)
 
 
 def rms_norm(
@@ -70,7 +73,10 @@ def rms_norm(
         output = torch.empty_like(hidden_states)
 
     out_row_stride, out_col_stride = output.stride(0), output.stride(1)
-    grid = (rows,)
+    # Reuse the scale across short rows while limiting the tile to 2048 elements.
+    pack = rows >= 2048 and 32 <= hidden_dim <= 512 and hidden_states.dtype in (torch.float16, torch.bfloat16)
+    block_m = min(16, 2048 // BLOCK_N) if pack else 1
+    grid = (triton.cdiv(rows, block_m),)
     rms_norm_kernel[grid](
         hidden_states,
         weight,
@@ -80,6 +86,8 @@ def rms_norm(
         out_row_stride,
         out_col_stride,
         eps=eps,
+        rows=rows,
+        BLOCK_M=block_m,
         N_COLS=hidden_dim,
         BLOCK_N=BLOCK_N,
         ROUND_NORM_BEFORE_WEIGHT=round_norm_before_weight,
@@ -104,27 +112,37 @@ def qk_rms_norm_kernel(
     output_stride_head,
     output_stride_dim,
     eps: tl.constexpr,
+    HEADS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     token = tl.program_id(0)
-    head = tl.program_id(1)
+    head = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     offsets = tl.arange(0, BLOCK_N)
-    mask = offsets < HEAD_DIM
+    mask = (head[:, None] < HEADS) & (offsets[None, :] < HEAD_DIM)
 
-    input_offset = token * input_stride_token + head * input_stride_head + offsets * input_stride_dim
+    input_offset = (
+        token.to(tl.int64) * input_stride_token
+        + head[:, None] * input_stride_head
+        + offsets[None, :] * input_stride_dim
+    )
     q = tl.load(input + input_offset, mask=mask, other=0.0).to(tl.float32)
     k = tl.load(input + input_offset + input_stride_qkv, mask=mask, other=0.0).to(tl.float32)
-    q_rstd = tl.rsqrt(tl.sum(q * q, axis=0) / HEAD_DIM + eps)
-    k_rstd = tl.rsqrt(tl.sum(k * k, axis=0) / HEAD_DIM + eps)
+    q_rstd = tl.rsqrt(tl.sum(q * q, axis=1) / HEAD_DIM + eps)
+    k_rstd = tl.rsqrt(tl.sum(k * k, axis=1) / HEAD_DIM + eps)
 
     # GLM rounds the normalized value to the input dtype before applying the weight.
-    q = (q * q_rstd).to(input.dtype.element_ty)
-    k = (k * k_rstd).to(input.dtype.element_ty)
-    q = q * tl.load(q_weight + offsets, mask=mask, other=0.0)
-    k = k * tl.load(k_weight + offsets, mask=mask, other=0.0)
+    q = (q * q_rstd[:, None]).to(input.dtype.element_ty)
+    k = (k * k_rstd[:, None]).to(input.dtype.element_ty)
+    q = q * tl.load(q_weight + offsets, mask=offsets < HEAD_DIM, other=0.0)[None, :]
+    k = k * tl.load(k_weight + offsets, mask=offsets < HEAD_DIM, other=0.0)[None, :]
 
-    output_offset = token * output_stride_token + head * output_stride_head + offsets * output_stride_dim
+    output_offset = (
+        token.to(tl.int64) * output_stride_token
+        + head[:, None] * output_stride_head
+        + offsets[None, :] * output_stride_dim
+    )
     tl.store(q_output + output_offset, q, mask=mask)
     tl.store(k_output + output_offset, k, mask=mask)
 
@@ -142,7 +160,15 @@ def qk_rms_norm(input: Tensor, q_weight: Tensor, k_weight: Tensor, eps: float) -
     k_output = torch.empty_like(q_output)
     input_stride_token, input_stride_qkv, input_stride_head, input_stride_dim = input.stride()
     output_stride_token, output_stride_head, output_stride_dim = q_output.stride()
-    qk_rms_norm_kernel[(tokens, heads)](
+    # Keep Q and K in their original packed layout and share weights across heads.
+    pack = (
+        tokens * heads >= 2048
+        and heads >= 8
+        and 32 <= head_dim <= 128
+        and input.dtype in (torch.float16, torch.bfloat16)
+    )
+    block_h = 8 if pack else 1
+    qk_rms_norm_kernel[(tokens, triton.cdiv(heads, block_h))](
         input,
         q_weight,
         k_weight,
@@ -156,6 +182,8 @@ def qk_rms_norm(input: Tensor, q_weight: Tensor, k_weight: Tensor, eps: float) -
         output_stride_head,
         output_stride_dim,
         eps=eps,
+        HEADS=heads,
+        BLOCK_H=block_h,
         HEAD_DIM=head_dim,
         BLOCK_N=triton.next_power_of_2(head_dim),
         num_warps=4,
