@@ -89,7 +89,8 @@ def load_tower(module: nn.Module, directory: str, vision: bool, rank: int, world
                 dtype = value.dtype
                 if value.is_floating_point():
                     fp32 = (".attn_hc.", ".ffn_hc.", "hc_head.", ".mlp.gate.", ".sinks", ".key_compressor.")
-                    dtype = torch.float32 if any(key in target for key in fp32) else torch.bfloat16
+                    keep_fp32 = target == "lm_head.weight" or any(key in target for key in fp32)
+                    dtype = torch.float32 if keep_fp32 else torch.bfloat16
                 value = value.to(device="cuda", dtype=dtype).contiguous()
                 path, field = target.rsplit(".", 1)
                 parent = module.get_submodule(path)

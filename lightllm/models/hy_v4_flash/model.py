@@ -173,8 +173,9 @@ class HyV4FlashTpPartModel(TpPartBaseModel):
             return_dict=True,
         )
         hidden = result.last_hidden_state[0]
-        logits = self.text.lm_head(hidden if prompt else hidden[-1:])
-        return logits.float()
+        # 与官方 HYV4FlashForConditionalGeneration 一致，输出投影在 FP32 下完成。
+        logits = self.text.lm_head((hidden if prompt else hidden[-1:]).float())
+        return logits
 
     def _image_positions(self, ids: torch.Tensor, start: int, position_ids: torch.Tensor, images: list[dict]) -> None:
         end = start + len(ids)

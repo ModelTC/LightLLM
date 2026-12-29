@@ -90,7 +90,7 @@ def test_hy_matches_full_transformers_prefill_chunk_decode():
     model = cls.__new__(cls)
     model.config = dict(cfg.to_dict(), compressed_indexer_compress_ratio=4)
     model.text = hy.HYV4FlashTextModel(config=cfg).cuda().bfloat16().eval()
-    model.text.lm_head = torch.nn.Linear(48, 256, bias=False, device="cuda", dtype=torch.bfloat16)
+    model.text.lm_head = torch.nn.Linear(48, 256, bias=False, device="cuda", dtype=torch.float32)
     model.hy_config = SimpleNamespace(image_token_id=1, video_token_id=2)
     model.args = SimpleNamespace(enable_prefill_decode_mixed=False)
     model.return_all_prompt_logics = True
@@ -100,7 +100,7 @@ def test_hy_matches_full_transformers_prefill_chunk_decode():
     )
     ids = torch.randint(3, 256, (2, 19), device="cuda")
     reference = model.text(input_ids=ids, use_cache=False)
-    expected = model.text.lm_head(reference.last_hidden_state).float()
+    expected = model.text.lm_head(reference.last_hidden_state.float())
     for start, end in [(0, 3), (3, 14), (14, 16), (16, 17), (17, 18), (18, 19)]:
         length = end - start
         prefill = length > 1
