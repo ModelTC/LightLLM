@@ -47,6 +47,7 @@ def attention_backends(prefill: str, decode: str | None = None, *, linear: str |
 def start_args(**overrides):
     args = dict(
         att_backend=attention_backends(prefill="triton"),
+        hardware_platform="cuda",
         mtp_step=0,
         enable_ep_moe=False,
         page_size=16,

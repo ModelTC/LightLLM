@@ -5,10 +5,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from lightllm.common.attention.backend import selector
-from lightllm.common.attention.backend.backend import DecodeAttentionBackend, PrefillAttentionBackend
-from lightllm.common.attention.backend.backends.gqa.gqa_intxkv import IntXKVAttConfig
-from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttConfig
 import lightllm.platform as platform_pkg
 from lightllm.platform import ops as ops_mod
 from lightllm.platform.backend import (
@@ -27,7 +23,6 @@ from lightllm.platform.backends.musa.runtime import MusaRuntime
 from lightllm.platform.ops import OpDispatcher, platform_op
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs.start_args_type import StartArgs
-from unit_tests.common.attention.build_info import build_info, gqa_att
 
 
 def test_cli_hardware_platform_and_extra_plugins_roundtrip():
@@ -160,9 +155,6 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
 
 
 def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugins(monkeypatch):
-    monkeypatch.setattr(target=selector, name="_REGISTRY", value=dict(selector._REGISTRY))
-    monkeypatch.setattr(target=selector, name="runtime_is_available", value=lambda **kwargs: True)
-
     init_count = 0
     extra_loaded_count = 0
     available = False
@@ -211,13 +203,6 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugins(monkeypa
             assert raw_names == "ascend_fast"
             extra_loaded_count += 1
             e2e_act.register(platforms=("ascend",), replace=True)(lambda x: f"fast_ascend_act:{x}")
-            selector.register_attention_backend(
-                att_config_cls=GQAAttConfig,
-                phase="prefill",
-                name="ascend_fa",
-                backend_classes=_FakePrefillAttentionBackend,
-                prepend_auto_priority=True,
-            )
 
         e2e_norm.register(platforms=("ascend",))(lambda x: f"ascend_norm:{x}")
         e2e_act.register(platforms=("ascend",))(lambda x: f"ascend_act:{x}")
@@ -265,158 +250,8 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugins(monkeypa
         assert e2e_norm(4) == "ascend_norm:4"
         assert e2e_act(4) == "fast_ascend_act:4"
         assert e2e_fallback(4) == "all_fallback:4"
-
-        # 验证扩展插件注册的 Attention Backend 直接进入 BackendSelector
-        gqa_cfg = gqa_att(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
-        args = SimpleNamespace(att_backend={}, mtp_step=0, enable_ep_moe=False)
-        selected = selector.BackendSelector(args, build_info=build_info()).select(
-            att_config=gqa_cfg,
-            phase="prefill",
-            microbatch_index=0,
-        )
-        assert isinstance(selected, _FakePrefillAttentionBackend)
     finally:
         platform_pkg.get_hardware_backend.cache_clear()
-
-
-def test_register_attention_backend_in_selector(monkeypatch):
-    monkeypatch.setattr(selector, "_REGISTRY", dict(selector._REGISTRY))
-    monkeypatch.setattr(selector, "runtime_is_available", lambda **kwargs: True)
-
-    gqa_cfg = gqa_att(num_heads=8, num_kv_heads=2, head_dim=64, dtype=torch.bfloat16)
-    gqa_bidir_cfg = gqa_att(
-        num_heads=8,
-        num_kv_heads=2,
-        head_dim=64,
-        dtype=torch.bfloat16,
-        bidirectional_image_spans=True,
-    )
-
-    # 1. 注册到带 Callable auto priority 的 GQAAttConfig prefill
-    selector.register_attention_backend(
-        att_config_cls=GQAAttConfig,
-        phase="prefill",
-        name="custom_fa",
-        backend_classes=_FakePrefillAttentionBackend,
-        prepend_auto_priority=True,
-    )
-    family = selector._REGISTRY[GQAAttConfig]
-    assert family.prefill_auto_priority(gqa_cfg)[0] == "custom_fa"
-    assert family.prefill_auto_priority(att_config=gqa_bidir_cfg)[0] == "custom_fa"
-    selector.validate_backend_overrides(overrides={"gqa.prefill": "custom_fa"})
-
-    args_auto = SimpleNamespace(att_backend={}, mtp_step=0, enable_ep_moe=False)
-    selected_auto = selector.BackendSelector(args_auto, build_info=build_info()).select(
-        att_config=gqa_cfg,
-        phase="prefill",
-        microbatch_index=0,
-    )
-    assert isinstance(selected_auto, _FakePrefillAttentionBackend)
-
-    args_explicit = SimpleNamespace(att_backend={"gqa.prefill": "custom_fa"}, mtp_step=0, enable_ep_moe=False)
-    selected_explicit = selector.BackendSelector(args_explicit, build_info=build_info()).select(
-        att_config=gqa_cfg,
-        phase="prefill",
-        microbatch_index=0,
-    )
-    assert isinstance(selected_explicit, _FakePrefillAttentionBackend)
-
-    # 2. 注册到带 tuple priority + mtp_decode_auto_priority 的 GQAAttConfig decode
-    selector.register_attention_backend(
-        att_config_cls=GQAAttConfig,
-        phase="decode",
-        name="custom_decode",
-        backend_classes=(_FakeDecodeAttentionBackend,),
-        prepend_auto_priority=True,
-        prepend_mtp_decode_auto_priority=True,
-    )
-    args_mtp = SimpleNamespace(att_backend={}, mtp_step=2, enable_ep_moe=False)
-    selected_mtp = selector.BackendSelector(args_mtp, build_info=build_info()).select(
-        att_config=gqa_cfg,
-        phase="decode",
-        microbatch_index=0,
-    )
-    assert isinstance(selected_mtp, _FakeDecodeAttentionBackend)
-
-    # 3. 注册到 mtp_decode_auto_priority=None 的族（IntXKVAttConfig）且去重
-    selector.register_attention_backend(
-        att_config_cls=IntXKVAttConfig,
-        phase="decode",
-        name="custom_intx",
-        backend_classes=_FakeDecodeAttentionBackend,
-        prepend_auto_priority=True,
-        prepend_mtp_decode_auto_priority=True,
-    )
-    intx_family = selector._REGISTRY[IntXKVAttConfig]
-    assert intx_family.decode_auto_priority == ("custom_intx", "triton")
-    assert intx_family.mtp_decode_auto_priority == ("custom_intx", "triton")
-
-    # 4. 重复注册默认拒绝，显式 replace=True 允许替换
-    with pytest.raises(ValueError, match="already registered"):
-        selector.register_attention_backend(
-            att_config_cls=GQAAttConfig,
-            phase="prefill",
-            name="custom_fa",
-            backend_classes=_FakePrefillAttentionBackend,
-        )
-    selector.register_attention_backend(
-        att_config_cls=GQAAttConfig,
-        phase="prefill",
-        name="custom_fa",
-        backend_classes=_FakePrefillAttentionBackendV2,
-        replace=True,
-    )
-    replaced = selector.BackendSelector(args_explicit, build_info=build_info()).select(
-        att_config=gqa_cfg,
-        phase="prefill",
-        microbatch_index=0,
-    )
-    assert isinstance(replaced, _FakePrefillAttentionBackendV2)
-
-    # 5. 非法入参校验
-    with pytest.raises(ValueError, match="phase must be one of"):
-        selector.register_attention_backend(
-            att_config_cls=GQAAttConfig,
-            phase="invalid",
-            name="x",
-            backend_classes=_FakePrefillAttentionBackend,
-        )
-    with pytest.raises(KeyError, match="is not registered"):
-        selector.register_attention_backend(
-            att_config_cls=object,
-            phase="prefill",
-            name="x",
-            backend_classes=_FakePrefillAttentionBackend,
-        )
-    with pytest.raises(ValueError, match="cannot be 'auto'"):
-        selector.register_attention_backend(
-            att_config_cls=GQAAttConfig,
-            phase="prefill",
-            name="auto",
-            backend_classes=_FakePrefillAttentionBackend,
-        )
-    with pytest.raises(ValueError, match="prepend_mtp_decode_auto_priority"):
-        selector.register_attention_backend(
-            att_config_cls=GQAAttConfig,
-            phase="prefill",
-            name="x",
-            backend_classes=_FakePrefillAttentionBackend,
-            prepend_mtp_decode_auto_priority=True,
-        )
-    with pytest.raises(ValueError, match="non-empty"):
-        selector.register_attention_backend(
-            att_config_cls=GQAAttConfig,
-            phase="prefill",
-            name="x",
-            backend_classes=(),
-        )
-    with pytest.raises(TypeError, match="PrefillAttentionBackend"):
-        selector.register_attention_backend(
-            att_config_cls=GQAAttConfig,
-            phase="prefill",
-            name="wrong_base",
-            backend_classes=_FakeDecodeAttentionBackend,
-        )
 
 
 def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
@@ -657,26 +492,6 @@ def test_platform_package_has_no_upward_imports_or_module_globals():
 
     assert import_violations == [], f"Layer-0 lightllm/platform must not import upper layers: {import_violations}"
     assert global_violations == [], f"lightllm/platform must not define module-level globals: {global_violations}"
-
-
-class _FakePrefillAttentionBackend(PrefillAttentionBackend):
-    def create_att_metadata(self, infer_state):
-        return None
-
-    def forward(self, infer_state, att_metadata, att_inputs, out, alloc_func=torch.empty):
-        return out
-
-
-class _FakePrefillAttentionBackendV2(_FakePrefillAttentionBackend):
-    pass
-
-
-class _FakeDecodeAttentionBackend(DecodeAttentionBackend):
-    def create_att_metadata(self, infer_state):
-        return None
-
-    def forward(self, infer_state, att_metadata, att_inputs, out, alloc_func=torch.empty):
-        return out
 
 
 class _FakeRuntime(HardwareBackendRuntime):

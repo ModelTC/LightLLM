@@ -63,6 +63,7 @@ def test_selector_builds_a_new_instance_on_every_call():
         att_backend={"gqa.prefill": "triton", "gqa.decode": "triton"},
         mtp_step=0,
         enable_ep_moe=False,
+        hardware_platform="cuda",
     )
     selection = selector.BackendSelector(args, build_info=build_info())
     config = gqa()
@@ -91,6 +92,7 @@ def test_selector_applies_model_policy_to_auto(monkeypatch, mtp_step, ep, expect
         att_backend={},
         mtp_step=mtp_step,
         enable_ep_moe=ep,
+        hardware_platform="cuda",
     )
     validated = record_runtime(monkeypatch)
     selection = selector.BackendSelector(args, build_info=build_info())
@@ -617,6 +619,58 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
             parser.parse_args(["--att_backend", *bad])
 
 
+def test_platform_registry_mapping_is_decoupled_and_cli_order_independent(monkeypatch):
+    from lightllm.server.api_cli import make_argument_parser
+
+    cuda_registry = selector.get_platform_registry(platform_name="cuda")
+    musa_registry = selector.get_platform_registry(platform_name="musa")
+    ascend_registry = selector.get_platform_registry(platform_name="ascend")
+    assert cuda_registry is selector._REGISTRY
+    assert musa_registry is cuda_registry
+    assert ascend_registry is not cuda_registry
+
+    with pytest.raises(ValueError, match="Unsupported hardware platform"):
+        selector.get_platform_registry(platform_name="missing_hw")
+
+    # 1. 空 Ascend 静态表时，选择与校验均明确拒绝且不影响 CUDA 表
+    with pytest.raises(AssertionError):
+        select_backend(gqa(), "prefill", "auto", build_info=build_info(), hardware_platform="ascend")
+    with pytest.raises(ValueError, match="unknown attention backend key 'gqa.prefill'"):
+        selector.validate_backend_overrides({"gqa.prefill": "fa3"}, platform_name="ascend")
+
+    # 2. 在 Ascend 静态表中登记独立实现及专属兜底，验证解耦选择与 CLI 参数顺序无关
+    class _FakeAscendPrefillBackend(PrefillAttentionBackend):
+        def create_att_metadata(self, infer_state):
+            return None
+
+        def forward(self, infer_state, att_metadata, att_inputs, out, alloc_func=torch.empty):
+            return out
+
+    ascend_family = selector.Family(
+        name="gqa",
+        backend_paths={"prefill": {"ascend_fa": (_FakeAscendPrefillBackend,)}},
+        prefill_auto_priority=("ascend_fa",),
+        decode_auto_priority=(),
+    )
+    monkeypatch.setitem(ascend_registry, GQAAttConfig, ascend_family)
+
+    chosen = select_backend(gqa(), "prefill", "auto", build_info=build_info(), hardware_platform="ascend")
+    assert isinstance(chosen, _FakeAscendPrefillBackend)
+
+    # --att_backend 与 --hardware_platform 无论先后顺序，均按 ascend 静态表校验
+    parser = make_argument_parser()
+    parsed_a = parser.parse_args(["--hardware_platform", "ascend", "--att_backend", "gqa.prefill=ascend_fa"])
+    parsed_b = parser.parse_args(["--att_backend", "gqa.prefill=ascend_fa", "--hardware_platform", "ascend"])
+    assert parsed_a.att_backend == {"gqa.prefill": "ascend_fa"}
+    assert parsed_b.att_backend == {"gqa.prefill": "ascend_fa"}
+
+    # CUDA 专属实现名在 ascend 平台上无论顺序均被拒绝
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--att_backend", "gqa.prefill=fa3", "--hardware_platform", "ascend"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--hardware_platform", "ascend", "--att_backend", "gqa.prefill=fa3"])
+
+
 @pytest.mark.parametrize(
     "replay, prefill, tried, decode",
     [
@@ -684,7 +738,14 @@ def test_importing_the_selector_does_not_import_optional_operators():
     root = Path(__file__).resolve().parents[3]
     script = """
 import sys
-import lightllm.common.attention.backend.selector
+import lightllm.common.attention.backend.selector as selector
+# 仅导入 selector 或查询非 CUDA 平台表时，不得提前导入 CUDA 登记表
+selector.get_platform_registry(platform_name="ascend")
+assert "lightllm.common.attention.backend.registries.cuda" not in sys.modules
+assert "lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_prefill" not in sys.modules
+
+# 按需加载 CUDA 登记表后，直接引用 backend 类但仍不得提前导入可选算子库
+selector.get_platform_registry(platform_name="cuda")
 optional = [
     name
     for name in ("flashinfer", "flash_attn", "flash_mla", "flash_qla", "flash_kda", "sgl_kernel")

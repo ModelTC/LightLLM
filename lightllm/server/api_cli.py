@@ -1111,7 +1111,22 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def make_argument_parser() -> argparse.ArgumentParser:
-    return add_cli_args(argparse.ArgumentParser())
+    return add_cli_args(_LightLLMArgumentParser())
+
+
+class _LightLLMArgumentParser(argparse.ArgumentParser):
+    """在全部命令行参数解析完毕后再按 ``--hardware_platform`` 校验 ``--att_backend``，消除参数先后顺序依赖。"""
+
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, remaining = super().parse_known_args(args=args, namespace=namespace)
+        if parsed.att_backend:
+            from lightllm.common.attention.backend.selector import validate_backend_overrides
+
+            try:
+                validate_backend_overrides(overrides=parsed.att_backend, platform_name=parsed.hardware_platform)
+            except ValueError as error:
+                self.error(str(error))
+        return parsed, remaining
 
 
 class _AttentionBackendOverrides(argparse.Action):
@@ -1132,8 +1147,6 @@ class _AttentionBackendOverrides(argparse.Action):
     """
 
     def __call__(self, parser, namespace, values, option_string=None):
-        from lightllm.common.attention.backend.selector import validate_backend_overrides
-
         # 命令行上可以写多次 --att_backend，后一次接在已经收下的字典后面。
         collected = dict(getattr(namespace, self.dest) or {})
         for entry in values:
@@ -1144,8 +1157,11 @@ class _AttentionBackendOverrides(argparse.Action):
             if family_phase in collected:
                 raise argparse.ArgumentError(self, f"duplicate attention backend key {family_phase!r}")
             collected[family_phase] = name
-        try:
-            validate_backend_overrides(collected)
-        except ValueError as error:
-            raise argparse.ArgumentError(self, str(error)) from error
+        if not isinstance(parser, _LightLLMArgumentParser):
+            from lightllm.common.attention.backend.selector import validate_backend_overrides
+
+            try:
+                validate_backend_overrides(overrides=collected, platform_name=namespace.hardware_platform)
+            except ValueError as error:
+                raise argparse.ArgumentError(self, str(error)) from error
         setattr(namespace, self.dest, collected)

@@ -41,6 +41,7 @@ def make_model(state, backend="fa3", draft=False):
                 att_backend[key] = backend
     args = SimpleNamespace(
         att_backend=att_backend,
+        hardware_platform="cuda",
         mtp_step=1 if draft else 0,
         enable_ep_moe=False,
         page_size=1,
