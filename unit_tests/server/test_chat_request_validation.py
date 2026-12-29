@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lightllm.models.deepseek_v41.tokenizer import DeepSeekV41Tokenizer
-from lightllm.server import api_http, build_prompt
+from lightllm.server import api_http, api_openai, build_prompt
 from lightllm.server.core.objs import FinishStatus, StartArgs
 from lightllm.utils.envs_utils import get_env_start_args
 
@@ -159,3 +159,50 @@ def test_max_choices_with_replayed_tool_call(chat_service):
     assert response.json()["model"] == "test"
     assert [choice["index"] for choice in response.json()["choices"]] == list(range(8))
     assert encoder.call_args.args[0][1]["tool_calls"][0]["function"]["name"] == "f"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_plain_chat_does_not_scan_history(chat_service, monkeypatch, stream):
+    client, _, _ = chat_service
+    count = Mock(return_value=0)
+    monkeypatch.setattr(api_openai, "_get_history_tool_calls_cnt", count)
+    response = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "Hi"}], "stream": stream, "tool_choice": "none"},
+    )
+    assert response.status_code == 200, response.text
+    count.assert_not_called()
+
+
+@pytest.mark.parametrize("parser", ["kimi_k2", "glm47"])
+def test_tool_history_is_shared_by_choices_only_for_kimi(chat_service, monkeypatch, parser):
+    client, _, _ = chat_service
+    count = Mock(return_value=5)
+    monkeypatch.setattr(api_openai, "_get_history_tool_calls_cnt", count)
+    monkeypatch.setattr(api_openai, "TOOLS_TAG_LIST", ["OK"])
+    monkeypatch.setattr(api_http.g_objs.args, "tool_call_parser", parser)
+    calls = [SimpleNamespace(name="lookup", tool_index=i, parameters="{}") for i in range(2)]
+    factory = Mock()
+    factory.return_value.parse_non_stream.return_value = ("", calls)
+    monkeypatch.setattr(api_openai, "FunctionCallParser", factory)
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}],
+            "tool_choice": "auto",
+            "thinking": {"type": "disabled"},
+            "n": 2,
+        },
+    )
+    assert response.status_code == 200, response.text
+    choices = response.json()["choices"]
+    assert len(choices) == 2
+    for choice in choices:
+        ids = [call["id"] for call in choice["message"]["tool_calls"]]
+        if parser == "kimi_k2":
+            assert ids == ["functions.lookup:5", "functions.lookup:6"]
+            count.assert_called_once()
+        else:
+            assert len(set(ids)) == 2 and all(item.startswith("call_") for item in ids)
+            count.assert_not_called()
