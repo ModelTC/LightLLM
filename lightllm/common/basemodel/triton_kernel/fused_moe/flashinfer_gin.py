@@ -15,8 +15,9 @@ from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel im
     lightllm_per_token_group_quant_fp8,
 )
 from lightllm.common.quantization.flashinfer_fp4_moe import (
-    FLASHINFER_SM90_FP4_MOE_METHODS,
-    _FP4_CONVERT_GPU_LOCK,
+    FLASHINFER_SM90_MXFP4_MOE_METHOD,
+    FLASHINFER_SM90_NVFP4_MOE_METHOD,
+    FlashInferSm90Fp4MoeQuantizationMethod,
     fold_nvfp4_scales,
     interleave_fp4_fp8,
     interleave_gate_up_8,
@@ -76,6 +77,7 @@ def init_flashinfer_gin_for_ep(
     capacity = select_gin_capacity(run_mode=args.run_mode)
 
     if fp4_mode is not None:
+        expected_quant = FLASHINFER_SM90_NVFP4_MOE_METHOD if fp4_mode == "nvfp4" else FLASHINFER_SM90_MXFP4_MOE_METHOD
         if not (
             is_sm90_gpu()
             and args.nnodes == 1
@@ -83,8 +85,7 @@ def init_flashinfer_gin_for_ep(
             and args.tp == args.dp == global_world_size
             and args.run_mode in ("prefill", "decode", "normal")
             and redundancy_num == 0
-            and bool(expert_quant_method_names)
-            and expert_quant_method_names <= FLASHINFER_SM90_FP4_MOE_METHODS
+            and expert_quant_method_names == {expected_quant}
             and (n_routed_experts, num_experts_per_tok, hidden_size, moe_intermediate_size) == (384, 6, 5120, 2304)
         ):
             raise RuntimeError(
@@ -94,6 +95,7 @@ def init_flashinfer_gin_for_ep(
             )
         group_manager.ep_buffer = None
         group_manager.ep_mega_moe_buffer = None
+        group_manager.ep_non_overlap_num_sms = None
         group_manager._set_num_sms_for_deep_gemm(0)
         group_manager.fi_gin = FlashInferGin(capacity=capacity, role=args.run_mode, fp4_mode=fp4_mode)
         if args.mtp_mode == "dspark" and args.run_mode != "prefill":
@@ -149,9 +151,18 @@ def stage_fp4_megamoe_inputs(
     """Stage BF16 activations & routing into SM90 FP4 MegaMoE symmetric buffer in 1 kernel."""
     n, hidden = x.shape
     capacity = buf.x.shape[0]
+    assert kperm in (0, 32, 64), f"Unsupported NVFP4 kperm={kperm}; expected 0, 32, or 64"
+    assert kperm == 0 or hidden % kperm == 0, f"hidden={hidden} must be divisible by kperm={kperm}"
     if n == 0:
         buf.topk_idx.fill_(-1)
         return
+    assert (
+        ids.stride(1) == 1
+        and weights.stride(1) == 1
+        and buf.x_sf.stride(1) == 1
+        and buf.topk_idx.stride(1) == 1
+        and buf.topk_weights.stride(1) == 1
+    ), "stage_fp4_megamoe_inputs requires unit inner stride for routing and scale tensors"
     topk = ids.shape[1]
     block_topk = triton.next_power_of_2(topk)
     if kperm == 0 and hidden == 5120 and x.stride(1) == 1 and buf.x.stride(1) == 1:
@@ -355,12 +366,12 @@ class FlashInferGin:
         if hasattr(w13, "_fi_gin_weights"):
             return
         if self.fp4_mode == "mxfp4":
-            with _FP4_CONVERT_GPU_LOCK:
+            with FlashInferSm90Fp4MoeQuantizationMethod.convert_gpu_lock:
                 if not hasattr(w13, "_fi_gin_weights"):
                     self._prepare_mxfp4(w13=w13, w2=w2)
             return
         if self.fp4_mode == "nvfp4":
-            with _FP4_CONVERT_GPU_LOCK:
+            with FlashInferSm90Fp4MoeQuantizationMethod.convert_gpu_lock:
                 if not hasattr(w13, "_fi_gin_weights"):
                     self._prepare_nvfp4(w13=w13, w2=w2)
             return
@@ -564,9 +575,11 @@ class FlashInferGin:
             s = interleave_gate_up_8(tensor=s, intermediate=2304)
             if kperm:
                 s = nvfp4_swap_kperm_scale_pairs(s)
-            gate_up[b:e].copy_(interleave_fp4_fp8(p))
-            fc1_sf[b:e].copy_(fold_nvfp4_scales(s))
-            del p, s
+            p_interleaved = interleave_fp4_fp8(p)
+            gate_up[b:e].copy_(p_interleaved)
+            s_folded = fold_nvfp4_scales(s)
+            fc1_sf[b:e].copy_(s_folded)
+            del p, s, p_interleaved, s_folded
 
         fc2_sf = s2.view(local, 80, 18, 32, 16)
         for b in range(0, local, prep_chunk):
@@ -576,9 +589,11 @@ class FlashInferGin:
             if kperm:
                 p = nvfp4_kperm_payload(payload=p, kperm=kperm)
                 s = nvfp4_swap_kperm_scale_pairs(s)
-            down[b:e].copy_(interleave_fp4_fp8(p))
-            fc2_sf[b:e].copy_(fold_nvfp4_scales(s))
-            del p, s
+            p_interleaved = interleave_fp4_fp8(p)
+            down[b:e].copy_(p_interleaved)
+            s_folded = fold_nvfp4_scales(s)
+            fc2_sf[b:e].copy_(s_folded)
+            del p, s, p_interleaved, s_folded
 
         w13.weight_scale = fc1_sf
         w2.weight_scale = fc2_sf
@@ -737,24 +752,24 @@ def _ensure_single_node_symm_shim(capacity: int) -> None:
 
 @triton.jit(do_not_specialize=["num_tokens", "capacity"])
 def _stage_fp4_megamoe_inputs_kernel(
-    x_ptr,
-    x_stride_m,
-    x_stride_k,
-    x_q_ptr,
-    x_q_stride_m,
-    x_q_stride_k,
-    x_sf_ptr,
-    x_sf_stride_m,
-    topk_ids_ptr,
-    topk_ids_stride_m,
-    topk_weights_ptr,
-    topk_weights_stride_m,
-    topk_idx_out_ptr,
-    topk_idx_out_stride_m,
-    topk_weights_out_ptr,
-    topk_weights_out_stride_m,
-    num_tokens,
-    capacity,
+    x_ptr: tl.tensor,
+    x_stride_m: tl.int64,
+    x_stride_k: tl.int64,
+    x_q_ptr: tl.tensor,
+    x_q_stride_m: tl.int64,
+    x_q_stride_k: tl.int64,
+    x_sf_ptr: tl.tensor,
+    x_sf_stride_m: tl.int64,
+    topk_ids_ptr: tl.tensor,
+    topk_ids_stride_m: tl.int64,
+    topk_weights_ptr: tl.tensor,
+    topk_weights_stride_m: tl.int64,
+    topk_idx_out_ptr: tl.tensor,
+    topk_idx_out_stride_m: tl.int64,
+    topk_weights_out_ptr: tl.tensor,
+    topk_weights_out_stride_m: tl.int64,
+    num_tokens: int,
+    capacity: int,
     HIDDEN: tl.constexpr,
     BLOCK_H: tl.constexpr,
     TOPK: tl.constexpr,
@@ -840,22 +855,22 @@ def _stage_fp4_megamoe_inputs_kernel(
 
 @triton.jit(do_not_specialize=["num_tokens", "capacity"])
 def _stage_fp4_megamoe_inputs_5120_kernel(
-    x_ptr,
-    x_stride_m,
-    x_q_ptr,
-    x_q_stride_m,
-    x_sf_ptr,
-    x_sf_stride_m,
-    topk_ids_ptr,
-    topk_ids_stride_m,
-    topk_weights_ptr,
-    topk_weights_stride_m,
-    topk_idx_out_ptr,
-    topk_idx_out_stride_m,
-    topk_weights_out_ptr,
-    topk_weights_out_stride_m,
-    num_tokens,
-    capacity,
+    x_ptr: tl.tensor,
+    x_stride_m: tl.int64,
+    x_q_ptr: tl.tensor,
+    x_q_stride_m: tl.int64,
+    x_sf_ptr: tl.tensor,
+    x_sf_stride_m: tl.int64,
+    topk_ids_ptr: tl.tensor,
+    topk_ids_stride_m: tl.int64,
+    topk_weights_ptr: tl.tensor,
+    topk_weights_stride_m: tl.int64,
+    topk_idx_out_ptr: tl.tensor,
+    topk_idx_out_stride_m: tl.int64,
+    topk_weights_out_ptr: tl.tensor,
+    topk_weights_out_stride_m: tl.int64,
+    num_tokens: int,
+    capacity: int,
     TOPK: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
     TAIL_ROWS: tl.constexpr,

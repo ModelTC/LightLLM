@@ -34,9 +34,6 @@ FLASHINFER_SM90_MXFP4_MOE_METHOD = "flashinfer-sm90-mxfp4-moe"
 FLASHINFER_SM90_NVFP4_MOE_METHOD = "flashinfer-sm90-nvfp4-moe"
 FLASHINFER_SM90_FP4_MOE_METHODS = frozenset((FLASHINFER_SM90_MXFP4_MOE_METHOD, FLASHINFER_SM90_NVFP4_MOE_METHOD))
 
-# 进程级加载锁：多线程 safetensors 加载时串行化 GPU 反量化/重定量临时显存，将峰值控制在 <160 MB。
-_FP4_CONVERT_GPU_LOCK = threading.Lock()
-
 
 @torch.no_grad()
 def dequant_fp8_b128(weight_fp8: torch.Tensor, scale: torch.Tensor, block_size: int = 128) -> torch.Tensor:
@@ -116,7 +113,7 @@ def interleave_fp4_fp8(payload: torch.Tensor) -> torch.Tensor:
     w = c.permute(0, 1, 5, 3, 4, 6, 2, 7).contiguous()
     lo = w[..., 0, :]
     hi = w[..., 1, :]
-    all8 = w.reshape(*w.shape[:-2], 8)
+    all8 = w.reshape(w.shape[:-2] + (8,))
     even_mag = all8[..., 0::2] & 7
     odd_mag = all8[..., 1::2] & 7
     lo_sign = lo & 8
@@ -191,7 +188,7 @@ def nvfp4_kperm_tensor(tensor: torch.Tensor, dim: int, kperm: int) -> torch.Tens
     sizes, order = kperm_factors[kperm]
     dim %= tensor.ndim
     length = tensor.shape[dim]
-    split = tensor.reshape(*tensor.shape[:dim], length // kperm, *sizes, *tensor.shape[dim + 1 :])
+    split = tensor.reshape(tensor.shape[:dim] + (length // kperm,) + sizes + tensor.shape[dim + 1 :])
     first = dim + 1
     dims = list(range(split.ndim))
     dims[first : first + 4] = [first + f for f in order]
@@ -236,8 +233,10 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
 
     fp4_mode: str = "mxfp4"
     block_size: int = 32
+    # 进程级加载锁：多线程 safetensors 加载与预处理时串行化 GPU 临时显存，将峰值控制在 <160 MB。
+    convert_gpu_lock: threading.Lock = threading.Lock()
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.weight_suffix = "weight"
         self.weight_scale_suffix = "scale"
@@ -262,49 +261,6 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
     ) -> torch.Tensor:
         raise NotImplementedError(f"{self.method_name} only supports routed MoE execution via FlashInfer MegaMoE")
 
-    def _check_weight_need_quanted(self, weight: torch.Tensor) -> bool:
-        return False
-
-    def _create_weight(
-        self,
-        out_dims: Union[int, List[int]],
-        in_dim: int,
-        dtype: torch.dtype,
-        device_id: int,
-        num_experts: int = 1,
-    ) -> Tuple[WeightPack, List[WeightPack]]:
-        if isinstance(out_dims, int):
-            out_dims = [out_dims]
-        out_dim = sum(out_dims)
-        if in_dim % self.block_size != 0 or in_dim % 2 != 0:
-            raise ValueError(f"{self.method_name} requires in_dim divisible by {self.block_size}, got {in_dim}")
-        expert_prefix = (num_experts,) if num_experts > 1 else ()
-        device = f"cuda:{device_id}"
-        weight = torch.empty(expert_prefix + (out_dim, in_dim // 2), dtype=torch.uint8, device=device)
-        weight_scale = torch.empty(
-            expert_prefix + (out_dim, in_dim // self.block_size), dtype=torch.uint8, device=device
-        )
-        global_scale = None
-        global_scale_loaded = None
-        if self.fp4_mode == "nvfp4":
-            # 二级 per-expert global scale 直接挂在 WeightPack 上，防止权重整理或迁移时遗漏。
-            global_scale = torch.zeros((num_experts,), dtype=torch.float32, device=device)
-            global_scale_loaded = [False] * num_experts
-        mm_param = WeightPack(
-            weight=weight,
-            weight_scale=weight_scale,
-            global_scale=global_scale,
-            global_scale_loaded=global_scale_loaded,
-        )
-        mm_param_list = self._split_weight_pack(
-            mm_param,
-            weight_out_dims=out_dims,
-            weight_split_dim=-2,
-            weight_scale_out_dims=out_dims,
-            weight_scale_split_dim=-2,
-        )
-        return mm_param, mm_param_list
-
     @torch.no_grad()
     def convert_fp8_b128_expert_weights(
         self,
@@ -314,7 +270,7 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
         pending: Dict[str, torch.Tensor],
         lock: threading.Lock,
         fp8_block_size: int = 128,
-    ) -> List[str]:
+    ) -> None:
         """Intercept local FP8-B128 expert tensors in ``weights`` and quantize to compact FP4.
 
         Loads converted FP4 payload and scales directly into ``experts_weight``
@@ -345,7 +301,7 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
             touched_experts.add(eid)
 
         if not touched_experts:
-            return []
+            return
 
         experts_lock = experts_weight.lock
         row_slicer = experts_weight.row_slicer
@@ -387,7 +343,7 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
                     if pair is None:
                         continue
                     w_cpu, s_cpu = pair
-                    with _FP4_CONVERT_GPU_LOCK:
+                    with self.convert_gpu_lock:
                         w_f32 = dequant_fp8_b128(
                             weight_fp8=w_cpu.to(device, non_blocking=True),
                             scale=s_cpu.to(device, non_blocking=True),
@@ -397,7 +353,7 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
                         del w_f32
                         _store_expert_direct(eid=eid, proj=proj, payload=payload, scale=scale_e8m0)
                         del payload, scale_e8m0
-            return []
+            return
 
         # NVFP4: w2 has its own per-expert global scale; (w1, w3) share one per-expert global scale.
         for eid in sorted(touched_experts):
@@ -405,7 +361,7 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
             pair_w2 = _pop_pair(eid=eid, proj="w2")
             if pair_w2 is not None:
                 w_cpu, s_cpu = pair_w2
-                with _FP4_CONVERT_GPU_LOCK:
+                with self.convert_gpu_lock:
                     w_f32 = dequant_fp8_b128(
                         weight_fp8=w_cpu.to(device, non_blocking=True),
                         scale=s_cpu.to(device, non_blocking=True),
@@ -431,7 +387,7 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
                     quad = tuple(pending.pop(k) for k in (k1w, k1s, k3w, k3s))
             if quad is not None:
                 w1_cpu, s1_cpu, w3_cpu, s3_cpu = quad
-                with _FP4_CONVERT_GPU_LOCK:
+                with self.convert_gpu_lock:
                     w1_f32 = dequant_fp8_b128(
                         weight_fp8=w1_cpu.to(device, non_blocking=True),
                         scale=s1_cpu.to(device, non_blocking=True),
@@ -458,7 +414,7 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
                             experts_weight.w13.global_scale_loaded[local_idx] = True
                     del shared_amax, shared_g
 
-        return []
+        return
 
     def finalize_moe_weight(self, moe_weight: Any) -> None:
         if self.fp4_mode == "nvfp4":
@@ -478,6 +434,49 @@ class FlashInferSm90Fp4MoeQuantizationMethod(QuantizationMethod):
         )
 
         prepare_ep_moe_weights(w13=moe_weight.w13, w2=moe_weight.w2, quant_method=self)
+
+    def _check_weight_need_quanted(self, weight: torch.Tensor) -> bool:
+        return False
+
+    def _create_weight(
+        self,
+        out_dims: Union[int, List[int]],
+        in_dim: int,
+        dtype: torch.dtype,
+        device_id: int,
+        num_experts: int = 1,
+    ) -> Tuple[WeightPack, List[WeightPack]]:
+        if isinstance(out_dims, int):
+            out_dims = [out_dims]
+        out_dim = sum(out_dims)
+        if in_dim % self.block_size != 0 or in_dim % 2 != 0:
+            raise ValueError(f"{self.method_name} requires in_dim divisible by {self.block_size}, got {in_dim}")
+        expert_prefix = (num_experts,) if num_experts > 1 else ()
+        device = f"cuda:{device_id}"
+        weight = torch.empty(expert_prefix + (out_dim, in_dim // 2), dtype=torch.uint8, device=device)
+        weight_scale = torch.empty(
+            expert_prefix + (out_dim, in_dim // self.block_size), dtype=torch.uint8, device=device
+        )
+        global_scale = None
+        global_scale_loaded = None
+        if self.fp4_mode == "nvfp4":
+            # 二级 per-expert global scale 直接挂在 WeightPack 上，防止权重整理或迁移时遗漏。
+            global_scale = torch.zeros((num_experts,), dtype=torch.float32, device=device)
+            global_scale_loaded = [False] * num_experts
+        mm_param = WeightPack(
+            weight=weight,
+            weight_scale=weight_scale,
+            global_scale=global_scale,
+            global_scale_loaded=global_scale_loaded,
+        )
+        mm_param_list = self._split_weight_pack(
+            weight_pack=mm_param,
+            weight_out_dims=out_dims,
+            weight_split_dim=-2,
+            weight_scale_out_dims=out_dims,
+            weight_scale_split_dim=-2,
+        )
+        return mm_param, mm_param_list
 
 
 @QUANTMETHODS.register(FLASHINFER_SM90_MXFP4_MOE_METHOD, platform="cuda")
@@ -533,7 +532,6 @@ __all__ = [
     "FlashInferSm90Fp4MoeQuantizationMethod",
     "FlashInferSm90Mxfp4MoeQuantizationMethod",
     "FlashInferSm90Nvfp4MoeQuantizationMethod",
-    "_FP4_CONVERT_GPU_LOCK",
     "dequant_fp8_b128",
     "fold_nvfp4_scales",
     "get_flashinfer_gin_fp4_mode",

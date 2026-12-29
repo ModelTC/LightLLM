@@ -1,3 +1,4 @@
+import math
 import os
 from typing import Optional
 import json
@@ -571,9 +572,22 @@ def get_flashinfer_gin_fp4_mode() -> Optional[str]:
 
 
 def get_flashinfer_gin_prefill_cluster_scale() -> float:
-    """Prefill 阶段 SM90 FP4 MegaMoE 集群占用比例 ``LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE``（默认 ``0.95``，重启生效）。"""
+    """Prefill 阶段 SM90 FP4 MegaMoE 集群占用比例（默认 ``0.95``，取值范围 ``(0, 1]``，重启生效）。
+
+    作用：通过 ``LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE`` 控制 Prefill 阶段持久 MegaMoE kernel 占用的 SM 集群比例。
+    价值：在 Prefill 阶段为并发 KV cache 传输与辅助流预留少量 SM，降低跨流争用并保持高吞吐。
+    约束：须为有限浮点数且满足 ``0 < value <= 1.0``；未设置或空白返回默认 ``0.95``；非法或越界值抛出 ``ValueError``。
+    """
     raw = os.getenv("LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE", "").strip()
-    return float(raw) if raw else 0.95
+    if not raw:
+        return 0.95
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE must be a float in (0, 1], got {raw!r}") from exc
+    if not math.isfinite(val) or not (0.0 < val <= 1.0):
+        raise ValueError(f"LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE must be in (0, 1], got {val}")
+    return val
 
 
 def get_flashinfer_moe_tree() -> Optional[str]:

@@ -901,7 +901,7 @@ DeepSeek Redundant Expert Parameters
     - ``LIGHTLLM_FLASHINFER_GIN_FP4``: paired with ``LIGHTLLM_FLASHINFER_GIN=1`` on single-node EP2/4/8, streams FP8-B128
       routed experts into compact packed E2M1 FP4 at load time (``mxfp4`` / ``1`` for MXFP4 block-32 UE8M0; ``nvfp4`` for
       NVFP4 block-16 E4M3; disabled by default). Reduces EP8 routed expert footprint on 8x H100 80GB from ~68 GB to ~36.1 GB/GPU.
-    - ``LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE``: optional cluster occupancy scale for prefill SM90 FP4 MegaMoE (default ``0.95``).
+    - ``LIGHTLLM_FI_GIN_PREFILL_CLUSTER_SCALE``: optional cluster occupancy scale for prefill SM90 FP4 MegaMoE (default ``0.95``, valid range ``(0, 1]``, reserves SMs for concurrent streams; invalid values raise ``ValueError``).
 
 Monitoring and Logging Parameters
 ---------------------------------
