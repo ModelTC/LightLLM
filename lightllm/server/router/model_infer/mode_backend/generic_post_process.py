@@ -123,7 +123,7 @@ def sample(
         # 低温（如 1e-5..0.05）会导致 probs 求和明显偏离 1 并产生正 logprob，低温请求回退旧路径。
         and not any(req.sampling_param.shm_param.temperature < 0.1 for req in reqs)
     )
-    # 环境变量 LIGHTLLM_FUSED_GUMBEL_SAMPLE（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1）：
+    # 环境变量 LIGHTLLM_FUSED_GUMBEL_SAMPLE（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1 大小写不敏感）：
     # 作用：在无 top-k/top-p 截断、非全 greedy、无需 top-k logprobs 的采样路径上，用两阶段 Triton 核单遍融合
     # 温度缩放、Philox rand4x Gumbel-Max 分类采样与在线 logsumexp 精确 logprob。
     # 价值：消除 [B, V] logits.div_ + softmax + multinomial 多次全词表 HBM 读写（H100 B=160, V=129280 实测约 3.8x 加速）。
@@ -454,6 +454,11 @@ def _fused_categorical_sample_from_logits(
     """两阶段 Triton 单遍温度缩放 Gumbel-Max 分类采样，同时计算精确归一化 logprob。"""
     batch, vocab = logits.shape
     device = logits.device
+    if batch == 0:
+        return (
+            torch.empty((0,), dtype=torch.int64, device=device),
+            torch.empty((0,), dtype=torch.float32, device=device),
+        )
     quartets_per_row = (vocab + 3) // 4
     step_inc = ((quartets_per_row + 3) // 4) * 4
 
@@ -473,7 +478,7 @@ def _fused_categorical_sample_from_logits(
         gen_groups: List[Tuple[torch.Generator, List[int]]] = []
         gen_map = {}
         for i, req in enumerate(reqs):
-            gen = req.generator if req is not None else None
+            gen = req.generator
             if gen is None:
                 unseeded_positions.append(i)
             else:
@@ -497,7 +502,7 @@ def _fused_categorical_sample_from_logits(
                 seeds_np[pos] = s_g
                 offsets_np[pos] = o_g + k * step_inc
 
-    rng_gpu = rng_cpu.cuda(non_blocking=True)
+    rng_gpu = rng_cpu.to(device=device, non_blocking=True)
     row_seeds = rng_gpu[:batch]
     row_offsets = rng_gpu[batch:]
 
@@ -539,15 +544,15 @@ def _fused_categorical_sample_from_logits(
 
 @triton.jit(do_not_specialize=["logits_stride_b", "vocab", "chunks"])
 def _categorical_sample_partial(
-    logits,
-    logits_stride_b,
-    temperatures,
-    row_seeds,
-    row_offsets,
-    scratch_f32,
-    winners,
-    vocab,
-    chunks,
+    logits: tl.tensor,
+    logits_stride_b: tl.int64,
+    temperatures: tl.tensor,
+    row_seeds: tl.tensor,
+    row_offsets: tl.tensor,
+    scratch_f32: tl.tensor,
+    winners: tl.tensor,
+    vocab: int,
+    chunks: int,
     HAS_TEMP: tl.constexpr,
     BLOCK_Q: tl.constexpr,
 ):
@@ -566,7 +571,7 @@ def _categorical_sample_partial(
     else:
         inv_temp = 1.0
 
-    row_ptr = logits + b * tl.cast(logits_stride_b, tl.int64)
+    row_ptr = logits + b * logits_stride_b
 
     v0 = base_v
     m0 = v0 < vocab
@@ -641,12 +646,12 @@ def _categorical_sample_partial(
 
 @triton.jit(do_not_specialize=["batch_size", "chunks"])
 def _categorical_sample_finish(
-    scratch_f32,
-    winners,
-    out_token_ids,
-    out_logprobs,
-    batch_size,
-    chunks,
+    scratch_f32: tl.tensor,
+    winners: tl.tensor,
+    out_token_ids: tl.tensor,
+    out_logprobs: tl.tensor,
+    batch_size: int,
+    chunks: int,
     BLOCK_C: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
@@ -654,13 +659,14 @@ def _categorical_sample_finish(
     valid = c < chunks
     chunks_i64 = tl.cast(chunks, tl.int64)
     plane = tl.cast(batch_size, tl.int64) * chunks_i64
-    row_base = b * chunks_i64 + c
+    # 保持分块索引向量 c 为 int32，仅把标量行偏移提升为 int64（D-08）。
+    row_off = b * chunks_i64
 
-    m = tl.load(scratch_f32 + row_base, mask=valid, other=-float("inf"))
-    s = tl.load(scratch_f32 + plane + row_base, mask=valid, other=0.0)
-    bs = tl.load(scratch_f32 + 2 * plane + row_base, mask=valid, other=-float("inf"))
-    wl = tl.load(scratch_f32 + 3 * plane + row_base, mask=valid, other=-float("inf"))
-    w = tl.load(winners + row_base, mask=valid, other=2147483647)
+    m = tl.load(scratch_f32 + row_off + c, mask=valid, other=-float("inf"))
+    s = tl.load(scratch_f32 + plane + row_off + c, mask=valid, other=0.0)
+    bs = tl.load(scratch_f32 + 2 * plane + row_off + c, mask=valid, other=-float("inf"))
+    wl = tl.load(scratch_f32 + 3 * plane + row_off + c, mask=valid, other=-float("inf"))
+    w = tl.load(winners + row_off + c, mask=valid, other=2147483647)
 
     row_max = tl.max(m, axis=0)
     valid_m = (m > -float("inf")) & valid

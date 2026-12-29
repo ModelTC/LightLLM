@@ -769,7 +769,7 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
     * ``sglang_kernel``: 使用 sglang_kernel 实现
 
     还可通过环境变量 ``LIGHTLLM_FUSED_GUMBEL_SAMPLE`` 开启无 top-k/top-p 过滤场景的单遍 Triton 2-Stage
-    Gumbel-Max 融合分类采样（遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1`` 启用，
+    Gumbel-Max 融合分类采样（遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1`` 启用，大小写不敏感，
     默认关闭，修改后需重启服务生效）。在 ``top_p == 1.0``、未启用 top-k 截断、非全 greedy、无需返回
     ``output_top_logprobs`` 且全部请求 ``temperature >= 0.1`` 时，单遍完成温度缩放、Philox ``rand4x``
     Gumbel-Max 采样与在线 logsumexp 精确 logprob（原生支持 BF16/FP32 连续 logits，H100 核实测提速约 ``3.8x``）。
