@@ -1138,7 +1138,7 @@ def test_swa_ring_attention_matches_full_cache_after_speculative_retries(cache, 
     att_config = CxSWAAttConfig(
         num_heads=64,
         v_head_dim=512,
-        softmax_scale=512**-0.5,
+        softmax_scale=512 ** -0.5,
         dtype=torch.bfloat16,
         has_sinks=True,
     )
@@ -2087,7 +2087,7 @@ def test_image_metadata_and_embeddings_preserve_canonical_cache(cache, prefix_le
         {"vision_n_layers": 1},
     )
     params = MultimodalParams(images=[{"type": "url", "data": "unused"} for _ in range(3)])
-    token_base, canonical_length = 2**62, 13
+    token_base, canonical_length = 2 ** 62, 13
     for image in params.images:
         image.token_id, image.token_num, image.start_index_in_embed_cache = (
             token_base,
