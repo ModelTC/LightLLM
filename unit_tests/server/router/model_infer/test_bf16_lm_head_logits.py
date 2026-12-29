@@ -1,7 +1,8 @@
 """Unit tests for opt-in LIGHTLLM_BF16_LOGITS direct BF16 lm_head and sampling compatibility."""
 
 import json
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -271,3 +272,75 @@ def test_bf16_logits_upcasts_before_active_penalty() -> None:
     ):
         gpp.sample(logits=logits_bf16, reqs=reqs, eos_id=[2])
     assert penalty_dtypes == [torch.float32]
+
+
+def test_bf16_logits_composes_with_fused_flashinfer_softmax(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1 regression: BF16 non-greedy logits promote to FP32 before use_fused_softmax and hit fused softmax."""
+
+    torch.manual_seed(29)
+    device = torch.device("cuda")
+    vocab = 256
+    logits_bf16 = torch.randn((4, vocab), dtype=torch.bfloat16, device=device)
+    temps = torch.tensor([0.5, 0.8, 1.0, 1.5], dtype=torch.float32, device=device)
+    reqs = [_make_req(temperature=float(t)) for t in temps.tolist()]
+    fused_dtypes: list[torch.dtype] = []
+    div_called = [False]
+    orig_div = torch.Tensor.div_
+
+    def _spy_div(self: torch.Tensor, other: object) -> torch.Tensor:
+        div_called[0] = True
+        return orig_div(self, other)
+
+    def _fake_softmax(logits: torch.Tensor, temperature: torch.Tensor) -> torch.Tensor:
+        fused_dtypes.append(logits.dtype)
+        return torch.softmax(logits / temperature.view(-1, 1), dim=-1)
+
+    fake_sampling = ModuleType("flashinfer.sampling")
+    fake_sampling.softmax = _fake_softmax
+    fake_flashinfer = ModuleType("flashinfer")
+    fake_flashinfer.sampling = fake_sampling
+
+    def _fake_post_tensors(
+        reqs_arg: list[SimpleNamespace],
+        sampling_params_manager: object,
+        has_output: object = None,
+    ) -> tuple[object, ...]:
+        return (
+            torch.arange(4, dtype=torch.int32, device=device),
+            temps,
+            torch.ones((4,), dtype=torch.float32, device=device),
+            torch.full((4,), vocab, dtype=torch.int32, device=device),
+            torch.zeros((4,), dtype=torch.int32, device=device),
+            torch.zeros((4,), dtype=torch.bool, device=device),
+            torch.empty((0,), dtype=torch.int32, device=device),
+            torch.zeros((5,), dtype=torch.int32, device=device),
+            False,
+            False,
+            True,
+            True,
+            False,
+            False,
+        )
+
+    monkeypatch.setenv("LIGHTLLM_FUSED_FLASHINFER_SOFTMAX", "1")
+    enable_env_vars.cache_clear()
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
+    monkeypatch.setitem(sys.modules, "flashinfer.sampling", fake_sampling)
+    try:
+        with (
+            patch.object(gpp, "g_infer_context", _make_fake_ctx(vocab)),
+            patch.object(gpp, "_get_post_sample_tensors", _fake_post_tensors),
+            patch.object(gpp, "_random_sample", lambda probs, r, u: probs.argmax(dim=-1)),
+            patch.object(torch.Tensor, "div_", _spy_div),
+        ):
+            ids, lps, _ = gpp.sample(logits=logits_bf16.clone(), reqs=reqs, eos_id=[2])
+    finally:
+        enable_env_vars.cache_clear()
+
+    ref_log_probs = torch.log_softmax(logits_bf16.float() / temps[:, None], dim=-1)
+    expected_ids = ref_log_probs.argmax(dim=-1)
+    expected_lps = ref_log_probs.gather(1, expected_ids[:, None]).squeeze(1)
+    assert fused_dtypes == [torch.float32]
+    assert div_called[0] is False
+    assert torch.equal(ids, expected_ids)
+    torch.testing.assert_close(actual=lps, expected=expected_lps, atol=1e-5, rtol=1e-5)

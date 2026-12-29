@@ -66,7 +66,7 @@ def sample(
     # 所以需要根据具体的显卡，使用场景，来判断使用那种方式，默认情况下 为gpu模式，可以调整args.penalty_counter_mode
     # 参数来控制使用方式。
     # 启用 LIGHTLLM_BF16_LOGITS 时，若批次含有效 penalty，先升 FP32 避免小额 penalty 在 BF16 下被舍入吞掉。
-    if logits.dtype != torch.float32 and _has_active_penalty(reqs=reqs):
+    if logits.dtype in (torch.bfloat16, torch.float16) and _has_active_penalty(reqs=reqs):
         logits = logits.float()
 
     if sampling_params_manager.penalty_counter_mode == "cpu_counter":
@@ -105,6 +105,14 @@ def sample(
         )
 
     topk_logprobs_rows, max_topk = _collect_topk_logprobs_rows(reqs=reqs, has_output=has_output)
+    all_temp_one = all(req.sampling_param.shm_param.temperature == 1.0 for req in reqs)
+    # 仅全 greedy 且 temperature == 1.0 且无需 top-k logprobs 时保持原生 BF16 走 local_vocab_greedy_logprob；
+    # 其余低精度路径（非 greedy softmax、温度缩放、top-k logprobs 或 FP16）在判定 fused softmax 之前升 FP32，
+    # 既保证采样与 logprob 精度，也让 BF16 非 greedy 批次可正常命中 LIGHTLLM_FUSED_FLASHINFER_SOFTMAX。
+    if logits.dtype in (torch.bfloat16, torch.float16) and (
+        logits.dtype != torch.bfloat16 or not is_all_greedy or not all_temp_one or bool(topk_logprobs_rows)
+    ):
+        logits = logits.float()
     # 环境变量 LIGHTLLM_FUSED_FLASHINFER_SOFTMAX（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1 大小写不敏感）：
     # 作用：在非 greedy 采样热路径中用 flashinfer.sampling.softmax 替代原地 logits.div_ + torch.softmax。
     # 价值：减少一次 [batch, vocab] FP32 logits 的 HBM 读写；H200 微基准（V=128K~152K, B=1~128）实测
@@ -124,13 +132,6 @@ def sample(
         # 低温（如 1e-5..0.05）会导致 probs 求和明显偏离 1 并产生正 logprob，低温请求回退旧路径。
         and not any(req.sampling_param.shm_param.temperature < 0.1 for req in reqs)
     )
-    all_temp_one = all(req.sampling_param.shm_param.temperature == 1.0 for req in reqs)
-    # 仅全 greedy 且 temperature == 1.0 且无需 top-k logprobs 时保持原生 BF16 走 local_vocab_greedy_logprob；
-    # 其余路径（非 greedy softmax、温度缩放或 top-k logprobs）先升 FP32 保证采样与 logprob 精度。
-    if logits.dtype != torch.float32 and (
-        logits.dtype != torch.bfloat16 or not is_all_greedy or not all_temp_one or bool(topk_logprobs_rows)
-    ):
-        logits = logits.float()
     if not use_fused_softmax:
         logits.div_(b_temperatures.view((-1, 1)))
     # Apply hard constraints after all penalties. In particular, the EOS length

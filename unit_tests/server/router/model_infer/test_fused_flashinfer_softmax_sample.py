@@ -210,8 +210,7 @@ def test_sample_fused_flashinfer_softmax_dispatch_and_guards(monkeypatch: pytest
         {"output_top_logprobs": 5},
         {"is_all_greedy": True},
         {"has_output_constraints": True},
-        {"dtype": torch.float16},
-        {"dtype": torch.bfloat16},
+        {"dtype": torch.float64},
         {"fake_cuda": False},
         {"contiguous": False},
         {"temperature": 0.05},
@@ -219,6 +218,11 @@ def test_sample_fused_flashinfer_softmax_dispatch_and_guards(monkeypatch: pytest
     ):
         fused_g, div_g, _, _, _, _ = _run_case(env_val="1", **guard_kwargs)
         assert fused_g == [] and div_g is True, f"expected fallback for {guard_kwargs}"
+
+    # Non-greedy BF16/FP16 logits promote to FP32 before use_fused_softmax and compose with fused softmax.
+    for low_dtype in (torch.bfloat16, torch.float16):
+        fused_lp, div_lp, _, _, _, _ = _run_case(env_val="1", dtype=low_dtype)
+        assert fused_lp == [((4, 32), (4,))] and div_lp is False
 
 
 @pytest.mark.skipif(not _has_cuda_flashinfer(), reason="Requires CUDA and flashinfer.sampling.softmax")
@@ -360,11 +364,21 @@ def test_cuda_fused_flashinfer_softmax_sampling_seed_and_int64(
 
 
 @pytest.mark.skipif(not _has_cuda_flashinfer(), reason="Requires CUDA and flashinfer.sampling.softmax")
-@pytest.mark.parametrize("case", ["bf16", "fp16", "non_contiguous", "constraints", "greedy", "topk", "low_temp"])
+@pytest.mark.parametrize(
+    "case", ["bf16", "fp16", "fp64", "non_contiguous", "constraints", "greedy", "topk", "low_temp"]
+)
 def test_cuda_fused_flashinfer_softmax_fallbacks(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     vocab_size = 64
     batch_size = 2
-    dtype = torch.bfloat16 if case == "bf16" else torch.float16 if case == "fp16" else torch.float32
+    dtype = (
+        torch.bfloat16
+        if case == "bf16"
+        else torch.float16
+        if case == "fp16"
+        else torch.float64
+        if case == "fp64"
+        else torch.float32
+    )
     logits = torch.randn((batch_size, vocab_size), device="cuda", dtype=dtype)
     if case == "non_contiguous":
         logits = torch.randn((batch_size, vocab_size * 2), device="cuda", dtype=torch.float32)[:, ::2]
@@ -420,7 +434,8 @@ def test_cuda_fused_flashinfer_softmax_fallbacks(monkeypatch: pytest.MonkeyPatch
     ):
         ids, lps, _ = gpp.sample(logits=logits, reqs=reqs, eos_id=[2])
 
-    assert div_called[0] is True
+    # Non-greedy BF16/FP16 promote to FP32 before use_fused_softmax and compose with FlashInfer softmax.
+    assert div_called[0] is (case not in ("bf16", "fp16"))
     assert ids.dtype == torch.int64
     assert torch.isfinite(lps).all()
 
