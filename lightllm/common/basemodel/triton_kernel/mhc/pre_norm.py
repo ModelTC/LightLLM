@@ -12,7 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
-from lightllm.common.triton_utils.autotuner import Autotuner, autotune
+from lightllm.common.triton_utils.autotuner import AutotuneKernelType, Autotuner, autotune
 from lightllm.utils.envs_utils import enable_env_vars
 
 from .configs import (
@@ -570,9 +570,10 @@ def hc_post_pre_norm(
         previous_pre is not None
         and enable_env_vars("LIGHTLLM_MHC_ASYNC_PROJ")
         and not LIGHTLLM_DISABLE_DEEPGEMM_MHC
-        and not Autotuner.is_autotune_warmup()
+        and not Autotuner.is_kernel_autotune_warmup(AutotuneKernelType.GENERAL)
         and layer_output.is_cuda
         and layer_output.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
         and 32 <= tokens <= 256
         and hidden >= 4096
     ):
