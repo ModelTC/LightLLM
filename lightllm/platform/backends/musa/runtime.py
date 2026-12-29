@@ -16,7 +16,7 @@ class MusaRuntime(CudaRuntime):
     接口分组与 ``HardwareBackendRuntime`` / ``CudaRuntime`` 保持一致：
     - 平台标识与分布式通信
     - 设备探测与上下文管理
-    - 显存管理
+    - 显存与锁页主机内存
     - 流、事件与同步
     - 随机数状态
     后续如需针对 MUSA 覆写单项方法，按对应分块注释就近放入即可。

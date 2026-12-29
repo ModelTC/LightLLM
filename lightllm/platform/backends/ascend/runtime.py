@@ -53,7 +53,7 @@ class AscendRuntime(HardwareBackendRuntime):
     def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
         return torch.npu.get_device_properties(self._parse(device))
 
-    # --- 显存管理 ---
+    # --- 显存与锁页主机内存 ---
     def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
         return torch.npu.mem_get_info(self._parse(device))
 

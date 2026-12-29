@@ -529,6 +529,95 @@ def test_ascend_backend_placeholder_capabilities_and_runtime(monkeypatch):
     )
 
 
+def test_host_memory_registration_default_and_cuda_runtime(monkeypatch):
+    # 1. 基类默认抛 NotImplementedError（如未适配的 AscendRuntime / _FakeRuntime）
+    fake_runtime = _FakeRuntime()
+    with pytest.raises(NotImplementedError, match="register_host_memory"):
+        fake_runtime.register_host_memory(address=4096, size_bytes=4096)
+    with pytest.raises(NotImplementedError, match="unregister_host_memory"):
+        fake_runtime.unregister_host_memory(address=4096)
+    with pytest.raises(NotImplementedError, match="get_host_device_pointer"):
+        fake_runtime.get_host_device_pointer(address=4096)
+
+    ascend_runtime = AscendBackend.runtime_cls()
+    with pytest.raises(NotImplementedError, match="register_host_memory"):
+        ascend_runtime.register_host_memory(address=4096, size_bytes=4096)
+    with pytest.raises(NotImplementedError, match="unregister_host_memory"):
+        ascend_runtime.unregister_host_memory(address=4096)
+    with pytest.raises(NotImplementedError, match="get_host_device_pointer"):
+        ascend_runtime.get_host_device_pointer(address=4096)
+
+    # 2. CudaRuntime / MusaRuntime 参数校验与 cudart 调用
+    calls: list[tuple[str, tuple[int, ...]]] = []
+
+    class _FakeCudaRt:
+        def cudaHostRegister(self, address: int, size_bytes: int, flags: int) -> int:
+            calls.append(("register", (address, size_bytes, flags)))
+            return 0
+
+        def cudaHostUnregister(self, address: int) -> int:
+            calls.append(("unregister", (address,)))
+            return 0
+
+    class _FakeDevicePtrFn:
+        def __call__(self, dev_ptr_ref, host_ptr, flags: int) -> int:
+            calls.append(("get_device_ptr", (int(host_ptr.value), int(flags))))
+            dev_ptr_ref._obj.value = int(host_ptr.value) + 0x100
+            return 0
+
+    class _FakeLib:
+        def __init__(self) -> None:
+            self.cudaHostGetDevicePointer = _FakeDevicePtrFn()
+
+    monkeypatch.setattr(target=torch.cuda, name="cudart", value=lambda: _FakeCudaRt())
+    monkeypatch.setattr(target=torch.cuda, name="check_error", value=lambda err: None)
+    monkeypatch.setattr(target=CudaRuntime, name="_load_cudart_lib", value=lambda self: _FakeLib())
+
+    cuda_runtime = CudaRuntime()
+    with pytest.raises(AssertionError, match="address must be positive"):
+        cuda_runtime.register_host_memory(address=0, size_bytes=4096)
+    with pytest.raises(AssertionError, match="size_bytes must be positive"):
+        cuda_runtime.register_host_memory(address=4096, size_bytes=0)
+    with pytest.raises(AssertionError, match="address must be positive"):
+        cuda_runtime.unregister_host_memory(address=0)
+    with pytest.raises(AssertionError, match="address must be positive"):
+        cuda_runtime.get_host_device_pointer(address=0)
+
+    cuda_runtime.register_host_memory(address=0x1000, size_bytes=4096)
+    assert cuda_runtime.get_host_device_pointer(address=0x1000) == 0x1100
+    cuda_runtime.unregister_host_memory(address=0x1000)
+
+    musa_runtime = MusaRuntime()
+    musa_runtime.register_host_memory(address=0x2000, size_bytes=8192)
+    assert musa_runtime.get_host_device_pointer(address=0x2000) == 0x2100
+    musa_runtime.unregister_host_memory(address=0x2000)
+
+    assert calls == [
+        ("register", (0x1000, 4096, 3)),
+        ("get_device_ptr", (0x1000, 0)),
+        ("unregister", (0x1000,)),
+        ("register", (0x2000, 8192, 3)),
+        ("get_device_ptr", (0x2000, 0)),
+        ("unregister", (0x2000,)),
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for real cudaHostRegister roundtrip")
+def test_cuda_runtime_real_host_memory_register_roundtrip():
+    runtime = CudaRuntime()
+    buf = torch.empty(1024, dtype=torch.float32, device="cpu")
+    storage = buf.untyped_storage()
+    address = storage.data_ptr()
+    size_bytes = storage.nbytes()
+    runtime.register_host_memory(address=address, size_bytes=size_bytes)
+    try:
+        assert buf.is_pinned()
+        device_ptr = runtime.get_host_device_pointer(address=address)
+        assert device_ptr > 0
+    finally:
+        runtime.unregister_host_memory(address=address)
+
+
 def test_platform_package_has_no_upward_imports_or_module_globals():
     platform_root = Path(__file__).resolve().parents[2] / "lightllm" / "platform"
     forbidden_prefixes = ("lightllm.models", "lightllm.server")
@@ -629,7 +718,7 @@ class _FakeRuntime(HardwareBackendRuntime):
     def get_device_properties(self, device):
         return None
 
-    # --- 显存管理 ---
+    # --- 显存与锁页主机内存 ---
     def mem_get_info(self, device) -> tuple[int, int]:
         return (0, 0)
 

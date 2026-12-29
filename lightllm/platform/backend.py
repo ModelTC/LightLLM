@@ -156,7 +156,7 @@ class HardwareBackendRuntime(ABC):
     def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
         """返回底层运行时提供的设备属性对象（用于查询设备名、总显存等硬件信息）。"""
 
-    # --- 显存管理 ---
+    # --- 显存与锁页主机内存 ---
     @abstractmethod
     def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
         """返回指定设备的 ``(free_bytes, total_bytes)`` 显存字节数，供 KV cache 容量估算使用。"""
@@ -164,6 +164,32 @@ class HardwareBackendRuntime(ABC):
     @abstractmethod
     def empty_cache(self) -> None:
         """释放当前平台缓存分配器中未占用的空闲显存块。"""
+
+    def register_host_memory(self, address: int, size_bytes: int) -> None:
+        """将已分配的 CPU 主机内存区间 ``[address, address + size_bytes)`` 注册为设备锁页内存。
+
+        设计初衷：供 CPU KV Cache、bounded attention 页池、Engram 主机存储等场景锁定既有主机
+        内存以支持异步 DMA / UVA 访问；并非所有硬件均支持原地注册任意主机内存，默认抛
+        ``NotImplementedError``，由支持该能力的平台子类覆写。
+        """
+        raise NotImplementedError(f"{self.__class__.__name__} does not support register_host_memory.")
+
+    def unregister_host_memory(self, address: int) -> None:
+        """按注册时的起始地址注销对应的锁页主机内存区域。
+
+        设计初衷：与 ``register_host_memory`` 配对使用，用于释放锁页内存或注册失败时回滚；
+        默认抛 ``NotImplementedError``，由支持锁页主机内存注册的平台子类覆写。
+        """
+        raise NotImplementedError(f"{self.__class__.__name__} does not support unregister_host_memory.")
+
+    def get_host_device_pointer(self, address: int) -> int:
+        """返回已注册锁页主机内存地址对应的设备侧可访问指针。
+
+        设计初衷：供 CPU KV Cache（如 ``/dev/shm`` 共享内存）等需在设备核函数中按设备指针访问已锁页
+        主机内存的场景使用；在非 UVA 或主机/设备地址空间分离的硬件上，设备侧指针可能与主机地址不同。
+        默认抛 ``NotImplementedError``，由支持该能力的平台子类覆写。
+        """
+        raise NotImplementedError(f"{self.__class__.__name__} does not support get_host_device_pointer.")
 
     # --- 流、事件与同步 ---
     @abstractmethod
