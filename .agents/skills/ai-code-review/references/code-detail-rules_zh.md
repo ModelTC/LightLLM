@@ -653,3 +653,104 @@ def get_hardware_backend() -> HardwareBackend:
     backend: HardwareBackend = backend_cls()
     return backend
 ```
+
+## D-20：新增或修改的重要及语义不明确函数，补充中文注释（Google 风格参数说明 + 简洁要点）
+
+- **来源**：[开发约定 D-20](../../contribute-code/SKILL_ZH.md)
+- **约束级别**：**缺失注释为建议（按重要性与清晰度自行判断，严格仅限增量）；过时/误导注释为必改**——**所有规则只对本次新添加或修改的函数生效，暂时不对未改动的老代码施加**。
+- **适用范围**：本次改动中新增或修改的函数、方法、`@platform_op` / Triton kernel 包装函数、抽象基类接口与主框架编排入口。
+- **检查要点**：
+  - **按重要性与清晰度分级，够用即止**：结合接口重要程度以及仅看函数名和 `D-02` 类型标注能否直接看懂输入/输出含义来决定注释详略，避免把普通中等函数过度展开成冗长文档：
+    - **直接省略**：一眼自明的简短私有 helper、简单 `@property`，以及完全遵循基类契约、无额外差异的子类覆写（如 `AscendRuntime.empty_cache`；仅在子类有专属差异或限制时说明差异）；
+    - **1~2 行摘要**：一般函数用 1~2 行中文概括职责即可（专有名词、标识符、公式保留英文与反引号），无需展开参数列表；
+    - **完整 docstring**：重要边界接口、多参数算子，或输入/输出、shape、原地语义、副作用、同步/CUDA Graph 约束、自定义数学定义不一眼明了的函数。
+  - **参数输入/输出采用 Google 规范，补充说明采用简洁要点列表**：首行一句话概括核心职责（不要同义复述函数名），随后只补充签名和类型标注表达不了的关键信息：
+    - **参数、返回值与异常（Google 风格，`Args:` 要么整块省、写了就列齐）**：使用 `Args:` / `Returns:`（存在非显而易见的异常契约时补 `Raises:`）清晰说明参数与返回值的业务含义、张量 `shape` / `dtype` / 连续性 / 单位、合法边界、`None` 语义以及原地修改（如 `out is x`）。能用 1~2 行摘要讲清时整块省略 `Args:`/`Returns:`；一旦展开 `Args:`，建议把该函数的参数列齐（直白参数一句话带过即可，避免只列一半显得残缺），且不在 `Args:` 中重复抄写 `D-02` 已有类型标注（除非补充具体 shape/dtype 细节）。
+    - **补充说明（简洁要点列表）**：使用简短的 `- ` 要点列表按需说明跨参数约束与行为——副作用、状态/锁归属、是否触发 GPU-CPU 同步、CUDA Graph 兼容性、回退条件；对于不常见、自定义或融合变体算子（如 `gated_rms_norm`、变体归一化、自定义激活或量化算子），建议在注释中写出对应的**数学描述/公式**（含计算顺序与关键舍入精度语义），让读者和各硬件后端实现者无需通读代码即可对齐语义；涉及复杂索引映射、对齐/padding 或分块逻辑时，可附 3~5 行简短具体示例。
+  - **“设计初衷”按需克制书写**：**仅在重要函数（如顶层入口、核心编排/抽象基类、关键公共算子）或用户明确要求时**写“设计初衷”；普通业务函数与辅助函数不要强行堆砌“设计初衷”。
+  - **区分“缺失”与“过时”，拒绝无信息量灌水**：
+    - 不要复述函数名、重复 `D-02` 已有类型标注或写零信息量条目（避免 `device: 设备编号`、`Returns: 返回结果`）；
+    - 函数体内的行内注释只解释“为什么”（不变量、硬件限制、锁/同步顺序、公式由来），不逐行翻译代码；
+    - Review 时对**缺失注释**仅在重要接口或契约明显不自明时补充/提示，不对普通函数强行刷屏；但修改函数参数、行为、副作用或异常契约导致**已有注释过时或与实现矛盾时，必须同步修正**。
+
+```python
+# 避免：多参数算子缺少关键契约说明，或给简单辅助函数强行堆砌零信息量 Args/Returns 与“设计初衷”
+@platform_op(register_as_all=True)
+def gated_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    eps: float,
+    z: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    group_size: Optional[int] = None,
+    norm_before_gate: bool = True,
+    gate_type: str = "silu",
+    round_before_gate: bool = False,
+) -> torch.Tensor:
+    """执行 gated_rms_norm。"""
+    ...
+
+
+def _normalize_device_id(device: int) -> int:
+    """归一化设备编号。
+
+    Args:
+        device: 设备编号。
+
+    Returns:
+        设备编号。
+
+    设计初衷：
+    - 为了统一设备编号格式...  # 简单私有函数不要强加“设计初衷”或零信息量复述
+    """
+    return device
+
+
+# 推荐：一句话职责 + 简洁要点数学定义 + Google 风格 Args/Returns；无差异子类覆写直接省略重复注释
+@platform_op(register_as_all=True)
+def gated_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    eps: float,
+    z: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    group_size: Optional[int] = None,
+    norm_before_gate: bool = True,
+    gate_type: str = "silu",
+    round_before_gate: bool = False,
+) -> torch.Tensor:
+    """执行带门控与可选分组的 RMSNorm。
+
+    数学定义（按组大小 ``G = group_size or N`` 在 FP32 下计算
+    ``RMSNorm_G(u) = u / sqrt(mean(u^2) + eps)``，门控 ``g = silu(z)`` 或 ``sigmoid(z)``）：
+    - ``norm_before_gate=True``：``y = (RMSNorm_G(x) * weight + bias) * g``；
+    - ``norm_before_gate=False``：``y = RMSNorm_G(x * g) * weight + bias``；
+    - ``round_before_gate=True``：在乘 ``weight`` 前（以及 ``norm_before_gate=True`` 时乘 ``g`` 前）
+      按 ``x.dtype`` 舍入以对齐 Triton 实现。
+
+    Args:
+        x: 输入张量，末维为 ``N``（支持 2D/3D 与非连续切片）。
+        weight: 缩放权重，形状 ``(N,)``。
+        bias: 可选偏置，非 ``None`` 时形状为 ``(N,)``。
+        eps: 方差数值稳定项。
+        z: 门控张量，与 ``x`` 元素总数一致且末维为 ``N``（支持 2D/3D 与非连续切片）。
+        out: 可选输出缓冲区，形状须与 ``x`` 一致（支持原地 ``out is x``）；
+            非 ``None`` 时写入并返回 ``out``（输出 dtype 取 ``out.dtype``）。
+        group_size: 分组归一化大小，须整除 ``N``；为 ``None`` 时按整维 ``N`` 归一化。
+        norm_before_gate: ``True`` 表示先归一化再乘门控，``False`` 表示先乘门控再归一化。
+        gate_type: 门控激活类型，仅支持 ``"silu"`` 或 ``"sigmoid"``。
+        round_before_gate: 是否按 ``x.dtype`` 执行中间舍入（对齐 Qwen4 Triton 语义）。
+
+    Returns:
+        与 ``x`` 同形状的归一化结果张量；若传入 ``out`` 则直接返回 ``out``，空张量直接返回空输出。
+    """
+    ...
+
+
+class AscendRuntime(HardwareBackendRuntime):
+    # 与基类契约完全一致的简单覆写直接省略重复 docstring
+    def empty_cache(self) -> None:
+        torch.npu.empty_cache()
+```

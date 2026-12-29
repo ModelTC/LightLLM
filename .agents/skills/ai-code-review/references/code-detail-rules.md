@@ -654,3 +654,101 @@ def get_hardware_backend() -> HardwareBackend:
     backend: HardwareBackend = backend_cls()
     return backend
 ```
+
+## D-20. Add concise Chinese docstrings (Google-style I/O + bullet notes) for important or non-obvious new/modified functions
+
+- **Source.** [Coding convention D-20](../../contribute-code/SKILL.md).
+- **Severity.** **Recommended for missing docstrings (judgment-based, incremental only); mandatory for stale/misleading docstrings**—apply strictly to newly added or modified functions and methods in the diff; do **not** require or apply docstring rewrites on untouched legacy functions.
+- **Scope.** Added or modified functions, methods, `@platform_op` / Triton kernel wrappers, abstract base interfaces, and orchestration entry points in this change.
+- **Checks**
+  - **Keep it tiered and concise ("enough is enough").** Judge by interface importance and whether inputs, outputs, and behavior are already clear from the name and `D-02` type annotations—avoid expanding every medium helper into a long docstring:
+    - **Omit**: self-explanatory short private helpers, trivial properties, and subclass overrides (e.g. `AscendRuntime.empty_cache`) that match the base class contract unchanged (document only subclass-specific caveats or overrides).
+    - **1–2 line summary**: ordinary functions whose purpose benefits from a brief Chinese description (keeping technical terms, identifiers, and formulas in English/backticks) without needing parameter lists.
+    - **Full docstring**: important boundaries, multi-argument operators, or functions with non-obvious shapes, in-place behavior, side effects, sync/CUDA Graph constraints, or custom math.
+  - **Use Google style for parameter inputs/outputs and a concise bullet list for supplementary notes.** Lead with a one-line summary of responsibility (never restating the function name), then clarify what the signature and types cannot express:
+    - **Parameters, returns, and exceptions (Google style, all-or-nothing `Args:`):** Use `Args:` and `Returns:` (plus `Raises:` when non-obvious failure contracts exist) to document parameter/return semantics, tensor `shape`/`dtype`/contiguity/units, valid bounds, `None` meaning, and in-place mutation (e.g. `out is x`). When a 1–2 line summary suffices, omit the entire `Args:`/`Returns:` block; once you open an `Args:` block, list all parameters completely (keep obvious ones to a brief phrase rather than leaving half the signature undocumented) and do not duplicate `D-02` type annotations unless adding concrete detail such as shape/dtype.
+    - **Supplementary notes (concise bullet list):** Use brief `- ` bullets when needed for cross-cutting behavior—side effects, state/lock ownership, GPU-CPU synchronization, CUDA Graph compatibility, fallback conditions, a **concise mathematical description or formula** (including computation order and key rounding semantics) for uncommon, custom, or fused operators (such as `gated_rms_norm`, variant norms, or quantized kernels), or a short concrete example (3–5 lines) for complex indexing, alignment/padding, or chunking math.
+  - **Reserve "设计初衷" (design rationale) for major functions or explicit user requests.** Only include a "设计初衷" block on major entry points, core orchestration/base interfaces, or when the user explicitly asks for it; avoid padding ordinary functions with design-rationale essays.
+  - **Distinguish missing vs. stale comments, and avoid boilerplate.** Never repeat the function name, duplicate `D-02` type annotations, or write zero-information lines (`device: 设备编号`, `Returns: 返回结果`). Inline comments inside function bodies should explain *why* (invariants, hardware constraints, sync/locking order), not translate code line by line. During review, only add or suggest missing docstrings for clearly important or non-obvious functions, whereas **any existing docstring rendered stale or contradictory by modified parameters, semantics, or side effects must be updated**.
+
+```python
+# Avoid: missing key contracts on a multi-argument op, or padding trivial helpers with empty Args/Returns / "设计初衷".
+@platform_op(register_as_all=True)
+def gated_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    eps: float,
+    z: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    group_size: Optional[int] = None,
+    norm_before_gate: bool = True,
+    gate_type: str = "silu",
+    round_before_gate: bool = False,
+) -> torch.Tensor:
+    """执行 gated_rms_norm。"""
+    ...
+
+
+def _normalize_device_id(device: int) -> int:
+    """归一化设备编号。
+
+    Args:
+        device: 设备编号。
+
+    Returns:
+        设备编号。
+
+    设计初衷：
+    - 为了统一设备编号格式...  # 简单私有函数不要强加“设计初衷”或零信息量复述
+    """
+    return device
+
+
+# Prefer: one-line summary + concise bullet math notes + Google-style Args/Returns; omit boilerplate on trivial overrides.
+@platform_op(register_as_all=True)
+def gated_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    eps: float,
+    z: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    group_size: Optional[int] = None,
+    norm_before_gate: bool = True,
+    gate_type: str = "silu",
+    round_before_gate: bool = False,
+) -> torch.Tensor:
+    """执行带门控与可选分组的 RMSNorm。
+
+    数学定义（按组大小 ``G = group_size or N`` 在 FP32 下计算
+    ``RMSNorm_G(u) = u / sqrt(mean(u^2) + eps)``，门控 ``g = silu(z)`` 或 ``sigmoid(z)``）：
+    - ``norm_before_gate=True``：``y = (RMSNorm_G(x) * weight + bias) * g``；
+    - ``norm_before_gate=False``：``y = RMSNorm_G(x * g) * weight + bias``；
+    - ``round_before_gate=True``：在乘 ``weight`` 前（以及 ``norm_before_gate=True`` 时乘 ``g`` 前）
+      按 ``x.dtype`` 舍入以对齐 Triton 实现。
+
+    Args:
+        x: 输入张量，末维为 ``N``（支持 2D/3D 与非连续切片）。
+        weight: 缩放权重，形状 ``(N,)``。
+        bias: 可选偏置，非 ``None`` 时形状为 ``(N,)``。
+        eps: 方差数值稳定项。
+        z: 门控张量，与 ``x`` 元素总数一致且末维为 ``N``（支持 2D/3D 与非连续切片）。
+        out: 可选输出缓冲区，形状须与 ``x`` 一致（支持原地 ``out is x``）；
+            非 ``None`` 时写入并返回 ``out``（输出 dtype 取 ``out.dtype``）。
+        group_size: 分组归一化大小，须整除 ``N``；为 ``None`` 时按整维 ``N`` 归一化。
+        norm_before_gate: ``True`` 表示先归一化再乘门控，``False`` 表示先乘门控再归一化。
+        gate_type: 门控激活类型，仅支持 ``"silu"`` 或 ``"sigmoid"``。
+        round_before_gate: 是否按 ``x.dtype`` 执行中间舍入（对齐 Qwen4 Triton 语义）。
+
+    Returns:
+        与 ``x`` 同形状的归一化结果张量；若传入 ``out`` 则直接返回 ``out``，空张量直接返回空输出。
+    """
+    ...
+
+
+class AscendRuntime(HardwareBackendRuntime):
+    # 与基类契约完全一致的简单覆写直接省略重复 docstring
+    def empty_cache(self) -> None:
+        torch.npu.empty_cache()
+```
