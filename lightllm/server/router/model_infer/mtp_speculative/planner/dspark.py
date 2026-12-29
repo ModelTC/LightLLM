@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import TYPE_CHECKING, Dict, List, Optional
+import math
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -11,6 +12,10 @@ from lightllm.server.router.model_infer.mtp_speculative.planner.base import (
     _InferCostMsTable,
 )
 from lightllm.server.router.model_infer.mtp_speculative.proposers.proposal_type import DSparkSpecProposal
+from lightllm.utils.envs_utils import (
+    get_dspark_adaptive_min_survival_prob,
+    get_dspark_min_survival_prob,
+)
 
 if TYPE_CHECKING:
     from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
@@ -31,6 +36,24 @@ class DSparkPlanner(BaseMtpPlanner):
         self.draft_infer_costs = _InferCostMsTable()
         self._register_cuda_graph_costs()
         self._pending_verify_batch_sizes = deque(maxlen=2)
+        # 静态草稿生存概率剪枝下限，范围 [0.0, 1.0)，0.0 表示不剪枝；由 _resolve_min_survival_prob 读取。
+        self.min_survival_prob: float = get_dspark_min_survival_prob()
+        assert math.isfinite(self.min_survival_prob) and 0.0 <= self.min_survival_prob < 1.0, (
+            f"min_survival_prob must be in [0.0, 1.0), got {self.min_survival_prob!r}"
+        )
+        # 并发自适应剪枝配置 (p_lo, r_lo, p_hi, r_hi)，None 表示关闭；由 _resolve_min_survival_prob 读取。
+        self.adaptive_min_surv_cfg: Optional[Tuple[float, int, float, int]] = (
+            get_dspark_adaptive_min_survival_prob()
+        )
+        if self.adaptive_min_surv_cfg is not None:
+            p_lo, r_lo, p_hi, r_hi = self.adaptive_min_surv_cfg
+            assert (
+                math.isfinite(p_lo)
+                and math.isfinite(p_hi)
+                and 0.0 <= p_lo < 1.0
+                and 0.0 <= p_hi < 1.0
+                and r_hi >= r_lo >= 0
+            ), f"Invalid adaptive_min_surv_cfg: {self.adaptive_min_surv_cfg!r}"
 
     def plan(self, decode_reqs: List, origin_batch_size: int) -> SpecDecodePlan:
         req_num = len(decode_reqs)
@@ -127,6 +150,11 @@ class DSparkPlanner(BaseMtpPlanner):
         max_batch_size = int(req_num + flat_survival_scores.shape[0])
         if flat_survival_scores.shape[0] == 0:
             return int(req_num)
+        max_batch_size = self._cap_verify_batch_size_by_survival(
+            req_num=req_num,
+            max_batch_size=max_batch_size,
+            flat_survival_scores=flat_survival_scores,
+        )
 
         candidate_batch_sizes = set(self.target_infer_costs.get_batch_size_keys_between(req_num, max_batch_size))
         candidate_batch_sizes.add(int(req_num))
@@ -175,3 +203,26 @@ class DSparkPlanner(BaseMtpPlanner):
 
         prefix_sums = np.concatenate(([0.0], np.cumsum(np.sort(flat_values)[::-1], dtype=np.float64)))
         return {count: float(prefix_sums[count]) for count in normalized_counts}
+
+    def _resolve_min_survival_prob(self, req_num: int) -> float:
+        if self.adaptive_min_surv_cfg is not None and req_num > 0:
+            p_lo, r_lo, p_hi, r_hi = self.adaptive_min_surv_cfg
+            if req_num <= r_lo or r_hi <= r_lo:
+                return p_lo
+            if req_num >= r_hi:
+                return p_hi
+            frac = float(req_num - r_lo) / float(r_hi - r_lo)
+            return p_lo + frac * (p_hi - p_lo)
+        return self.min_survival_prob
+
+    def _cap_verify_batch_size_by_survival(
+        self,
+        req_num: int,
+        max_batch_size: int,
+        flat_survival_scores: np.ndarray,
+    ) -> int:
+        min_survival_prob = self._resolve_min_survival_prob(req_num=req_num)
+        if min_survival_prob <= 0.0 or req_num <= 0 or flat_survival_scores.size == 0:
+            return int(max_batch_size)
+        eligible_draft_count = int(np.count_nonzero(flat_survival_scores >= min_survival_prob))
+        return min(int(max_batch_size), int(req_num) + eligible_draft_count)
