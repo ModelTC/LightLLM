@@ -410,7 +410,7 @@ def has_vision_module(model_path: str) -> bool:
             # Qwen2_5_VisionTransformerPretrainedModel
             model_cfg["vision_config"]
             return True
-        elif model_type in ["qwen3_vl", "qwen3_vl_moe", "glm5_next"]:
+        elif model_type in ["qwen3_vl", "qwen3_vl_moe", "glm5_next", "bailing_moe_v3_vl"]:
             # Qwen3VisionTransformerPretrainedModel
             model_cfg["vision_config"]
             return True
@@ -487,6 +487,7 @@ def is_linear_att_mixed_model(model_path: str) -> bool:
             "qwen4_exp_text",
             "glm5_next",
             "glm5_next_text",
+            "bailing_moe_v3_vl",
         ]
     except:
         logger.info(f"model path: {model_path} does not has linear hybrid attention")

@@ -81,6 +81,10 @@ class VisualModelRpcServer(rpyc.Service):
             self.model_type = model_cfg["model_type"]
             if self.model_type == "qwen":
                 self.model = QWenVisionTransformer(**model_cfg["visual"]).eval().bfloat16()
+            elif self.model_type == "bailing_moe_v3_vl":
+                from lightllm.models.ling33.vision import LingVision
+
+                self.model = LingVision(kvargs=kvargs, model_cfg=model_cfg).eval().bfloat16()
             elif self.model_type == "glm5_next":
                 self.model = Glm5NextVisionTransformer(kvargs, **model_cfg["vision_config"]).eval().bfloat16()
             elif self.model_type == "qwen2_vl":

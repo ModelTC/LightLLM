@@ -48,6 +48,9 @@ from .backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
 from .backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
 from .backends.mla.triton_decode import TritonMLADecodeBackend
 from .backends.mla.triton_prefill import TritonMLAPrefillBackend
+from .backends.sparse_mla.ling import LingCSAConfig
+from .backends.sparse_mla.ling.torch_prefill import LingCSAPrefillBackend
+from .backends.sparse_mla.ling.torch_decode import LingCSADecodeBackend
 from .backends.sparse_mla.nope import NopeSparseMLAAttConfig
 from .backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
 from .backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
@@ -195,6 +198,12 @@ _REGISTRY: dict[type, Family] = {
         prefill_auto_priority=(),
         decode_auto_priority=("flashinfer", "fa3", "triton"),
         mtp_decode_auto_priority=("fa3", "flashinfer", "triton"),
+    ),
+    LingCSAConfig: Family(
+        "sparse_mla",
+        {"prefill": {"torch": (LingCSAPrefillBackend,)}, "decode": {"torch": (LingCSADecodeBackend,)}},
+        prefill_auto_priority=("torch",),
+        decode_auto_priority=("torch",),
     ),
     RopeSparseMLAAttConfig: Family(
         "sparse_mla",

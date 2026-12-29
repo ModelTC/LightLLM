@@ -76,6 +76,7 @@ ModelRegistry.register(
     is_multimodal=True,
     condition=llm_model_type_is("qwen3_moe"),
 )
+ModelRegistry.register("bailing_moe_v3_vl", "lightllm.models.ling33.model:LingTpPartModel", is_multimodal=True)
 ModelRegistry.register("llama", "lightllm.models.llama.model:LlamaTpPartModel")
 ModelRegistry.register("mistral", "lightllm.models.mistral.model:MistralTpPartModel")
 ModelRegistry.register("mixtral", "lightllm.models.mixtral.model:MixtralTpPartModel")

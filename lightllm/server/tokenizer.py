@@ -56,6 +56,17 @@ def get_tokenizer(
 
     model_cfg, _ = PretrainedConfig.get_config_dict(tokenizer_name)
     model_type = model_cfg.get("model_type", "")
+    if model_type == "bailing_moe_v3_vl":
+        import json
+        from pathlib import Path
+        from ..models.qwen2_vl.model import QWen2VLTokenizer
+        from ..models.qwen2_vl.vision_process import Qwen2VLImageProcessor
+
+        tokenizer = PreTrainedTokenizerFast.from_pretrained(tokenizer_name, *args, **kwargs)
+        config = json.loads((Path(tokenizer_name) / "preprocessor_config.json").read_text())
+        return QWen2VLTokenizer(
+            tokenizer=tokenizer, image_processor=Qwen2VLImageProcessor(**config), model_cfg=model_cfg
+        )
     if model_type == "deepseek_v32":
         # Register the custom config for HuggingFace metadata loading.
         from ..models import deepseek3_2  # noqa: F401

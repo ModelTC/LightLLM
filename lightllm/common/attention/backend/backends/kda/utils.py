@@ -14,6 +14,17 @@ def conv_update(att_inputs: KDAAttInputs, conv_idx: torch.Tensor) -> torch.Tenso
     """没有投机时更新 conv，返回 conv 之后的 mixed_qkv。"""
     from lightllm.common.attention.backend.kernels.gdn.causal_conv1d import causal_conv1d_update
 
+    from lightllm.utils.sgl_utils import HAS_SGL_KERNEL
+
+    if not HAS_SGL_KERNEL:
+        # 仅有 Triton 时，单 token 更新等价于没有额外草稿且每行接受一个 token。
+        return mtp_conv_update(
+            att_inputs=att_inputs,
+            conv_idx=conv_idx,
+            max_draft_tokens=0,
+            num_accepted_tokens=torch.ones_like(conv_idx),
+            cu_seqlens=torch.arange(conv_idx.numel() + 1, dtype=torch.int32, device=conv_idx.device),
+        )
     return causal_conv1d_update(
         x=att_inputs.mixed_qkv,
         conv_state=att_inputs.conv_states,

@@ -803,6 +803,7 @@ def _validate_and_normalize_ssm_config(args: StartArgs):
     is_gdn_or_kda = model_type in (
         "glm5_next",
         "glm5_next_text",
+        "bailing_moe_v3_vl",
         "qwen3_next",
         "qwen3_5",
         "qwen3_5_moe",
