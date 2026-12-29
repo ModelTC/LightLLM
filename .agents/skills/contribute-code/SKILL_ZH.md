@@ -1,6 +1,6 @@
 ---
 name: contribute-code
-description: 编写或修改 LightLLM 的 Python 代码、推理后端、Triton 算子和服务时，遵循项目的接口、命名、状态管理和测试约定。
+description: 编写或修改 LightLLM 的 Python 代码、推理后端、Triton 算子和服务时，遵循项目的接口、命名、状态管理、测试约定，并同步读取 ai-code-review 中的规则细则与简化规则对代码进行约束。
 ---
 
 # 修改 LightLLM 代码
@@ -31,6 +31,7 @@ description: 编写或修改 LightLLM 的 Python 代码、推理后端、Triton 
 - 同一服务内进程间的 ZMQ 通道遵循 [D-06 内部通信](references/service-internal-ipc_zh.md)。
 - 修改 Triton kernel、参数或调用时检查 [D-08 至 D-11 寻址与特化](references/triton_zh.md)。
 - 设计优化路径、attention backend、硬件后端、协议、多态接口、节点内 RPyC 调用、模块层级排布或接口取舍时参考 [S-01 至 S-10 设计规则](references/design_zh.md)。
+- 编写或修改代码时，也须同步读取 `ai-code-review` 的 [代码实现细节规则](../ai-code-review/references/code-detail-rules_zh.md) 与 [简化规则](../ai-code-review/references/simplification-rules_zh.md)，结合其中的检查要点、示例与边界条件约束代码实现和设计（若存在仅面向 review 的放宽规则，如 `D-02` 的参数个数阈值，编写代码时以本 skill 的约定为准）。
 
 ## 验证
 

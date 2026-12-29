@@ -1,6 +1,6 @@
 ---
 name: contribute-code
-description: Apply LightLLM coding and testing conventions when changing Python code, inference backends, Triton kernels, or server components.
+description: Apply LightLLM coding and testing conventions when changing Python code, inference backends, Triton kernels, or server components, and also read the implementation detail and simplification rules in ai-code-review to constrain code.
 ---
 
 # Contribute to LightLLM
@@ -31,6 +31,7 @@ Apply these conventions to new and changed code. Follow nearby modules for names
 - For ZMQ channels between processes in one service, follow [D-06 on internal communication](references/service-internal-ipc.md).
 - For Triton kernels, parameters, or call sites, check [D-08 through D-11 on addressing and specialization](references/triton.md).
 - For optimized paths, attention backends, hardware backends, protocols, polymorphic interfaces, intra-node RPyC calls, top-down module layout, or pruning unused APIs, consult [design rules S-01 through S-10](references/design.md).
+- Also read the [ai-code-review implementation rules](../ai-code-review/references/code-detail-rules.md) and [simplification rules](../ai-code-review/references/simplification-rules.md) to constrain new and changed code with concrete checklists, examples, and design boundaries (when writing code, follow this skill's stricter conventions if a review-only override such as the D-02 argument-count threshold differs).
 
 ## Verification
 
