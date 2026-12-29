@@ -413,48 +413,6 @@ class MultiLevelKvCacheModule(object):
 
         return trans_task
 
-    def _match_hybrid_cpu_tail(
-        self,
-        req: InferReq,
-        full_end: int,
-        next_end: int,
-        idle_tokens: int,
-        min_load_tokens: int,
-    ) -> Optional[Tuple[int, int]]:
-        """在首个缺失大页内反向查找已就绪的混合注意力碎页 checkpoint，用于多轮续聊增量恢复。"""
-        granularity = self.args.linear_att_hash_page_size
-        if (
-            self.args.disable_linear_att_small_page_cpu_cache
-            or req.mm_input_spans
-            or req.sampling_param.shm_param.disable_prompt_cache
-            or full_end % self.args.cpu_cache_token_page_size != 0
-            or granularity < 128
-            or granularity % self.args.page_size != 0
-        ):
-            return None
-        last = min(
-            (next_end - 1) // granularity,
-            (req.shm_req.input_len - 1) // granularity,
-            (req.cur_kv_len + idle_tokens) // granularity,
-            req.shm_req.hybrid_token_hash_list.size,
-        )
-        first = max(
-            full_end // granularity + 1,
-            (req.cur_kv_len + min_load_tokens + granularity - 1) // granularity,
-        )
-        if last < first:
-            return None
-        keys = req.shm_req.hybrid_token_hash_list.get_range(start=first - 1, end=last)
-        self.cpu_cache_client.lock.acquire_sleep1ms()
-        try:
-            for offset in reversed(range(len(keys))):
-                page, _ = self.cpu_cache_client.query_one_page(keys[offset])
-                if page is not None:
-                    return (first + offset) * granularity, page
-        finally:
-            self.cpu_cache_client.lock.release()
-        return None
-
     def _handle_hybrid_att_last_page(self, req: InferReq, move_block_size: int, page_len_list: List[int]) -> int:
         if not self.backend.model.att_state_manager.get_cpu_cache_operator().need_stores_bounded_state:
             return move_block_size
@@ -508,6 +466,48 @@ class MultiLevelKvCacheModule(object):
             for task in trans_ok_tasks:
                 task.req_obj.cpu_cache_offload_task_status = InferReq._CpuCacheTaskStatus.FINISHED
         return
+
+    def _match_hybrid_cpu_tail(
+        self,
+        req: InferReq,
+        full_end: int,
+        next_end: int,
+        idle_tokens: int,
+        min_load_tokens: int,
+    ) -> Optional[Tuple[int, int]]:
+        """在首个缺失大页内反向查找已就绪的混合注意力碎页 checkpoint，用于多轮续聊增量恢复。"""
+        granularity = self.args.linear_att_hash_page_size
+        if (
+            self.args.disable_linear_att_small_page_cpu_cache
+            or req.mm_input_spans
+            or req.sampling_param.shm_param.disable_prompt_cache
+            or full_end % self.args.cpu_cache_token_page_size != 0
+            or granularity < 128
+            or granularity % self.args.page_size != 0
+        ):
+            return None
+        last = min(
+            (next_end - 1) // granularity,
+            (req.shm_req.input_len - 1) // granularity,
+            (req.cur_kv_len + idle_tokens) // granularity,
+            req.shm_req.hybrid_token_hash_list.size,
+        )
+        first = max(
+            full_end // granularity + 1,
+            (req.cur_kv_len + min_load_tokens + granularity - 1) // granularity,
+        )
+        if last < first:
+            return None
+        keys = req.shm_req.hybrid_token_hash_list.get_range(start=first - 1, end=last)
+        self.cpu_cache_client.lock.acquire_sleep1ms()
+        try:
+            for offset in reversed(range(len(keys))):
+                page, _ = self.cpu_cache_client.query_one_page(keys[offset])
+                if page is not None:
+                    return (first + offset) * granularity, page
+        finally:
+            self.cpu_cache_client.lock.release()
+        return None
 
 
 @dataclasses.dataclass
