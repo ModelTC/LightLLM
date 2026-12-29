@@ -11,10 +11,8 @@ from typing import ClassVar
 
 import torch
 
-from lightllm.platform.backend import DeviceCapabilities
+from lightllm.platform.backend import DeviceCapabilities, HardwareBackendRuntime
 from lightllm.platform.backends.cuda import CudaBackend
-from lightllm.platform.backends.cuda.graph import CudaGraph
-from lightllm.platform.backends.cuda.runtime import CudaRuntime
 from lightllm.platform.backends.musa.graph import MusaGraph
 from lightllm.platform.backends.musa.runtime import MusaRuntime
 
@@ -23,10 +21,10 @@ class MusaBackend(CudaBackend):
     """摩尔线程 MUSA 平台后端实现（关闭 NVIDIA 专属 FP8/NVFP4/TMA 能力标记）。"""
 
     platform_name: ClassVar[str] = "musa"
-    runtime_cls: ClassVar[type[CudaRuntime]] = MusaRuntime
-    graph_cls: ClassVar[type[CudaGraph]] = MusaGraph
+    runtime_cls: ClassVar[type[MusaRuntime]] = MusaRuntime
+    graph_cls: ClassVar[type[MusaGraph]] = MusaGraph
 
-    def _detect_capabilities(self, runtime: CudaRuntime) -> DeviceCapabilities:
+    def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
         """探测 MUSA 设备能力画像，仅保留通用 BF16 与设备图能力。"""
         if not runtime.is_available():
             return DeviceCapabilities(

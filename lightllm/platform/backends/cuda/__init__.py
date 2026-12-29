@@ -11,7 +11,7 @@ from typing import ClassVar
 
 import torch
 
-from lightllm.platform.backend import DeviceCapabilities, HardwareBackend
+from lightllm.platform.backend import DeviceCapabilities, HardwareBackend, HardwareBackendRuntime
 from lightllm.platform.backends.cuda.graph import CudaGraph
 from lightllm.platform.backends.cuda.runtime import CudaRuntime
 
@@ -23,16 +23,7 @@ class CudaBackend(HardwareBackend):
     runtime_cls: ClassVar[type[CudaRuntime]] = CudaRuntime
     graph_cls: ClassVar[type[CudaGraph]] = CudaGraph
 
-    def __init__(self) -> None:
-        runtime: CudaRuntime = self.runtime_cls()
-        capabilities: DeviceCapabilities = self._detect_capabilities(runtime=runtime)
-        super().__init__(
-            runtime=runtime,
-            graph=self.graph_cls(),
-            capabilities=capabilities,
-        )
-
-    def _detect_capabilities(self, runtime: CudaRuntime) -> DeviceCapabilities:
+    def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
         """按计算能力与显卡型号探测 NVIDIA GPU 能力画像；设备不可用或 HIP 环境安全保守降级。"""
         if not runtime.is_available():
             return DeviceCapabilities(

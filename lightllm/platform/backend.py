@@ -1,6 +1,6 @@
 """硬件平台底层抽象（Layer-0 基础设施）。
 
-本模块按自顶向下顺序定义 LightLLM 适配不同加速器（CUDA、MUSA、外部 Ascend/ROCm 插件等）的最小核心契约：
+本模块按自顶向下顺序定义 LightLLM 适配不同加速器（CUDA、MUSA、Ascend 等）的最小核心契约：
 - ``HardwareBackend``：组合单个平台的 runtime、graph 与 capabilities 的顶层门面对象；
 - ``HardwareBackendRuntime``：设备管理、流/事件同步与分布式进程组初始化抽象；
 - ``HardwareBackendGraph``：设备图（CUDAGraph / NPUGraph 等）捕获与回放抽象；
@@ -22,21 +22,22 @@ import torch.distributed as dist
 
 
 # --- 顶层门面 ---
-class HardwareBackend:
-    """单个硬件平台的聚合后端对象。
+class HardwareBackend(ABC):
+    """单个硬件平台的聚合后端抽象基类。
 
     设计初衷：对外提供统一入口 ``backend.runtime``、``backend.graph`` 与 ``backend.capabilities``，
-    避免调用方同时感知多个分散的平台子对象；每个具体子类必须声明与注册名一致的 ``platform_name``。
+    避免调用方同时感知多个分散的平台子对象；每个具体子类声明不可变类变量 ``platform_name``、
+    ``runtime_cls``、``graph_cls`` 并实现 ``_detect_capabilities``，由基类统一完成三件套构造。
     """
 
     platform_name: ClassVar[str]
+    runtime_cls: ClassVar[type[HardwareBackendRuntime]]
+    graph_cls: ClassVar[type[HardwareBackendGraph]]
 
-    def __init__(
-        self,
-        runtime: HardwareBackendRuntime,
-        graph: HardwareBackendGraph,
-        capabilities: DeviceCapabilities,
-    ) -> None:
+    def __init__(self) -> None:
+        runtime: HardwareBackendRuntime = self.runtime_cls()
+        graph: HardwareBackendGraph = self.graph_cls()
+        capabilities: DeviceCapabilities = self._detect_capabilities(runtime=runtime)
         self._runtime = runtime
         self._graph = graph
         self._capabilities = capabilities
@@ -60,6 +61,10 @@ class HardwareBackend:
     def capabilities(self) -> DeviceCapabilities:
         """返回当前平台的只读硬件能力画像。"""
         return self._capabilities
+
+    @abstractmethod
+    def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+        """构造期按当前硬件运行时探测只读能力画像。"""
 
 
 # --- 核心子系统抽象与能力画像 ---

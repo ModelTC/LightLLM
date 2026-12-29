@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from lightllm.platform.backend import DeviceCapabilities, HardwareBackend
+from lightllm.platform.backend import DeviceCapabilities, HardwareBackend, HardwareBackendRuntime
 from lightllm.platform.backends.ascend.graph import AscendGraph
 from lightllm.platform.backends.ascend.runtime import AscendRuntime
 
@@ -18,17 +18,10 @@ class AscendBackend(HardwareBackend):
     """华为昇腾 Ascend NPU 平台后端骨架实现。"""
 
     platform_name: ClassVar[str] = "ascend"
+    runtime_cls: ClassVar[type[AscendRuntime]] = AscendRuntime
+    graph_cls: ClassVar[type[AscendGraph]] = AscendGraph
 
-    def __init__(self) -> None:
-        runtime = AscendRuntime()
-        capabilities: DeviceCapabilities = self._detect_capabilities(runtime=runtime)
-        super().__init__(
-            runtime=runtime,
-            graph=AscendGraph(),
-            capabilities=capabilities,
-        )
-
-    def _detect_capabilities(self, runtime: AscendRuntime) -> DeviceCapabilities:
+    def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
         """保守探测 Ascend NPU 能力画像；驱动或 ``torch_npu`` 不可用时安全降级为全 False。"""
         if not runtime.is_available():
             return DeviceCapabilities(

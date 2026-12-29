@@ -182,23 +182,28 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugins(monkeypa
         def e2e_fallback(x: int) -> str:
             return f"all_fallback:{x}"
 
+        class _FakeAscendRuntime(_FakeRuntime):
+            def __init__(self) -> None:
+                super().__init__(available=available, device_type="npu", dist_backend="hccl")
+
         class _FakeAscendBackend(HardwareBackend):
             platform_name = "ascend"
+            runtime_cls = _FakeAscendRuntime
+            graph_cls = _FakeGraph
 
             def __init__(self) -> None:
                 nonlocal init_count
                 init_count += 1
-                super().__init__(
-                    runtime=_FakeRuntime(available=available, device_type="npu", dist_backend="hccl"),
-                    graph=_FakeGraph(),
-                    capabilities=DeviceCapabilities(
-                        supports_bf16=True,
-                        supports_fp8=False,
-                        supports_nvfp4=False,
-                        supports_tma=False,
-                        supports_graph=True,
-                        default_pd_trans_mode="hccl",
-                    ),
+                super().__init__()
+
+            def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+                return DeviceCapabilities(
+                    supports_bf16=True,
+                    supports_fp8=False,
+                    supports_nvfp4=False,
+                    supports_tma=False,
+                    supports_graph=True,
+                    default_pd_trans_mode="hccl",
                 )
 
         def _fake_load_extra_plugins(*, raw_names) -> None:
@@ -498,6 +503,8 @@ def test_ascend_backend_placeholder_capabilities_and_runtime(monkeypatch):
     # 未安装 torch_npu 时安全降级，不抛异常
     unavail = AscendBackend()
     assert unavail.name == "ascend"
+    assert type(unavail.runtime) is AscendBackend.runtime_cls
+    assert type(unavail.graph) is AscendBackend.graph_cls
     assert unavail.runtime.device_type == "npu"
     assert unavail.runtime.dist_backend == "hccl"
     assert unavail.capabilities == DeviceCapabilities(
