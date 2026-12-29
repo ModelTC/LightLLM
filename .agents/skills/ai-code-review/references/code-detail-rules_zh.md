@@ -579,30 +579,42 @@ with BreakableCudaGraph(mem_pool=self.mempool) as graph:
     graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
 ```
 
-## D-18：类变量仅用于定义后永久不变的常量，禁止在类变量上存放运行时可变状态
+## D-18：类变量仅用于类级永久不可变契约，禁止存放可变状态或将局部单用常量提成类变量
 
 - **来源**：[开发约定 D-18](../../contribute-code/SKILL_ZH.md)（与 `D-04` 互补）
 - **适用范围**：本次改动中新增或修改的类定义及其类属性（不对未改动的老代码执行检查）。
 - **检查要点**：
-  - **定义后永久不变**：类似 `HardwareBackend.platform_name` 这样的类变量，在类定义完成后应当是永久不变的常量或类级元信息，不得在运行期对类变量重新赋值或就地修改。
+  - **定义后永久不变**：类似 `HardwareBackend.platform_name` 这样的类变量，在类定义完成后应当是永久不变的类级元信息或契约常量，不得在运行期对类变量重新赋值或就地修改。
+  - **不把局部单用常量/标志位提成类变量**：类变量仅用于承载类级身份标识、对外契约标记或供子类覆写的模板类属性（如 `platform_name`、`runtime_cls`、`graph_cls`、`ALL_PLATFORMS`）。仅在单个方法内部使用一次的常量、驱动位掩码或标志位（如 `_CUDA_HOST_REGISTER_PORTABLE = 1`、`_CUDA_HOST_REGISTER_MAPPED = 2`），直接内联写在调用代码处并配简短注释即可，不要提升到类变量污染类命名空间。
   - **禁止以类变量充当变相全局变量**：不要把运行期可变的字典、列表、集合、计数器、缓存或开关挂在类变量上（例如 `class Foo: _cache = {}`）。这类可变类变量本质上与模块级全局变量无异（违反 `D-04` 精神），还会造成跨实例/跨子类状态串扰、多线程竞态与单测污染；所有运行时可变状态都应归属到实例（在 `__init__` 中初始化为 `self._xxx`）。
   - **推荐用 `ClassVar` 与不可变类型表达意图**：只读类常量建议显式标注 `typing.ClassVar[...]` 并采用不可变类型（`str`、`int`、`float`、`bool`、`tuple`、`frozenset` 等）；若需要跨实例共享进程级注册表或服务状态，优先封装为独立可实例化类再按需持有或通过 `@lru_cache(maxsize=1)` 获取，而非挂在类变量上。
   - **合理边界与豁免**：`@dataclass`、`NamedTuple`、`TypedDict`、`Enum` 中的字段或枚举成员声明不视为可变类变量（但 `@dataclass` 的可变默认容器仍须使用 `field(default_factory=...)`，禁止共享默认对象）；若确有必要引入运行时可变的类级状态，按 `D-04` 留待用户明确确认。
 
 ```python
-# 避免：在类变量上存放运行时可变状态，或运行期修改类变量
+# 避免：在类变量上存放运行时可变状态，或将单处使用的标志位/魔数提升为类变量
 class PlatformOpRegistry:
     _dispatchers: dict[str, object] = {}  # 所有实例与子类共享同一可变字典，等同全局变量
     active_platform: Optional[str] = None
 
 
-# 推荐：类变量仅保留不可变常量（标注 ClassVar），运行时状态全部收拢到实例属性中
+class CudaRuntime:
+    _CUDA_HOST_REGISTER_PORTABLE: ClassVar[int] = 1  # 仅在单个方法使用一次，不要提成类变量
+    _CUDA_HOST_REGISTER_MAPPED: ClassVar[int] = 2
+
+
+# 推荐：类变量仅保留类级契约常量（标注 ClassVar），可变状态放实例属性，局部单用标志直接内联写死并注释
 class HardwareBackend:
     platform_name: ClassVar[str]
 
 
 class CudaBackend(HardwareBackend):
     platform_name: ClassVar[str] = "cuda"
+
+
+class CudaRuntime:
+    def register_host_memory(self, address: int, size_bytes: int) -> None:
+        # cudaHostRegister 标志位：1 (PORTABLE) | 2 (MAPPED)
+        torch.cuda.check_error(torch.cuda.cudart().cudaHostRegister(address, size_bytes, 1 | 2))
 
 
 class OpRegistry:
