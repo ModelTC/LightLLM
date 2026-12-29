@@ -1065,7 +1065,8 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--hardware_platform",
         type=str,
         default="cuda",
-        help="""Hardware platform name (e.g. cuda, musa, ascend).""",
+        choices=["cuda", "musa", "ascend"],
+        help="""Hardware platform name (cuda, musa, ascend).""",
     )
     parser.add_argument(
         "--enable_torch_fallback",

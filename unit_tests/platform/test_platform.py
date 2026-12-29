@@ -47,6 +47,9 @@ def test_cli_hardware_platform_and_extra_plugins_roundtrip():
     assert start_args.hardware_platform == "ascend"
     assert start_args.extra_plugins == "fast_ops,custom_att"
 
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--model_dir", "/tmp/dummy", "--hardware_platform", "unsupported_hw"])
+
 
 def test_resolve_backend_cls_and_unknown_platform():
     assert platform_pkg._resolve_backend_cls(platform_name="cuda") is CudaBackend
