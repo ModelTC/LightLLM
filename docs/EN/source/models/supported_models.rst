@@ -58,6 +58,8 @@ Multimodal Models
 
   * - Model
     - Notes
+  * - `Tencent Hy4.1 Flash <https://huggingface.co/tencent/Hy4.1-flash>`_
+    - Experimental BF16 eager text and image inference. Use ``--data_type bf16 --disable_cudagraph`` with ``accelerate`` and Transformers at ``b83ebd84f19ccf54590b5d422af8641bfee46109`` (PR 50903). The indexed checkpoint is approximately 441 GB. Tensor parallelism shards the attention heads, routed experts and Engram tables. Use small prefill chunks because eager attention materializes scores. DFly2.1 and INT4 are unsupported.
   * - `Qwen-VL <https://huggingface.co/Qwen/Qwen-VL>`_
     -  :code:`--trust_remote_code`
   * - `Qwen-VL-Chat <https://huggingface.co/Qwen/Qwen-VL-Chat>`_

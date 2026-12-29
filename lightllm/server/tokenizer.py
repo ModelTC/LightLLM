@@ -112,6 +112,12 @@ def get_tokenizer(
         tokenizer = QWen2VLTokenizer(
             tokenizer=tokenizer, image_processor=processor.image_processor, model_cfg=model_cfg
         )
+    elif model_type == "hy_v4_flash":
+        from transformers import AutoProcessor
+        from ..models.hy_v4_flash.vision import HyFlashTokenizer
+
+        processor = AutoProcessor.from_pretrained(tokenizer_name)
+        tokenizer = HyFlashTokenizer(tokenizer=tokenizer, image_processor=processor.image_processor, model_cfg=model_cfg)
     elif model_type in ["qwen3_vl", "qwen3_vl_moe"] and "vision_config" in model_cfg:
         from ..models.qwen3_vl.model import QWen3VLTokenizer
         from transformers import AutoProcessor

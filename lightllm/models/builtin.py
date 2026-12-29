@@ -112,6 +112,7 @@ ModelRegistry.register(
     "lightllm.models.qwen3_omni_moe_thinker.model:Qwen3OmniMOETpPartModel",
     is_multimodal=True,
 )
+ModelRegistry.register("hy_v4_flash", "lightllm.models.hy_v4_flash.model:HyV4FlashTpPartModel", is_multimodal=True)
 ModelRegistry.register(["qwen3_vl"], "lightllm.models.qwen3_vl.model:Qwen3VLTpPartModel", is_multimodal=True)
 ModelRegistry.register(["qwen3_vl_moe"], "lightllm.models.qwen3_vl_moe.model:Qwen3VLMOETpPartModel", is_multimodal=True)
 ModelRegistry.register("qwen3_next", "lightllm.models.qwen3next.model:Qwen3NextTpPartModel")

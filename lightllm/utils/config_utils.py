@@ -414,6 +414,8 @@ def has_vision_module(model_path: str) -> bool:
             # Qwen3VisionTransformerPretrainedModel
             model_cfg["vision_config"]
             return True
+        elif model_type == "hy_v4_flash":
+            return bool(model_cfg.get("vision_config"))
         elif model_type == "deepseek_v41":
             return (model_cfg.get("vision_config") or {}).get("num_hidden_layers", 0) > 0
         elif model_type == "deepseek_v4":

@@ -81,6 +81,10 @@ class VisualModelRpcServer(rpyc.Service):
             self.model_type = model_cfg["model_type"]
             if self.model_type == "qwen":
                 self.model = QWenVisionTransformer(**model_cfg["visual"]).eval().bfloat16()
+            elif self.model_type == "hy_v4_flash":
+                from lightllm.models.hy_v4_flash.vision import HyFlashVision
+
+                self.model = HyFlashVision().eval()
             elif self.model_type == "glm5_next":
                 self.model = Glm5NextVisionTransformer(kvargs, **model_cfg["vision_config"]).eval().bfloat16()
             elif self.model_type == "qwen2_vl":

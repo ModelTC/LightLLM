@@ -59,6 +59,8 @@ lightllm 支持大多数的主流的开源大语言模型以及多模态模型�
 
   * - 模型
     - 备注
+  * - `Tencent Hy4.1 Flash <https://huggingface.co/tencent/Hy4.1-flash>`_
+    - 实验性 BF16 文本和图像推理。需要 ``accelerate`` 和 Transformers 提交 ``b83ebd84f19ccf54590b5d422af8641bfee46109`` （PR 50903），使用 ``--data_type bf16 --disable_cudagraph`` 。带索引的权重约 441 GB。多卡推理分片存储注意力头、路由专家和 Engram 表。Eager 注意力会展开分数矩阵，建议减小预填充分块。不支持 DFly2.1 和 INT4。
   * - `Qwen-VL <https://huggingface.co/Qwen/Qwen-VL>`_
     -  :code:`--trust_remote_code `
   * - `Qwen-VL-Chat <https://huggingface.co/Qwen/Qwen-VL-Chat>`_
