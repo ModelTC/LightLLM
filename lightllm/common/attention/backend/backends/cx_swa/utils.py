@@ -222,6 +222,15 @@ def build_nvfp4_cx_swa_workspace(
     )
 
 
+# TODO: NVFP4 CxSWA 的 prefill 和 decode 性能仍有很大提升空间。
+# 当前 prefill 与 decode 均先将 NVFP4 KV 反量化到有界 BF16 scratch 临时区，再调用
+# FA3 only_qv（num_splits=1）并额外启动 apply_sink kernel：
+# 1. prefill 在短输入/小批量下存在额外的反量化、页表构建与多 kernel 启动开销；
+#    超长上下文超出工作区容量时会回退到逐行分块反量化；
+# 2. decode 仍沿用按 query_tile=32 切分的逐行分块反量化路径，缺少跨行页共享与
+#    split-KV 并行，在较大批量下需多轮循环启动反量化与 FA3。
+# 后续可通过融合 NVFP4 在线反量化与注意力/sink 计算（如定制 NVFP4 注意力内核）、
+# 优化 decode 批处理切分以及降低小批量/超长上下文路径开销来进一步提升性能。
 def packed_sparse_attention(
     q: torch.Tensor,
     first: torch.Tensor,
@@ -240,10 +249,9 @@ def packed_sparse_attention(
     out: torch.Tensor,
 ) -> torch.Tensor:
     """在有界临时区解码选中的 NVFP4 KV 并用 Hopper FA3 only_qv 计算稀疏注意力，原地写回 out。"""
-    from lightllm.common.attention.backend.kernels.mla.packed_sparse import apply_sink, stage_selected_kv
-    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+    from lightllm.common.attention.backend.kernels.mla.packed_sparse import stage_selected_kv
 
-    rows, _, dim = q.shape
+    rows = q.shape[0]
     indices = indices[:, 0] if indices.ndim == 3 else indices
     width = indices.shape[1]
     extra_width = 0
@@ -275,28 +283,52 @@ def packed_sparse_attention(
             extra_page=extra_page,
             rope_dim=rope_dim,
         )
-        # only_qv 忽略 Q/K。传入已有切片视图避免 FA3 额外分配占位张量，结果直接写入 out_tile。
-        query = q[begin : begin + count]
-        out_tile = out[begin : begin + count]
-        values = staged.view(-1, 1, 1, dim)
-        _, lse, *_ = flash_attn_with_kvcache(
-            q=query[..., :64],
-            qv=query,
-            k_cache=values[..., :64],
-            v_cache=values,
+        run_nvfp4_fa3(
+            q=q[begin : begin + count],
+            staged=staged,
             page_table=page_table[:count],
-            cache_seqlens=counts,
-            cu_seqlens_q=workspace["cu_q"][: count + 1],
-            max_seqlen_q=1,
-            softmax_scale=scale,
-            causal=False,
-            only_qv=True,
-            num_splits=1,
-            return_softmax_lse=True,
-            out=out_tile,
+            counts=counts,
+            cu_q=workspace["cu_q"][: count + 1],
+            scale=scale,
+            sink=sink,
+            out=out[begin : begin + count],
         )
-        apply_sink(out=out_tile, lse=lse, sink=sink, counts=counts)
     return out
+
+
+def run_nvfp4_fa3(
+    q: torch.Tensor,
+    staged: torch.Tensor,
+    page_table: torch.Tensor,
+    counts: torch.Tensor,
+    cu_q: torch.Tensor,
+    scale: float,
+    sink: torch.Tensor | None,
+    out: torch.Tensor,
+) -> None:
+    """每页一个 BF16 KV。页表既可指向逐行展开的 KV，也可让多行引用同一槽。"""
+    from lightllm.common.attention.backend.kernels.mla.packed_sparse import apply_sink
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+
+    # only_qv 忽略 Q/K，使用已有切片避免分配占位张量。
+    values = staged.unsqueeze(2)
+    _, lse, *_ = flash_attn_with_kvcache(
+        q=q[..., :64],
+        qv=q,
+        k_cache=values[..., :64],
+        v_cache=values,
+        page_table=page_table,
+        cache_seqlens=counts,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=1,
+        softmax_scale=scale,
+        causal=False,
+        only_qv=True,
+        num_splits=1,
+        return_softmax_lse=True,
+        out=out,
+    )
+    apply_sink(out=out, lse=lse, sink=sink, counts=counts)
 
 
 def check_nvfp4_cx_swa_runtime(backend: AttentionBackend) -> None:

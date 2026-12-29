@@ -16,6 +16,7 @@ from .utils import (
     check_nvfp4_cx_swa_runtime,
     packed_sparse_attention,
     require_nvfp4_cx_swa_device,
+    run_nvfp4_fa3,
 )
 
 if TYPE_CHECKING:
@@ -51,10 +52,12 @@ class NVFP4CxSWAPrefillBackend(PrefillAttentionBackend[NVFP4CxSWAAttConfig, NVFP
         self.staged_bytes = att_config.staged_bytes
         self.capacity = self.staged_bytes // (att_config.v_head_dim * torch.bfloat16.itemsize)
         self.workspace: Optional[dict[str, torch.Tensor]] = None
-        self.query_tile = 32
+        # 逐行回退时按 128 槽滑窗预留长度，实际行数仍受压缩历史宽度限制。
+        self.query_tile = max(1, self.capacity // 128)
         device = torch.cuda.current_device()
-        self.pages = torch.arange(self.capacity, dtype=torch.int32, device=device)
-        self.cu_q = torch.arange(self.query_tile + 1, dtype=torch.int32, device=device)
+        # 共享路径用同一序列作为 cu_seqlens_q，末尾多一个结束位置。
+        self.pages = torch.arange(self.capacity + 1, dtype=torch.int32, device=device)
+        self.cu_q = self.pages[: self.query_tile + 1]
 
     # --- 属性 ---
     @property
@@ -101,6 +104,21 @@ class NVFP4CxSWAPrefillBackend(PrefillAttentionBackend[NVFP4CxSWAAttConfig, NVFP
         assert (att_inputs.sink_logits is not None) == config.has_sinks
         first = att_inputs.swa_cache
         extra = att_inputs.compressed_cache
+        width = att_inputs.swa_indices.shape[-1]
+        shared_lengths = att_inputs.swa_lengths if extra is None else att_metadata.shared_lengths
+        if extra is not None:
+            width += att_inputs.compressed_indices.shape[-1]
+        # 小批次一次就能完成时，避免额外的去重和页表构建。
+        fallback_rows = min(self.query_tile, self.capacity // width)
+        if att_inputs.q.shape[0] > fallback_rows and self._try_shared_prefill(
+            infer_state=infer_state,
+            inputs=att_inputs,
+            width=width,
+            fallback_rows=fallback_rows,
+            shared_lengths=shared_lengths,
+            out=out,
+        ):
+            return out
         return packed_sparse_attention(
             q=att_inputs.q,
             first=first.flatten(1),
@@ -115,9 +133,114 @@ class NVFP4CxSWAPrefillBackend(PrefillAttentionBackend[NVFP4CxSWAAttConfig, NVFP
             scale=config.softmax_scale,
             sink=att_inputs.sink_logits,
             workspace=self.workspace,
-            shared_lengths=att_inputs.swa_lengths if not config.has_compressed_cache else att_metadata.shared_lengths,
+            shared_lengths=shared_lengths,
             out=out,
         )
+
+    def _try_shared_prefill(
+        self,
+        infer_state: InferStateInfo,
+        inputs: CxSWAAttInputs,
+        width: int,
+        fallback_rows: int,
+        shared_lengths: torch.Tensor | None,
+        out: torch.Tensor,
+    ) -> bool:
+        """按页共享反量化结果。KV 放不下时回退，只有页表过大时分块复用同一份 KV。"""
+        from lightllm.common.attention.backend.kernels.mla.packed_sparse import compact_indices, stage_shared_pages
+
+        rows = inputs.q.shape[0]
+        first, extra = inputs.swa_cache, inputs.compressed_cache
+        first_pages, first_page = first.shape[:2]
+        extra_pages, extra_page = extra.shape[:2] if extra is not None else (0, 1)
+        first_slots = first_pages * first_page
+        extra_slots = extra_pages * extra_page
+        # V4 每个请求的连续滑窗只覆盖新 token 和一个左前缀，预留首尾两端的页对齐。
+        # 压缩历史按请求从整页开始，total_token_num 包含缓存前缀及 HOLD 请求。
+        batch = infer_state.batch_size
+        if batch is not None and infer_state.total_token_num is not None:
+            window = inputs.swa_indices.shape[-1]
+            limit = rows + batch * (window - 1 + 2 * (first_page - 1))
+            first_slots = min(first_slots, limit // first_page * first_page)
+            if extra is not None:
+                entries = infer_state.total_token_num // self.att_config.compress_ratio
+                extra_slots = min(extra_slots, (entries // extra_page + batch) * extra_page)
+
+        # 以下区间都取自同一块 scratch。去重标记和物理页列表用完后原地复用为 FA3 页表。
+        slots = first_slots + extra_slots
+        if slots >= self.capacity:
+            return False
+        kv = self.workspace["kv"]
+        staged = kv[:slots]
+        temporary = kv[slots:].view(torch.int32).view(-1)
+        offsets_size = first_pages + extra_pages
+        scratch = temporary[offsets_size:]
+        mapping_size = 1 + max(first_pages + first_slots // first_page, extra_pages + extra_slots // extra_page)
+        tile = min(rows, self.capacity, scratch.numel() // width)
+        if scratch.numel() < mapping_size or tile <= fallback_rows:
+            return False
+
+        first_offsets = temporary[:first_pages]
+        indices = inputs.swa_indices.view(rows, -1)
+        stage_shared_pages(
+            source=first,
+            indices=indices,
+            lengths=inputs.swa_lengths,
+            staged=staged[:first_slots],
+            offsets=first_offsets,
+            scratch=scratch,
+            base=0,
+            rope_dim=self.att_config.rope_dim,
+        )
+        extra_offsets = extra_indices = None
+        if extra is not None:
+            extra_offsets = temporary[first_pages:offsets_size]
+            extra_indices = inputs.compressed_indices.view(rows, -1)
+            stage_shared_pages(
+                source=extra,
+                indices=extra_indices,
+                lengths=inputs.compressed_lengths,
+                staged=staged[first_slots:],
+                offsets=extra_offsets,
+                scratch=scratch,
+                base=first_slots,
+                rope_dim=self.att_config.rope_dim,
+            )
+
+        # 短行未写入的尾部只能引用合法槽，避免 FA3 预取时把旧 scratch 内容当作地址。
+        table = scratch[: tile * width].view(tile, width).zero_()
+        for begin in range(0, rows, tile):
+            count = min(tile, rows - begin)
+            counts = (
+                self.workspace["selected"][:count] if shared_lengths is None else shared_lengths[begin : begin + count]
+            )
+            compact_indices(
+                indices=indices,
+                extra_indices=extra_indices,
+                lengths=inputs.swa_lengths,
+                extra_lengths=inputs.compressed_lengths,
+                selected=table[:count],
+                counts=counts,
+                contiguous_prefix=shared_lengths is not None,
+                begin=begin,
+                first_tokens=first_pages * first_page,
+                extra_tokens=extra_pages * extra_page,
+                first_offsets=first_offsets,
+                extra_offsets=extra_offsets,
+                first_page=first_page,
+                extra_page=extra_page,
+            )
+            run_nvfp4_fa3(
+                q=inputs.q[begin : begin + count],
+                staged=staged,
+                page_table=table[:count],
+                counts=counts,
+                cu_q=self.pages[: count + 1],
+                scale=self.att_config.softmax_scale,
+                sink=inputs.sink_logits,
+                out=out[begin : begin + count],
+            )
+        return True
 
     # --- 配置检查 ---
     @classmethod

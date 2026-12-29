@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -372,6 +373,126 @@ def test_prefill_and_decode_match_reference(heads: int, ratio: int, rows: int):
         )
         # FP32 reference on decoded rows. BF16 accumulation and sink rescaling round the output.
         torch.testing.assert_close(actual=out[:, :heads], expected=expected, rtol=0.02, atol=0.002)
+
+
+@CUDA
+@HOPPER
+@pytest.mark.parametrize(argnames="ratio", argvalues=[0, 4, 128])
+@pytest.mark.parametrize(argnames="mode", argvalues=["shared", "split_table", "fallback"])
+def test_nvfp4_prefill_workspace_dispatch(ratio: int, mode: str):
+    """同一批有空行、重复槽和未对齐尾行的输入，分别走整表、分表和逐行回退。"""
+    from sgl_kernel import flash_attn
+    from lightllm.common.attention.backend.kernels.mla import packed_sparse
+
+    rows, heads = 73, 16
+    q, pool, decoded, extra, params = attention_case(heads=heads, ratio=ratio, rows=rows)
+    # 多行选中相同的物理页，且一行内同一槽出现两次时 softmax 仍要保留两项。
+    params["swa_indices"][1:, 0, :2] = 129
+    kv_slots = decoded.shape[0] + (extra.shape[0] if ratio else 0)
+    # 分表时仅余 17 KiB，扣除页映射后可容纳 33 行 SWA 或 16 行 SWA + 压缩 KV。
+    capacity = {"shared": 1024, "split_table": kv_slots + 17, "fallback": 256}[mode]
+    config = NVFP4CxSWAAttConfig(
+        num_heads=heads,
+        v_head_dim=512,
+        softmax_scale=params["softmax_scale"],
+        dtype=q.dtype,
+        compress_ratio=ratio,
+        index_topk=128 if ratio == 4 else None,
+        has_sinks=True,
+        staged_bytes=capacity * 1024,
+    )
+    backend = NVFP4CxSWAPrefillBackend(
+        role="main", microbatch_index=0, att_config=config, build_info=build_info(page_size=256)
+    )
+    infer = make_runtime(backend=backend)
+    infer.batch_size, infer.total_token_num = 2, 1024
+    md = metadata_for(backend=backend, infer=infer, params=params)
+    infer.attention_backend_manager._scratch.fill_(255)
+    buf = torch.full(size=(rows, heads + 8, 512), fill_value=123, dtype=q.dtype, device=q.device)
+    out = buf[:, :heads]
+    with patch.object(
+        target=flash_attn, attribute="flash_attn_with_kvcache", wraps=flash_attn.flash_attn_with_kvcache
+    ) as fa3, patch.object(
+        target=packed_sparse, attribute="stage_shared_pages", wraps=packed_sparse.stage_shared_pages
+    ) as stage:
+        result = backend.forward(
+            infer_state=infer, att_metadata=md, att_inputs=inputs(q=q, pool=pool, params=params), out=out
+        )
+    assert result is out
+    assert (buf[:, heads:] == 123).all()
+    assert stage.call_count == (0 if mode == "fallback" else 1 + int(ratio != 0))
+    expected_calls = {"shared": 1, "split_table": 5 if ratio else 3, "fallback": 73 if ratio else 37}
+    assert fa3.call_count == expected_calls[mode]
+    expected = reference(q=q, decoded=decoded, extra_decoded=extra, params=params, heads=heads)
+    torch.testing.assert_close(actual=out, expected=expected, rtol=0.02, atol=0.002)
+
+
+@CUDA
+@HOPPER
+@pytest.mark.parametrize(argnames="ratio", argvalues=[4, 128])
+def test_nvfp4_prefill_reuses_scratch_across_sparse_layers(ratio: int):
+    """物理池大于 scratch。只解码当前层选中的页，覆盖滑窗偏移、空历史和跨 256 列的页表。"""
+    from lightllm.common.attention.backend.kernels.mla import packed_sparse
+
+    heads, rows = 16, 137
+    q, _, _, _, params = attention_case(heads=heads, ratio=ratio, rows=rows)
+    page = 256 // ratio
+    pool, decoded = pack_reference(raw=torch.randn(4096, 512, dtype=q.dtype, device=q.device) * 0.2, page_tokens=128)
+    compressed, extra = pack_reference(
+        raw=torch.randn(4096, 512, dtype=q.dtype, device=q.device) * 0.2, page_tokens=page, padding=128
+    )
+    # 一组连续的滑窗，最后两行模拟落在独立 HOLD 页的补齐请求。
+    row = torch.arange(rows, dtype=torch.int32, device=q.device)
+    window = 1024 + row[:, None] + 127 - torch.arange(128, dtype=torch.int32, device=q.device)
+    window[-2:] = 3968 + window[-2:] % 128
+    params["swa_indices"] = window[:, None, :]
+    params["swa_lengths"].fill_(128)
+    params["extra_lengths"] = (row * 7).clamp_(min=1, max=512)
+    params["extra_lengths"][-2:] = 1
+    params["extra_indices"] = torch.empty(size=(rows, 1, 512), device=q.device, dtype=torch.int32)
+    columns = torch.arange(512, dtype=torch.int32, device=q.device)
+    config = NVFP4CxSWAAttConfig(
+        num_heads=heads,
+        v_head_dim=512,
+        softmax_scale=params["softmax_scale"],
+        dtype=q.dtype,
+        compress_ratio=ratio,
+        index_topk=512 if ratio == 4 else None,
+        has_sinks=True,
+        staged_bytes=2 * 1024 * 1024,
+    )
+    backend = NVFP4CxSWAPrefillBackend(
+        role="main", microbatch_index=0, att_config=config, build_info=build_info(page_size=256)
+    )
+    infer = make_runtime(backend=backend)
+    infer.batch_size, infer.total_token_num = 2, 512 * ratio + 2
+    md = None
+    for offset in (3584, 512):
+        selected = params["extra_indices"]
+        selected.copy_(columns + (offset if ratio == 4 else 3584))
+        selected[0] = -1
+        selected[-2:] = -1
+        if ratio == 4:
+            selected[:, :, ::7] = -1
+        if md is None:
+            md = metadata_for(backend=backend, infer=infer, params=params)
+        # 下一层会复用同一份步级元数据，但 KV 内容和 C4 TopK 均可变化。
+        compressed.copy_(compressed.roll(shifts=1, dims=0))
+        extra = extra.roll(shifts=page, dims=0)
+        infer.attention_backend_manager._scratch.fill_(offset // 256)
+        out = torch.empty_like(q)
+        with patch.object(
+            target=packed_sparse, attribute="stage_shared_pages", wraps=packed_sparse.stage_shared_pages
+        ) as stage:
+            backend.forward(
+                infer_state=infer,
+                att_metadata=md,
+                att_inputs=inputs(q=q, pool=(pool, compressed), params=params),
+                out=out,
+            )
+        assert stage.call_count == 2
+        expected = reference(q=q, decoded=decoded, extra_decoded=extra, params=params, heads=heads)
+        torch.testing.assert_close(actual=out, expected=expected, rtol=0.02, atol=0.002)
 
 
 @CUDA

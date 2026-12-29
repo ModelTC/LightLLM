@@ -16,9 +16,14 @@ quantization are configured separately:
 
 The sliding window and C4/C128 compressed history encode non-RoPE features using block16
 E2M1/E4M3 and retain BF16 RoPE. Indexer FP8 keys/FP32 scales, compressor continuation state,
-and attention-sink semantics are preserved. Attention decodes selected KV into bounded scratch
-space without retaining a BF16 copy of the full history. Native MTP and DSpark KV states use
-the same encoding entry point.
+and attention-sink semantics are preserved. Native MTP and DSpark KV states use the same encoding
+entry point.
+
+Prefill uses a fixed dequantization workspace (64 MiB by default). Queries that select the same
+physical page can share its BF16 KV within a layer. Each query still attends only to its selected
+positions. If the page table is too large, prefill processes it in groups of query rows. If the
+selected pages exceed the workspace budget, prefill falls back to dequantizing each group
+separately. Decode continues to use this per-group path.
 
 The default ``--page_size 1`` is automatically adjusted to 256. Explicit KV, CPU cache, and P/D
 transfer pages must be multiples of 256 tokens. Both P/D nodes must use the same KV encoding.
