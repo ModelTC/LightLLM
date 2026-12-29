@@ -589,6 +589,7 @@ def test_gqa_configs_share_the_family_name():
 
 def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
     from lightllm.server.api_cli import make_argument_parser
+    from lightllm.server.core.objs.start_args_type import StartArgs
 
     parser = make_argument_parser()
     args = parser.parse_args(
@@ -600,7 +601,8 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
             "kda.prefill=flashkda",
         ]
     )
-    assert args.att_backend == {
+    start_args = StartArgs(**vars(args))
+    assert start_args.att_backend == {
         "gqa.prefill": "fa3",
         "gdn.prefill": "flashqla",
         "kda.prefill": "flashkda",
@@ -612,15 +614,18 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
     assert "--llm_decode_att_backend" not in help_text
     for bad in (
         ["gqa.prefill"],
-        ["gqa.prefill=flashqla"],
         ["gqa.prefill=fa3", "gqa.prefill=triton"],
     ):
         with pytest.raises(SystemExit):
             parser.parse_args(["--att_backend", *bad])
+    invalid_backend = parser.parse_args(["--att_backend", "gqa.prefill=flashqla"])
+    with pytest.raises(ValueError, match="invalid attention backend 'flashqla' for gqa.prefill"):
+        StartArgs(**vars(invalid_backend))
 
 
 def test_platform_registry_mapping_is_decoupled_and_cli_order_independent(monkeypatch):
     from lightllm.server.api_cli import make_argument_parser
+    from lightllm.server.core.objs.start_args_type import StartArgs
 
     cuda_registry = selector.get_platform_registry(platform_name="cuda")
     musa_registry = selector.get_platform_registry(platform_name="musa")
@@ -656,18 +661,24 @@ def test_platform_registry_mapping_is_decoupled_and_cli_order_independent(monkey
     chosen = select_backend(gqa(), "prefill", "auto", build_info=build_info(), hardware_platform="ascend")
     assert isinstance(chosen, _FakeAscendPrefillBackend)
 
-    # --att_backend 与 --hardware_platform 无论先后顺序，均按 ascend 静态表校验
+    # --att_backend 与 --hardware_platform 无论先后顺序，构造 StartArgs 时均按 ascend 静态表校验
     parser = make_argument_parser()
-    parsed_a = parser.parse_args(["--hardware_platform", "ascend", "--att_backend", "gqa.prefill=ascend_fa"])
-    parsed_b = parser.parse_args(["--att_backend", "gqa.prefill=ascend_fa", "--hardware_platform", "ascend"])
+    parsed_a = StartArgs(
+        **vars(parser.parse_args(["--hardware_platform", "ascend", "--att_backend", "gqa.prefill=ascend_fa"]))
+    )
+    parsed_b = StartArgs(
+        **vars(parser.parse_args(["--att_backend", "gqa.prefill=ascend_fa", "--hardware_platform", "ascend"]))
+    )
     assert parsed_a.att_backend == {"gqa.prefill": "ascend_fa"}
     assert parsed_b.att_backend == {"gqa.prefill": "ascend_fa"}
 
-    # CUDA 专属实现名在 ascend 平台上无论顺序均被拒绝
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--att_backend", "gqa.prefill=fa3", "--hardware_platform", "ascend"])
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--hardware_platform", "ascend", "--att_backend", "gqa.prefill=fa3"])
+    # CUDA 专属实现名在 ascend 平台上无论顺序均在 StartArgs 构造期被拒绝
+    bad_a = parser.parse_args(["--att_backend", "gqa.prefill=fa3", "--hardware_platform", "ascend"])
+    bad_b = parser.parse_args(["--hardware_platform", "ascend", "--att_backend", "gqa.prefill=fa3"])
+    with pytest.raises(ValueError, match="invalid attention backend 'fa3' for gqa.prefill"):
+        StartArgs(**vars(bad_a))
+    with pytest.raises(ValueError, match="invalid attention backend 'fa3' for gqa.prefill"):
+        StartArgs(**vars(bad_b))
 
 
 @pytest.mark.parametrize(

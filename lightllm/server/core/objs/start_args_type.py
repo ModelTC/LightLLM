@@ -268,3 +268,9 @@ class StartArgs:
 
     # 启动时额外加载的仓内加速插件名（逗号分隔，对应 lightllm/platform/backends/extra_plugins/），由 lightllm.platform 消费
     extra_plugins: Optional[str] = field(default=None)
+
+    def __post_init__(self) -> None:
+        if self.att_backend:
+            from lightllm.common.attention.backend.selector import validate_backend_overrides
+
+            validate_backend_overrides(overrides=self.att_backend, platform_name=self.hardware_platform)

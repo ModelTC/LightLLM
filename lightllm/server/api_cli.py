@@ -1112,26 +1112,14 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def make_argument_parser() -> argparse.ArgumentParser:
-    return add_cli_args(_LightLLMArgumentParser())
-
-
-class _LightLLMArgumentParser(argparse.ArgumentParser):
-    """在全部命令行参数解析完毕后再按 ``--hardware_platform`` 校验 ``--att_backend``，消除参数先后顺序依赖。"""
-
-    def parse_known_args(self, args=None, namespace=None):
-        parsed, remaining = super().parse_known_args(args=args, namespace=namespace)
-        if parsed.att_backend:
-            from lightllm.common.attention.backend.selector import validate_backend_overrides
-
-            try:
-                validate_backend_overrides(overrides=parsed.att_backend, platform_name=parsed.hardware_platform)
-            except ValueError as error:
-                self.error(str(error))
-        return parsed, remaining
+    return add_cli_args(argparse.ArgumentParser())
 
 
 class _AttentionBackendOverrides(argparse.Action):
-    """把重复出现的 --att_backend FAMILY.PHASE=NAME 收成字典，并对照登记表检查。
+    """把重复出现的 --att_backend FAMILY.PHASE=NAME 收成字典，仅校验语法与重复键。
+
+    跨参数合法性（对照 ``--hardware_platform`` 对应的登记表）在构造 ``StartArgs`` 时统一校验，
+    避免命令行上 ``--att_backend`` 与 ``--hardware_platform`` 的书写先后顺序影响结果。
 
     --att_backend gqa.prefill=fa3 gdn.prefill=flashqla
         得到 {"gqa.prefill": "fa3", "gdn.prefill": "flashqla"}。
@@ -1143,8 +1131,6 @@ class _AttentionBackendOverrides(argparse.Action):
         没有等号，解析失败。
     --att_backend gqa.prefill=fa3 --att_backend gqa.prefill=triton
         同一个键写了两次，解析失败。
-    --att_backend gqa.prefill=flashqla
-        flashqla 不属于 gqa.prefill，解析失败。gqa.prefill 可以写 fa3、flashinfer、triton、auto。
     """
 
     def __call__(self, parser, namespace, values, option_string=None):
@@ -1158,11 +1144,4 @@ class _AttentionBackendOverrides(argparse.Action):
             if family_phase in collected:
                 raise argparse.ArgumentError(self, f"duplicate attention backend key {family_phase!r}")
             collected[family_phase] = name
-        if not isinstance(parser, _LightLLMArgumentParser):
-            from lightllm.common.attention.backend.selector import validate_backend_overrides
-
-            try:
-                validate_backend_overrides(overrides=collected, platform_name=namespace.hardware_platform)
-            except ValueError as error:
-                raise argparse.ArgumentError(self, str(error)) from error
         setattr(namespace, self.dest, collected)
