@@ -13,54 +13,92 @@ def softmax_topk_kernel(
     output_indices_row_stride,
     n_rows,
     n_cols,
-    BLOCK_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
-    top_k: tl.constexpr,
+    TOP_K: tl.constexpr,
     NEED_MASK: tl.constexpr,
     RENORM: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
+    row_offs = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = row_offs < n_rows
+    col_offs = tl.arange(0, BLOCK_N)
 
-    row_input_ptr = gating_output_ptr + row_idx * input_row_stride
-    row_weights_ptr = topk_weights_ptr + row_idx * output_weights_row_stride
-    row_indices_ptr = topk_indices_ptr + row_idx * output_indices_row_stride
-
-    offsets = tl.arange(0, BLOCK_SIZE)
+    in_ptrs = gating_output_ptr + row_offs[:, None] * input_row_stride + col_offs[None, :]
     if NEED_MASK:
-        mask = offsets < n_cols
-        values = tl.load(row_input_ptr + offsets, mask=mask, other=-float("inf"))
+        mask = row_mask[:, None] & (col_offs[None, :] < n_cols)
     else:
-        values = tl.load(row_input_ptr + offsets)
+        mask = row_mask[:, None]
+    values = tl.load(in_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
 
-    current_max = tl.max(values, axis=0)
-    values = values - current_max
-    numerators = tl.exp(values)
-    denom = tl.sum(numerators, axis=0)
-
-    sum_prob = 0.0
-    for i in range(top_k):
-        logit = tl.max(values, axis=0)
-        idx = tl.argmax(values, axis=0)
-
-        prob = tl.exp(logit) / denom
-        sum_prob += prob
-
-        ptr_w = row_weights_ptr + i
-        ptr_i = row_indices_ptr + i
-
-        tl.store(ptr_w, prob)
-        tl.store(ptr_i, idx)
-
-        values = tl.where(offsets == idx, -float("inf"), values)
+    k_offs = tl.arange(0, BLOCK_TOPK)
+    out_w = tl.zeros([BLOCK_M, BLOCK_TOPK], dtype=tl.float32)
+    out_i = tl.zeros([BLOCK_M, BLOCK_TOPK], dtype=tl.int32)
+    sum_prob = tl.zeros([BLOCK_M], dtype=tl.float32)
 
     if RENORM:
-        sum_prob = tl.where(sum_prob < 1e-8, 1e-8, sum_prob)
-        topk_offd = tl.arange(0, BLOCK_TOPK)
-        topk_mask = topk_offd < top_k
-        prob = tl.load(row_weights_ptr + topk_offd, mask=topk_mask, other=0.0)
-        prob = prob / sum_prob
-        tl.store(row_weights_ptr + topk_offd, prob, mask=topk_mask)
-    return
+        # Softmax denominator Z cancels under top-k renormalization:
+        # (exp(x_i - m) / Z) / sum_j(exp(x_j - m) / Z) == exp(x_i - m) / sum_j(exp(x_j - m)).
+        # Select top-k directly on logits and only exponentiate the TOP_K winners.
+        max_logit = tl.zeros([BLOCK_M], dtype=tl.float32)
+        for i in tl.static_range(TOP_K):
+            val, idx = tl.max(values, axis=1, return_indices=True)
+            if i == 0:
+                max_logit = val
+                w = tl.where(val > -float("inf"), 1.0, 0.0)
+            else:
+                w = tl.exp(val - max_logit)
+            sum_prob += w
+            slot_mask = k_offs[None, :] == i
+            out_w = tl.where(slot_mask, w[:, None], out_w)
+            out_i = tl.where(slot_mask, idx[:, None].to(tl.int32), out_i)
+            values = tl.where(col_offs[None, :] == idx[:, None], -float("inf"), values)
+        inv_sum = 1.0 / tl.maximum(sum_prob, 1e-8)
+        out_w = out_w * inv_sum[:, None]
+    else:
+        row_max = tl.max(values, axis=1)
+        probs = tl.exp(values - row_max[:, None])
+        inv_denom = 1.0 / tl.sum(probs, axis=1)
+        probs = probs * inv_denom[:, None]
+        for i in tl.static_range(TOP_K):
+            max_p, idx = tl.max(probs, axis=1, return_indices=True)
+            slot_mask = k_offs[None, :] == i
+            out_w = tl.where(slot_mask, max_p[:, None], out_w)
+            out_i = tl.where(slot_mask, idx[:, None].to(tl.int32), out_i)
+            probs = tl.where(col_offs[None, :] == idx[:, None], -float("inf"), probs)
+
+    out_mask = row_mask[:, None] & (k_offs[None, :] < TOP_K)
+    tl.store(
+        topk_weights_ptr + row_offs[:, None] * output_weights_row_stride + k_offs[None, :],
+        out_w,
+        mask=out_mask,
+    )
+    tl.store(
+        topk_indices_ptr + row_offs[:, None] * output_indices_row_stride + k_offs[None, :],
+        out_i,
+        mask=out_mask,
+    )
+
+
+def _select_launch_config(num_tokens: int, num_experts: int, block_n: int):
+    # Keep each row reduction inside a single warp so all TOP_K iterations stay in warp
+    # shuffles without cross-warp __syncthreads(), while batching rows for small/medium E.
+    if block_n >= 512:
+        num_warps = 1 if block_n <= 1024 else min(max(1, block_n // 256), 16)
+        return 1, num_warps
+    if block_n != num_experts:
+        if num_tokens >= 512 and block_n <= 128:
+            return 2, 1
+        return 1, 1
+    if block_n == 256:
+        bm = 8 if num_tokens >= 1024 else (4 if num_tokens >= 64 else 1)
+        return bm, bm
+    if block_n == 128:
+        bm = 16 if num_tokens >= 1024 else (4 if num_tokens >= 64 else 1)
+        return bm, (8 if bm >= 16 else bm)
+    bm = 16 if num_tokens >= 512 else (4 if num_tokens >= 64 else 1)
+    return bm, (4 if bm >= 4 else 1)
 
 
 def softmax_topk(gating_output: torch.Tensor, topk: int, renorm: bool = False):
@@ -68,18 +106,20 @@ def softmax_topk(gating_output: torch.Tensor, topk: int, renorm: bool = False):
     num_tokens, num_experts = gating_output.shape
     device = gating_output.device
 
-    if gating_output.dtype != torch.float32:
-        gating_output = gating_output.to(torch.float32)
+    if gating_output.stride(-1) != 1:
+        gating_output = gating_output.contiguous()
 
     topk_vals = torch.empty((num_tokens, topk), dtype=torch.float32, device=device)
     topk_idxs = torch.empty((num_tokens, topk), dtype=torch.int32, device=device)
+    if num_tokens == 0:
+        return topk_vals, topk_idxs
 
-    BLOCK_SIZE = triton.next_power_of_2(num_experts)
-    NEED_MASK = BLOCK_SIZE != num_experts
+    block_n = max(2, triton.next_power_of_2(num_experts))
+    block_topk = max(2, triton.next_power_of_2(topk))
+    need_mask = block_n != num_experts
+    block_m, num_warps = _select_launch_config(num_tokens, num_experts, block_n)
 
-    num_warps = min(max(1, (BLOCK_SIZE // 8 // 32)), 16)
-
-    grid = (num_tokens,)
+    grid = (triton.cdiv(num_tokens, block_m),)
     softmax_topk_kernel[grid](
         topk_vals,
         topk_idxs,
@@ -89,10 +129,11 @@ def softmax_topk(gating_output: torch.Tensor, topk: int, renorm: bool = False):
         topk_idxs.stride(0),
         num_tokens,
         num_experts,
-        BLOCK_SIZE=BLOCK_SIZE,
-        BLOCK_TOPK=triton.next_power_of_2(topk),
-        top_k=topk,
-        NEED_MASK=NEED_MASK,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_TOPK=block_topk,
+        TOP_K=topk,
+        NEED_MASK=need_mask,
         RENORM=renorm,
         num_warps=num_warps,
     )
