@@ -1,4 +1,5 @@
 import enum
+from concurrent.futures import Future
 import torch
 import collections
 import pickle
@@ -357,6 +358,10 @@ class InferenceContext:
                 # 释放前兜底：已正常 finished 则 no-op；否则补 finish token 并标 ABORTED。
                 req.mark_shm_aborted_finished()
                 req.shm_req.shm_infer_released = True
+            if isinstance(req, InferReq):
+                assert (
+                    req.output_constraint_future is None
+                ), f"req_id={req.req_id} cannot be released while async output constraint init is running"
             self.shm_req_manager.put_back_req_obj(req.shm_req)
 
         if free_token_index:
@@ -638,10 +643,18 @@ class InferReq:
         self.shm_req.link_logprobs_shm_array()
         self.sampling_param: InferSamplingParams = InferSamplingParams(self.shm_req, self.vocab_size)
         self.output_constraint: Optional[ConstraintState] = None
+        # 异步语法反序列化任务句柄；非 None 时请求被 _filter_not_ready_reqs 拦截，防止提前调度或释放 shm_req。
+        self.output_constraint_future: Optional[Future] = None
+        # PD Decode 模式下，若全部 KV 传输先于异步语法反序列化完成，则暂存 (first_gen_token_id, logprob)，
+        # 待约束状态机就绪后再提交，确保首 token 触发 constraint.commit 且不提前对外发布。
+        self.pending_first_gen_token: Optional[Tuple[int, Optional[float]]] = None
         state_factory = g_infer_context.output_constraint_state_factory
         # 只为归属当前 DP 组的生成请求创建约束状态；跨 DP 缓存共享的临时请求保持 None。
         if state_factory is not None and self.dp_rank_in_node == g_infer_context.backend.dp_rank_in_node:
-            self.output_constraint = state_factory.create_state(self.shm_req, self.sampling_param)
+            self.output_constraint, self.output_constraint_future = state_factory.submit_create_state(
+                shm_req=self.shm_req,
+                sampling_params=self.sampling_param,
+            )
 
         # 更新 pd 分离模式下， prefill 节点需要开始传输的起始位置
         if self.sampling_param.pd_decode_node is not None:
@@ -1040,6 +1053,35 @@ class InferReq:
         self.token_index.append_token_indexes(mem_indexes)
         self.hold_kv_len += alloc_token_num
         return mem_indexes
+
+    def poll_output_constraint_done(self) -> bool:
+        """非阻塞检查异步输出约束初始化是否结束；请求已取消或待清理时优先取消尚未启动的任务。"""
+        fut = self.output_constraint_future
+        if fut is None:
+            return True
+        if (self.infer_aborted or self.filter_mark) and not fut.done():
+            fut.cancel()
+        return fut.done()
+
+    def finalize_output_constraint(self) -> Optional[Tuple[int, Optional[float]]]:
+        """挂载已完成的异步输出约束状态机；若存在可发布的 PD 暂存首 token 则一并取出返回。"""
+        fut = self.output_constraint_future
+        if fut is None:
+            return None
+        assert fut.done(), "finalize_output_constraint called before future finished"
+        self.output_constraint_future = None
+        pending_first = self.pending_first_gen_token
+        self.pending_first_gen_token = None
+        if fut.cancelled():
+            return None
+        try:
+            self.output_constraint = fut.result()
+        except Exception as exc:
+            logger.exception("Failed to initialize output grammar asynchronously")
+            self.output_constraint = ConstraintState(matcher=None, in_reasoning=False, error=str(exc))
+        if pending_first is None or self.infer_aborted or self.filter_mark or self.pd_task_failed_num > 0:
+            return None
+        return pending_first
 
 
 class InferReqUpdatePack:

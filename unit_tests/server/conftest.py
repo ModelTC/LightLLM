@@ -94,5 +94,8 @@ def compiler(monkeypatch):
         compiler.output_constraint_state_factory = OutputConstraintStateFactory(object(), 257, [256])
         # 仅在测试 fixture 上挂载服务端 store，便于用例断言未触发缓存写入
         compiler.metadata_store = store
-        yield compiler
+        try:
+            yield compiler
+        finally:
+            compiler.output_constraint_state_factory.close()
     get_unique_server_name.cache_clear()

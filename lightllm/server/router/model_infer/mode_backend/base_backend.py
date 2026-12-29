@@ -30,7 +30,11 @@ from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from lightllm.utils.dist_utils import get_global_rank, get_global_world_size, get_dp_size
 from lightllm.utils.dist_utils import get_dp_world_size, get_global_dp_rank, get_current_rank_in_dp
 from lightllm.utils.dist_utils import get_current_device_id, get_current_rank_in_node, get_node_world_size
-from lightllm.utils.dist_utils import get_dp_rank_in_node, create_new_group_for_current_node
+from lightllm.utils.dist_utils import (
+    create_new_group_for_current_dp,
+    create_new_group_for_current_node,
+    get_dp_rank_in_node,
+)
 from lightllm.utils.envs_utils import (
     get_env_start_args,
     enable_radix_tree_timer_merge,
@@ -257,6 +261,12 @@ class ModeBackend:
             vocab_size=self.model.vocab_size,
             cache_placement_controller=cache_placement_controller,
             token_lookback_depth=getattr(self.model, "token_lookback_depth", 0),
+        )
+        # TP > 1 时通过本 DP 组 Gloo 同步异步语法初始化的就绪判定，避免不同 rank 在同一步出现 batch 分歧。
+        self._grammar_ready_sync_group = (
+            create_new_group_for_current_dp("gloo")
+            if self.dp_world_size > 1 and g_infer_context.output_constraint_state_factory is not None
+            else None
         )
         # 初始化 dp 模式使用的通信 tensor, 对于非dp模式，不会使用到
         if self.dp_size > 1:
@@ -627,23 +637,41 @@ class ModeBackend:
                         # 若请求在传输完成前已被 abort，这里丢弃首 token。
                         if self.is_pd_decode_mode:
                             if obj.first_gen_token_id is not None and not req.infer_aborted:
-                                assert req.cur_output_len == 0
-                                req.cur_output_len += 1
-                                req_to_next_token_ids = (
-                                    self.model.req_manager.req_sampling_params_manager.req_to_next_token_ids
-                                )
-                                req_to_next_token_ids[req.req_idx, 0:1].fill_(obj.first_gen_token_id)
-                                # TODO: 低优先级，补齐 P 首 token 的 repetition/frequency/presence 输出计数。
-                                # 历史路径漏计该 token，可能与 D 本地产生首 token 的完整命中路径采样不一致；
-                                # 本次仅记录，保持现有采样行为，后续单独处理。
-                                InferReqUpdatePack(req_obj=req, output_len=req.cur_output_len).handle(
-                                    next_token_id=obj.first_gen_token_id,
-                                    next_token_logprob=obj.first_gen_token_logprob,
-                                    next_token_rank=-1,
-                                    eos_ids=self.eos_id,
-                                    is_master_in_dp=self.is_master_in_dp,
-                                )
+                                if isinstance(req, InferReq) and req.output_constraint_future is not None:
+                                    req.pending_first_gen_token = (
+                                        obj.first_gen_token_id,
+                                        obj.first_gen_token_logprob,
+                                    )
+                                else:
+                                    ModeBackend._publish_pd_first_gen_token(
+                                        backend=self,
+                                        req=req,
+                                        first_gen_token_id=obj.first_gen_token_id,
+                                        first_gen_token_logprob=obj.first_gen_token_logprob,
+                                    )
         return
+
+    @staticmethod
+    def _publish_pd_first_gen_token(
+        backend: "ModeBackend",
+        req: InferReq,
+        first_gen_token_id: int,
+        first_gen_token_logprob: Optional[float],
+    ) -> None:
+        assert req.cur_output_len == 0
+        req.cur_output_len += 1
+        req_to_next_token_ids = backend.model.req_manager.req_sampling_params_manager.req_to_next_token_ids
+        req_to_next_token_ids[req.req_idx, 0:1].fill_(first_gen_token_id)
+        # TODO: 低优先级，补齐 P 首 token 的 repetition/frequency/presence 输出计数。
+        # 历史路径漏计该 token，可能与 D 本地产生首 token 的完整命中路径采样不一致；
+        # 本次仅记录，保持现有采样行为，后续单独处理。
+        InferReqUpdatePack(req_obj=req, output_len=req.cur_output_len).handle(
+            next_token_id=first_gen_token_id,
+            next_token_logprob=first_gen_token_logprob,
+            next_token_rank=-1,
+            eos_ids=backend.eos_id,
+            is_master_in_dp=backend.is_master_in_dp,
+        )
 
     # 一些可以复用的通用功能函数
     def _init_reqs(self, reqs: List[Tuple]):
@@ -674,9 +702,11 @@ class ModeBackend:
         """
         将错误请求从 req_ids 中过滤出来, 然后让 _get_classed_reqs 进行处理。 该函数
         主要用于在 pd 分离模式下, 由子类继承重载, prefill 和 decode 节点过滤 kv 传输错误，或者 kv
-        传输没有完成的请求。开启 cpu cache 时，load 或 offload 仍在进行的请求也尚未就绪。
+        传输没有完成的请求。开启 cpu cache 时，load 或 offload 仍在进行的请求也尚未就绪；
+        存在异步语法反序列化任务时，未完成初始化的请求同样暂不就绪。
         """
         reqs = [g_infer_context.requests_mapping[request_id] for request_id in req_ids]
+        reqs = self._filter_pending_output_constraint_reqs(reqs)
         if not self.args.enable_cpu_cache:
             return reqs
         return [
@@ -684,6 +714,35 @@ class ModeBackend:
             for req in reqs
             if not req.cpu_cache_load_task_status.is_running() and not req.cpu_cache_offload_task_status.is_running()
         ]
+
+    def _filter_pending_output_constraint_reqs(self, reqs: List[InferReq]) -> List[InferReq]:
+        """非阻塞推进异步语法反序列化；多卡 TP 组内先 Gloo 同步就绪状态，再挂载约束并提交暂存首 token。"""
+        pending_reqs = [req for req in reqs if isinstance(req, InferReq) and req.output_constraint_future is not None]
+        if not pending_reqs:
+            return reqs
+
+        all_ready = [int(req.poll_output_constraint_done()) for req in pending_reqs]
+        if self.dp_world_size > 1:
+            assert self._grammar_ready_sync_group is not None
+            ready_tensor = torch.tensor(all_ready, dtype=torch.int32)
+            dist.all_reduce(ready_tensor, op=dist.ReduceOp.MIN, group=self._grammar_ready_sync_group)
+            all_ready = ready_tensor.tolist()
+
+        not_ready_ids = set()
+        for req, is_ready in zip(pending_reqs, all_ready):
+            if not is_ready:
+                not_ready_ids.add(id(req))
+                continue
+            pending_first = req.finalize_output_constraint()
+            if pending_first is not None:
+                ModeBackend._publish_pd_first_gen_token(
+                    backend=self,
+                    req=req,
+                    first_gen_token_id=pending_first[0],
+                    first_gen_token_logprob=pending_first[1],
+                )
+
+        return [req for req in reqs if id(req) not in not_ready_ids]
 
     def _timer_merge_radix_tree(self):
         self._radix_tree_merge_counter += 1
