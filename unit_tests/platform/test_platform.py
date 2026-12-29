@@ -20,7 +20,6 @@ from lightllm.platform.backend import (
 from lightllm.platform.backends.ascend import AscendBackend
 from lightllm.platform.backends.cuda_like import CudaBackend, MusaBackend
 from lightllm.platform.ops import OpDispatcher, platform_op
-from lightllm.platform.plugins import ExtraPlugin
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs.start_args_type import StartArgs
 from unit_tests.common.attention.build_info import build_info, gqa_att
@@ -58,37 +57,14 @@ def test_resolve_backend_cls_and_unknown_platform():
         platform_pkg._resolve_backend_cls(platform_name="missing")
 
 
-def test_load_extra_plugins_order_dedupe_and_fail_fast(monkeypatch):
-    events: list[str] = []
+def test_load_extra_plugins_noop_and_unknown_name():
+    # 未传或仅空白时不报错
+    platform_pkg._load_extra_plugins(raw_names=None)
+    platform_pkg._load_extra_plugins(raw_names=" , ")
 
-    class _TrackedPlugin(ExtraPlugin):
-        def __init__(self, tag: str) -> None:
-            self._tag = tag
-
-        def register(self) -> None:
-            events.append(f"register:{self._tag}")
-
-    registry = {"plugin_a": _TrackedPlugin("a"), "plugin_b": _TrackedPlugin("b")}
-
-    def _fake_resolve(*, name: str) -> ExtraPlugin:
-        if name not in registry:
-            raise ValueError(f"Unknown extra plugin {name!r}")
-        return registry[name]
-
-    # 默认无注册插件代理时直接报未知插件
+    # 未知插件名直接报错
     with pytest.raises(ValueError, match="Unknown extra plugin"):
         platform_pkg._load_extra_plugins(raw_names="unknown_p")
-
-    monkeypatch.setattr(target=platform_pkg, name="_resolve_extra_plugin", value=_fake_resolve)
-
-    # 缺少任一插件时，前序插件不得产生注册副作用
-    with pytest.raises(ValueError, match="missing_p"):
-        platform_pkg._load_extra_plugins(raw_names="plugin_a,missing_p")
-    assert events == []
-
-    # 合法 CLI 列表严格按顺序保序去重执行 register()
-    platform_pkg._load_extra_plugins(raw_names="plugin_a, plugin_b, plugin_a")
-    assert events == ["register:a", "register:b"]
 
 
 def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(monkeypatch):
@@ -178,7 +154,7 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
     assert op_with_all(8) == "all_v2:8"
 
 
-def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugin_proxy(monkeypatch):
+def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugins(monkeypatch):
     monkeypatch.setattr(target=selector, name="_REGISTRY", value=dict(selector._REGISTRY))
     monkeypatch.setattr(target=selector, name="runtime_is_available", value=lambda **kwargs: True)
 
@@ -220,18 +196,18 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugin_proxy(mon
                     ),
                 )
 
-        class _FastAscendExtraPlugin(ExtraPlugin):
-            def register(self) -> None:
-                nonlocal extra_loaded_count
-                extra_loaded_count += 1
-                e2e_act.register(platforms=("ascend",), replace=True)(lambda x: f"fast_ascend_act:{x}")
-                selector.register_attention_backend(
-                    att_config_cls=GQAAttConfig,
-                    phase="prefill",
-                    name="ascend_fa",
-                    backend_classes=_FakePrefillAttentionBackend,
-                    prepend_auto_priority=True,
-                )
+        def _fake_load_extra_plugins(*, raw_names) -> None:
+            nonlocal extra_loaded_count
+            assert raw_names == "ascend_fast"
+            extra_loaded_count += 1
+            e2e_act.register(platforms=("ascend",), replace=True)(lambda x: f"fast_ascend_act:{x}")
+            selector.register_attention_backend(
+                att_config_cls=GQAAttConfig,
+                phase="prefill",
+                name="ascend_fa",
+                backend_classes=_FakePrefillAttentionBackend,
+                prepend_auto_priority=True,
+            )
 
         e2e_norm.register(platforms=("ascend",))(lambda x: f"ascend_norm:{x}")
         e2e_act.register(platforms=("ascend",))(lambda x: f"ascend_act:{x}")
@@ -243,8 +219,8 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugin_proxy(mon
         )
         monkeypatch.setattr(
             target=platform_pkg,
-            name="_resolve_extra_plugin",
-            value=lambda *, name: _FastAscendExtraPlugin(),
+            name="_load_extra_plugins",
+            value=_fake_load_extra_plugins,
         )
         monkeypatch.setattr(
             target=platform_pkg,
@@ -263,7 +239,7 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugin_proxy(mon
         assert init_count == 1
         assert extra_loaded_count == 0
 
-        # 硬件可用时成功初始化、加载 extra plugin 代理类并缓存单例
+        # 硬件可用时成功初始化、加载 extra plugin 模块并缓存单例
         available = True
         first = platform_pkg.get_hardware_backend()
         second = platform_pkg.get_hardware_backend()
@@ -275,7 +251,7 @@ def test_get_hardware_backend_end_to_end_with_backend_and_extra_plugin_proxy(mon
         assert first.runtime.dist_backend == "hccl"
         assert first.capabilities.default_pd_trans_mode == "hccl"
 
-        # 验证算子分发：norm 走平台实现，act 被扩展插件代理替换，fallback 回退 "all"
+        # 验证算子分发：norm 走平台实现，act 被加速插件替换，fallback 回退 "all"
         assert e2e_norm(4) == "ascend_norm:4"
         assert e2e_act(4) == "fast_ascend_act:4"
         assert e2e_fallback(4) == "all_fallback:4"

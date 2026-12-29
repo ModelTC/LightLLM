@@ -1105,7 +1105,7 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--extra_plugins",
         type=str,
         default=None,
-        help="""Extra plugin proxy name(s) to load at startup, comma-separated.""",
+        help="""Extra acceleration plugin name(s) to load at startup, comma-separated.""",
     )
     return parser
 

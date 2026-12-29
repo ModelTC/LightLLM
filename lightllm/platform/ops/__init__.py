@@ -6,8 +6,8 @@
    作为全仓跨硬件算子契约与签名的唯一真源；
 2. ``@platform_op()`` 默认装饰的原函数**仅作纯接口签名与文档声明，不可直接运行**（顶层严禁导入
    ``triton``、``flash_attn``、``sgl_kernel`` 等硬件专属库）；若声明函数本身就是纯 PyTorch 跨平台实现，
-   可传 ``@platform_op(register_as_all=True)`` 一步注册为 ``"all"`` 通用回退实现；各硬件后端与扩展插件
-   代理类统一通过 ``@my_op.register(platforms=(...))`` 注册实现，IDE 可直接跳转并校验签名；
+   可传 ``@platform_op(register_as_all=True)`` 一步注册为 ``"all"`` 通用回退实现；各硬件后端与加速插件
+   模块统一通过 ``@my_op.register(platforms=(...))`` 注册实现，IDE 可直接跳转并校验签名；
 3. ``OpDispatcher`` 在首次调用时按“当前平台定制实现 -> ``"all"`` 通用实现 -> 抛 ``NotImplementedError``”
    一次性绑定 ``_active``，后续推理热路径零查表直调。
 """
