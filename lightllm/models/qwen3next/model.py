@@ -1,6 +1,7 @@
 import torch
 from typing import Optional, TYPE_CHECKING
 import triton
+from lightllm.platform import get_device
 from lightllm.models.qwen3_moe.model import Qwen3MOEModel
 from lightllm.models.qwen3next.layer_weights.transformer_layer_weight import (
     Qwen3NextTransformerLayerWeight,
@@ -126,7 +127,7 @@ class Qwen3NextTpPartModel(Qwen3MOEModel):
 
     def _init_triton(self):
         def _triton_allocator(size: int, alignment: int, stream: Optional[int]) -> torch.Tensor:
-            return torch.empty(size, device="cuda", dtype=torch.int8)
+            return torch.empty(size, device=get_device(), dtype=torch.int8)
 
         # Set Triton allocator for TMA descriptors
         # This is required for kernels in common/.../linear_att/fla/ops/solve_tril.py

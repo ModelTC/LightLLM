@@ -1,6 +1,7 @@
 import os
 import json
 import torch
+from lightllm.platform import get_device
 from lightllm.models.vit.layer_infer.pre_layer_infer import ViTPreLayerInfer
 from lightllm.models.vit.layer_infer.post_layer_infer import ViTPostLayerInfer
 from lightllm.models.vit.layer_infer.transformer_layer_infer import ViTTransformerLayerInfer
@@ -162,7 +163,7 @@ class VisionTransformer:
             return None
 
         imgs = torch.cat(img_tensors, dim=0)
-        pixel_values = imgs.cuda().to(dtype=self.data_type)
+        pixel_values = imgs.to(device=get_device(), dtype=self.data_type)
         # [total_patches, tokens_per_patch, hidden]
         all_img_embeds = self.forward(pixel_values)
         tokens_per_patch = all_img_embeds.shape[1]

@@ -1,6 +1,7 @@
 import torch
 import torch.nn.functional as F
 
+from lightllm.platform import get_device
 from lightllm.models.qwen3_vl.qwen3_visual import Qwen3VisionTransformerPretrainedModel
 from lightllm.models.qwen2_vl.qwen2_visual import VisionRotaryEmbedding
 
@@ -12,7 +13,7 @@ class Qwen4MoeVisionTransformer(Qwen3VisionTransformerPretrainedModel):
         super().__init__(kvargs, **config)
         self.rotary_pos_emb = VisionRotaryEmbedding(
             self.hidden_size // self.num_heads // 2, theta=rope.get("rope_theta", 10000.0)
-        ).cuda()
+        ).to(device=get_device())
 
     def fast_pos_embed_interpolate(self, grid_thw):
         table = self.pos_embed.weight.float().T.reshape(

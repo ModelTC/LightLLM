@@ -8,6 +8,8 @@ import math
 
 import torch
 
+from lightllm.platform import get_device
+
 
 class DeepseekV4C4PrefillWorkspace:
     """Persistent scratch used exclusively by the C4 prefill auxiliary stream."""
@@ -20,15 +22,16 @@ class DeepseekV4C4PrefillWorkspace:
         max_indexer_k_phase = self.token_capacity * self.index_head_dim * (4 * 4 + 2 + 2)
         max_indexer_q_phase = self.token_capacity * self.index_n_heads * (self.index_head_dim * 2 + 2)
 
+        device: torch.device = get_device()
         # K/Q staging shares one arena on the auxiliary stream. DeepGEMM owns
         # its logits output; the indexer limits that allocation with chunking.
-        self.scratch = torch.empty((max(max_indexer_k_phase, max_indexer_q_phase),), dtype=torch.uint8, device="cuda")
+        self.scratch = torch.empty((max(max_indexer_k_phase, max_indexer_q_phase),), dtype=torch.uint8, device=device)
         self.idx_q_fp8 = torch.empty(
             (self.token_capacity, self.index_n_heads, self.index_head_dim),
             dtype=torch.float8_e4m3fn,
-            device="cuda",
+            device=device,
         )
-        self.weights = torch.empty((self.token_capacity, self.index_n_heads, 1), dtype=torch.float32, device="cuda")
+        self.weights = torch.empty((self.token_capacity, self.index_n_heads, 1), dtype=torch.float32, device=device)
 
     def _scratch_view(self, shape, dtype: torch.dtype, byte_offset: int = 0) -> torch.Tensor:
         nbytes = math.prod(shape) * dtype.itemsize
@@ -79,7 +82,7 @@ class DeepseekV4Workspace:
         if not model.disable_cudagraph:
             token_capacity = max(token_capacity, model.graph_max_batch_size)
         self.c128_compress_scratch = torch.empty(
-            (regions, token_capacity, model.config["head_dim"]), dtype=torch.float32, device="cuda"
+            (regions, token_capacity, model.config["head_dim"]), dtype=torch.float32, device=get_device()
         )
 
     def get_c128_compress_scratch(self, token_num: int, microbatch_index: int):
@@ -105,7 +108,7 @@ class DeepseekV4Workspace:
 
         padded_q_head_num = attention_query_heads(local_heads=tp_q_head_num, kv_type=kv_type)
         self.flashmla_prefill_q = torch.empty(
-            (self.token_capacity, padded_q_head_num, head_dim), dtype=dtype, device="cuda"
+            (self.token_capacity, padded_q_head_num, head_dim), dtype=dtype, device=get_device()
         )
         self.flashmla_prefill_q[:, tp_q_head_num:, :].zero_()
 

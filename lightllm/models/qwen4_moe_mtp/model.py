@@ -1,5 +1,6 @@
 import torch
 
+from lightllm.platform import get_device
 from lightllm.models.qwen4_moe.model import Qwen4MoeTpPartModel
 from .layer_infer.pre_layer_infer import Qwen4MoeMTPPreLayerInfer
 from .layer_weights.pre_and_post_layer_weight import Qwen4MoeMTPPreAndPostLayerWeight
@@ -45,6 +46,9 @@ class Qwen4MoeMTPModel(Qwen4MoeTpPartModel):
     def _gen_special_model_input(self, token_num):
         return {
             "mtp_draft_input_hiddens": torch.randn(
-                token_num, self.config["hidden_size"] * self.config["hc_count"], dtype=self.data_type, device="cuda"
+                token_num,
+                self.config["hidden_size"] * self.config["hc_count"],
+                dtype=self.data_type,
+                device=get_device(),
             )
         }

@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from torchvision.transforms.v2 import functional as F
 
+from lightllm.platform import get_device
 from lightllm.models.qwen2_vl.vision_process import Qwen2VLImageProcessor
 
 
@@ -62,8 +63,9 @@ class Glm5NextImageProcessor(Qwen2VLImageProcessor):
             max_image_tokens=self.max_image_tokens,
         )
 
-    def _preprocess_bydevice(self, image, device="cuda"):
-        pixels = torch.from_numpy(np.array(image.convert("RGB"))).permute(2, 0, 1).contiguous().to(device)
+    def _preprocess_bydevice(self, image, device=None):
+        target_device: torch.device = get_device(device=device)
+        pixels = torch.from_numpy(np.array(image.convert("RGB"))).permute(2, 0, 1).contiguous().to(device=target_device)
         height, width = pixels.shape[-2:]
         target_h, target_w = self.get_image_size(height, width)
         factor = self.patch_size * self.merge_size * self.patch_expand_factor

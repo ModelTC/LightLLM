@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING
 import os
 import json
 import torch
+from lightllm.platform import get_device
 from lightllm.common.build_utils import repair_config
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.models.gemma4.infer_struct import Gemma4InferStateInfo
@@ -160,7 +161,7 @@ class Gemma4TpPartModel(LlamaTpPartModel):
         )
         assert max_tokens > 0, "PLE static buffer needs a positive max-token bound"
         num_layers = self.config["num_hidden_layers"]
-        buf = torch.zeros((max_tokens, num_layers, ple_dim), dtype=self.data_type, device="cuda")
+        buf = torch.zeros((max_tokens, num_layers, ple_dim), dtype=self.data_type, device=get_device())
         self.pre_infer.ple_static_buffer = buf
         for layer_infer in self.layers_infer:
             layer_infer.ple_static_buffer = buf

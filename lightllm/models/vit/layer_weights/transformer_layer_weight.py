@@ -3,6 +3,7 @@ import torch
 import math
 import numpy as np
 import torch.nn.functional as F
+from lightllm.platform import to_device
 from lightllm.common.basemodel import TransformerLayerWeight
 from lightllm.common.basemodel.layer_weights.meta_weights import (
     ROWMMWeight,
@@ -44,7 +45,7 @@ class ViTTransformerLayerWeight(TransformerLayerWeight):
 
     def _cuda(self, cpu_tensor):
         device_id = get_current_device_id()
-        return cpu_tensor.contiguous().to(self.data_type_).cuda(device_id)
+        return to_device(tensor=cpu_tensor.contiguous().to(self.data_type_), device_id=device_id)
 
     def _init_qkv(self):
         self.qkv_proj = ROWMMWeight(

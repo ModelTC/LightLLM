@@ -6,6 +6,7 @@ import torch
 from safetensors import safe_open
 from tqdm import tqdm
 
+from lightllm.platform import get_device
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.models.deepseek_v4.model import DeepseekV4TpPartModel
 from lightllm.models.deepseek_v4_mtp.layer_infer.pre_layer_infer import DeepseekV4MTPPreLayerInfer
@@ -86,7 +87,7 @@ class DeepseekV4MTPModel(DeepseekV4TpPartModel):
                 token_num,
                 self.config["hc_mult"] * self.config["hidden_size"],
                 dtype=self.data_type,
-                device="cuda",
+                device=get_device(),
             )
         }
 

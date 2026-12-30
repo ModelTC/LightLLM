@@ -7,6 +7,7 @@ from transformers.feature_extraction_sequence_utils import SequenceFeatureExtrac
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.utils import TensorType
 from functools import lru_cache
+from lightllm.platform import get_device
 
 MAX_AUDIO_DURATION_SECONDS = int(os.getenv("LIGHTLLM_MAX_AUDIO_DURATION_SECONDS", "3600"))
 
@@ -188,10 +189,11 @@ class WhisperFeatureExtractor(SequenceFeatureExtractor):
 
         if return_tensors is not None:
             padded_inputs = padded_inputs.convert_to_tensors(return_tensors)
+        device: torch.device = get_device()
         input_features = torch.from_numpy(np.asarray(padded_inputs["input_features"], dtype=np.float32)).to(
-            device="cuda", dtype=torch.bfloat16
+            device=device, dtype=torch.bfloat16
         )
         attention_mask = torch.from_numpy(np.asarray(padded_inputs["attention_mask"], dtype=np.float32)).to(
-            device="cuda", dtype=torch.int32
+            device=device, dtype=torch.int32
         )
         return input_features, attention_mask
