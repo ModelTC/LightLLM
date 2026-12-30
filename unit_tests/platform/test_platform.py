@@ -3,6 +3,7 @@ import os
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -216,7 +217,7 @@ def test_get_hardware_backend_end_to_end(monkeypatch):
 
 
 def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
-    # S-10：CUDA 直接继承抽象基类；完全兼容 CUDA 的 MUSA 可直接继承 CUDA 后端/运行时/图类做小幅覆写
+    # S-10：MUSA 复用 CUDA 接口，设备类型和可用性由 MUSA 运行时提供。
     assert CudaBackend.__bases__ == (HardwareBackend,)
     assert issubclass(MusaBackend, CudaBackend)
     assert issubclass(MusaRuntime, CudaRuntime)
@@ -251,6 +252,7 @@ def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
         default_pd_trans_mode="nccl",
     )
     monkeypatch.setattr(target=CudaBackend, name="_detect_capabilities", value=orig_detect)
+    monkeypatch.delattr(target=torch, name="musa", raising=False)
     unavail_musa = MusaBackend()
     assert isinstance(unavail_musa.runtime, MusaRuntime)
     assert isinstance(unavail_musa.graph, MusaGraph)
@@ -291,7 +293,9 @@ def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
     assert hip_caps.supports_tma is False
     assert hip_caps.supports_nvfp4 is False
 
-    # 6. MUSA 能力画像
+    # 6. torchada 默认保留 CUDA 的可用性结果，MUSA 有卡时仍应能探测设备能力。
+    monkeypatch.setattr(target=torch.cuda, name="is_available", value=lambda: False)
+    monkeypatch.setattr(target=torch, name="musa", value=SimpleNamespace(is_available=lambda: True), raising=False)
     musa_caps = MusaBackend().capabilities
     assert musa_caps.supports_bf16 is True
     assert musa_caps.supports_fp8 is False
@@ -309,6 +313,51 @@ def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
         runtime._parse(True)
     with pytest.raises(ValueError, match="Expected device type"):
         runtime._parse("cpu")
+
+
+def test_musa_device_binding_and_tensor_placement(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.platform import backend
+
+    class TorchadaDevice:
+        def __init__(self, device_type: str, index: int | None = None) -> None:
+            self.type = "musa" if device_type == "cuda" else device_type
+            self.index = index
+
+    # 仅模拟设备构造，避免在测试进程中永久重命名 PyTorch 的 PrivateUse1 后端。
+    monkeypatch.setattr(target=backend, name="torch", value=SimpleNamespace(device=TorchadaDevice))
+    bind = Mock()
+    init_group = Mock()
+    monkeypatch.setattr(target=torch.cuda, name="set_device", value=bind)
+    monkeypatch.setattr(target=torch.distributed, name="init_process_group", value=init_group)
+    runtime = MusaRuntime()
+    runtime.init_process_group(host="127.0.0.1", port=12345, rank=0, world_size=1, device_id=2)
+    bind.assert_called_once()
+    device = bind.call_args.args[0]
+    assert (device.type, device.index) == ("musa", 2)
+    init_group.assert_called_once()
+    assert runtime.is_on_device(tensor=SimpleNamespace(device=device))
+    assert not runtime.is_on_device(tensor=torch.empty(0, device="cpu"))
+    with pytest.raises(ValueError, match="Expected device type 'musa'"):
+        runtime.set_device(device="cpu")
+
+
+def test_musa_availability_is_independent_of_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils import device_utils
+
+    runtime = MusaRuntime()
+    monkeypatch.setattr(target=torch.cuda, name="is_available", value=lambda: True)
+    monkeypatch.setattr(target=torch, name="musa", value=SimpleNamespace(is_available=lambda: False), raising=False)
+    assert not runtime.is_available()
+
+    monkeypatch.setattr(target=torch.cuda, name="is_available", value=lambda: False)
+    monkeypatch.setattr(target=torch.musa, name="is_available", value=lambda: True)
+    monkeypatch.setattr(target=torch.cuda, name="get_device_name", value=lambda device_id: "Moore Threads")
+    monkeypatch.setattr(target=platform_pkg, name="get_runtime", value=lambda: runtime)
+    device_utils.get_current_device_name.cache_clear()
+    try:
+        assert device_utils.get_current_device_name() == "Moore_Threads"
+    finally:
+        device_utils.get_current_device_name.cache_clear()
 
 
 def test_ascend_backend_placeholder_capabilities_and_runtime(monkeypatch):

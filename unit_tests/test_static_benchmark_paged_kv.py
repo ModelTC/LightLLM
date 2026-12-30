@@ -1,8 +1,10 @@
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
+import pytest
 import torch
 
 
@@ -19,6 +21,25 @@ from static_benchmark import (
     decode_profile_batch_divisor,
     resolve_batch_max_prefill_cases,
 )
+
+
+def test_benchmark_sets_hardware_platform_before_spawning_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.platform import get_hardware_backend
+
+    monkeypatch.setenv(name="LIGHTLLM_HARDWARE_PLATFORM", value="cuda")
+    monkeypatch.setenv(name="LIGHTLLM_START_ARGS", value="{}")
+    monkeypatch.setattr(target=static_benchmark, name="auto_set_fused_shared_experts", value=Mock())
+    run = Mock()
+    monkeypatch.setattr(target=static_benchmark, name="run_benchmark", value=run)
+    get_hardware_backend.cache_clear()
+    try:
+        static_benchmark.main(
+            argv=["--model_dir", "/tmp/dummy", "--data_type", "bfloat16", "--hardware_platform", "musa"]
+        )
+        run.assert_called_once()
+        assert run.call_args.args[0].hardware_platform == get_hardware_backend().name == "musa"
+    finally:
+        get_hardware_backend.cache_clear()
 
 
 class FakeKVAllocator:

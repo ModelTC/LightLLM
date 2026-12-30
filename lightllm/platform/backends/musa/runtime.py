@@ -1,28 +1,26 @@
-"""摩尔线程 MUSA 设备运行时实现。
-
-设计初衷：MUSA 通过 ``torchada`` 完全兼容 ``torch.cuda`` 运行时接口，按 S-10 规范直接继承
-``CudaRuntime``；保留独立子类与模块以对齐 ``cuda/``、``ascend/`` 目录结构，便于后续就近覆写
-MUSA 专属的设备/通信运行时细节。
-"""
+"""摩尔线程 MUSA 设备运行时，通过 torchada 复用 CUDA 的流、事件和通信接口。"""
 
 from __future__ import annotations
+
+import torch
 
 from lightllm.platform.backends.cuda.runtime import CudaRuntime
 
 
 class MusaRuntime(CudaRuntime):
-    """MUSA 平台运行时实现，默认继承 ``CudaRuntime``。
-
-    接口分组与 ``HardwareBackendRuntime`` / ``CudaRuntime`` 保持一致：
-    - 平台标识与分布式通信
-    - 设备探测与上下文管理
-    - 显存与锁页主机内存
-    - 流、事件与同步
-    - 随机数状态
-    后续如需针对 MUSA 覆写单项方法，按对应分块注释就近放入即可。
-    """
+    """设备归属和可用性以 PyTorch 注册的 MUSA 后端为准。"""
 
     # --- 平台标识与分布式通信 ---
     @property
+    def device_type(self) -> str:
+        # torchada 将 CUDA 设备构造请求映射为 musa，张量的 device.type 也为 musa。
+        return "musa"
+
+    @property
     def visible_devices_env(self) -> str:
         return "MUSA_VISIBLE_DEVICES"
+
+    # --- 设备探测与上下文管理 ---
+    def is_available(self) -> bool:
+        # torchada 默认保留 torch.cuda.is_available() 的原始结果。
+        return hasattr(torch, "musa") and bool(torch.musa.is_available())

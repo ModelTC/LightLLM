@@ -1,8 +1,6 @@
 """摩尔线程 MUSA 硬件后端实现包（``lightllm/platform/backends/musa/``）。
 
-设计初衷：MUSA 通过 ``torchada`` 提供完全兼容 ``torch.cuda`` 的运行时与图捕获语义，按 S-10 规范
-在独立目录 ``musa/`` 下分别继承 ``CudaBackend``、``CudaRuntime``、``CudaGraph`` 并仅做小幅覆写
-（平台名与能力画像探测）；后续如有 MUSA 专属算子或局部运行时/图差异，可直接就近在对应模块扩展。
+MUSA 通过 ``torchada`` 复用 CUDA 运行时和图捕获接口，单独处理设备类型、可用性和能力探测。
 """
 
 from __future__ import annotations

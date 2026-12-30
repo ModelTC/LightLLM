@@ -34,7 +34,7 @@ from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from lightllm.utils.config_utils import auto_set_fused_shared_experts, get_dtype, get_vocab_size
 from lightllm.utils.dist_utils import init_distributed_env
-from lightllm.utils.envs_utils import set_env_start_args
+from lightllm.utils.envs_utils import set_env_hardware_platform, set_env_start_args
 
 
 DEFAULT_BATCH_SIZES = [2, 8, 16, 32, 64, 128]
@@ -1238,6 +1238,7 @@ def init_deferred_cudagraph(args: SimpleNamespace, cases: Sequence[BenchmarkCase
 def run_worker(args_dict: Dict, case_dicts: List[Dict], rank_id: int, ans_queue):
     try:
         args = SimpleNamespace(**args_dict)
+        set_env_hardware_platform(platform_name=args.hardware_platform)
         cases = [BenchmarkCase(**case) for case in case_dicts]
         set_env_start_args(args)
 
@@ -1643,6 +1644,7 @@ def main(argv: Optional[Sequence[str]] = None):
     parser = make_argument_parser()
     add_static_benchmark_args(parser)
     args = parser.parse_args(argv)
+    set_env_hardware_platform(platform_name=args.hardware_platform)
     auto_set_fused_shared_experts(args)
     if args.benchmark in {"all", "prefill"} and args.batch_max_tokens is None:
         args.batch_max_tokens = 8192
