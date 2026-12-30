@@ -1,4 +1,5 @@
 import ast
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -417,6 +418,91 @@ def test_host_memory_registration_default_and_cuda_runtime(monkeypatch):
     ]
 
 
+def test_runtime_device_helpers_and_package_shortcuts(monkeypatch):
+    # 1. 各后端 visible_devices_env 契约
+    assert CudaRuntime().visible_devices_env == "CUDA_VISIBLE_DEVICES"
+    assert MusaRuntime().visible_devices_env == "MUSA_VISIBLE_DEVICES"
+    assert AscendBackend.runtime_cls().visible_devices_env == "ASCEND_RT_VISIBLE_DEVICES"
+
+    # 2. CudaRuntime.device_context 与 memory_allocated 走 _parse 校验
+    recorded: list[tuple[str, object]] = []
+    monkeypatch.setattr(target=torch.cuda, name="current_device", value=lambda: 0)
+    monkeypatch.setattr(
+        target=torch.cuda,
+        name="device",
+        value=lambda dev: (recorded.append(("device", dev)), nullcontext())[1],
+    )
+    monkeypatch.setattr(
+        target=torch.cuda,
+        name="memory_allocated",
+        value=lambda *args: (recorded.append(("mem", args)), 4096)[1],
+    )
+
+    cuda_rt = CudaRuntime()
+    with cuda_rt.device_context(1):
+        pass
+    assert cuda_rt.memory_allocated() == 4096
+    assert cuda_rt.memory_allocated(2) == 4096
+    assert recorded == [
+        ("device", torch.device("cuda", 1)),
+        ("mem", ()),
+        ("mem", (torch.device("cuda", 2),)),
+    ]
+    with pytest.raises(ValueError, match="Expected device type"):
+        cuda_rt.device_context("cpu")
+    with pytest.raises(TypeError, match="Invalid device"):
+        cuda_rt.memory_allocated(True)
+
+    # 3. 顶层快捷封装：get_runtime / get_device / is_on_device / to_device
+    cpu_runtime = _FakeRuntime(available=True, device_type="cpu", dist_backend="gloo")
+
+    class _FakeCpuBackend(HardwareBackend):
+        platform_name = "cpu_test"
+        runtime_cls = _FakeRuntime
+        graph_cls = _FakeGraph
+
+        def __init__(self) -> None:
+            self._runtime = cpu_runtime
+            self._graph = _FakeGraph()
+            self._capabilities = None
+
+        def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+            return DeviceCapabilities(
+                supports_bf16=False,
+                supports_fp8=False,
+                supports_nvfp4=False,
+                supports_tma=False,
+                supports_graph=False,
+            )
+
+    platform_pkg.get_hardware_backend.cache_clear()
+    try:
+        monkeypatch.setattr(
+            target=platform_pkg,
+            name="get_env_start_args",
+            value=lambda: SimpleNamespace(hardware_platform="cpu_test"),
+        )
+        monkeypatch.setattr(
+            target=platform_pkg,
+            name="_resolve_backend_cls",
+            value=lambda *, platform_name: _FakeCpuBackend,
+        )
+
+        assert platform_pkg.get_runtime() is cpu_runtime
+        assert platform_pkg.get_device() == torch.device("cpu", 0)
+        assert platform_pkg.get_device(device_id=0) == torch.device("cpu", 0)
+
+        t = torch.zeros(4, dtype=torch.float32, device="cpu")
+        assert platform_pkg.is_on_device(t) is True
+        assert platform_pkg.to_device(t, non_blocking=True).device.type == "cpu"
+
+        # 不同 device_type 返回 False
+        cuda_fake = _FakeRuntime(available=True, device_type="cuda", dist_backend="nccl")
+        assert cuda_fake.is_on_device(t) is False
+    finally:
+        platform_pkg.get_hardware_backend.cache_clear()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for real cudaHostRegister roundtrip")
 def test_cuda_runtime_real_host_memory_register_roundtrip():
     runtime = CudaRuntime()
@@ -427,8 +513,14 @@ def test_cuda_runtime_real_host_memory_register_roundtrip():
     runtime.register_host_memory(address=address, size_bytes=size_bytes)
     try:
         assert buf.is_pinned()
+        assert runtime.is_on_device(buf) is False
         device_ptr = runtime.get_host_device_pointer(address=address)
         assert device_ptr > 0
+        with runtime.device_context(0):
+            gpu_buf = runtime.to_device(tensor=buf, device_id=0, non_blocking=True)
+            runtime.synchronize(0)
+            assert runtime.is_on_device(gpu_buf) is True
+            assert runtime.memory_allocated(0) >= size_bytes
     finally:
         runtime.unregister_host_memory(address=address)
 
@@ -494,6 +586,10 @@ class _FakeRuntime(HardwareBackendRuntime):
     def dist_backend(self) -> str:
         return self._dist_backend
 
+    @property
+    def visible_devices_env(self) -> str:
+        return "CUDA_VISIBLE_DEVICES"
+
     # --- 设备探测与上下文管理 ---
     def is_available(self) -> bool:
         return self._available
@@ -507,6 +603,9 @@ class _FakeRuntime(HardwareBackendRuntime):
     def set_device(self, device) -> None:
         return None
 
+    def device_context(self, device):
+        return nullcontext()
+
     def get_device_name(self, device_id=None) -> str:
         return "fake"
 
@@ -516,6 +615,9 @@ class _FakeRuntime(HardwareBackendRuntime):
     # --- 显存与锁页主机内存 ---
     def mem_get_info(self, device) -> tuple[int, int]:
         return (0, 0)
+
+    def memory_allocated(self, device=None) -> int:
+        return 0
 
     def empty_cache(self) -> None:
         return None

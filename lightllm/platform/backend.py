@@ -87,6 +87,11 @@ class HardwareBackendRuntime(ABC):
     def dist_backend(self) -> str:
         """返回该硬件默认的 ``torch.distributed`` 通信后端名（如 ``"nccl"``、``"hccl"``、``"mccl"``）。"""
 
+    @property
+    @abstractmethod
+    def visible_devices_env(self) -> str:
+        """返回控制可见设备的环境变量名（如 ``"CUDA_VISIBLE_DEVICES"``、``"ASCEND_RT_VISIBLE_DEVICES"``）。"""
+
     def dist_init_kwargs(self, target_device: torch.device) -> dict[str, Any]:
         """返回传递给 ``torch.distributed.init_process_group`` 的平台专属附加参数。
 
@@ -149,11 +154,38 @@ class HardwareBackendRuntime(ABC):
     def set_device(self, device: DeviceLike) -> None:
         """将当前线程的默认计算设备切换到指定卡。"""
 
+    @abstractmethod
+    def device_context(self, device: DeviceLike) -> ContextManager[None]:
+        """返回临时切换当前设备的上下文管理器，退出后自动恢复原设备（对应 ``torch.cuda.device``）。"""
+
     def target_device(self, device_id: Optional[int] = None) -> torch.device:
         """构造归属当前平台的 ``torch.device`` 对象；``device_id`` 为 ``None`` 时取当前活动卡号。"""
         if device_id is None:
             device_id = self.current_device()
         return torch.device(self.device_type, device_id)
+
+    def is_on_device(self, tensor: torch.Tensor) -> bool:
+        """判断张量是否位于当前硬件平台上（替代硬编码 ``tensor.is_cuda``）。"""
+        return tensor.device.type == self.device_type
+
+    def to_device(
+        self,
+        tensor: torch.Tensor,
+        device_id: Optional[int] = None,
+        non_blocking: bool = False,
+    ) -> torch.Tensor:
+        """将张量搬运至当前硬件平台的指定设备（替代硬编码 ``tensor.cuda(...)``）。
+
+        Args:
+            tensor: 待搬运张量。
+            device_id: 目标卡号；为 ``None`` 时搬运至当前活动设备。
+            non_blocking: 若源张量位于锁页主机内存，是否启用异步拷贝。
+
+        Returns:
+            位于目标设备上的张量。
+        """
+        target: torch.device = self.target_device(device_id=device_id)
+        return tensor.to(device=target, non_blocking=non_blocking)
 
     @abstractmethod
     def get_device_name(self, device_id: Optional[int] = None) -> str:
@@ -167,6 +199,10 @@ class HardwareBackendRuntime(ABC):
     @abstractmethod
     def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
         """返回指定设备的 ``(free_bytes, total_bytes)`` 显存字节数，供 KV cache 容量估算使用。"""
+
+    @abstractmethod
+    def memory_allocated(self, device: Optional[DeviceLike] = None) -> int:
+        """返回指定设备（或当前设备）已分配的显存字节数，供容量测算与显存统计使用。"""
 
     @abstractmethod
     def empty_cache(self) -> None:

@@ -21,3 +21,8 @@ class MusaRuntime(CudaRuntime):
     - 随机数状态
     后续如需针对 MUSA 覆写单项方法，按对应分块注释就近放入即可。
     """
+
+    # --- 平台标识与分布式通信 ---
+    @property
+    def visible_devices_env(self) -> str:
+        return "MUSA_VISIBLE_DEVICES"

@@ -619,8 +619,8 @@
           <div class="subcard">
             <div class="subcard-title">1. 平台标识与分布式通信</div>
             <ul class="ul-mono">
-              <li>• device_type (abstract property)</li>
-              <li>• dist_backend (abstract property)</li>
+              <li>• device_type / dist_backend (abstract)</li>
+              <li>• visible_devices_env (abstract)</li>
               <li>• dist_init_kwargs(target_device) [钩子]</li>
               <li>• init_process_group(...) [模板方法]</li>
             </ul>
@@ -628,22 +628,19 @@
           <div class="subcard">
             <div class="subcard-title">2. 设备探测与上下文管理</div>
             <ul class="ul-mono">
-              <li>• is_available() -&gt; bool</li>
-              <li>• device_count() -&gt; int</li>
-              <li>• current_device() -&gt; int</li>
-              <li>• set_device(device) -&gt; None</li>
-              <li>• target_device(device_id) [基类实现]</li>
+              <li>• is_available / device_count / current_device</li>
+              <li>• set_device(dev) / device_context(dev)</li>
+              <li>• target_device / is_on_device / to_device [基类]</li>
               <li>• get_device_name / get_device_properties</li>
             </ul>
           </div>
           <div class="subcard">
             <div class="subcard-title">3. 显存与锁页主机内存</div>
             <ul class="ul-mono">
-              <li>• mem_get_info(device) -&gt; tuple[int, int]</li>
+              <li>• mem_get_info(dev) / memory_allocated(dev)</li>
               <li>• empty_cache() -&gt; None</li>
               <li>• register_host_memory(addr, size) [默认 NotImpl]</li>
-              <li>• unregister_host_memory(addr) [默认 NotImpl]</li>
-              <li>• get_host_device_pointer(addr) [默认 NotImpl]</li>
+              <li>• unregister_host_memory / get_host_device_pointer</li>
             </ul>
           </div>
           <div class="subcard">
@@ -1037,10 +1034,10 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD pytest \
         role: "进程级硬件后端编排与对外公共出口",
         details: [
           "get_hardware_backend() 使用 @lru_cache(maxsize=1) 保证单例且初始化失败不缓存。",
-          "_resolve_backend_cls() 通过显式 if / elif 按 --hardware_platform 懒导入后端类。",
-          "构造后端后立即校验 backend.runtime.is_available()，硬件不可用时快速失败。",
+          "提供 4 个高频快捷入口：get_runtime()、get_device()、is_on_device()、to_device()，替代全仓高频 .is_cuda / .cuda() / device='cuda'。",
+          "_resolve_backend_cls() 通过显式 if / elif 按 --hardware_platform 懒导入后端类，验活失败快速报错。",
         ],
-        symbols: ["get_hardware_backend", "_resolve_backend_cls"],
+        symbols: ["get_hardware_backend", "get_runtime", "get_device", "is_on_device", "to_device"],
       },
       {
         id: "platform-backend",

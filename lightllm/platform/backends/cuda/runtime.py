@@ -23,6 +23,10 @@ class CudaRuntime(HardwareBackendRuntime):
     def dist_backend(self) -> str:
         return "nccl"
 
+    @property
+    def visible_devices_env(self) -> str:
+        return "CUDA_VISIBLE_DEVICES"
+
     # --- 设备探测与上下文管理 ---
     def is_available(self) -> bool:
         return bool(torch.cuda.is_available())
@@ -36,6 +40,9 @@ class CudaRuntime(HardwareBackendRuntime):
     def set_device(self, device: DeviceLike) -> None:
         torch.cuda.set_device(self._parse(device))
 
+    def device_context(self, device: DeviceLike) -> ContextManager[None]:
+        return torch.cuda.device(self._parse(device))
+
     def get_device_name(self, device_id: Optional[int] = None) -> str:
         if device_id is None:
             device_id = self.current_device()
@@ -47,6 +54,11 @@ class CudaRuntime(HardwareBackendRuntime):
     # --- 显存与锁页主机内存 ---
     def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
         return torch.cuda.mem_get_info(self._parse(device))
+
+    def memory_allocated(self, device: Optional[DeviceLike] = None) -> int:
+        if device is None:
+            return int(torch.cuda.memory_allocated())
+        return int(torch.cuda.memory_allocated(self._parse(device)))
 
     def empty_cache(self) -> None:
         torch.cuda.empty_cache()
