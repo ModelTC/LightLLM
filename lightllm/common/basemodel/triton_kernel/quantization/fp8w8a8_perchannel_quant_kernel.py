@@ -11,7 +11,7 @@ def weight_quant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_N: tl.constexpr):
     offs_n = tl.arange(0, BLOCK_N)
     mask = offs_n < N
 
-    x = tl.load(x_ptr + m_index * N + offs_n, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + m_index * tl.cast(N, tl.int64) + offs_n, mask=mask, other=0.0).to(tl.float32)
 
     amax = tl.max(tl.abs(x))
 
@@ -19,7 +19,7 @@ def weight_quant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_N: tl.constexpr):
     scale = amax / max_fp8e4m3_val
     y = (x / (scale + 1e-6)).to(y_ptr.dtype.element_ty)
 
-    tl.store(y_ptr + m_index * N + offs_n, y, mask=mask)
+    tl.store(y_ptr + m_index * tl.cast(N, tl.int64) + offs_n, y, mask=mask)
     tl.store(s_ptr + m_index, scale)
 
 
@@ -39,11 +39,8 @@ def weight_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     assert x.is_contiguous(), "Input tensor must be contiguous"
     x = x.cuda(get_current_device_id())
     if x.dim() == 3:
-        y_quant = torch.empty((x.shape[0], x.shape[1], x.shape[2]), dtype=torch.float8_e4m3fn, device=x.device)
-        s_scales = torch.empty((x.shape[0], x.shape[1], 1), dtype=torch.float32, device=x.device)
-        for i in range(x.shape[0]):
-            y_quant[i], s_scales[i] = mm_weight_quant(x[i])
-        return y_quant, s_scales
-    else:
-        y_quant, s_scales = mm_weight_quant(x)
-        return y_quant, s_scales
+        # 每行独立量化，合并专家和行维度后用一次启动写出所有权重和缩放。
+        experts, rows, _ = x.shape
+        y_quant, s_scales = mm_weight_quant(x=x.flatten(0, 1))
+        return y_quant.view_as(x), s_scales.view(experts, rows, 1)
+    return mm_weight_quant(x=x)
