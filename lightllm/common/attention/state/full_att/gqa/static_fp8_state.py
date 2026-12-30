@@ -9,7 +9,7 @@ from math import prod
 
 import torch
 
-from lightllm.platform import is_on_device
+from lightllm.platform import get_device, is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -81,8 +81,8 @@ class StaticFP8FullAttentionState(FullAttentionState):
     def __init__(
         self,
         layout_config: StaticFP8AttentionConfig,
-        device: str | torch.device,
         page_size: int = 1,
+        device: str | torch.device | None = None,
     ) -> None:
         """只准备静态 FP8 布局；标定参数由后续 bind_calibration 统一绑定。"""
         self.scales: torch.Tensor | None = None
@@ -97,7 +97,7 @@ class StaticFP8FullAttentionState(FullAttentionState):
             for logical_layer_id in logical_layer_group
         }
         self.page_size = page_size
-        self.device = torch.device(device=device)
+        self.device = get_device(device)
         self.capacity = 0
         self.k_storage: torch.Tensor | None = None
         self.v_storage: torch.Tensor | None = None

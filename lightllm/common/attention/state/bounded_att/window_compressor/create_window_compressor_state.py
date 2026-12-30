@@ -8,8 +8,8 @@ from .window_compressor_state import WindowCompressorStateConfig, WindowCompress
 def create_window_compressor_state(
     config: WindowCompressorStateConfig,
     request_capacity: int,
-    device: str | torch.device,
     mtp_step: int = 0,
+    device: str | torch.device | None = None,
 ) -> WindowCompressorState:
     return WindowCompressorState(
         config=config,

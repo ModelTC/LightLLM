@@ -10,6 +10,7 @@ from typing import Literal
 
 import torch
 
+from lightllm.platform import get_device
 from lightllm.utils.envs_utils import get_env_start_args
 
 from ...utils import deepcopy_result
@@ -83,9 +84,10 @@ class WindowCompressorState(BoundedAttentionState):
         self,
         config: WindowCompressorStateConfig,
         request_capacity: int,
-        device: str | torch.device,
         mtp_step: int = 0,
+        device: str | torch.device | None = None,
     ) -> None:
+        device = get_device(device)
         self.config = config
         self.state_name: str | None = None
         self.request_capacity = request_capacity

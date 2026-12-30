@@ -10,8 +10,8 @@ from .nvfp4_compressed_att_state import NVFP4CompressedAttentionConfig, NVFP4Com
 
 def create_compressed_att_state(
     config: CompressedAttentionConfig | NVFP4CompressedAttentionConfig,
-    device: str | torch.device,
     page_size: int = 256,
+    device: str | torch.device | None = None,
 ) -> CompressedAttentionState | NVFP4CompressedAttentionState:
     """按配置类型创建序列压缩历史 KV State；不分配存储，也不创建 SWA/compressor 运行态。"""
     if isinstance(config, CompressedAttentionConfig):

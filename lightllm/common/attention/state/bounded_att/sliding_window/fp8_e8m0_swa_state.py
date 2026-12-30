@@ -9,6 +9,8 @@ from math import prod
 
 import torch
 
+from lightllm.platform import get_device
+
 from ...utils import deepcopy_result
 from ...types import PageKind, StateTransferLayout, TensorField, TransferRegion
 from ..base_state import BoundedAttentionState
@@ -71,9 +73,10 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
         self,
         config: FP8E8M0SlidingWindowConfig,
         request_capacity: int,
-        device: str | torch.device,
         mtp_step: int = 0,
+        device: str | torch.device | None = None,
     ) -> None:
+        device = get_device(device)
         self.config = config
         self.state_name: str | None = None
         self.request_capacity = request_capacity

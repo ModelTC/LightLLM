@@ -14,6 +14,7 @@ import torch
 from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_cursor import advance_cursor
 from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_fold import fold_prefix
 from lightllm.common.attention.backend.kernels.gdn.replayssm.ssm_acceptance import commit_ssm_prefix
+from lightllm.platform import get_device
 from lightllm.utils.log_utils import init_logger
 
 from ...types import AxisMapping, PageKind, StateTransferLayout, TensorField, TransferRegion
@@ -38,8 +39,8 @@ class ReplayGDNState(BoundedAttentionState):
         self,
         config: ConvSSMStateConfig,
         request_capacity: int,
-        device: str | torch.device,
         mtp_step: int = 0,
+        device: str | torch.device | None = None,
         ssm_state_mode: str = "replay",
         ssm_replay_config: dict | None = None,
         gate_lower_bound: float = -5.0,
@@ -47,6 +48,7 @@ class ReplayGDNState(BoundedAttentionState):
         """创建单槽 canonical SSM，并挂上只属于当前请求的 replay history。"""
         assert ssm_state_mode == "replay", f"ReplayGDNState only implements replay mode, got {ssm_state_mode}"
         assert isinstance(config, ConvSSMStateConfig), "config must be ConvSSMStateConfig"
+        device = get_device(device)
         self.config = config
         self.state_name = None
         self.request_capacity = request_capacity

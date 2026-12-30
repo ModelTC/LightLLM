@@ -234,3 +234,39 @@ def test_full_attention_implementations_are_independent(state_class: type[FullAt
     assert state_class.__bases__ == (FullAttentionState,)
     assert not state_class.__abstractmethods__
     assert FullAttentionState.__abstractmethods__ <= state_class.__dict__.keys()
+
+
+def test_state_creation_defaults_device_via_platform_get_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    import lightllm.common.attention.state.bounded_att.gdn.gdn_state as gdn_state_mod
+    import lightllm.common.attention.state.full_att.gqa.gqa_state as gqa_state_mod
+
+    monkeypatch.setattr(gdn_state_mod, "get_device", lambda device=None: torch.device("cpu"))
+    monkeypatch.setattr(gqa_state_mod, "get_device", lambda device=None: torch.device("cpu"))
+
+    gdn_state = create_gdn_state(
+        config=ConvSSMStateConfig(
+            logical_layer_ids=(0,),
+            global_k_heads=2,
+            global_v_heads=2,
+            key_dim=8,
+            value_dim=8,
+            conv_width=3,
+            conv_dtype=torch.bfloat16,
+            ssm_dtype=torch.float32,
+        ),
+        request_capacity=2,
+        mtp_step=1,
+    )
+    assert gdn_state.conv_state.device == torch.device("cpu")
+    assert gdn_state.ssm_state.device == torch.device("cpu")
+
+    gqa_state = create_gqa_state(
+        config=GQAAttentionConfig(
+            logical_layer_groups=((0,),),
+            global_head_num=2,
+            head_dim=16,
+            dtype=torch.bfloat16,
+        ),
+        page_size=4,
+    )
+    assert gqa_state.device == torch.device("cpu")

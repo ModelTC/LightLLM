@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.platform import is_on_device
+from lightllm.platform import get_device, is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 
 from ...utils import deepcopy_result, dtype_name
@@ -59,8 +59,8 @@ class MLAFullAttentionState(FullAttentionState):
     def __init__(
         self,
         layout_config: MLAConfig,
-        device: str | torch.device,
         page_size: int = 1,
+        device: str | torch.device | None = None,
     ) -> None:
         """按 MLA 布局配置准备压缩 KV 存储。"""
         self.config = layout_config
@@ -72,7 +72,7 @@ class MLAFullAttentionState(FullAttentionState):
             for logical_layer_id in logical_layer_group
         }
         self.page_size = page_size
-        self.device = torch.device(device=device)
+        self.device = get_device(device)
         self.capacity = 0
         self.storage: torch.Tensor | None = None
 
