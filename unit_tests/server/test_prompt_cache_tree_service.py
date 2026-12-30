@@ -24,7 +24,10 @@ from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree_clie
     RemotePromptCacheTreeClient,
     create_prompt_cache_tree_client,
 )
-from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree_server import PromptCacheTreeState
+from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree_server import (
+    PromptCacheTreeState,
+    _create_cycle_free_threaded_server,
+)
 from lightllm.utils.net_utils import get_abstract_unix_socket_address
 
 SAMPLE_STRIDE = CacheAwareConfig().sample_stride
@@ -103,17 +106,143 @@ def test_cancelled_tree_operation_waits_for_the_client_lock_and_still_executes(m
     tree._insert_sampled.assert_called_once_with("key", "prefill", SAMPLE_STRIDE)
 
 
-def test_tree_rpc_failure_terminates_the_worker(monkeypatch):
+def test_remote_tree_client_uses_150s_rpc_timeout(monkeypatch):
+    connect = Mock()
+    monkeypatch.setattr(prompt_cache_tree_client, "unix_connect", connect)
+    _remote_tree("test-prompt-cache-timeout")
+    assert prompt_cache_tree_client.RPC_TIMEOUT_SECONDS == 150
+    assert connect.call_count == 2
+    for call in connect.call_args_list:
+        assert call.kwargs["config"]["sync_request_timeout"] == 150
+
+
+def test_tree_rpc_failure_degrades_without_terminating_worker(monkeypatch):
     monkeypatch.setattr(prompt_cache_tree_client, "unix_connect", Mock())
     terminate = Mock()
-    monkeypatch.setattr(prompt_cache_tree_client.os, "kill", terminate)
+    monkeypatch.setattr(os, "kill", terminate)
     tree = _remote_tree("test-prompt-cache-failure")
-    tree._insert_sampled = Mock(side_effect=ConnectionError("connection lost"))
+    tree._insert_sampled = Mock(side_effect=TimeoutError("result expired"))
+    tree._prefix_match_sampled = Mock(side_effect=TimeoutError("result expired"))
+    tree._read_batch = Mock(side_effect=ConnectionError("connection lost"))
 
-    with pytest.raises(ConnectionError, match="connection lost"):
-        asyncio.run(tree.insert_sampled("key", "prefill", SAMPLE_STRIDE))
+    async def run():
+        await tree.insert_sampled("key", "prefill", SAMPLE_STRIDE)
+        single = await tree.prefix_match_sampled("key", 1024, SAMPLE_STRIDE)
+        assert single == PromptCacheMatchResult(None, 0, 1024, None)
+        batch = await asyncio.gather(
+            tree.prefix_match_sampled("k1", 512, SAMPLE_STRIDE),
+            tree.prefix_match_sampled("k2", 2048, SAMPLE_STRIDE),
+        )
+        assert batch == [
+            PromptCacheMatchResult(None, 0, 512, None),
+            PromptCacheMatchResult(None, 0, 2048, None),
+        ]
 
-    terminate.assert_called_once_with(os.getpid(), signal.SIGTERM)
+    asyncio.run(run())
+    terminate.assert_not_called()
+
+
+def test_remote_client_caches_rpc_proxies_without_per_call_getattr(monkeypatch):
+    class _CountingRoot:
+        def __init__(self):
+            self.getattr_counts = {}
+
+        def _prefix_match_sampled(self, key, input_char_count, sample_stride):
+            return ("prefill-0", input_char_count, input_char_count, 1.0)
+
+        def _prefix_match_sampled_batch(self, items):
+            return tuple(("prefill-0", item[1], item[1], 1.0) for item in items)
+
+        def _insert_sampled(self, key, prefill_node, sample_stride):
+            return None
+
+        def __getattr__(self, name):
+            self.getattr_counts[name] = self.getattr_counts.get(name, 0) + 1
+            return object.__getattribute__(self, f"_{name}")
+
+    read_root = _CountingRoot()
+    write_root = _CountingRoot()
+    read_conn = Mock(root=read_root)
+    write_conn = Mock(root=write_root)
+    monkeypatch.setattr(prompt_cache_tree_client, "unix_connect", Mock(side_effect=[read_conn, write_conn]))
+    tree = _remote_tree("test-proxy-cache")
+
+    async def run():
+        for _ in range(5):
+            match = await tree.prefix_match_sampled("k", 512, SAMPLE_STRIDE)
+            assert match.prefill_node == "prefill-0"
+            await tree.insert_sampled("k", "prefill-0", SAMPLE_STRIDE)
+
+    asyncio.run(run())
+    assert read_root.getattr_counts == {"prefix_match_sampled": 1, "prefix_match_sampled_batch": 1}
+    assert write_root.getattr_counts == {"insert_sampled": 1}
+
+
+def test_remote_client_reconnects_after_server_restart(monkeypatch):
+    monkeypatch.setattr(prompt_cache_tree_client, "RECONNECT_COOLDOWN_SECONDS", 0.05)
+    ipc_name = uuid.uuid4().hex
+    address = get_abstract_unix_socket_address("prompt_cache_tree", ipc_name)
+
+    def _start_server():
+        state = PromptCacheTreeState()
+        server = _create_cycle_free_threaded_server(state, socket_path=address, protocol_config={"allow_pickle": True})
+        thread = threading.Thread(target=server.start, daemon=True)
+        thread.start()
+        return state, server, thread
+
+    _, server1, thread1 = _start_server()
+    tree = _remote_tree(ipc_name)
+    server2 = thread2 = None
+    try:
+        prompt = "reconnect-prefix" * 100
+
+        async def run():
+            nonlocal server2, thread2
+            await tree.insert_sampled(_key(prompt), "prefill-1", SAMPLE_STRIDE)
+            assert (
+                await tree.prefix_match_sampled(_key(prompt), len(prompt), SAMPLE_STRIDE)
+            ).prefill_node == "prefill-1"
+
+            # Stop server1 -> read degrades to miss, write degrades cleanly without killing worker.
+            server1.close()
+            thread1.join(timeout=5)
+            miss = await tree.prefix_match_sampled(_key(prompt), len(prompt), SAMPLE_STRIDE)
+            assert miss == PromptCacheMatchResult(None, 0, len(prompt), None)
+            assert tree.connection is None
+            await tree.insert_sampled(_key(prompt), "prefill-2", SAMPLE_STRIDE)
+            assert tree.write_connection is None
+
+            # Restart server2 on the same socket -> client reconnects after cooldown.
+            _, server2, thread2 = _start_server()
+            await asyncio.sleep(0.08)
+            await tree.insert_sampled(_key(prompt), "prefill-2", SAMPLE_STRIDE)
+            hit = await tree.prefix_match_sampled(_key(prompt), len(prompt), SAMPLE_STRIDE)
+            assert hit.prefill_node == "prefill-2"
+
+        asyncio.run(run())
+    finally:
+        tree._close_connection(tree.connection)
+        tree._close_connection(tree.write_connection)
+        server1.close()
+        thread1.join(timeout=5)
+        if server2 is not None:
+            server2.close()
+            thread2.join(timeout=5)
+
+
+def test_server_on_disconnect_clears_rpyc_cycle_dicts():
+    state = PromptCacheTreeState()
+    fake_conn = Mock(
+        _HANDLERS={"a": 1},
+        _request_callbacks={"b": 2},
+        _local_objects={"c": 3},
+        _proxy_cache={"d": 4},
+    )
+    state.on_disconnect(fake_conn)
+    assert fake_conn._HANDLERS == {}
+    assert fake_conn._request_callbacks == {}
+    assert fake_conn._local_objects == {}
+    assert fake_conn._proxy_cache == {}
 
 
 def test_tree_state_does_not_create_node_statistics():

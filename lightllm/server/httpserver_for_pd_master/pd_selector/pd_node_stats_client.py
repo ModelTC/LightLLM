@@ -23,7 +23,7 @@ from lightllm.utils.net_utils import get_pd_master_unix_socket_address
 from lightllm.utils.shm_utils import create_or_link_shm, get_service_shm_name
 from ..async_utils import await_cancellation_safe
 
-RPC_TIMEOUT_SECONDS = 5
+RPC_TIMEOUT_SECONDS = 150
 logger = init_logger(__name__)
 
 
