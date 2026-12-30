@@ -59,9 +59,8 @@ class MLAFullAttentionState(FullAttentionState):
     def __init__(
         self,
         layout_config: MLAConfig,
-        page_size: int = 1,
-        *,
         device: str | torch.device,
+        page_size: int = 1,
     ) -> None:
         """按 MLA 布局配置准备压缩 KV 存储。"""
         self.config = layout_config

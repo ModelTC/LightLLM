@@ -5,7 +5,6 @@ import copy
 import bisect
 import math
 from typing import Callable
-import triton
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.distributed import dist_group_manager
@@ -58,7 +57,7 @@ class CudaGraph:
         if args.enable_tpsp_mix_mode:
             # Keep complete fixed-layout MTP groups as well as TP/SP shards.
             alignment = math.lcm(batch_step_size_before_split, tp_world_size)
-            batch_sizes = sorted({triton.cdiv(size, alignment) * alignment for size in batch_sizes})
+            batch_sizes = sorted({((size + alignment - 1) // alignment) * alignment for size in batch_sizes})
         assert batch_sizes[-1] == max_batch_size
         return batch_sizes
 

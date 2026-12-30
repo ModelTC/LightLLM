@@ -1,4 +1,5 @@
 import ast
+import os
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -759,6 +760,35 @@ def test_get_current_device_name_uses_platform_runtime(monkeypatch: pytest.Monke
         assert device_utils.get_current_device_name() == "NVIDIA_GeForce_RTX_4090_D"
     finally:
         device_utils.get_current_device_name.cache_clear()
+
+
+def test_is_sm100_gpu_skips_cuda_capability_on_non_nvidia(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils import device_utils
+
+    monkeypatch.setattr(target=device_utils, name="is_nvidia", value=lambda: False)
+    monkeypatch.setattr(
+        target=torch.cuda,
+        name="get_device_capability",
+        value=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not probe CUDA capability")),
+    )
+    device_utils.is_sm100_gpu.cache_clear()
+    try:
+        assert device_utils.is_sm100_gpu() is False
+    finally:
+        device_utils.is_sm100_gpu.cache_clear()
+
+
+def test_set_env_start_args_does_not_probe_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils import envs_utils
+
+    monkeypatch.setattr(
+        target=torch.cuda,
+        name="is_available",
+        value=lambda: (_ for _ in ()).throw(AssertionError("set_env_start_args must not probe torch.cuda")),
+    )
+    monkeypatch.delenv(name="LIGHTLLM_START_ARGS", raising=False)
+    envs_utils.set_env_start_args({"model_dir": "/tmp/fake"})
+    assert os.environ["LIGHTLLM_START_ARGS"] == '{"model_dir": "/tmp/fake"}'
 
 
 class _FakeRuntime(HardwareBackendRuntime):

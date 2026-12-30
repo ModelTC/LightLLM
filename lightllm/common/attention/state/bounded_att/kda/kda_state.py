@@ -38,9 +38,8 @@ class KDAState(BoundedAttentionState):
         self,
         config: ConvSSMStateConfig,
         request_capacity: int,
-        mtp_step: int = 0,
-        *,
         device: str | torch.device,
+        mtp_step: int = 0,
     ) -> None:
         """按请求容量创建 Conv/SSM 运行态和 MTP 游标；大小页池延后初始化。"""
         assert isinstance(config, ConvSSMStateConfig), "config must be ConvSSMStateConfig"

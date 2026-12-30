@@ -83,9 +83,8 @@ class WindowCompressorState(BoundedAttentionState):
         self,
         config: WindowCompressorStateConfig,
         request_capacity: int,
-        mtp_step: int = 0,
-        *,
         device: str | torch.device,
+        mtp_step: int = 0,
     ) -> None:
         self.config = config
         self.state_name: str | None = None

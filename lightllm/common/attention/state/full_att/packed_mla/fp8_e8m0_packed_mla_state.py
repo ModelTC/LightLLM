@@ -66,9 +66,8 @@ class FP8E8M0PackedMLAState(FullAttentionState):
     def __init__(
         self,
         layout_config: FP8E8M0PackedMLAConfig,
-        page_size: int = 1,
-        *,
         device: str | torch.device,
+        page_size: int = 1,
     ) -> None:
         """只准备布局和逻辑层映射，实际存储由管理器确定 token 容量后统一分配。"""
         self.config = layout_config

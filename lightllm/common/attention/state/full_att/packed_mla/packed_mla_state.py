@@ -154,9 +154,8 @@ class PackedMLAFullAttentionState(FullAttentionState):
     def __init__(
         self,
         layout_config: PackedMLAAttentionConfig,
-        page_size: int = 1,
-        *,
         device: str | torch.device,
+        page_size: int = 1,
     ) -> None:
         """按 packed MLA 配置准备 KV 与 indexer 存储。"""
         self.config = layout_config

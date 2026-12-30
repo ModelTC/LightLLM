@@ -10,9 +10,8 @@ from .mla_state import MLAConfig, MLAFullAttentionState
 
 def create_mla_state(
     config: MLAConfig,
-    page_size: int = 1,
-    *,
     device: str | torch.device,
+    page_size: int = 1,
 ) -> FullAttentionState:
     """Create a normal latent MLA State without indexer fields."""
     assert type(config) is MLAConfig, "normal MLA creation requires MLAConfig"

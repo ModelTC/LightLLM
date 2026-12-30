@@ -111,9 +111,8 @@ class CompressedAttentionState(FullAttentionState):
     def __init__(
         self,
         layout_config: CompressedAttentionConfig,
-        page_size: int = 1,
-        *,
         device: str | torch.device,
+        page_size: int = 1,
     ) -> None:
         """只准备压缩 KV 配置和层映射，存储由统一容量分配阶段创建。"""
         self.config = layout_config

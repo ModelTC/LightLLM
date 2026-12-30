@@ -81,9 +81,8 @@ class StaticFP8FullAttentionState(FullAttentionState):
     def __init__(
         self,
         layout_config: StaticFP8AttentionConfig,
-        page_size: int = 1,
-        *,
         device: str | torch.device,
+        page_size: int = 1,
     ) -> None:
         """只准备静态 FP8 布局；标定参数由后续 bind_calibration 统一绑定。"""
         self.scales: torch.Tensor | None = None

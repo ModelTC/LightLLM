@@ -1,6 +1,5 @@
 import torch
 import bisect
-import triton
 import inspect
 from dataclasses import dataclass, fields, is_dataclass
 from functools import wraps
@@ -150,7 +149,8 @@ class PrefillCudaGraph:
         graph_handle_token_nums.sort()
         if self.args.enable_tpsp_mix_mode:
             graph_handle_token_nums = [
-                triton.cdiv(e, self.tp_world_size) * self.tp_world_size for e in graph_handle_token_nums
+                ((e + self.tp_world_size - 1) // self.tp_world_size) * self.tp_world_size
+                for e in graph_handle_token_nums
             ]
             graph_handle_token_nums = list(set(graph_handle_token_nums))
             graph_handle_token_nums.sort()

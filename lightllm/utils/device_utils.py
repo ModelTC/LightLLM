@@ -47,8 +47,8 @@ def get_device_sm_count():
 
 
 @lru_cache(maxsize=None)
-def is_sm100_gpu():
-    return torch.cuda.get_device_capability()[0] == 10
+def is_sm100_gpu() -> bool:
+    return is_nvidia() and torch.cuda.get_device_capability()[0] == 10
 
 
 @lru_cache(maxsize=None)

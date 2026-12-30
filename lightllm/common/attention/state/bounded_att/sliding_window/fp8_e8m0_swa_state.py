@@ -71,9 +71,8 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
         self,
         config: FP8E8M0SlidingWindowConfig,
         request_capacity: int,
-        mtp_step: int = 0,
-        *,
         device: str | torch.device,
+        mtp_step: int = 0,
     ) -> None:
         self.config = config
         self.state_name: str | None = None

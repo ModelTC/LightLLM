@@ -11,9 +11,8 @@ from .kda_state import KDAState
 def create_kda_state(
     config: ConvSSMStateConfig,
     request_capacity: int,
-    mtp_step: int = 0,
-    *,
     device: str | torch.device,
+    mtp_step: int = 0,
     ssm_state_mode: str = "native",
     ssm_replay_config: dict | None = None,
     gate_lower_bound: float = -5.0,

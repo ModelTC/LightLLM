@@ -88,9 +88,8 @@ class GQAFullAttentionState(FullAttentionState):
     def __init__(
         self,
         layout_config: GQAAttentionConfig,
-        page_size: int = 1,
-        *,
         device: str | torch.device,
+        page_size: int = 1,
     ) -> None:
         """只记录布局配置，KV 与 HOLD 页由后续统一容量初始化分配。"""
         self.config = layout_config

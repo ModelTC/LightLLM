@@ -90,9 +90,8 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
     def __init__(
         self,
         layout_config: GroupQuantizedAttentionConfig,
-        page_size: int = 1,
-        *,
         device: str | torch.device,
+        page_size: int = 1,
     ) -> None:
         """按分组量化配置准备 KV 与动态 scale 存储。"""
         self.config = layout_config

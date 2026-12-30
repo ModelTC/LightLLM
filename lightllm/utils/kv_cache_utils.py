@@ -6,7 +6,6 @@ import xxhash
 import threading
 import concurrent.futures
 import numpy as np
-import triton
 from functools import lru_cache
 from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.utils.cuda_host_memory import HOST_REGISTER_CHUNK_BYTES, register_host_memory, unregister_host_memory
@@ -113,7 +112,7 @@ def create_shm_kv_cache_ptr(key: int, size: int) -> int:
     if use_hugetlb:
         # 向上对齐到大页大小
         huge_sz = _get_default_hugepage_size()
-        size_to_alloc = triton.cdiv(requested_size, huge_sz) * huge_sz
+        size_to_alloc = ((requested_size + huge_sz - 1) // huge_sz) * huge_sz
         SHM_HUGETLB = 0o4000
         shmflg |= SHM_HUGETLB
         logger.info(
@@ -154,7 +153,8 @@ def create_shm_kv_cache_ptr(key: int, size: int) -> int:
         page_size = _get_default_hugepage_size() if use_hugetlb else 4096
         arr = np.ctypeslib.as_array(ctypes.cast(shm_addr, ctypes.POINTER(ctypes.c_uint8)), shape=(size_to_alloc,))
         worker_num = 8
-        chunk_size = triton.cdiv(size_to_alloc, worker_num * page_size) * page_size
+        worker_page_bytes = worker_num * page_size
+        chunk_size = ((size_to_alloc + worker_page_bytes - 1) // worker_page_bytes) * page_size
 
         def _warm_range(worker_id: int):
             start = worker_id * chunk_size
@@ -318,7 +318,7 @@ def interleave_pages_across_numa_nodes(libc, addr: int, size: int) -> bool:
 
     if enable_huge_page():
         huge_sz = _get_default_hugepage_size()
-        size = triton.cdiv(size, huge_sz) * huge_sz
+        size = ((size + huge_sz - 1) // huge_sz) * huge_sz
 
     def _mbind(mode, mask):
         nodemask = ctypes.c_ulong(mask)
