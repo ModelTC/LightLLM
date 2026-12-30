@@ -25,7 +25,7 @@ https://github.com/verl-project/verl/blob/main/verl/workers/rollout/vllm_rollout
 
 import gc
 from multiprocessing import shared_memory
-from typing import TypedDict
+from typing import Optional, TypedDict
 
 import torch
 import zmq
@@ -34,13 +34,16 @@ from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.utils.rl.torch_cuda_ipc import (
     cuda_device_to_uuid,
     get_current_device_id,
-    get_current_device_name,
     rebuild_cuda_ipc_tensor,
 )
 
 
-def get_zmq_handle() -> str:
-    return f"ipc:///tmp/rl-colocate-zmq-{cuda_device_to_uuid(get_current_device_id())}.sock"
+def get_zmq_handle(device_id: Optional[int] = None) -> str:
+    """收发双方用物理设备 UUID 约定地址，兼容不同的可见卡顺序。"""
+    if device_id is None:
+        device_id = get_current_device_id()
+    device_uuid = cuda_device_to_uuid(device=device_id)
+    return f"ipc:///tmp/rl-colocate-zmq-{device_uuid}.sock"
 
 
 class TensorMetadata(TypedDict):
@@ -168,7 +171,7 @@ class BucketedWeightSender:
             buffer = torch.empty(
                 self.bucket_size,
                 dtype=torch.uint8,
-                device=f"{get_current_device_name()}:{get_current_device_id()}",
+                device=get_runtime().target_device(),
             )
             handle = reduce_tensor(buffer)
             self.socket.send_pyobj(handle)

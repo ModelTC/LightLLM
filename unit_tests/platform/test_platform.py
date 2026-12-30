@@ -1,4 +1,5 @@
 import ast
+import ctypes.util
 import os
 from contextlib import nullcontext
 from pathlib import Path
@@ -408,7 +409,7 @@ def test_host_memory_registration_default_and_cuda_runtime(monkeypatch):
     with pytest.raises(NotImplementedError, match="get_host_device_pointer"):
         ascend_runtime.get_host_device_pointer(address=4096)
 
-    # 2. CudaRuntime / MusaRuntime 参数校验与 cudart 调用
+    # 2. CudaRuntime 参数校验与 cudart 调用
     calls: list[tuple[str, tuple[int, ...]]] = []
 
     class _FakeCudaRt:
@@ -448,19 +449,54 @@ def test_host_memory_registration_default_and_cuda_runtime(monkeypatch):
     assert cuda_runtime.get_host_device_pointer(address=0x1000) == 0x1100
     cuda_runtime.unregister_host_memory(address=0x1000)
 
-    musa_runtime = MusaRuntime()
-    musa_runtime.register_host_memory(address=0x2000, size_bytes=8192)
-    assert musa_runtime.get_host_device_pointer(address=0x2000) == 0x2100
-    musa_runtime.unregister_host_memory(address=0x2000)
-
     assert calls == [
         ("register", (0x1000, 4096, 3)),
         ("get_device_ptr", (0x1000, 0)),
         ("unregister", (0x1000,)),
-        ("register", (0x2000, 8192, 3)),
-        ("get_device_ptr", (0x2000, 0)),
-        ("unregister", (0x2000,)),
     ]
+
+
+@pytest.mark.parametrize("error,device_ptr", [(0, 0x100002100), (1, 0), (0, 0)])
+def test_musa_host_mapping_and_rollback(monkeypatch: pytest.MonkeyPatch, error: int, device_ptr: int) -> None:
+    from lightllm.utils import cuda_host_memory, kv_cache_utils
+
+    address = 0x100002000
+    musart = SimpleNamespace(
+        musaError=SimpleNamespace(success=0),
+        musaHostRegister=Mock(return_value=0),
+        musaHostUnregister=Mock(return_value=0),
+    )
+    monkeypatch.setattr(target=torch, name="musa", value=SimpleNamespace(musart=lambda: musart), raising=False)
+    runtime = MusaRuntime()
+    monkeypatch.setattr(target=runtime, name="set_device", value=Mock())
+    monkeypatch.setattr(target=kv_cache_utils, name="get_current_device_id", value=lambda: 0)
+    monkeypatch.setattr(target=kv_cache_utils, name="get_runtime", value=lambda: runtime)
+    monkeypatch.setattr(target=cuda_host_memory, name="get_runtime", value=lambda: runtime)
+
+    def get_pointer(out: object, host: ctypes.c_void_p, flags: int) -> int:
+        assert host.value == address and flags == 0
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = device_ptr
+        return error
+
+    # 模拟只有版本化运行库且未写入系统动态库缓存的部署。
+    find_library = Mock(return_value=None)
+    load_library = Mock(side_effect=[OSError("no libmusart.so"), SimpleNamespace(musaHostGetDevicePointer=get_pointer)])
+    monkeypatch.setattr(target=ctypes.util, name="find_library", value=find_library)
+    monkeypatch.setattr(target=ctypes, name="CDLL", value=load_library)
+
+    # 跳过地址缓存，逐例验证成功映射和失败时的自动注销。
+    register = kv_cache_utils.register_shm_ptr_to_pin.__wrapped__
+    if error or not device_ptr:
+        with pytest.raises(RuntimeError, match="musaHostGetDevicePointer"):
+            register(shm_ptr=address, size=8192)
+    else:
+        assert register(shm_ptr=address, size=8192) == device_ptr
+        musart.musaHostUnregister.assert_not_called()
+        runtime.unregister_host_memory(address=address)
+    musart.musaHostRegister.assert_called_once_with(address, 8192, 3)
+    musart.musaHostUnregister.assert_called_once_with(address)
+    find_library.assert_called_once_with("musart")
+    assert [call.args[0] for call in load_library.call_args_list] == ["libmusart.so", "libmusart.so.2"]
 
 
 def test_runtime_device_helpers_and_package_shortcuts(monkeypatch):

@@ -165,15 +165,7 @@ class PyNcclCommunicator:
             self.available = False
             self.disabled = True
             return
-        try:
-            self.nccl = NCCLLibrary(library_path)
-        except Exception:
-            # disable because of missing NCCL library
-            # e.g. in a non-GPU environment
-            self.available = False
-            self.disabled = True
-            return
-
+        self.nccl = NCCLLibrary(so_file=library_path)
         self.available = True
         self.disabled = False
 

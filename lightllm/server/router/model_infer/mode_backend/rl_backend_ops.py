@@ -323,12 +323,12 @@ class RlBackendOps:
                 if zmq_handle is None:
                     raise ValueError(f"Missing ipc_handle for rank_in_node={self.backend.rank_in_node}")
             if zmq_handle in (None, "", "auto"):
-                zmq_handle = get_zmq_handle()
+                zmq_handle = get_zmq_handle(device_id=self.backend.current_device_id)
             use_shm = request.use_shm
             recv_device: torch.device = get_device(self.backend.current_device_id)
             self.logger.debug(
                 "[LightLLM] RlBackendOps.update_weights_from_ipc: request.ipc_handle=%r, "
-                "resolved zmq_handle=%r, cuda_device_id=%s",
+                "resolved zmq_handle=%r, device_id=%s",
                 request.ipc_handle,
                 zmq_handle,
                 self.backend.current_device_id,

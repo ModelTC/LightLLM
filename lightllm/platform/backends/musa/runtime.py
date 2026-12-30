@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
+
 import torch
 
 from lightllm.platform.backends.cuda.runtime import CudaRuntime
@@ -24,3 +27,41 @@ class MusaRuntime(CudaRuntime):
     def is_available(self) -> bool:
         # torchada 默认保留 torch.cuda.is_available() 的原始结果。
         return hasattr(torch, "musa") and bool(torch.musa.is_available())
+
+    # --- 锁页主机内存 ---
+    def register_host_memory(self, address: int, size_bytes: int) -> None:
+        assert address > 0, f"address must be positive, got {address}"
+        assert size_bytes > 0, f"size_bytes must be positive, got {size_bytes}"
+        musart = torch.musa.musart()
+        # PORTABLE | MAPPED，允许多个设备上下文访问映射的共享内存。
+        err = musart.musaHostRegister(address, size_bytes, 1 | 2)
+        if err != musart.musaError.success:
+            raise RuntimeError(f"musaHostRegister failed: {err}")
+
+    def unregister_host_memory(self, address: int) -> None:
+        assert address > 0, f"address must be positive, got {address}"
+        musart = torch.musa.musart()
+        err = musart.musaHostUnregister(address)
+        if err != musart.musaError.success:
+            raise RuntimeError(f"musaHostUnregister failed: {err}")
+
+    def get_host_device_pointer(self, address: int) -> int:
+        """torch.musa.musart() 未暴露地址查询接口，直接调用 MUSA 运行库。"""
+        assert address > 0, f"address must be positive, got {address}"
+        # 仅安装运行库的环境可能没有 libmusart.so 开发包软链接。
+        for name in (ctypes.util.find_library("musart") or "libmusart.so", "libmusart.so.2", "libmusart.so.1"):
+            try:
+                get_device_ptr = ctypes.CDLL(name).musaHostGetDevicePointer
+                break
+            except (OSError, AttributeError):
+                continue
+        else:
+            raise RuntimeError("Failed to locate libmusart providing musaHostGetDevicePointer.")
+        get_device_ptr.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
+        get_device_ptr.restype = ctypes.c_int
+
+        device_ptr = ctypes.c_void_p()
+        err = get_device_ptr(ctypes.byref(device_ptr), ctypes.c_void_p(address), 0)
+        if err != 0 or not device_ptr.value:
+            raise RuntimeError(f"musaHostGetDevicePointer failed for host address {address:#x}, error {err}")
+        return device_ptr.value

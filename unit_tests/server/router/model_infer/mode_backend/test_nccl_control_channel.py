@@ -9,7 +9,28 @@ from unittest.mock import Mock
 import rpyc
 import pytest
 
+from lightllm.distributed import pynccl_wrapper
 from lightllm.server.router.model_infer.mode_backend.pd import nccl_kv_transporter as module
+
+
+def test_missing_nccl_fails_before_starting_control_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(target=pynccl_wrapper, name="find_nccl_library", value=lambda: "libnccl_missing_for_test.so")
+    monkeypatch.setattr(target=module, name="get_env_start_args", value=lambda: SimpleNamespace(run_mode="prefill"))
+    channel = Mock()
+    monkeypatch.setattr(target=module, name="_NcclControlChannel", value=channel)
+    with pytest.raises(OSError, match="libnccl_missing_for_test"):
+        module.NcclKVTransporter(
+            node_id=0,
+            tp_idx=0,
+            kv_move_buffer=module.torch.empty(size=(1, 8), dtype=module.torch.uint8),
+            pd_page_kind_payload_bytes={"kv": 8},
+            host_ip="127.0.0.1",
+        )
+    channel.assert_not_called()
+
+    group = module.StatelessP2PProcessGroup(src_id=0, dest_id=1, is_server=True)
+    with pytest.raises(OSError, match="libnccl_missing_for_test"):
+        module.PyNcclCommunicator(group=group, device=0)
 
 
 def test_page_events_are_recorded_after_send_and_receive(monkeypatch: pytest.MonkeyPatch):
