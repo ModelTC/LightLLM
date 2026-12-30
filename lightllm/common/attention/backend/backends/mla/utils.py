@@ -18,3 +18,9 @@ def expand_mla_keys(att_inputs: MLAPrefillAttInputs, alloc_func) -> torch.Tensor
     k[:, :, :nope_dim].copy_(k_nope)
     k[:, :, nope_dim:].copy_(att_inputs.k_rope.expand(-1, heads, -1))
     return k
+
+
+def require_nvfp4_mla_device() -> None:
+    """确认当前运行在支持 E4M3 转换的 NVIDIA GPU（SM89+）上。"""
+    if torch.version.hip is not None or not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        raise NotImplementedError("NVFP4 MLA requires an NVIDIA GPU with compute capability 8.9 or newer")

@@ -48,6 +48,10 @@ from .compressed_att.compressed_att_state import (
     CompressedAttentionState,
     CompressedAttentionLayerView,
 )
+from .compressed_att.nvfp4_compressed_att_state import (
+    NVFP4CompressedAttentionConfig,
+    NVFP4CompressedAttentionState,
+)
 from .compressed_att.create_compressed_att_state import create_compressed_att_state
 
 __all__ += [
@@ -55,6 +59,8 @@ __all__ += [
     "CompressedAttentionConfig",
     "CompressedAttentionState",
     "CompressedAttentionLayerView",
+    "NVFP4CompressedAttentionConfig",
+    "NVFP4CompressedAttentionState",
 ]
 
 from .packed_mla.fp8_e8m0_packed_mla_state import FP8E8M0PackedMLAConfig, FP8E8M0PackedMLAState

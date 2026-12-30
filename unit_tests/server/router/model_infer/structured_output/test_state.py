@@ -9,7 +9,6 @@ import torch
 import xgrammar as xgr
 
 from lightllm.server.core.objs import FinishStatus, SamplingParams
-from lightllm.server.httpserver.grammar import OutputGrammarCompiler
 from unit_tests.server.grammar_helpers import (
     make_req,
     init_request,
@@ -19,8 +18,57 @@ from unit_tests.server.grammar_helpers import (
     apply_masks,
     allowed,
     commit_token,
+    remote_grammar_compiler,
 )
 from lightllm.server.router.model_infer import infer_batch
+
+
+def test_model_grammar_cache_enforces_byte_budget(monkeypatch):
+    from lightllm.server.router.model_infer.structured_output import state_factory
+    from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
+
+    calls = []
+
+    def load(payload):
+        calls.append(payload)
+        return SimpleNamespace(memory_size_bytes=len(payload))
+
+    cache = _DigestGrammarCache(loader=load, max_cache_bytes=5000, max_entry_bytes=4500)
+    p_ok = b"1" * 4096
+    p_tiny = b"1" * 4095
+    p_big = b"1" * 4501
+    p_other = b"2" * 4096
+    first = cache(p_ok)
+    assert cache(p_ok) is first
+    with patch.object(state_factory.hashlib, "sha256", side_effect=AssertionError("bypassed must skip sha256")):
+        assert cache(p_tiny) is not first
+        assert cache(p_big) is not first
+    assert len(cache._cache) == 1
+    assert len(calls) == 3
+
+    cache(p_other)
+    assert len(cache._cache) == 1
+    assert len(calls) == 4
+
+
+def test_model_grammar_cache_skips_oversized_cpp_object_without_evicting_hot_entries():
+    from lightllm.server.router.model_infer.structured_output.state_factory import _DigestGrammarCache
+
+    p_ok = b"a" * 4096
+    p_huge = b"h" * 4096
+
+    def load(payload):
+        if payload == p_huge:
+            return SimpleNamespace(memory_size_bytes=10000)
+        return SimpleNamespace(memory_size_bytes=4096)
+
+    cache = _DigestGrammarCache(loader=load, max_cache_bytes=8192, max_entry_bytes=4096)
+    hot = cache(p_ok)
+    assert cache(p_ok) is hot
+    huge = cache(p_huge)
+    assert huge.memory_size_bytes == 10000
+    assert len(cache._cache) == 1
+    assert cache(p_ok) is hot
 
 
 def test_sampling_preparation_without_constraint_buffers():
@@ -108,12 +156,14 @@ def test_thinking_does_not_advance_matcher_or_enable_mask(compiler):
 
 
 @pytest.mark.parametrize("marker", [b"]", b"aba"])
-def test_reasoning_boundary_mixed_batch_and_shared_schema(compiler, marker):
+def test_reasoning_boundary_mixed_batch_and_shared_schema(compiler, monkeypatch, marker):
+    # 257 词表下的极小测试语法小于 4 KiB，临时调低门槛以验证缓存复用逻辑
+    monkeypatch.setattr(compiler.output_constraint_state_factory.get_grammar, "_min_cache_entry_bytes", 0)
     thinking = make_req(guided_json='{"const":{"ok":true}}', guided_reasoning_end=tuple(marker))
     direct = make_req(guided_json='{"const":{"ok":true}}')
     for req in (thinking, direct):
         init_request(compiler, req)
-    assert compiler.output_constraint_state_factory.get_grammar.cache_info().currsize == 1
+    assert len(compiler.output_constraint_state_factory.get_grammar._cache) == 1
     mask = allowed([thinking, direct])
     assert mask[0].all() and not mask[1, ord("?")]
     assert thinking.output_constraint.matcher is not direct.output_constraint.matcher
@@ -143,7 +193,7 @@ def test_unconstrained_batch_does_not_compile_or_allocate_mask(compiler):
     init_request(compiler, req)
     assert allowed([req]).all()
     assert req.output_constraint is None
-    assert not compiler._cache
+    assert len(compiler.metadata_store._resident) == 0
 
 
 @pytest.mark.parametrize("current_dp_rank", [0, 1])
@@ -151,6 +201,12 @@ def test_unconstrained_batch_does_not_compile_or_allocate_mask(compiler):
 def test_request_admission_loads_shared_artifacts_without_compilation(
     compiler, monkeypatch, current_dp_rank, constraints_enabled
 ):
+    # 257 词表下的极小测试语法小于 4 KiB，临时调低门槛以验证缓存复用逻辑
+    grammar_cache = compiler.output_constraint_state_factory.get_grammar
+    monkeypatch.setattr(grammar_cache, "_min_cache_entry_bytes", 0)
+    load_calls = []
+    orig_loader = grammar_cache._loader
+    monkeypatch.setattr(grammar_cache, "_loader", lambda p: (load_calls.append(len(p)), orig_loader(p))[1])
     payload = asyncio.run(compiler.compile("regex", "ab"))
     shared_reqs = {}
     requests = []
@@ -208,7 +264,7 @@ def test_request_admission_loads_shared_artifacts_without_compilation(
         assert all(req.output_constraint is None for req in reqs.values())
         return
     assert reqs[3].output_constraint is None and reqs[4].output_constraint is None
-    assert compiler.output_constraint_state_factory.get_grammar.cache_info().misses == 1
+    assert len(load_calls) == 1
     assert reqs[1].output_constraint.matcher is not reqs[2].output_constraint.matcher
     mask = allowed([reqs[1], reqs[2], reqs[3]])
     assert mask[:2, ord("a")].all() and mask[2].all()
@@ -249,7 +305,9 @@ def test_artifact_load_failure_finishes_only_its_request(compiler, monkeypatch, 
     assert allowed([good])[0].nonzero().flatten().tolist() == [ord("c")]
 
 
-def test_constraint_state_lifetime_follows_request_cleanup(compiler):
+def test_constraint_state_lifetime_follows_request_cleanup(compiler, monkeypatch):
+    # 257 词表下的极小测试语法小于 4 KiB，临时调低门槛以验证缓存对象生命周期
+    monkeypatch.setattr(compiler.output_constraint_state_factory.get_grammar, "_min_cache_entry_bytes", 0)
     req = make_req(regular_constraint="ab")
     req.req_idx = 7
     init_request(compiler, req)
@@ -403,6 +461,11 @@ def test_json_object_does_not_accept_array_root(compiler):
 
 
 def test_wrapped_tokenizer_uses_underlying_hf_tokenizer(monkeypatch):
+    import uuid
+    from lightllm.utils.envs_utils import get_unique_server_name
+
+    monkeypatch.setenv("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", "test_wrap_tok_" + uuid.uuid4().hex)
+    get_unique_server_name.cache_clear()
     tokenizer = object()
     wrapper = SimpleNamespace(tokenizer=SimpleNamespace(tokenizer=tokenizer))
     received = []
@@ -412,7 +475,7 @@ def test_wrapped_tokenizer_uses_underlying_hf_tokenizer(monkeypatch):
         return xgr.TokenizerInfo([bytes([i]) for i in range(256)] + [b"<eos>"], stop_token_ids=[256])
 
     monkeypatch.setattr(xgr.TokenizerInfo, "from_huggingface", from_huggingface)
-    compiler = OutputGrammarCompiler(wrapper, 257, [256])
-    asyncio.run(compiler.compile("regex", "ab"))
-    compiler.shutdown()
+    with remote_grammar_compiler(wrapper, 257, [256]) as (compiler, _, _):
+        asyncio.run(compiler.compile("regex", "ab"))
+    get_unique_server_name.cache_clear()
     assert received == [tokenizer]

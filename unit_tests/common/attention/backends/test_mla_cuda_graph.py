@@ -34,7 +34,7 @@ SCALE = (LATENT + ROPE) ** -0.5
 def start_args(monkeypatch):
     from lightllm.server.core.objs.start_args_type import StartArgs
 
-    def configure(overlap: bool, nvfp4: bool = False) -> ModelAttentionRunner:
+    def configure(overlap: bool, kv_type: str = "None") -> ModelAttentionRunner:
         """The MLA layers' group of a model running Triton attention."""
         args = {f.name: getattr(StartArgs(), f.name) for f in dataclasses.fields(StartArgs)}
         args.update(enable_decode_microbatch_overlap=overlap, enable_torch_memory_saver=False)
@@ -63,8 +63,8 @@ def start_args(monkeypatch):
             softmax_scale=SCALE,
             dtype=torch.bfloat16,
         )
-        if nvfp4:
-            from lightllm.common.attention.backend.backends.mla.nvfp4 import NVFP4MLAAttConfig
+        if kv_type == "nvfp4kv":
+            from lightllm.common.attention.backend.backends.mla import NVFP4MLAAttConfig
 
             config = NVFP4MLAAttConfig(
                 num_heads=HEADS, kv_lora_rank=LATENT, qk_rope_head_dim=ROPE, softmax_scale=SCALE, dtype=torch.bfloat16
@@ -114,7 +114,7 @@ class _Microbatch:
             generator=generator,
         )
 
-    def pack_nvfp4(self):
+    def pack_nvfp4(self) -> None:
         from lightllm.common.basemodel.triton_kernel.kv_copy.nvfp4_mla import quantize_nvfp4_mla
         from unit_tests.common.att_resources.test_nvfp4_mla import dequantize
 
@@ -161,54 +161,58 @@ class _Microbatch:
                 torch.testing.assert_close(actual[i], expected.to(actual.dtype), rtol=0.02, atol=0.012)
 
 
-@pytest.mark.parametrize(argnames="nvfp4", argvalues=[False, True])
-def test_decode_graph_replays_new_lengths(start_args: Callable[..., ModelAttentionRunner], nvfp4: bool):
+@pytest.mark.parametrize(argnames="kv_type", argvalues=["None", "nvfp4kv"])
+def test_decode_graph_replays_new_lengths(start_args: Callable[..., ModelAttentionRunner], kv_type: str):
     from lightllm.common.basemodel.cuda_graph import CudaGraph
 
-    if nvfp4 and (torch.cuda.get_device_capability() < (8, 9) or torch.version.hip):
+    if kv_type == "nvfp4kv" and (torch.cuda.get_device_capability() < (8, 9) or torch.version.hip):
         pytest.skip("NVFP4 requires E4M3 conversion")
-    runner = start_args(overlap=False, nvfp4=nvfp4)
+    runner = start_args(overlap=False, kv_type=kv_type)
     graph = CudaGraph(BATCH, BATCH, BATCH, max_batch_size=BATCH, max_len_in_batch=CAPACITY)
     mb = _Microbatch(seed=0)
-    if nvfp4:
+    if kv_type == "nvfp4kv":
         mb.pack_nvfp4()
     captured = mb.state(runner, (7, 5), 0, capture=True)
-    if nvfp4:
+    if kv_type == "nvfp4kv":
         # Each metadata tensor is copied independently of the top-level replay inputs.
         for metadata in captured.att_metadata.values():
             assert all(t is not captured.b_req_idx and t is not captured.b_seq_len for t in vars(metadata).values())
-    graph.capture_decode(mb.forward, captured)
+    graph.capture_decode(lambda infer_states: (mb.forward(infer_states[0]),), (captured,))
     for lengths in [(150, 83), (31, 192), (1, 2)]:
-        outputs = graph.replay(mb.state(runner, lengths, 0, replay=True))
+        (outputs,) = graph.replay((mb.state(runner, lengths, 0, replay=True),))
         mb.check(outputs, lengths)
 
 
-@pytest.mark.parametrize(argnames="nvfp4", argvalues=[False, True])
-def test_overlap_graph_keeps_microbatch_schedules_apart(start_args: Callable[..., ModelAttentionRunner], nvfp4: bool):
+@pytest.mark.parametrize(argnames="kv_type", argvalues=["None", "nvfp4kv"])
+def test_overlap_graph_keeps_microbatch_schedules_apart(start_args: Callable[..., ModelAttentionRunner], kv_type: str):
     from lightllm.common.basemodel.cuda_graph import CudaGraph
 
-    if nvfp4 and (torch.cuda.get_device_capability() < (8, 9) or torch.version.hip):
+    if kv_type == "nvfp4kv" and (torch.cuda.get_device_capability() < (8, 9) or torch.version.hip):
         pytest.skip("NVFP4 requires E4M3 conversion")
-    runner = start_args(overlap=True, nvfp4=nvfp4)
+    runner = start_args(overlap=True, kv_type=kv_type)
     graph = CudaGraph(BATCH, BATCH, BATCH, max_batch_size=BATCH, max_len_in_batch=CAPACITY)
     mbs = [_Microbatch(seed=1), _Microbatch(seed=2)]
-    if nvfp4:
+    if kv_type == "nvfp4kv":
         for mb in mbs:
             mb.pack_nvfp4()
 
-    def forward(state0, state1):
-        return mbs[0].forward(state0), mbs[1].forward(state1)
+    def forward(infer_states):
+        return mbs[0].forward(infer_states[0]), mbs[1].forward(infer_states[1])
 
     graph.capture_decode(
         forward,
-        mbs[0].state(runner, (7, 5), 0, capture=True),
-        mbs[1].state(runner, (3, 9), 1, capture=True),
+        (
+            mbs[0].state(runner, (7, 5), 0, capture=True),
+            mbs[1].state(runner, (3, 9), 1, capture=True),
+        ),
     )
     # Microbatches replay with different lengths, so a shared split schedule would mix them up.
     for lengths0, lengths1 in [((150, 83), (2, 177)), ((40, 40), (190, 1))]:
         outputs0, outputs1 = graph.replay(
-            mbs[0].state(runner, lengths0, 0, replay=True),
-            mbs[1].state(runner, lengths1, 1, replay=True),
+            (
+                mbs[0].state(runner, lengths0, 0, replay=True),
+                mbs[1].state(runner, lengths1, 1, replay=True),
+            )
         )
         mbs[0].check(outputs0, lengths0)
         mbs[1].check(outputs1, lengths1)

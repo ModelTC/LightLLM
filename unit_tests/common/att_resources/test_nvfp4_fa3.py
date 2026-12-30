@@ -73,7 +73,7 @@ def test_once_dequantized_varlen_prefill_matches_reference(dim, dtype, causal, w
 
 
 def test_nvfp4_fa3_respects_sgl_device_support(monkeypatch):
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3 import NVFP4FA3PrefillBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3_prefill import NVFP4FA3PrefillBackend
     from lightllm.utils import sgl_utils
 
     sgl_fa3 = pytest.importorskip("sgl_kernel.flash_attn")
@@ -87,8 +87,8 @@ def test_nvfp4_fa3_respects_sgl_device_support(monkeypatch):
 
 @pytest.mark.parametrize("setting", [None, "0", "1"])
 def test_nvfp4_fa3_respects_cpu_cache_sync(monkeypatch, setting):
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3 import NVFP4FA3PrefillBackend
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton import NVFP4TritonPrefillBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3_prefill import NVFP4FA3PrefillBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton_prefill import NVFP4TritonPrefillBackend
     from lightllm.utils.envs_utils import enable_env_vars
 
     if setting is None:
@@ -107,8 +107,8 @@ def test_nvfp4_fa3_respects_cpu_cache_sync(monkeypatch, setting):
 def test_fa3_prefill_falls_back_above_dequant_grid_limit_and_recovers():
     from lightllm.common.attention.backend.backends.gqa import gqa_att_config
     from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttInputs
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3 import NVFP4FA3PrefillBackend
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton import NVFP4TritonPrefillMetadata
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3_prefill import NVFP4FA3PrefillBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton_prefill import NVFP4TritonPrefillMetadata
     from unit_tests.common.attention.build_info import build_info
 
     if (
@@ -147,7 +147,7 @@ def test_fa3_prefill_falls_back_above_dequant_grid_limit_and_recovers():
 def test_fa3_window_packs_only_visible_history(causal: bool, right: int):
     from lightllm.common.attention.backend.backends.gqa import gqa_att_config
     from lightllm.common.attention.backend.backends.gqa.gqa_noquant import GQAAttInputs
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3 import NVFP4FA3PrefillBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3_prefill import NVFP4FA3PrefillBackend
     from unit_tests.common.attention.build_info import build_info
 
     if (
@@ -215,8 +215,8 @@ def test_fa3_window_packs_only_visible_history(causal: bool, right: int):
 def test_fa3_selector_and_workspace_limit(monkeypatch):
     from lightllm.common.attention.backend import selector
     from lightllm.common.attention.backend.backends.gqa import gqa_att_config
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3 import NVFP4FA3PrefillBackend
-    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton import (
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.fa3_prefill import NVFP4FA3PrefillBackend
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton_prefill import (
         NVFP4TritonPrefillBackend,
         NVFP4TritonPrefillMetadata,
     )

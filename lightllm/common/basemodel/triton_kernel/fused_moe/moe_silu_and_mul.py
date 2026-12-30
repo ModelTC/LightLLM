@@ -1,9 +1,13 @@
+from collections.abc import Callable
+from functools import lru_cache
+
 import torch
 
 import triton
 import triton.language as tl
 from lightllm.common.triton_utils.autotuner import autotune
 from lightllm.utils.config_utils import ffn_use_tanh_approximate_gelu
+from lightllm.utils.sgl_utils import HAS_SGL_KERNEL
 
 
 @triton.jit
@@ -112,6 +116,116 @@ def silu_and_mul_quant_fp8(input, group_size, dtype, limit=None, alloc_func=torc
         **run_config,
     )
     return quant, scale
+
+
+# --- Hopper 浮点 scale clamp SwiGLU + FP8 量化独立算子 ---
+def try_silu_and_mul_quant_fp8_float_scale(
+    input: torch.Tensor,
+    group_size: int,
+    dtype: torch.dtype,
+    *,
+    limit: float | None,
+    alpha: float | None,
+    alloc_func: Callable = torch.empty,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fuse clamped SwiGLU and floating-scale FP8 group quantization on Hopper."""
+    if input.dtype != torch.bfloat16 or not input.is_cuda or input.ndim != 2 or input.stride(1) != 1:
+        return None
+    if limit is None or alpha is None or group_size != 128 or dtype != torch.float8_e4m3fn:
+        return None
+    if input.shape[1] % (2 * group_size) != 0:
+        return None
+    device_props = _swiglu_device_properties(input.device)
+    if device_props.major != 9:
+        return None
+
+    m, width = input.shape
+    n = width // 2
+    device = input.device
+    quant = alloc_func((m, n), device=device, dtype=dtype)
+    aligned_m = triton.cdiv(m, 4) * 4
+    # 直接构造 TMA 对齐的列主序视图，避免中间 transpose。
+    scale_buffer = alloc_func((n // group_size, aligned_m), device=device, dtype=torch.float32)
+    scale = scale_buffer.as_strided((m, n // group_size), (1, aligned_m))
+    groups = m * n // group_size
+    groups_per_cta = 4
+    ctas = triton.cdiv(groups, groups_per_cta)
+    # CTA 数不足以填满 Hopper 每个 SM 的 4 个 warp scheduler 时，每个 group 分配 1 个 warp 降延迟。
+    num_warps = groups_per_cta if ctas <= 4 * device_props.multi_processor_count else 1
+    stride_m = input.stride(0)
+    # 行 padding 可能拉大输入跨度；对齐后的输出元素数同时上界化 FP8 数据与 scale 偏移。
+    wide_index = (m - 1) * stride_m + width > 2 ** 31 or aligned_m * n > 2 ** 31
+    _silu_and_mul_quant_fp8_float_scale_kernel[(ctas,)](
+        input_ptr=input,
+        quant_ptr=quant,
+        scale_ptr=scale,
+        input_stride=stride_m,
+        size_n=n,
+        groups=groups,
+        scale_stride_n=aligned_m,
+        limit=limit,
+        alpha=alpha,
+        fp8_max=torch.finfo(dtype).max,
+        GROUP_SIZE=group_size,
+        GROUPS_PER_CTA=groups_per_cta,
+        SGL_QUANT=HAS_SGL_KERNEL,
+        WIDE_INDEX=wide_index,
+        num_warps=num_warps,
+    )
+    return quant, scale
+
+
+@triton.jit(do_not_specialize=["groups", "scale_stride_n"])
+def _silu_and_mul_quant_fp8_float_scale_kernel(
+    input_ptr,
+    quant_ptr,
+    scale_ptr,
+    input_stride: tl.constexpr,
+    size_n: tl.constexpr,
+    groups,
+    scale_stride_n,
+    limit,
+    alpha,
+    fp8_max: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    GROUPS_PER_CTA: tl.constexpr,
+    SGL_QUANT: tl.constexpr,
+    WIDE_INDEX: tl.constexpr,
+):
+    ids = tl.program_id(0) * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+    rows = ids // (size_n // GROUP_SIZE)
+    group_cols = ids % (size_n // GROUP_SIZE)
+    cols = tl.arange(0, GROUP_SIZE)[None, :]
+    index_type: tl.constexpr = tl.int64 if WIDE_INDEX else tl.int32
+    input_stride_idx = tl.cast(input_stride, index_type)
+    group_size_idx = tl.cast(GROUP_SIZE, index_type)
+    scale_stride_n_idx = tl.cast(scale_stride_n, index_type)
+    offsets = rows[:, None] * input_stride_idx + group_cols[:, None] * GROUP_SIZE + cols
+    mask = ids[:, None] < groups
+    gate = tl.load(input_ptr + offsets, mask, 0).to(tl.float32)
+    up = tl.load(input_ptr + offsets + size_n, mask, 0).to(tl.float32)
+    gate = tl.minimum(gate, limit)
+    up = tl.minimum(tl.maximum(up, -limit), limit)
+    gate = 1 / (1 + tl.exp(-gate * alpha)) * gate
+    gate = gate.to(input_ptr.dtype.element_ty)
+    # 保留 activation -> BF16 缓冲 -> FP8 量化两次舍入边界。
+    value = (up * gate.to(tl.float32)).to(input_ptr.dtype.element_ty).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(value), axis=1), 1e-10)
+    if SGL_QUANT:
+        # 对齐 SGL 浮点 scale 分组量化实现（含倒数乘法）。
+        scale = amax * (1.0 / fp8_max)
+        scaled = value * (fp8_max / amax)[:, None]
+    else:
+        scale = amax / fp8_max
+        scaled = value / scale[:, None]
+    quant = tl.clamp(scaled, -fp8_max, fp8_max).to(quant_ptr.dtype.element_ty)
+    tl.store(quant_ptr + ids[:, None] * group_size_idx + cols, quant, mask)
+    tl.store(scale_ptr + rows + group_cols * scale_stride_n_idx, scale, ids < groups)
+
+
+@lru_cache(maxsize=None)
+def _swiglu_device_properties(device: torch.device):
+    return torch.cuda.get_device_properties(device)
 
 
 @triton.jit(do_not_specialize=["size_m"])

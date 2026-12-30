@@ -66,24 +66,39 @@ class Deepseek2TpPartModel(LlamaTpPartModel):
         tp_world_size: int = 1,
     ) -> list["FullAttentionState"]:
         """DeepSeek MLA 保存 latent 与 RoPE，TP 副本规则由 MLA 创建入口处理。"""
-        from lightllm.common.attention.state.full_att import MLAConfig, create_mla_state
+        from lightllm.common.attention.state.full_att import MLAConfig, NVFP4MLAConfig, create_mla_state
         from lightllm.utils.torch_dtype_utils import get_torch_dtype
 
         config = cls.normalize_model_config(model_config)
         logical_layer_groups = tuple((layer_id,) for layer_id in model_logical_layer_ids)
         if not logical_layer_groups:
             return []
-        state = create_mla_state(
-            config=MLAConfig(
+        latent_dim = config["kv_lora_rank"] + config["qk_rope_head_dim"]
+        latent_dtype = get_torch_dtype(args.data_type)
+        if args.llm_kv_type == "nvfp4kv":
+            mla_config: MLAConfig | NVFP4MLAConfig = NVFP4MLAConfig(
                 logical_layer_groups=logical_layer_groups,
-                latent_dim=config["kv_lora_rank"] + config["qk_rope_head_dim"],
-                latent_dtype=get_torch_dtype(args.data_type),
+                latent_dim=latent_dim,
+                rope_dim=config["qk_rope_head_dim"],
+                latent_dtype=latent_dtype,
                 tp_rank=tp_rank,
                 tp_world_size=tp_world_size,
-            ),
+            )
+        elif args.llm_kv_type == "None":
+            mla_config = MLAConfig(
+                logical_layer_groups=logical_layer_groups,
+                latent_dim=latent_dim,
+                latent_dtype=latent_dtype,
+                tp_rank=tp_rank,
+                tp_world_size=tp_world_size,
+            )
+        else:
+            raise ValueError(
+                f"{cls.__name__} requires --llm_kv_type None or nvfp4kv for dense MLA, got {args.llm_kv_type!r}"
+            )
+        state = create_mla_state(
+            config=mla_config,
             page_size=args.page_size,
             device="meta",
-            kv_type=args.llm_kv_type,
-            rope_dim=config["qk_rope_head_dim"],
         )
         return [state]

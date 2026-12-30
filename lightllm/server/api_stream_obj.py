@@ -19,6 +19,7 @@ original behavior for clients and proxies that require response status and
 headers immediately.
 """
 
+import anyio
 from fastapi.responses import StreamingResponse
 from starlette.types import Send
 
@@ -41,40 +42,49 @@ class CustomStreamingResponse(StreamingResponse):
     async def stream_response(self, send: Send) -> None:
         # Some clients and proxies require headers before first-token work is
         # complete. Let deployments opt out of the delayed response start.
-        if get_env_start_args().disable_delay_response_start:
-            await super().stream_response(send)
-            return
+        try:
+            if get_env_start_args().disable_delay_response_start:
+                await super().stream_response(send)
+                return
 
-        async def send_chunk(chunk):
-            if not isinstance(chunk, (bytes, memoryview)):
-                chunk = chunk.encode(self.charset)
-            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            async def send_chunk(chunk):
+                if not isinstance(chunk, (bytes, memoryview)):
+                    chunk = chunk.encode(self.charset)
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
 
-        async def send_response_start():
-            # Read status and headers at send time. The first body iteration
-            # may update them while performing admission or request setup.
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": self.status_code,
-                    "headers": self.raw_headers,
-                }
-            )
+            async def send_response_start():
+                # Read status and headers at send time. The first body iteration
+                # may update them while performing admission or request setup.
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": self.status_code,
+                        "headers": self.raw_headers,
+                    }
+                )
 
-        # Iterating here starts the otherwise-lazy generation pipeline. A
-        # An error raised before the first yield escapes without an
-        # http.response.start event, allowing FastAPI to handle it.
-        async for first_chunk in self.body_iterator:
-            await send_response_start()
-            await send_chunk(first_chunk)
-            break
-        else:
-            # An empty iterator is still a valid response and needs headers.
-            await send_response_start()
+            # Iterating here starts the otherwise-lazy generation pipeline. A
+            # An error raised before the first yield escapes without an
+            # http.response.start event, allowing FastAPI to handle it.
+            async for first_chunk in self.body_iterator:
+                await send_response_start()
+                await send_chunk(first_chunk)
+                break
+            else:
+                # An empty iterator is still a valid response and needs headers.
+                await send_response_start()
 
-        # The first chunk has already been sent; continue from the same
-        # iterator without restarting or duplicating it.
-        async for chunk in self.body_iterator:
-            await send_chunk(chunk)
+            # The first chunk has already been sent; continue from the same
+            # iterator without restarting or duplicating it.
+            async for chunk in self.body_iterator:
+                await send_chunk(chunk)
 
-        await send({"type": "http.response.body", "body": b"", "more_body": False})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if callable(aclose):
+                # Starlette's StreamingResponse.__call__ cancels stream_response via
+                # a level-triggered anyio CancelScope on http.disconnect; shield the
+                # close path so awaiting cleanup inside body_iterator completes.
+                with anyio.CancelScope(shield=True):
+                    await aclose()

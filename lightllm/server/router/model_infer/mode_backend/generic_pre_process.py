@@ -37,6 +37,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
 
         seq_len = len(input_token_ids)
         input_token_len = seq_len - req.cur_kv_len
+        assert input_token_len > 0, f"prefill req_idx={req.req_idx} must have query_len > 0, got {input_token_len}"
 
         input_id = input_token_ids[req.cur_kv_len :]
 

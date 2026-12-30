@@ -58,6 +58,7 @@ def cache(monkeypatch, tmp_path, request):
         json.dumps(
             {
                 "page_size": page_size,
+                "llm_kv_type": "fp8kv_dsa",
                 "run_mode": "normal",
                 "linear_att_hash_page_size": page_size,
                 "linear_att_page_block_num": 8,
@@ -301,6 +302,7 @@ def _test_model(requests, token_capacity=8192):
     model.max_seq_length = requests.req_to_token_indexs.shape[1]
     model.has_vision = False
     model.args = SimpleNamespace(
+        llm_kv_type="fp8kv_dsa",
         run_mode="normal",
         enable_prefill_microbatch_overlap=True,
         enable_decode_microbatch_overlap=False,
@@ -1680,18 +1682,18 @@ def test_empty_dspark_commit_is_local_but_proposal_keeps_common_padding_path(
     model_input = SimpleNamespace(batch_size=0, mtp_draft_input_hiddens=torch.empty((0, 8), device="cuda"))
     # A KV-only empty commit is local; a full proposal still takes the common
     # model path and participates in DP collectives through HOLD padding.
-    output = model._decode(model_input)
+    output = model._run_decode([model_input])[0]
     assert output.logits.shape == (0, 1)
     assert output.logits.device == model_input.mtp_draft_input_hiddens.device
 
     proposal_calls = []
     monkeypatch.setattr(
         DeepseekV4TpPartModel,
-        "_decode",
-        lambda self, inputs: proposal_calls.append(inputs),
+        "_run_decode",
+        lambda self, inputs: proposal_calls.extend(inputs) or [None],
     )
     model_input.mtp_draft_input_hiddens = None
-    model._decode(model_input)
+    model._run_decode([model_input])
     assert proposal_calls == [model_input]
 
 

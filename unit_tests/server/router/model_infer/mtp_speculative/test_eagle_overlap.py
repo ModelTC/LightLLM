@@ -29,21 +29,23 @@ class _DraftModel:
         self.decode_batch_sizes = []
         self.decode_inputs = []
 
-    def _microbatch_overlap_prefill_cuda(self, input0, input1):
+    def _run_prefill(self, inputs):
+        input0, input1 = inputs
         self.extend_batch_sizes = (input0.batch_size, input1.batch_size)
         self.extend_inputs = (input0, input1)
-        return tuple(
+        return [
             ModelOutput(
                 logits=torch.arange(model_input.batch_size, dtype=torch.float32).view(-1, 1),
                 mtp_collector=ModelMtpOutputCollector(spec_hidden=torch.ones((model_input.batch_size, 2))),
             )
-            for model_input in (input0, input1)
-        )
+            for model_input in inputs
+        ]
 
-    def _microbatch_overlap_decode_cuda(self, input0, input1):
+    def _run_decode(self, inputs):
+        input0, input1 = inputs
         self.decode_batch_sizes.append((input0.batch_size, input1.batch_size))
         self.decode_inputs.append((input0, input1))
-        return tuple(
+        return [
             ModelOutput(
                 logits=torch.arange(
                     model_input.batch_size,
@@ -57,8 +59,8 @@ class _DraftModel:
                     )
                 ),
             )
-            for model_input in (input0, input1)
-        )
+            for model_input in inputs
+        ]
 
     def map_draft_vocab_to_main_vocab(self, token_ids):
         return token_ids

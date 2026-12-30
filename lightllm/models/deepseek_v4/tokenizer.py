@@ -230,6 +230,13 @@ class DeepSeekV4Tokenizer:
             add_default_bos_token=kwargs.get("add_default_bos_token", True),
             reasoning_effort=effort,
         )
+        # checkpoint 编码器（如 DeepSeek-V4.1）可能返回动态加载模块中的 str 子类（如 _Prompt），
+        # 统一转为内置 str，确保 PD 分离与多机 TP 跨进程 pickle 时接收端无需预加载编码器模块。
+        # TODO: 当前 LightLLM 仍走 HF tokenizer.encode 编码纯文本，转为内置 str 会丢弃 _Prompt.special_spans，
+        # 导致 _Prompt 配合官方 tokenize_prompt 提供的防止控制 token 注入功能处于关闭状态；
+        # 后续如需开启，需待 PD Master 与异步分词链路支持预分词 token ID 后再接入 tokenize_prompt。
+        if type(prompt) is not str and isinstance(prompt, str):
+            prompt = str.__str__(prompt)
 
         if tokenize:
             return self.tokenizer.encode(prompt, add_special_tokens=False)

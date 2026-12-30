@@ -331,18 +331,18 @@ def test_mtp_decode_handoff_compaction_and_accepted_commits(compiler, monkeypatc
         second, selection1 = compact(model_input=kwargs["model_input1"])
         return first, selection0, second, selection1
 
-    def forward(value):
+    def forward(inputs):
+        if len(inputs) == 2:
+            value = model_input
+            output = forward([value])[0]
+            padding = SimpleNamespace(logits=torch.zeros(0, 257))
+            return [output, padding] if microbatch_side == 0 else [padding, output]
+        value = inputs[0]
         assert value.input_ids is None, "Constraint preparation must not materialize model inputs"
         order.append("forward")
         logits = torch.zeros(value.batch_size, 257)
         logits[:, ord("!")] = 10  # Every constrained row must override this.
-        return SimpleNamespace(logits=logits)
-
-    def forward_pair(first, second):
-        value = model_input
-        output = forward(value)
-        padding = SimpleNamespace(logits=torch.zeros(0, 257))
-        return (output, padding) if microbatch_side == 0 else (padding, output)
+        return [SimpleNamespace(logits=logits)]
 
     def propose(**kwargs):
         order.append("propose")
@@ -357,7 +357,7 @@ def test_mtp_decode_handoff_compaction_and_accepted_commits(compiler, monkeypatc
         update_planner_statics=lambda **kwargs: None,
     )
     backend.spec_engine = backend.decode_draft_engine = engine
-    backend.model = SimpleNamespace(forward=forward, microbatch_overlap_decode=forward_pair)
+    backend.model = SimpleNamespace(forward=forward)
     monkeypatch.setattr(impl, "prepare_decode_inputs", lambda req_objs: (model_input, original_reqs))
     if microbatch_side is not None:
         layout = (

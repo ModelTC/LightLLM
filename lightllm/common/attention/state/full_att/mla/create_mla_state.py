@@ -1,37 +1,29 @@
-"""Independent creation entry points for normal and packed MLA States."""
+"""稠密 MLA State 的独立创建入口，按配置类型分发普通精度或 NVFP4 实现。"""
 
 from __future__ import annotations
 
 import torch
 
-from ..base_state import FullAttentionState
 from .mla_state import MLAConfig, MLAFullAttentionState
+from .nvfp4_state import NVFP4MLAConfig, NVFP4MLAState
 
 
 def create_mla_state(
-    config: MLAConfig,
+    config: MLAConfig | NVFP4MLAConfig,
     page_size: int = 1,
     device: str | torch.device = "cuda",
-    kv_type: str = "None",
-    rope_dim: int = 0,
-) -> FullAttentionState:
-    """Create a normal latent MLA State without indexer fields."""
-    assert type(config) is MLAConfig, "normal MLA creation requires MLAConfig"
-    if kv_type == "nvfp4kv":
-        from .nvfp4_state import NVFP4MLAConfig, NVFP4MLAState
+) -> MLAFullAttentionState | NVFP4MLAState:
+    """按配置类型创建不含 indexer 字段的稠密 MLA State。
 
-        return NVFP4MLAState(
-            layout_config=NVFP4MLAConfig(
-                logical_layer_groups=config.logical_layer_groups,
-                latent_dim=config.latent_dim,
-                rope_dim=rope_dim,
-                latent_dtype=config.latent_dtype,
-                tp_rank=config.tp_rank,
-                tp_world_size=config.tp_world_size,
-            ),
-            page_size=page_size,
-            device=device,
-        )
-    if kv_type != "None":
-        raise ValueError(f"dense MLA requires --llm_kv_type None or nvfp4kv, got {kv_type!r}")
+    Args:
+        config: 稠密 MLA 布局配置（``MLAConfig`` 或 ``NVFP4MLAConfig``）。
+        page_size: 逻辑页 token 数，决定 HOLD 页大小。
+        device: 目标分配设备（初始化阶段可传 ``"meta"``）。
+
+    Returns:
+        对应编码的独立 ``FullAttentionState`` 实例（尚未分配显存存储）。
+    """
+    if isinstance(config, NVFP4MLAConfig):
+        return NVFP4MLAState(layout_config=config, page_size=page_size, device=device)
+    assert type(config) is MLAConfig, "normal MLA creation requires MLAConfig or NVFP4MLAConfig"
     return MLAFullAttentionState(layout_config=config, page_size=page_size, device=device)

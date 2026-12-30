@@ -246,9 +246,10 @@ def _process_reasoning_stream(
         )
     parser = reasoning_parser_dict[index]
     token_id = metadata.get("id")
-    if token_id is not None:
-        parser.update_reasoning_token_count(int(token_id))
-    return parser.parse_stream_chunk(delta)
+    parsed_token_id = int(token_id) if token_id is not None else None
+    if parsed_token_id is not None:
+        parser.update_reasoning_token_count(parsed_token_id, delta)
+    return parser.parse_stream_chunk(delta, token_id=parsed_token_id)
 
 
 def _process_tools_stream(index: int, delta: str, parser_dict: Dict, request: ChatCompletionRequest):
@@ -437,7 +438,6 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
 
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=g_objs.httpserver_manager.tokenizer, **sampling_params_dict)
-    await sampling_params.verify_cpu_async(g_objs.httpserver_manager.output_grammar_compiler)
 
     logprob_model_type = get_env_start_args().reasoning_parser
     logprob_force_reasoning = _is_force_thinking_mode(request) if logprob_model_type else False
@@ -462,7 +462,11 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         logprob_buffers = collections.defaultdict(_new_logprob_buffer)
 
     results_generator = g_objs.httpserver_manager.generate(
-        prompt, sampling_params, multimodal_params, request=raw_request
+        prompt,
+        sampling_params,
+        multimodal_params,
+        request=raw_request,
+        compiled_grammar=await sampling_params.verify_cpu_async(g_objs.httpserver_manager.output_grammar_compiler),
     )
 
     # Non-streaming case
@@ -495,8 +499,10 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                     )
                     reasoning_parser_dict[sub_req_id] = parser
                 token_id = metadata.get("id")
-                if token_id is not None:
-                    parser.update_reasoning_token_count(int(token_id))
+                parsed_token_id = int(token_id) if token_id is not None else None
+                if parsed_token_id is not None:
+                    parser.update_reasoning_token_count(parsed_token_id, request_output)
+                parser.record_non_stream_token(request_output, token_id=parsed_token_id)
             if finish_status.is_finished():
                 finish_reason_dict[sub_req_id] = finish_status.get_finish_reason()
                 prompt_tokens_dict[sub_req_id] = metadata["prompt_tokens"]
@@ -1010,7 +1016,6 @@ async def completions_impl(request: CompletionRequest, raw_request: Request) -> 
 
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=g_objs.httpserver_manager.tokenizer, **sampling_params_dict)
-    await sampling_params.verify_cpu_async(g_objs.httpserver_manager.output_grammar_compiler)
 
     # v1/completions does not support multimodal inputs, so we use an empty MultimodalParams
     multimodal_params = MultimodalParams()
@@ -1042,7 +1047,10 @@ async def _process_prompts_completion(
             prompts[0], sampling_params, multimodal_params, raw_request, request, created_time
         )
 
-    async def process_single_prompt(prompt: Union[str, List[int]]):
+    compiled_grammar = await sampling_params.verify_cpu_async(g_objs.httpserver_manager.output_grammar_compiler)
+
+    tasks = []
+    for prompt in prompts:
         # 各 prompt 会并发调用 generate，后者会原地写入 group_request_id，
         # 并按各自的 prompt 长度调整 max_new_tokens；共用参数会导致请求 ID 相互覆盖，
         # 或使较长 prompt 缩减后的生成长度影响其他 prompt。
@@ -1057,12 +1065,15 @@ async def _process_prompts_completion(
             prompt_str = g_objs.httpserver_manager.tokenizer.decode(prompt, skip_special_tokens=False)
 
         generator = g_objs.httpserver_manager.generate(
-            prompt, individual_sampling_params, multimodal_params, request=raw_request
+            prompt,
+            individual_sampling_params,
+            multimodal_params,
+            request=raw_request,
+            compiled_grammar=compiled_grammar,
         )
 
-        return await _collect_generation_results(generator, request, prompt_str)
-
-    tasks = [asyncio.create_task(process_single_prompt(prompt)) for prompt in prompts]
+        tasks.append(asyncio.create_task(_collect_generation_results(generator, request, prompt_str)))
+    del compiled_grammar
 
     results_by_prompt = await asyncio.gather(*tasks)
     return _build_completion_response(results_by_prompt, request, created_time, len(prompts) > 1)
@@ -1079,7 +1090,11 @@ async def _handle_streaming_completion(
     from .api_http import g_objs
 
     results_generator = g_objs.httpserver_manager.generate(
-        prompt, sampling_params, multimodal_params, request=raw_request
+        prompt,
+        sampling_params,
+        multimodal_params,
+        request=raw_request,
+        compiled_grammar=await sampling_params.verify_cpu_async(g_objs.httpserver_manager.output_grammar_compiler),
     )
 
     async def stream_results() -> AsyncGenerator[bytes, None]:

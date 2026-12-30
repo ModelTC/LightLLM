@@ -12,7 +12,6 @@ from easydict import EasyDict
 from lightllm.common.attention.state.full_att import (
     NVFP4MLAConfig,
     NVFP4MLAState,
-    MLAConfig,
     create_mla_state,
 )
 from lightllm.common.attention.state.types import StateTransferLayout
@@ -51,7 +50,9 @@ def test_dense_prefill_binding_preserves_projection_and_sparse_overrides(
     layer.qk_nope_head_dim, layer.qk_rope_head_dim = 32, 16
     layer.layer_num_, layer.softmax_scale = 3, 0.125
     layer.kv_lora_rank, layer.tp_q_head_num_, layer.v_head_dim = 64, 2, 32
-    config = layer.attention_config(model=SimpleNamespace(data_type=torch.bfloat16))
+    config = layer.attention_config(
+        model=SimpleNamespace(data_type=torch.bfloat16, args=SimpleNamespace(llm_kv_type=kv_type))
+    )
     if kv_type == "nvfp4kv":
         assert isinstance(config.prefill, dense_module.NVFP4MLAAttConfig)
         assert config.decode is config.prefill
@@ -62,16 +63,17 @@ def test_dense_prefill_binding_preserves_projection_and_sparse_overrides(
     projection = torch.randn(2, 32, 64)
     kv = torch.randn(4, 1, 80)
     packed = torch.zeros(16, 1, 68, dtype=torch.uint8)
-    decompressed = (torch.randn(4, 2, 32), torch.randn(4, 1, 16), torch.randn(4, 2, 64))
+    decompressed = (torch.randn(4, 2, 32), torch.randn(4, 1, 16), torch.randn(4, 2, 32))
     monkeypatch.setattr(target=layer, name="_decompress_kv", value=lambda **kwargs: decompressed)
     captured = {}
-    result = torch.randn(4, 2, 64)
+    result = torch.randn(4, 2, 64 if kv_type == "nvfp4kv" else 32)
 
     def forward(
         infer_state: SimpleNamespace, att_metadata: object, att_inputs: object, out: torch.Tensor, alloc_func: Callable
     ):
         captured["inputs"] = att_inputs
-        return result
+        out.copy_(result)
+        return out
 
     state = SimpleNamespace(get_layer_view=lambda logical_layer_id: packed)
     backend = SimpleNamespace(att_config="prefill", forward=forward)
@@ -86,7 +88,8 @@ def test_dense_prefill_binding_preserves_projection_and_sparse_overrides(
     weights = SimpleNamespace(
         k_b_proj_=SimpleNamespace(bmm=lambda input_tensor: torch.bmm(input=input_tensor, mat2=projection))
     )
-    assert layer._context_attention_kernel(q=q, kv=kv, infer_state=infer, layer_weight=weights) is result
+    actual_att = layer._context_attention_kernel(q=q, kv=kv, infer_state=infer, layer_weight=weights)
+    torch.testing.assert_close(actual=actual_att, expected=result)
     inputs = captured["inputs"]
     if kv_type == "nvfp4kv":
         torch.testing.assert_close(actual=inputs.q_nope, expected=torch.einsum("thd,hdk->thk", q[..., :32], projection))
@@ -130,8 +133,8 @@ def dequantize(packed: torch.Tensor, dim: int = 512, dtype: torch.dtype = torch.
 
 @pytest.mark.parametrize(argnames="dtype,tag", argvalues=[(torch.float16, "fp16"), (torch.bfloat16, "bf16")])
 def test_plain_mla_storage_includes_rope_precision(dtype: torch.dtype, tag: str, pd_args: EasyDict):
-    cfg = MLAConfig(logical_layer_groups=((0,),), latent_dim=576, latent_dtype=dtype)
-    state = create_mla_state(config=cfg, kv_type="nvfp4kv", rope_dim=64, device="meta")
+    cfg = NVFP4MLAConfig(logical_layer_groups=((0,),), latent_dim=576, rope_dim=64, latent_dtype=dtype)
+    state = create_mla_state(config=cfg, device="meta")
     state.allocate_storage(token_capacity=12)
     assert type(state) is NVFP4MLAState and state.config.latent_dtype == dtype
     assert state.get_state_type() == f"mla_nvfp4_block16_rope_{tag}"
@@ -405,11 +408,8 @@ def test_dense_runtime_lengths_reuse_compiled_attention(monkeypatch: pytest.Monk
     reason="NVFP4 CUDA kernels require SM89 or newer",
 )
 def test_rope_current_override_survives_unreplayed_shape_probe():
-    from lightllm.common.attention.backend.backends.mla.nvfp4 import (
-        NVFP4MLAAttConfig,
-        NVFP4MLAPrefillBackend,
-        NVFP4MLAPrefillInputs,
-    )
+    from lightllm.common.attention.backend.backends.mla import NVFP4MLAAttConfig, NVFP4MLAPrefillAttInputs
+    from lightllm.common.attention.backend.backends.mla.nvfp4_triton_prefill import NVFP4MLAPrefillBackend
     from unit_tests.common.attention.build_info import build_info
 
     torch.manual_seed(seed=9)
@@ -438,7 +438,7 @@ def test_rope_current_override_survives_unreplayed_shape_probe():
     )
     q = torch.randn(2, 8, 512, device="cuda", dtype=torch.bfloat16)
     qr = torch.randn(2, 8, 64, device="cuda", dtype=q.dtype)
-    inputs = NVFP4MLAPrefillInputs(q_nope=q, q_rope=qr, kv_cache=packed, current_kv=current)
+    inputs = NVFP4MLAPrefillAttInputs(q_nope=q, q_rope=qr, kv_cache=packed, current_kv=current)
     step = backend.create_att_metadata(infer_state=infer)
 
     def run():
@@ -543,3 +543,115 @@ def test_dense_weight_registration_skips_only_unused_expansion(
     cls._init_qkvo(layer)
     assert hasattr(layer, "cc_kv_b_proj_") is (kv_type == "None")
     assert layer.k_b_proj_ and layer.v_b_proj_ and layer.o_weight_
+
+
+@requires_nvfp4_cuda
+def test_nvfp4_mla_prefill_breaks_prefill_cuda_graph_and_replays_new_metadata(monkeypatch: pytest.MonkeyPatch):
+    """验证 NVFP4 MLA prefill 经由 _run_att_backend 正确接入 BreakableCudaGraph 并在变长回放时刷新 metadata。"""
+    from lightllm.common.attention.backend.backends.mla import NVFP4MLAAttConfig
+    from lightllm.common.attention.backend.backends.mla.nvfp4_triton_prefill import NVFP4MLAPrefillBackend
+    from lightllm.common.basemodel.prefill_cuda_graph import BreakableCudaGraph
+    from lightllm.models.deepseek2.layer_infer import transformer_layer_infer as dense_module
+    from unit_tests.common.attention.build_info import build_info
+
+    torch.manual_seed(seed=101)
+    rows, heads, nope_dim, rope_dim, latent_dim = 4, 8, 32, 64, 512
+    att_config = NVFP4MLAAttConfig(
+        num_heads=heads, kv_lora_rank=latent_dim, qk_rope_head_dim=rope_dim, softmax_scale=0.0625, dtype=torch.bfloat16
+    )
+    backend = NVFP4MLAPrefillBackend(
+        role="main", microbatch_index=0, att_config=att_config, build_info=build_info(page_size=4)
+    )
+
+    monkeypatch.setattr(target=dense_module.LlamaTransformerLayerInfer, name="_bind_func", value=lambda self: None)
+    monkeypatch.setattr(target=dense_module.Deepseek2TransformerLayerInfer, name="_bind_ffn", value=lambda self: None)
+    monkeypatch.setattr(
+        target=dense_module, name="get_env_start_args", value=lambda: SimpleNamespace(llm_kv_type="nvfp4kv")
+    )
+    layer = object.__new__(dense_module.Deepseek2TransformerLayerInfer)
+    layer._bind_func()
+    layer.layer_num_ = 0
+    layer.qk_nope_head_dim, layer.qk_rope_head_dim = nope_dim, rope_dim
+    layer.kv_lora_rank, layer.tp_q_head_num_ = latent_dim, heads
+    layer.alloc_tensor = lambda shape, dtype, device: torch.empty(size=shape, dtype=dtype, device=device)
+
+    raw_cache = torch.randn(32, 1, latent_dim + rope_dim, device="cuda", dtype=torch.bfloat16)
+    packed_cache = torch.empty(32, 1, latent_dim * 9 // 16 + rope_dim * 2, device="cuda", dtype=torch.uint8)
+    quantize_nvfp4_mla(kv=raw_cache, token_indices=torch.arange(32, device="cuda"), out=packed_cache, rope_dim=rope_dim)
+    table = torch.arange(32, device="cuda", dtype=torch.int32).reshape(2, 16)
+    state_obj = SimpleNamespace(get_layer_view=lambda logical_layer_id: packed_cache)
+    proj_w = torch.randn(heads, nope_dim, latent_dim, device="cuda", dtype=torch.bfloat16) * 0.05
+    layer_weight = SimpleNamespace(
+        k_b_proj_=SimpleNamespace(bmm=lambda input_tensor: torch.bmm(input=input_tensor, mat2=proj_w))
+    )
+
+    def make_infer(b_req: list[int], cu_q: list[int], seq_lens: list[int]) -> SimpleNamespace:
+        infer = SimpleNamespace(
+            b_req_idx=torch.tensor(b_req, device="cuda", dtype=torch.int32),
+            b1_cu_q_seq_len=torch.tensor(cu_q, device="cuda", dtype=torch.int32),
+            b_seq_len=torch.tensor(seq_lens, device="cuda", dtype=torch.int32),
+            input_ids=torch.zeros(rows, device="cuda", dtype=torch.int64),
+            max_q_seq_len=max(b - a for a, b in zip(cu_q[:-1], cu_q[1:])),
+            max_kv_seq_len=max(seq_lens),
+            req_manager=SimpleNamespace(req_to_token_indexs=table),
+            att_state_manager=SimpleNamespace(get_state=lambda **kwargs: state_obj),
+            attention_backend_manager=SimpleNamespace(get_backend=lambda **kwargs: backend),
+            att_state_role="main",
+            microbatch_index=0,
+        )
+        infer.att_metadata = {att_config: backend.create_att_metadata(infer_state=infer)}
+        return infer
+
+    q_buf = torch.randn(rows, heads, nope_dim + rope_dim, device="cuda", dtype=torch.bfloat16)
+    kv_buf = torch.randn(rows, 1, latent_dim + rope_dim, device="cuda", dtype=torch.bfloat16)
+    capture_infer = make_infer(b_req=[0], cu_q=[0, 4], seq_lens=[4])
+    # Warm up Triton compilation before graph capture.
+    layer._context_attention_kernel(q=q_buf, kv=kv_buf, infer_state=capture_infer, layer_weight=layer_weight)
+    torch.cuda.synchronize()
+
+    with BreakableCudaGraph(mem_pool=torch.cuda.graph_pool_handle()) as graph:
+        graph_out = layer._context_attention_kernel(
+            q=q_buf, kv=kv_buf, infer_state=capture_infer, layer_weight=layer_weight
+        )
+
+    # Replay with completely different batch split and cached history lengths.
+    q_buf.copy_(torch.randn_like(q_buf))
+    kv_buf.copy_(torch.randn_like(kv_buf))
+    replay_infer = make_infer(b_req=[0, 1], cu_q=[0, 1, 4], seq_lens=[10, 13])
+    graph.replay(infer_state=replay_infer)
+    expected = layer._context_attention_kernel(q=q_buf, kv=kv_buf, infer_state=replay_infer, layer_weight=layer_weight)
+    torch.testing.assert_close(actual=graph_out, expected=expected, atol=0.0, rtol=0.0)
+
+
+@requires_nvfp4_cuda
+def test_nvfp4_mla_decode_requires_graph_capacity_and_selector_registration():
+    """验证非 Eager 图模式缺少 graph_max_kv_seq_len 时显式报错，且 CUDA 平台登记表能正确选中 NVFP4 MLA 后端。"""
+    from lightllm.common.attention.backend.backends.mla import NVFP4MLAAttConfig
+    from lightllm.common.attention.backend.backends.mla.nvfp4_triton_decode import NVFP4MLADecodeBackend
+    from lightllm.common.attention.backend.backends.mla.nvfp4_triton_prefill import NVFP4MLAPrefillBackend
+    from lightllm.common.attention.backend.selector import BackendSelector
+    from lightllm.common.types import GraphMode
+    from unit_tests.common.attention.build_info import build_info
+
+    att_config = NVFP4MLAAttConfig(
+        num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, softmax_scale=0.0625, dtype=torch.bfloat16
+    )
+    args = SimpleNamespace(att_backend={}, hardware_platform="cuda", mtp_step=0, enable_ep_moe=False)
+    selector = BackendSelector(args=args, build_info=build_info(page_size=4), role="main")
+    assert type(selector.select(att_config=att_config, phase="prefill", microbatch_index=0)) is NVFP4MLAPrefillBackend
+    assert type(selector.select(att_config=att_config, phase="decode", microbatch_index=0)) is NVFP4MLADecodeBackend
+
+    no_cap_backend = NVFP4MLADecodeBackend(
+        role="main",
+        microbatch_index=0,
+        att_config=att_config,
+        build_info=build_info(page_size=4, graph_max_kv_seq_len=None),
+    )
+    infer = SimpleNamespace(
+        graph_mode=GraphMode.CAPTURE,
+        max_kv_seq_len=8,
+        b_req_idx=torch.zeros(2, device="cuda", dtype=torch.int32),
+        req_manager=SimpleNamespace(req_to_token_indexs=torch.zeros((4, 32), device="cuda", dtype=torch.int32)),
+    )
+    with pytest.raises(AssertionError, match="CUDA graph kv length capacity"):
+        no_cap_backend.create_att_metadata(infer_state=infer)

@@ -1,8 +1,11 @@
 import torch
-import triton
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
-from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttConfig, CxSWAAttInputs
+from lightllm.common.attention.backend.backends.cx_swa import (
+    CxSWAAttConfig,
+    CxSWAAttInputs,
+    NVFP4CxSWAAttConfig,
+)
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, hc_pre_norm
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import use_sm100_mega_moe
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
@@ -13,11 +16,11 @@ from lightllm.common.quantization.deepgemm import DeepGEMMFP8w8a8B128Quantizatio
 from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight import DeepseekV4TransformerLayerWeight
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.utils.dist_utils import get_global_world_size
-from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
+from lightllm.common.basemodel.prefill_cuda_graph import eager_on_prefill_graph
+from lightllm.common.attention.state.bounded_att import NVFP4SlidingWindowState
 from .compressor import CompressorInfer
 from .indexer import DeepseekV4IndexInfer
-from ..config import select_rope_params
+from ..config import attention_query_heads, select_rope_params
 from ..triton_kernel.rotary_emb import inverse_rotary_emb
 from ..infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.triton_kernel.topk_softplus_sqrt import topk_softplus_sqrt
@@ -58,23 +61,32 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.swiglu_limit = float(network_config["swiglu_limit"])
         self.softmax_scale = (self.qk_nope_head_dim + self.qk_rope_head_dim) ** (-0.5)
         self.tp_q_head_num_ = self.num_heads // self.tp_world_size_
-        # 与 prefill Q 缓冲同一条 64 头分块规则，见 DeepseekV4Workspace.init_flashmla_prefill_q。
-        self.flashmla_q_head_num_ = ((self.tp_q_head_num_ + 63) // 64) * 64
+        # 与 prefill Q 缓冲保持一致的头数规则（FlashMLA 按 64 头分块，NVFP4 使用实际头数），见 DeepseekV4Workspace.init_flashmla_prefill_q。
+        self.flashmla_q_head_num_ = attention_query_heads(
+            local_heads=self.tp_q_head_num_, kv_type=get_env_start_args().llm_kv_type
+        )
         self.tp_groups = self.o_groups // self.tp_world_size_
         self.enable_ep_moe = get_env_start_args().enable_ep_moe
         self.init_rope()
         self._init_compress_and_index()
 
     def attention_config(self, model) -> LayerAttentionConfig:
-        config = CxSWAAttConfig(
+        common = dict(
             num_heads=self.flashmla_q_head_num_,
             v_head_dim=self.v_head_dim,
             softmax_scale=self.softmax_scale,
             dtype=model.data_type,
             compress_ratio=self.compress_ratio,
+            index_topk=self.index_infer.index_topk if self.compress_ratio else None,
             has_sinks=True,
         )
-        return LayerAttentionConfig(config, config)
+        if model.args.llm_kv_type == "nvfp4kv":
+            config = NVFP4CxSWAAttConfig(**common, rope_dim=self.qk_rope_head_dim)
+        elif model.args.llm_kv_type in ("None", "fp8kv_dsa"):
+            config = CxSWAAttConfig(**common)
+        else:
+            raise ValueError(f"unsupported V4 KV encoding: {model.args.llm_kv_type}")
+        return LayerAttentionConfig(prefill=config, decode=config)
 
     def init_rope(self):
         config = self.network_config_
@@ -176,208 +188,14 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         x = self._ffn(x, infer_state, layer_weight)
         return self._hc_ffn_out(x, residual, residual_mix, post_mix)
 
-    def overlap_tpsp_context_forward(
-        self,
-        input_embdings,
-        input_embdings1,
-        infer_state: DeepseekV4InferStateInfo,
-        infer_state1: DeepseekV4InferStateInfo,
-        layer_weight: DeepseekV4TransformerLayerWeight,
-    ):
-        experts = layer_weight.experts
-        if not self.enable_ep_moe or use_sm100_mega_moe(experts.quant_method):
-            input_embdings = self.context_forward(input_embdings, infer_state, layer_weight)
-            input_embdings1 = self.context_forward(input_embdings1, infer_state1, layer_weight)
-            return input_embdings, input_embdings1
-
-        x0, residual0, residual_mix0, post_mix0 = self._hc_attn_in(input_embdings, layer_weight)
-        x0 = self.context_attention_forward(x0, infer_state, layer_weight)
-        x0, residual0, residual_mix0, post_mix0 = self._hc_ffn_in(x0, residual0, residual_mix0, post_mix0, layer_weight)
-        x0 = self._tpsp_allgather(x0.view(-1, self.embed_dim_), infer_state)
-        weights0, indices0 = self._select_experts(x0, infer_state, layer_weight)
-
-        indices0 = indices0.to(torch.long)
-        qinput0 = experts.quantize_dispatch_input(x0)
-        from deep_ep import ElasticBuffer
-
-        dispatch_event0 = ElasticBuffer.capture()
-        infer_state1.call_overlap_hook()
-
-        x1, residual1, residual_mix1, post_mix1 = self._hc_attn_in(input_embdings1, layer_weight)
-        x1 = self.context_attention_forward(x1, infer_state1, layer_weight)
-        x1, residual1, residual_mix1, post_mix1 = self._hc_ffn_in(x1, residual1, residual_mix1, post_mix1, layer_weight)
-        x1 = self._tpsp_allgather(x1.view(-1, self.embed_dim_), infer_state1)
-        weights1, indices1 = self._select_experts(x1, infer_state1, layer_weight)
-
-        recv_x0, recv_indices0, recv_weights0, recv_count0, handle0, dispatch_hook0 = experts.prefill_dispatch(
-            qinput0,
-            indices0,
-            weights0,
-            overlap_event=dispatch_event0,
-        )
-        del qinput0, indices0, weights0
-        dispatch_hook0()
-
-        indices1 = indices1.to(torch.long)
-        qinput1 = experts.quantize_dispatch_input(x1)
-
-        dispatch_event1 = ElasticBuffer.capture()
-        recv_x1, recv_indices1, recv_weights1, recv_count1, handle1, dispatch_hook1 = experts.prefill_dispatch(
-            qinput1,
-            indices1,
-            weights1,
-            overlap_event=dispatch_event1,
-        )
-        del qinput1, indices1, weights1
-
-        moe_out0 = experts.prefilled_group_gemm(
-            recv_count0,
-            handle0.num_unaligned_recv_tokens_per_expert,
-            handle0.recv_src_metadata,
-            recv_x0,
-            recv_indices0,
-            recv_weights0,
-            hidden_dtype=x0.dtype,
-            alpha=1.0,
-            limit=self.swiglu_limit,
-            clamp_up_add_one=False,
-        )
-        del recv_x0
-
-        combine_event0 = ElasticBuffer.capture()
-        routed0, combine_hook0 = experts.prefill_combine(moe_out0, handle0, overlap_event=combine_event0)
-        del moe_out0
-
-        dispatch_hook1()
-        moe_out1 = experts.prefilled_group_gemm(
-            recv_count1,
-            handle1.num_unaligned_recv_tokens_per_expert,
-            handle1.recv_src_metadata,
-            recv_x1,
-            recv_indices1,
-            recv_weights1,
-            hidden_dtype=x1.dtype,
-            alpha=1.0,
-            limit=self.swiglu_limit,
-            clamp_up_add_one=False,
-        )
-        del recv_x1
-
-        combine_event1 = ElasticBuffer.capture()
-        routed1, combine_hook1 = experts.prefill_combine(moe_out1, handle1, overlap_event=combine_event1)
-        del moe_out1
-
-        shared0 = self._ffn_shared_expert(x0, infer_state, layer_weight)
-        combine_hook0()
-        routed0.add_(shared0)
-        output0 = self._hc_ffn_out(routed0, residual0, residual_mix0, post_mix0)
-
-        shared1 = self._ffn_shared_expert(x1, infer_state1, layer_weight)
-        if self.is_last_layer:
-            combine_hook1()
-            routed1.add_(shared1)
-            output1 = self._hc_ffn_out(routed1, residual1, residual_mix1, post_mix1)
-        else:
-
-            def finish():
-                combine_hook1()
-                routed1.add_(shared1)
-
-            infer_state1.hook = finish
-            output1 = routed1, residual1, residual_mix1, post_mix1
-        return output0, output1
-
-    def overlap_tpsp_token_forward(
-        self,
-        input_embdings,
-        input_embdings1,
-        infer_state: DeepseekV4InferStateInfo,
-        infer_state1: DeepseekV4InferStateInfo,
-        layer_weight: DeepseekV4TransformerLayerWeight,
-    ):
-        experts = layer_weight.experts
-        if not self.enable_ep_moe or use_sm100_mega_moe(experts.quant_method):
-            input_embdings = self.token_forward(input_embdings, infer_state, layer_weight)
-            input_embdings1 = self.token_forward(input_embdings1, infer_state1, layer_weight)
-            return input_embdings, input_embdings1
-
-        x0, residual0, residual_mix0, post_mix0 = self._hc_attn_in(input_embdings, layer_weight)
-        x0 = self.token_attention_forward(x0, infer_state, layer_weight)
-        x0, residual0, residual_mix0, post_mix0 = self._hc_ffn_in(x0, residual0, residual_mix0, post_mix0, layer_weight)
-        x0 = self._tpsp_allgather(x0.view(-1, self.embed_dim_), infer_state)
-        weights0, indices0 = self._select_experts(x0, infer_state, layer_weight)
-        infer_state1.call_overlap_hook()
-
-        shared0 = self._ffn_shared_expert(x0, infer_state, layer_weight)
-        recv_x0, handle0, recv_weights0, dispatch_hook0 = experts.decode_dispatch_with_topk(x0, indices0, weights0)
-
-        x1, residual1, residual_mix1, post_mix1 = self._hc_attn_in(input_embdings1, layer_weight)
-        x1 = self.token_attention_forward(x1, infer_state1, layer_weight)
-        x1, residual1, residual_mix1, post_mix1 = self._hc_ffn_in(x1, residual1, residual_mix1, post_mix1, layer_weight)
-        x1 = self._tpsp_allgather(x1.view(-1, self.embed_dim_), infer_state1)
-        weights1, indices1 = self._select_experts(x1, infer_state1, layer_weight)
-        dispatch_hook0()
-
-        shared1 = self._ffn_shared_expert(x1, infer_state1, layer_weight)
-        recv_x1, handle1, recv_weights1, dispatch_hook1 = experts.decode_dispatch_with_topk(x1, indices1, weights1)
-
-        expected_m = triton.cdiv(
-            x0.shape[0] * get_global_world_size() * self.num_experts_per_tok,
-            layer_weight.n_routed_experts,
-        )
-        moe_out0 = experts.decode_masked_group_gemm(
-            recv_x0,
-            handle0,
-            x0.dtype,
-            expected_m,
-            alpha=1.0,
-            limit=self.swiglu_limit,
-            clamp_up_add_one=False,
-        )
-        del recv_x0
-
-        dispatch_hook1()
-        routed0, combine_hook0 = experts.decode_combine(moe_out0, handle0, recv_weights0)
-        del moe_out0
-
-        moe_out1 = experts.decode_masked_group_gemm(
-            recv_x1,
-            handle1,
-            x1.dtype,
-            expected_m,
-            alpha=1.0,
-            limit=self.swiglu_limit,
-            clamp_up_add_one=False,
-        )
-        del recv_x1
-
-        combine_hook0()
-        routed0.add_(shared0)
-        output0 = self._hc_ffn_out(routed0, residual0, residual_mix0, post_mix0)
-
-        routed1, combine_hook1 = experts.decode_combine(moe_out1, handle1, recv_weights1)
-        del moe_out1
-        if self.is_last_layer:
-            combine_hook1()
-            routed1.add_(shared1)
-            output1 = self._hc_ffn_out(routed1, residual1, residual_mix1, post_mix1)
-        else:
-
-            def finish():
-                combine_hook1()
-                routed1.add_(shared1)
-
-            infer_state1.hook = finish
-            output1 = routed1, residual1, residual_mix1, post_mix1
-        return output0, output1
-
     # ------------------------------------------------------------------ shared projections / cache
     def _norm_rope_and_cache_kv(self, kv, infer_state, layer_weight):
         from lightllm.models.deepseek_v4.triton_kernel.norm_rope import fused_kv_norm_rope_to_swa
 
         state = infer_state.swa_state
         swa, _ = infer_state.get_att_kv(self.layer_num_)
-        # 一次完成 RMSNorm、RoPE、FP8 打包和 SWA 写入。
+        kv_quant_mode = "nvfp4" if isinstance(state, NVFP4SlidingWindowState) else "fp8"
+        # 一次完成 RMSNorm、RoPE、KV 打包和 SWA 写入。
         fused_kv_norm_rope_to_swa(
             kv,
             layer_weight.kv_norm_.weight,
@@ -389,6 +207,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             swa_runtime_write_slots=infer_state.dsv4_swa_runtime_write_slots,
             swa_kv_buffer=swa,
             swa_page_token_num=state.config.page_token_size,
+            kv_quant_mode=kv_quant_mode,
             req_to_swa=state.get_layer_view(logical_layer_id=self.layer_num_),
         )
 
@@ -457,35 +276,14 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         # attention reads it back via request-owned SWA indices (this custom forward bypasses the
         # tpl _post_cache_kv path).
         q, q_lora, full_x = self._get_qkv(x, infer_state, layer_weight)
-        o = self._context_attention_wrapper_run(q, q_lora, full_x, infer_state, layer_weight)
+        o = self._context_attention_kernel(
+            q=q,
+            q_lora=q_lora,
+            x=full_x,
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+        )
         return self._get_o(o, infer_state, layer_weight)
-
-    def _context_attention_wrapper_run(
-        self, q, q_lora, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight
-    ):
-        if torch.cuda.is_current_stream_capturing():
-            _q = tensor_to_no_ref_tensor(q)
-            _q_lora = tensor_to_no_ref_tensor(q_lora)
-            _x = tensor_to_no_ref_tensor(x)
-
-            pre_capture_graph = infer_state.prefill_cuda_graph_get_current_capture_graph()
-            pre_capture_graph.__exit__(None, None, None)
-
-            infer_state.prefill_cuda_graph_create_graph_obj()
-            infer_state.prefill_cuda_graph_get_current_capture_graph().__enter__()
-            # Same graph-split output handoff as the template, but avoid its dry-run because
-            # DSV4 attention mutates compressor/cache state before returning.
-            o = self.alloc_tensor((q.shape[0], q.shape[1], self.head_dim_), dtype=q.dtype, device=q.device)
-            _o = tensor_to_no_ref_tensor(o)
-
-            def att_func(new_infer_state: DeepseekV4InferStateInfo):
-                self._context_attention_kernel(_q, _q_lora, _x, new_infer_state, layer_weight, out=_o)
-                return
-
-            infer_state.prefill_cuda_graph_add_cpu_runnning_func(func=att_func, after_graph=pre_capture_graph)
-            return o[:, : self.tp_q_head_num_]
-
-        return self._context_attention_kernel(q, q_lora, x, infer_state, layer_weight)
 
     def _compress_and_index(self, q_lora, x, infer_state: DeepseekV4InferStateInfo, layer_weight):
         c4_aux = infer_state.dsv4_workspace.c4_prefill_aux if infer_state.dsv4_workspace is not None else None
@@ -529,23 +327,47 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.index_infer.write_indexer_k(x, infer_state, layer_weight)
         return self.index_infer.build_metadata(x, q_lora, infer_state, layer_weight)
 
-    def _context_attention_kernel(
+    @eager_on_prefill_graph
+    def _sparse_prefill_kernel(
         self,
-        q,
-        q_lora,
-        x,
+        q: torch.Tensor,
+        q_lora: torch.Tensor,
+        x: torch.Tensor,
         infer_state: DeepseekV4InferStateInfo,
         layer_weight: DeepseekV4TransformerLayerWeight,
-        out=None,
-    ):
+        out: torch.Tensor,
+    ) -> None:
         meta = self._compress_and_index(q_lora, x, infer_state, layer_weight)
-        if out is None:
-            out = self.alloc_tensor((q.shape[0], q.shape[1], self.v_head_dim), dtype=q.dtype, device=q.device)
         inputs = self._sparse_att_inputs(q, meta, infer_state, layer_weight)
         backend = infer_state.attention_backend_manager.get_backend(
             infer_state.att_state_role, "prefill", self.layer_num_, microbatch_index=infer_state.microbatch_index
         )
-        out = backend.forward(infer_state, infer_state.att_metadata[backend.att_config], inputs, out=out)
+        backend.forward(
+            infer_state=infer_state,
+            att_metadata=infer_state.att_metadata[backend.att_config],
+            att_inputs=inputs,
+            out=out,
+        )
+
+    def _context_attention_kernel(
+        self,
+        q: torch.Tensor,
+        q_lora: torch.Tensor,
+        x: torch.Tensor,
+        infer_state: DeepseekV4InferStateInfo,
+        layer_weight: DeepseekV4TransformerLayerWeight,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if out is None:
+            out = self.alloc_tensor((q.shape[0], q.shape[1], self.v_head_dim), dtype=q.dtype, device=q.device)
+        self._sparse_prefill_kernel(
+            q=q,
+            q_lora=q_lora,
+            x=x,
+            infer_state=infer_state,
+            layer_weight=layer_weight,
+            out=out,
+        )
         return out[:, : self.tp_q_head_num_]
 
     # ------------------------------------------------------------------ attention (decode)
@@ -569,7 +391,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         return out[:, : self.tp_q_head_num_]
 
     def _sparse_att_inputs(self, q, meta, infer_state: DeepseekV4InferStateInfo, layer_weight):
-        """FlashMLA views of the layer's packed caches, with the indexer's selection and the layer's sink."""
+        """The layer's packed cache views, with the indexer's selection and the layer's sink."""
         swa_packed, compressed_packed = infer_state.get_att_kv(self.layer_num_)
         compressed_cache = None
         if compressed_packed is not None:
@@ -584,7 +406,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             compressed_cache=compressed_cache,
             compressed_indices=meta.get("extra_indices"),
             compressed_lengths=meta.get("extra_lengths"),
-            sink_logits=layer_weight.attn_sink_.weight,
+            sink_logits=layer_weight.attn_sink_.weight[: q.shape[1]],
         )
 
     # ------------------------------------------------------------------ moe
@@ -692,7 +514,8 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             alpha=1.0,
             limit=self.swiglu_limit,
             clamp_up_add_one=False,
-            shared_expert_func=lambda: self._ffn_shared_expert(x, infer_state, layer_weight),
+            # 显式接收激活张量且不捕获 infer_state，避免 prefill CUDA graph 断图时闭包钉死图内存池显存。
+            shared_expert_func=lambda hidden_states: self._ffn_shared_expert(hidden_states, None, layer_weight),
         )
 
     def _ffn(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):

@@ -475,6 +475,13 @@ Output Constraint Parameters
     HTTP grammar compilation wait timeout in seconds. Defaults to ``30.0`` and must be positive.
     Invalid grammars, compilation failures, or timeouts return HTTP 400 before inference or streaming starts.
 
+    XGrammar shared cache pool memory limits can be configured via the following environment variables (take effect on restart; invalid or out-of-range values log a warning and fall back to defaults):
+
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_TOTAL_SHM_BYTES``: Capacity of the pre-allocated node-wide 4 KiB-paged POSIX SHM arena (default ``536870912``, i.e. 512 MiB, at least ``4096`` bytes, aligned down to 4 KiB pages). Clients expose ``query`` / ``read`` / ``write`` with post-read monotonic ``alloc_mark_id`` verification against the server (falling back to local compilation if evicted or overwritten), evicting LRU entries when free pages run low and copying hits into ``shm_grammar_{index}`` (reused per request slot).
+    * ``LIGHTLLM_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: Maximum serialized byte size of a single entry stored in the shared pool. Default ``33554432`` (32 MiB, positive integer, capped by total pool size). Oversized grammars bypass the shared pool and go straight to the request slot SHM.
+    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_BYTES``: Total byte limit (measured in ``CompiledGrammar.memory_size_bytes``) for the inference-worker grammar cache. Default ``268435456`` (256 MiB, non-negative integer; ``0`` disables caching).
+    * ``LIGHTLLM_MODEL_GRAMMAR_CACHE_MAX_ENTRY_BYTES``: Maximum serialized payload byte size allowed into the inference-worker cache. Default ``33554432`` (32 MiB, non-negative integer; payloads smaller than ``4096`` bytes bypass caching, ``0`` caches nothing, capped by total byte limit).
+
 Multimodal Parameters
 ---------------------
 
@@ -821,6 +828,17 @@ Sampling and Generation Parameters
     
     * ``triton``: Use torch and triton kernel (default)
     * ``sglang_kernel``: Use sglang_kernel implementation
+
+    Additionally, the environment variable ``LIGHTLLM_FUSED_FLASHINFER_SOFTMAX`` controls whether
+    temperature scaling and ``softmax`` are fused on the sampling hot path (following
+    ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1``, case-insensitive, to enable;
+    disabled by default; requires a service restart to take effect). When enabled, clean CUDA FP32
+    contiguous, unconstrained, non-all-greedy requests without ``output_top_logprobs`` and with
+    ``temperature >= 0.1`` use ``flashinfer.sampling.softmax`` instead of in-place ``logits.div_``
+    followed by ``torch.softmax``, avoiding one HBM round-trip on ``[batch, vocab]`` FP32 logits
+    (~``1.76x~2.55x`` faster in H200 microbenchmarks); all other cases fall back to the legacy path.
+    Because FlashInfer ``OnlineSoftmax`` Path A has tiny FMA residuals, keep this flag disabled if
+    strict ``logprob <= 0`` is required.
 
 .. option:: --enable_prompt_logprobs
 

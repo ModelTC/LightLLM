@@ -20,7 +20,7 @@ class InferStateInfo:
     """
 
     def __init__(self):
-        # AttConfig → 这一步该配置的 metadata。create_att_metadata_by_group 填入，
+        # AttConfig → 这一步该配置的 metadata。create_att_metadata 填入，
         # 层用 att_metadata[backend.att_config] 读取。metadata 不持有 InferStateInfo。
         self.att_metadata: dict = {}
 
@@ -154,54 +154,6 @@ class InferStateInfo:
                 kept = getattr(old_state, name, None)
                 if isinstance(kept, torch.Tensor) and kept.data_ptr() != value.data_ptr():
                     kept.copy_(value, non_blocking=True)
-
-    def call_overlap_hook(self):
-        """
-        overlap_hook 是在 microbatch overlap 的运行模式下，用于调用绑定在inferstate上的hook函数，用于
-        实现折叠通信和计算的效果，普通模式并不调用这个函数。这是个快速调用函数，用于减少重复代码。
-        """
-        if getattr(self, "hook", None) is not None:
-            self.hook()
-            self.hook = None
-        return
-
-    # 用于 prefill cuda graph 的专用功能接口
-    def prefill_cuda_graph_create_graph_obj(self):
-        if not hasattr(self, "prefill_cuda_graph_exe_list"):
-            self.prefill_cuda_graph_exe_list = []
-        graph_obj = torch.cuda.CUDAGraph()
-        capture_graph = torch.cuda.graph(graph_obj, pool=self.mem_pool)
-        self.prefill_cuda_graph_exe_list.append((graph_obj, capture_graph))
-        return
-
-    def prefill_cuda_graph_get_current_capture_graph(self) -> torch.cuda.graph:
-        assert len(self.prefill_cuda_graph_exe_list) > 0, "no cuda graph exe obj found"
-        if isinstance(self.prefill_cuda_graph_exe_list[-1], tuple):
-            return self.prefill_cuda_graph_exe_list[-1][1]
-        else:
-            return self.prefill_cuda_graph_exe_list[-2][1]
-
-    def prefill_cuda_graph_add_cpu_runnning_func(self, func, after_graph: torch.cuda.graph):
-        if not hasattr(self, "prefill_cuda_graph_exe_list"):
-            self.prefill_cuda_graph_exe_list = []
-        if after_graph is None:
-            self.prefill_cuda_graph_exe_list.append(func)
-            return
-
-        for i, e in enumerate(self.prefill_cuda_graph_exe_list):
-            if isinstance(e, tuple) and e[1] == after_graph:
-                self.prefill_cuda_graph_exe_list.insert(i + 1, func)
-                return
-        assert False, "after_graph not found in prefill_cuda_graph_exe_list"
-
-    def prefill_replay(self, new_infer_state: "InferStateInfo"):
-        for func in self.prefill_cuda_graph_exe_list:
-            if isinstance(func, tuple):
-                graph_obj, _ = func
-                graph_obj.replay()
-            else:
-                func(new_infer_state)
-        return
 
     def copy_for_prefill_cuda_graph(self, new_infer_state: "InferStateInfo"):
         for attr_name, attr_value in vars(new_infer_state).items():

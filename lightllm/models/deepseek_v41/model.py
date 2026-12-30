@@ -139,8 +139,6 @@ class DeepseekV41TpPartModel(DeepseekV4TpPartModel):
             or self.args.enable_decode_microbatch_overlap
         ):
             raise ValueError("DeepSeek-V4.1 does not support TP-SP or microbatch overlap")
-        if self.args.enable_prefill_cudagraph:
-            raise ValueError("DeepSeek-V4.1 requires eager prefill")
         assert self.config["candidate_block_size"] == 8, "the V4.1 indexer selects blocks of eight keys"
 
     def _init_custom(self):

@@ -99,7 +99,7 @@ def test_parallel_block_decode_commits_target_hiddens_directly(model_class):
         mtp_draft_input_hiddens=target_hiddens,
     )
 
-    output = model._decode(model_input)
+    output = model._run_decode([model_input])[0]
 
     assert isinstance(output, ModelOutput)
     assert output.logits.shape == (2, 1)

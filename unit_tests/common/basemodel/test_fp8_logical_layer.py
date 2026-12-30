@@ -121,6 +121,7 @@ def test_fp8_backend_selects_calibration_from_logical_layer(
             "gqa.prefill": backend_name,
             "gqa.decode": backend_name,
         },
+        hardware_platform="cuda",
         llm_kv_type=kv_type,
         llm_kv_quant_group_size=8,
         kv_quant_calibration_config_path=calibration_path,
