@@ -1,4 +1,8 @@
+import numpy as np
 from transformers import PreTrainedTokenizerBase
+
+from lightllm.server.tokenizer import encode_to_numpy
+from lightllm.utils.error_utils import InvalidRequestError
 
 
 class Qwen4MoeTokenizer:
@@ -39,9 +43,20 @@ class Qwen4MoeTokenizer:
         # Keep control-token strings in user text literal by encoding the message segments directly.
         return self.tokenizer.apply_chat_template(*args, tokenize=True, **kwargs)
 
-    def encode(self, prompt: str | list[int], multimodal_params=None, **kwargs):
+    def encode(self, prompt: str, **kwargs) -> np.ndarray:
         if self._vision_tokenizer is not None:
-            return self._vision_tokenizer.encode(prompt, multimodal_params, **kwargs)
-        if isinstance(prompt, str):
-            return self.tokenizer.encode(prompt, **kwargs)
-        return list(prompt)
+            return self._vision_tokenizer.encode(prompt=prompt, **kwargs)
+        return encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs)
+
+    def expand_multimodal_token_ids(self, prompt_ids: np.ndarray, multimodal_params=None) -> np.ndarray:
+        """为已分词的一维 ``np.int64`` ``np.ndarray`` 插入多媒体虚拟 token ID。"""
+        assert isinstance(prompt_ids, np.ndarray)
+        if multimodal_params is None:
+            return prompt_ids
+        if self._vision_tokenizer is not None:
+            return self._vision_tokenizer.expand_multimodal_token_ids(
+                prompt_ids=prompt_ids, multimodal_params=multimodal_params
+            )
+        if getattr(multimodal_params, "images", ()):
+            raise InvalidRequestError("image input is not supported when vision is disabled")
+        return prompt_ids

@@ -12,10 +12,13 @@ class AtomicShmArrayLock:
         self.lock_name = lock_name
         self.dest_size = 4 * lock_num
         self.lock_num = lock_num
-        self.shm = create_or_link_shm(self.lock_name, self.dest_size)
 
-        for index in range(self.lock_num):
-            self.shm.buf.cast("i")[index] = 0
+        def _init_locks(shm):
+            int_view = shm.buf.cast("i")
+            for index in range(self.lock_num):
+                int_view[index] = 0
+
+        self.shm = create_or_link_shm(self.lock_name, self.dest_size, init_fn=_init_locks)
         return
 
     def get_lock_context(self, lock_index: int) -> "AtomicLockItem":

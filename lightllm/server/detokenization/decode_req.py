@@ -41,3 +41,8 @@ class DecodeReq:
             and self.req.candetoken_out_len == len(self.output_ids)
             and self.req.finish_token_index == self.input_len + len(self.output_ids) - 1
         )
+
+    def should_flush(self) -> bool:
+        return (
+            self.req.finish_status.is_stopped() or self.req.finish_status.is_finished_length()
+        ) and self.req.finish_token_index == self.input_len + len(self.output_ids) - 1

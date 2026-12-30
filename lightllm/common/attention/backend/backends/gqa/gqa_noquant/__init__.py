@@ -67,7 +67,9 @@ class GQAAttInputs:
     decode 的 q 形状是 [decode_rows, num_heads, head_dim]，每个 batch 行一行，
     行数见 AttentionBuildInfo.max_decode_rows_per_request。
 
-    k_cache、v_cache 是已经写好的物理 cache，形状 [cache_slots, num_kv_heads, head_dim]，按模型 dtype 存。
+    k_cache、v_cache 是已经写好的物理 cache，布局由 attention 配置决定。
+    普通缓存按模型 dtype 存储，形状为 [cache_slots, num_kv_heads, head_dim]。
+    NVFP4 每头使用 head_dim × 9/16 个 uint8，先存 E2M1 数据，再存每 16 个值对应的 E4M3 scale。
     各实现的 attention 状态按下标访问第一维。cache 归调用方所有，包括当前 query 的 KV；
     backend 不写 q，也不写 K、V。分组整数和 FP8 的 cache 与 scale 不在这份输入里。
 

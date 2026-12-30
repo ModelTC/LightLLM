@@ -18,6 +18,7 @@ import psutil
 from lightllm.server.core.objs.start_args_type import StartArgs
 from lightllm.utils.envs_utils import (
     get_env_start_args,
+    get_pd_master_haproxy_keep_alive_timeout_seconds,
     get_unique_server_name,
 )
 from lightllm.utils.log_utils import init_logger
@@ -62,9 +63,9 @@ def start_multiprocess_pd_master(
         )
         # 启动中途失败时也通过统一进程管理器清理已经注册的子进程。
         resources.callback(process_manager.terminate_all_processes)
-        # PD Master 仅做单条 prompt 分词并由专用线程池控制并发；关闭 tokenizers 的 rayon 线程池，
-        # 避免每个 worker 进程按宿主机核数拉起大量多余 OS 线程。
-        os.environ["TOKENIZERS_PARALLELISM"] = "false"
+        # PD Master 由专用线程池控制请求级分词并发；默认关闭 tokenizers 的 rayon 线程池，
+        # 避免每个 worker 进程按宿主机核数拉起大量多余 OS 线程；保留外部显式配置入口（建议配合 RAYON_NUM_THREADS 限流）。
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
         worker_ports = ports.pd_master_multi_ports
         _start_backends(len(worker_ports))
 
@@ -104,6 +105,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
     worker_count = len(worker_ports)
     listen_address = format_host_port(args.host, args.port)
     proxy_threads = min(args.httpserver_workers, MAX_PROXY_THREADS)
+    keep_alive_timeout_s = get_pd_master_haproxy_keep_alive_timeout_seconds()
 
     # 进程级配置和所有 HTTP frontend/backend 共用的连接策略。
     config = [
@@ -128,7 +130,7 @@ def _build_haproxy_config(args: StartArgs, worker_ports: list[int], server_state
         "    timeout client 3600s",
         "    timeout server 3600s",
         "    timeout http-request 3600s",
-        "    timeout http-keep-alive 10s",
+        f"    timeout http-keep-alive {keep_alive_timeout_s}s",
         "",
         # 对外入口：拒绝内部 P/D 通道，健康接口进入聚合 backend。
         "frontend pd_master_public",

@@ -54,8 +54,8 @@ def chat_service(monkeypatch):
         ({"thinking": {"type": "bad"}}, "thinking"),
         ({"thinking": {}}, "thinking"),
         ({"chat_template_kwargs": {"enable_thinking": "false"}}, "boolean"),
+        ({"thinking": {"type": "enabled"}, "chat_template_kwargs": {"enable_thinking": "false"}}, "boolean"),
         ({"chat_template_kwargs": {"thinking": True, "enable_thinking": False}}, "agree"),
-        ({"thinking": {"type": "disabled"}, "chat_template_kwargs": {"thinking": True}}, "agree"),
         ({"n": 9}, "8"),
     ],
 )
@@ -93,6 +93,38 @@ def test_disabled_thinking_returns_content(chat_service, stream, effort):
         messages = [response.json()["choices"][0]["message"]]
     assert "".join(message.get("content") or "" for message in messages) == "OK"
     assert all(not message.get("reasoning") and not message.get("reasoning_content") for message in messages)
+
+
+@pytest.mark.parametrize(
+    "fields,thinking_mode,drop_thinking",
+    [
+        (
+            {
+                "thinking": {"type": "enabled"},
+                "chat_template_kwargs": {"enable_thinking": False, "drop_thinking": False},
+            },
+            "thinking",
+            False,
+        ),
+        ({"thinking": {"type": "disabled"}, "chat_template_kwargs": {"thinking": True}}, "chat", True),
+        ({"thinking": {"type": "enabled"}, "chat_template_kwargs": {"thinking": True}}, "thinking", True),
+        ({"chat_template_kwargs": {"thinking": False}}, "chat", True),
+        ({"chat_template_kwargs": {"enable_thinking": True}}, "thinking", True),
+        ({"thinking": {"type": "enabled"}}, "thinking", True),
+        ({"thinking": {"type": "disabled"}}, "chat", True),
+        ({}, "thinking", True),
+        ({"chat_template_kwargs": {"drop_thinking": False}}, "thinking", False),
+    ],
+)
+def test_thinking_switch_precedence(chat_service, fields, thinking_mode, drop_thinking):
+    client, encoder, _ = chat_service
+    response = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "Hi"}], **fields},
+    )
+    assert response.status_code == 200, response.text
+    assert encoder.call_args.kwargs["thinking_mode"] == thinking_mode
+    assert encoder.call_args.kwargs["drop_thinking"] is drop_thinking
 
 
 def test_explicit_thinking_preserves_other_template_options(chat_service):

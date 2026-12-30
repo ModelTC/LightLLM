@@ -15,7 +15,7 @@ from ..base_state import BoundedAttentionState
 from ..copy_kernel import copy_bounded_att_tensors
 from ..transfer_utils import bounded_att_buffer_copies
 from ..window_pages_pool import WindowPagesPool
-from .fp8_e8m0_swa_transfer import copy_swa_window
+from .packed_swa_transfer import copy_swa_window
 
 
 @dataclass(frozen=True)

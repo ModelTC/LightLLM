@@ -49,9 +49,9 @@ GQA 的声明和调用写在各模型的 layer infer 上。`LlamaTransformerLaye
 - `register_backends(model)` 在 `ModeBackend.init_model` 里、KV 分配与各模型 `init_runtime` 之前，由 `_init_att_backend` 为本角色调用一次，同一角色重复登记时报错。它对每层调用 `attention_config(model)`，显式遍历 prefill 和 decode 配置，先按 `AttConfig` 分组，再为各 `(phase, microbatch_index, AttConfig)` 组合各构建一个 backend。构造时传入 `AttentionBuildInfo`：`page_size` 与 `diverse_mode` 来自启动参数，`max_seq_len`、`graph_max_batch_size`、`max_decode_rows`、`graph_max_kv_seq_len`、`max_decode_rows_per_request` 与 `dynamic_verify` 来自当前模型实例（草稿可以和主模型不同）。选择交给本次注册独有的 `BackendSelector(args, build_info, role=role)`。selector 集中处理 CLI、auto 优先级和 EP 排除规则，manager 保存层绑定。同一角色、同阶段、同 `microbatch_index` 下 `AttConfig` 相同的层共用实例；不同角色、不同 `microbatch_index` 不共用实例，因为实例持有本角色与本路的跨步存储和 CUDA graph 张量。某阶段的 `AttConfig` 为 `None` 时该层在此阶段不登记，例如 DFlash / DFlash2 草稿层只在 decode 计算。没有 attention State 的角色（纯 FFN 草稿模型）不登记 backend，`has_attention(role)` 为假。全部角色登记后调用 `finish_backend_registration()`，再在 KV 存储分配前由 `init_shared_workspace()` 一次性分配共享的 `_scratch` 与 `_reused` 两块缓冲。未完成登记就分配、查询或建步状态会直接报错。
 - 共享缓冲拆分两块独立的 `int8` 张量，均由 main 与 draft 共用一份 `AttentionBackendManager` 统一持有：
   - `scratch`（`get_scratch_buffer_bytes()` / `scratch_tensor(nbytes=...)`）：步内瞬时可覆写区（例如 FlashInfer wrapper `plan()` / `run()` 的临时空间）。manager 对全部已登记实例取最大值分配一次；各实例（含 overlap 两个 microbatch）在同一条 CUDA stream 上顺序执行，因此直接复用该张量前缀，无需按 overlap 乘倍。
-  - `reused`（`get_reused_buffer_bytes()` / `alloc_reused_bytes(nbytes=...)`）：步内写一次、同组各层后续只读复用的区域（例如 FA3 decode 页表、FlashInfer decode 页索引、DeepSeek V3.2 sparse MLA decode slot map）。manager 按 `(role, phase)` 累加其下所有 microbatch 实例向上对齐到 256 字节后的需求，并取最大值分配一次（prefill 节点忽略 decode 阶段）。每次调用 `create_att_metadata_by_group` 或 `create_microbatch_overlap_att_metadata` 建步前，内部先调用 `_reset_reused_bytes()` 将游标归零；overlap 时 microbatch 0 与 1 在同一游标周期内连续切分，保证两路互不覆盖。模型专用的前置 workspace（如 GLM-5 prefill 的 FP8 反量化缓冲、DeepSeek V4 的 `SwaPrefillBuffer`）由模型层或 `bind_shared_workspace()` 自行持有，不占用此处的共享缓冲。
+  - `reused`（`get_reused_buffer_bytes()` / `alloc_reused_bytes(nbytes=...)`）：步内写一次、同组各层后续只读复用的区域（例如 FA3 decode 页表、FlashInfer decode 页索引、DeepSeek V3.2 sparse MLA decode slot map）。manager 按 `(role, phase)` 累加其下所有 microbatch 实例向上对齐到 256 字节后的需求，并取最大值分配一次（prefill 节点忽略 decode 阶段）。每次调用 `create_att_metadata` 建步前，内部先调用 `_reset_reused_bytes()` 将游标归零；overlap 时传入两个 microbatch 在同一游标周期内连续切分，保证两路互不覆盖。模型专用的前置 workspace（如 GLM-5 prefill 的 FP8 反量化缓冲、DeepSeek V4 的 `SwaPrefillBuffer`）由模型层或 `bind_shared_workspace()` 自行持有，不占用此处的共享缓冲。
 - `get_backend(model_role, phase, logical_layer_id, microbatch_index)` 返回该层在该阶段与 microbatch 下的 backend，层在每次调用 attention 时查找。
-- `create_att_metadata_by_group(infer_state)` 在非 overlap 步对 `infer_state.att_state_role` 本阶段的每份 `AttConfig` 调用一次 `backend.create_att_metadata`，返回 `{att_config: att_metadata}`；overlap 步调用 `create_microbatch_overlap_att_metadata(infer_state, infer_state1)` 顺序构建两路 metadata。没有状态组的阶段返回空字典。
+- `create_att_metadata(infer_states)` 接收包含 1 或 2 个 `InferStateInfo` 的 tuple，在一次游标周期内对每个 microbatch 所属阶段与角色的每份 `AttConfig` 调用一次 `backend.create_att_metadata`，返回对应的 `{att_config: att_metadata}` tuple。没有状态组的阶段返回空字典。
 - `requires_cpu_cache_sync`：是否有任一角色登记的实现不能与 CPU cache 搬运在 GPU 上并行。
 
 `register_backends` 完成登记后不持有模型：
@@ -60,7 +60,7 @@ GQA 的声明和调用写在各模型的 layer infer 上。`LlamaTransformerLaye
 
 层的因果性（`causal`）在 `attention_config` 中写入 `AttConfig`。
 
-每步流程：`model._create_inferstate(model_input, microbatch_index=0, graph_mode=GraphMode.EAGER)` 填充请求字段（含 `att_state_manager` 与 `attention_backend_manager`）并调用 `init_some_extra_state` 生成索引张量；随后 `_prefill` / `_decode` 调用 `attention_backend_manager.create_att_metadata_by_group(infer_state)`，或 overlap 路径通过 `_attach_microbatch_overlap_att_metadata` 调用 `create_microbatch_overlap_att_metadata(infer_state0, infer_state1)` 生成本步 `infer_state.att_metadata`。`graph_mode`（`GraphMode.EAGER`、`CAPTURE`、`REPLAY`）保存在 `infer_state.graph_mode` 上，backend 据此准备 eager、捕获和 replay 步。只写 KV cache 的步骤（如 DSpark 的 KV-only `context_forward`）直接在模型层内投影并写入 KV，不调用 attention backend。
+每步流程：`model._create_inferstate(model_input, microbatch_index=0, graph_mode=GraphMode.EAGER)` 填充请求字段（含 `att_state_manager` 与 `attention_backend_manager`）并调用 `init_some_extra_state` 生成索引张量；随后 `_run_prefill` / `_run_decode` 调用 `attention_backend_manager.create_att_metadata(infer_states)`（统一处理 1 或 2 个 microbatch）生成本步各路 `infer_state.att_metadata`。`graph_mode`（`GraphMode.EAGER`、`CAPTURE`、`REPLAY`）保存在 `infer_state.graph_mode` 上，backend 据此准备 eager、捕获和 replay 步。只写 KV cache 的步骤（如 DSpark 的 KV-only `context_forward`）直接在模型层内投影并写入 KV，不调用 attention backend。
 
 ### 2.3 模型层直接调用 backend
 
@@ -110,7 +110,7 @@ MLA 的 prefill 与 decode 使用不同的 `AttConfig` 类型；GQA（`GQAAttCon
 需要跨步保存的标量和 CUDA graph 状态在构造时准备，保存在这一份 `(role, phase, microbatch_index, AttConfig)` 的 backend 实例上。`AttentionBackendManager` 管理两块共享缓冲：
 
 - `scratch` 缓冲：通过 `get_scratch_buffer_bytes()` 上报需求，manager 在 `init_shared_workspace()` 时取所有已登记实例的最大值分配一次。`create_att_metadata` 时 backend 调用 `scratch_tensor(nbytes=...)` 获取自己需要长度的前缀（同一 CUDA stream 上各步与 overlap microbatch 顺序执行，可安全复用）。FlashInfer 在此时用它建立并 plan wrapper，`forward` 只跑已经 plan 好的 wrapper；GQA 的大小来自启动参数 `flashinfer_workspace_size`，MLA 使用实现内的固定常量（不放入 `InferStateInfo` 或 `AttentionBuildInfo`）。不需要 `scratch` 的 backend 返回 `0`。
-- `reused` 缓冲：一步写一次、同组各层复用的共享数据（如 FA3 decode 页表、FlashInfer decode 页索引、DeepSeek V3.2 sparse MLA decode slot map）通过 `get_reused_buffer_bytes()` 上报单次大小，`create_att_metadata` 内调用 `alloc_reused_bytes(nbytes)` 向游标切分。进入一个 step 时，`create_att_metadata_by_group` 内部先重置游标；microbatch overlap 时走 `create_microbatch_overlap_att_metadata`，仅重置一次游标，使 microbatch 1 紧接 microbatch 0 往后切分互不覆盖。`reused` 总长度取各 `(role, phase)` 对齐 256 字节后求和的最大值。
+- `reused` 缓冲：一步写一次、同组各层复用的共享数据（如 FA3 decode 页表、FlashInfer decode 页索引、DeepSeek V3.2 sparse MLA decode slot map）通过 `get_reused_buffer_bytes()` 上报单次大小，`create_att_metadata` 内调用 `alloc_reused_bytes(nbytes)` 向游标切分。进入一个 step 时，`create_att_metadata` 内部先重置一次游标；传入两个 microbatch 时，microbatch 1 紧接 microbatch 0 往后切分互不覆盖。`reused` 总长度取各 `(role, phase)` 对齐 256 字节后求和的最大值。
 
 族的静态配置和一次调用的张量用 `Att`：具体类型是 `*AttConfig`、`*AttInputs`，字段是 `att_config`、`att_inputs`。一步里多个模型层共用的状态仍是 `AttentionMetadata`，字段是 `att_metadata`。`LayerAttentionConfig` 是模型层交出的 prefill 与 decode 那一对 `AttConfig`，本身不是 `AttConfig`。
 
@@ -210,7 +210,7 @@ main 与 MTP draft 模型（以及开启 overlap 时的 microbatch 0 与 1）各
 
 `AttConfig` 在 state 登记与标定加载之后、`init_runtime` 之前于 `_init_att_backend` 阶段通过 `attention_config(model)` 确定（所需的 head 数、量化模式与标定文件信息此时均已就绪）。
 
-每步由 `_create_inferstate` 生成基础 `InferStateInfo`，随后非 overlap 路径调用 `attention_backend_manager.create_att_metadata_by_group(infer_state)`、overlap 路径通过 `_attach_microbatch_overlap_att_metadata` 调用 `create_microbatch_overlap_att_metadata(infer_state0, infer_state1)`，将 `{att_config: att_metadata}` 写入各自的 `infer_state.att_metadata`。
+每步由 `_create_inferstate` 生成基础 `InferStateInfo`，随后调用 `attention_backend_manager.create_att_metadata(infer_states)` 将 `{att_config: att_metadata}` 写入各自的 `infer_state.att_metadata`。
 
 ## 7. CUDA Graph 时序
 

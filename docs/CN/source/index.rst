@@ -49,8 +49,10 @@ Lightllm 整合了众多的开源方案的优点，包括但不限于 FasterTran
    :caption: 部署教程
 
    DeepSeek R1 部署 <tutorial/deepseek_deployment>
+   DeepSeek-V4 NVFP4 KV <tutorial/nvfp4_v4>
    单机多进程 PD Master <tutorial/pd_master_multiprocess>
    FP8 KV 量化与校准 <tutorial/fp8_kv_quantization>
+   NVFP4 KV 缓存 <tutorial/nvfp4_kv>
    多级缓存部署 <tutorial/multi_level_cache_deployment>
    多模态部署 <tutorial/multimodal>
    奖励模型部署 <tutorial/reward_model>
@@ -85,6 +87,7 @@ Lightllm 整合了众多的开源方案的优点，包括但不限于 FasterTran
    架构介绍 <framework/framework>
    Attention Resources 架构设计 <framework/cache_manager_design>
    Attention Backend 架构设计 <framework/attention_backend_design>
+   双微批次计算与通信重叠 <framework/microbatch_overlap>
    token attention介绍 <framework/token_attention>
    峰值显存调度器介绍 <framework/router>
    

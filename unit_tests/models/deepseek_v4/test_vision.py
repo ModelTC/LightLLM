@@ -118,8 +118,9 @@ def test_tokenizer_spans_match_reference_blocks(reference_processor, prefix_len,
         prompt.extend([99] + [8] * text_gap)
         expected_ids.extend([8] * text_gap)
 
-    input_ids = tokenizer.encode(prompt, params)
-    assert input_ids == expected_ids
+    input_ids = tokenizer.expand_multimodal_token_ids(np.asarray(prompt, dtype=np.int64), params)
+    assert isinstance(input_ids, np.ndarray) and input_ids.dtype == np.int64
+    assert input_ids.tolist() == expected_ids
     assert [
         (image.token_id, image.token_num, image.start_index_in_embed_cache) for image in params.images
     ] == expected_cache

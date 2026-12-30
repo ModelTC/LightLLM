@@ -11,15 +11,13 @@ import hashlib
 import datetime
 import pickle
 import numpy as np
-from array import array
-from itertools import repeat
 from frozendict import frozendict
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 from typing import Literal, Union, List, Tuple, Dict, Optional, AsyncGenerator, Sequence
 from websockets import ClientConnection
 from fastapi import Request
-from ..tokenizer import get_tokenizer
+from ..tokenizer import encode_to_numpy, get_tokenizer
 from ..pd_io_struct import NodeRole, ObjType, PDDecodeNodeInfo
 from ..embed_cache.utils import get_shm_name_data, create_shm
 from ..multimodal_params import AudioItem, MultimodalParams, ImageItem
@@ -267,9 +265,17 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     self.cache_client.root.release(ids_to_release)
         return
 
-    def tokens(self, prompt, multimodal_params, sampling_params: SamplingParams, kwargs=None):
+    def tokens(
+        self,
+        prompt: Union[str, List[int], np.ndarray],
+        multimodal_params: MultimodalParams,
+        sampling_params: SamplingParams,
+        kwargs: Optional[Dict] = None,
+    ) -> int:
         kwargs = {} if kwargs is None else kwargs
-        prompt_ids = self.tokenizer.encode(prompt, None, **kwargs)
+        prompt_ids = (
+            encode_to_numpy(tokenizer=self.tokenizer, prompt=prompt, **kwargs) if isinstance(prompt, str) else prompt
+        )
         image_tokens = 0
         audio_tokens = 0
         audio_count = 0
@@ -282,7 +288,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
             audio_count += 1
             self.tokenizer.init_audioitem_extral_params(audio, multimodal_params, sampling_params)
             audio_tokens += self.tokenizer.get_audio_token_length(audio)
-        # Image boundaries are already in prompt_ids; expansion only inserts image tokens.
+        # 粗略估算总长度（纯文本 token 数 + 多模态 token 数，可能比实际展开略多少量占位符）
         return len(prompt_ids) + image_tokens + audio_tokens + audio_count
 
     async def loop_for_request(self):
@@ -324,22 +330,25 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
     def generate(
         self,
-        prompt: Union[str, Sequence[int], np.ndarray],
+        prompt: Union[str, List[int], np.ndarray],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
         pd_upload_websocket: ClientConnection = None,
         pd_event: asyncio.Event = None,
+        compiled_grammar: Optional[bytes] = None,
     ) -> AsyncGenerator[Tuple[int, str, dict, FinishStatus], None]:
         """客户端输出统一包裹 stop；P/D 节点和 TP slave 转发原始流。"""
-        generator = self._generate(prompt, sampling_params, multimodal_params, request, pd_upload_websocket, pd_event)
+        generator = self._generate(
+            prompt, sampling_params, multimodal_params, request, pd_upload_websocket, pd_event, compiled_grammar
+        )
         if self.pd_mode.is_normal() and not self.is_multinode_tp_slave:
             return wrap_stop_match_stream(self, generator, sampling_params, prompt)
         return generator
 
     async def _generate(
         self,
-        prompt: Union[str, Sequence[int], np.ndarray],
+        prompt: Union[str, List[int], np.ndarray],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -347,11 +356,18 @@ class HttpServerManager(HttpRlManagerHelper, object):
         pd_upload_websocket: ClientConnection = None,
         # 用于等待 pd_master 下发的交换信息
         pd_event: asyncio.Event = None,
+        compiled_grammar: Optional[bytes] = None,
     ) -> AsyncGenerator[Tuple[int, str, dict, FinishStatus], None]:
 
+        # 非 str / np.ndarray（预期为 list[int]）时直接原地强制转为 np.int64 数组，与 PD 等场景锁定一致
+        # TODO: np.asarray(..., dtype=np.int64) 会将 float、纯数字 str、bool 元素隐式强转为 int64，暂不做逐元素严格拦截
+        if not isinstance(prompt, (str, np.ndarray)):
+            prompt = np.asarray(prompt, dtype=np.int64)
+
         start_time = time.time()
-        # 在请求登记、编码和 PD 握手前获取语法；缓存未命中时先完成编译，避免后续流程等待或校验失败。
-        compiled_grammar = await sampling_params.get_compiled_grammar(self.output_grammar_compiler)
+        # P/D 节点和 TP 从节点只收到采样参数，需要在本地校验并取得语法。
+        if compiled_grammar is None:
+            compiled_grammar = await sampling_params.get_compiled_grammar(self.output_grammar_compiler)
         request_headers = request.headers if request is not None else {}
         group_request_id = self.alloc_req_id(sampling_params)
         audio_count = len(multimodal_params.audios) if multimodal_params is not None else 0
@@ -396,7 +412,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
             # 记录请求到达的相关信息
             await self._log_req_header(request_headers, group_request_id)
-            # encode
+            # encode（所有路径统一输出一维 int64 NumPy 数组）
             prompt_ids = await self._encode(prompt, multimodal_params, sampling_params)
             self._log_stage_timing(
                 group_request_id,
@@ -424,7 +440,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
                     f"pd prefill node upload group_req_id {group_request_id} prompt ids len : {len(prompt_ids)}"
                 )
                 await pd_upload_websocket.send(
-                    pickle.dumps((ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_request_id, array("q", prompt_ids)))
+                    pickle.dumps((ObjType.PD_UPLOAD_PREFILL_PROMPT_IDS, group_request_id, prompt_ids))
                 )
                 # 截止时间要盖住 Decode 拿到请求后的两段资源等待。两段各用一份预算，并且前后分开计时：
                 # _alloc_shm_req_indexes 先等共享请求槽，上限是 resource_wait_seconds；
@@ -480,33 +496,40 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 pd_node_resource_wait_timeout_seconds=sampling_params.pd_node_resource_wait_timeout_seconds,
             )
             req_objs: List[Req] = []
-            for i, req_index in enumerate(alloced_req_indexes):
-                req_obj = await self.shm_req_manager.async_get_req_obj_by_index(req_index)
-                req_obj.init(
-                    group_request_id + i,
-                    prompt_ids,
-                    sampling_params,
-                    self.tokenizer,
-                    chunked_prefill_size=self.args.chunked_prefill_size,
+            try:
+                for i, req_index in enumerate(alloced_req_indexes):
+                    req_obj = await self.shm_req_manager.async_get_req_obj_by_index(req_index)
+                    # 必须先收集对象：后续 init 或写入编译语法都可能抛异常，异常分支需据此归还引用。
+                    req_objs.append(req_obj)
+                    req_obj.init(
+                        group_request_id + i,
+                        prompt_ids,
+                        sampling_params,
+                        self.tokenizer,
+                        chunked_prefill_size=self.args.chunked_prefill_size,
+                    )
+                    # None 表示没有输出约束；有约束时需在转发 Router 前发布编译结果，供推理进程加载。
+                    if compiled_grammar is not None:
+                        req_obj.set_compiled_grammar(compiled_grammar)
+                self._log_stage_timing(
+                    group_request_id,
+                    start_time,
+                    "shm_req_init_done",
                 )
-                # None 表示没有输出约束；有约束时需在转发 Router 前发布编译结果，供推理进程加载。
-                if compiled_grammar is not None:
-                    req_obj.set_compiled_grammar(compiled_grammar)
-                req_objs.append(req_obj)
-            self._log_stage_timing(
-                group_request_id,
-                start_time,
-                "shm_req_init_done",
-            )
 
-            logger.debug(
-                f"alloc shm_req for req_id {group_request_id}, "
-                f"shm_req num: {sampling_params.n} details (req_id, index_in_shm_mem):  "
-                f"{[(req_obj.request_id, req_obj.index_in_shm_mem) for req_obj in req_objs]}"
-            )
+                logger.debug(
+                    f"alloc shm_req for req_id {group_request_id}, "
+                    f"shm_req num: {sampling_params.n} details (req_id, index_in_shm_mem):  "
+                    f"{[(req_obj.request_id, req_obj.index_in_shm_mem) for req_obj in req_objs]}"
+                )
 
-            req_status = ReqStatus(group_request_id, multimodal_params, req_objs, start_time)
-            self.req_id_to_out_inf[group_request_id] = req_status
+                req_status = ReqStatus(group_request_id, multimodal_params, req_objs, start_time)
+                self.req_id_to_out_inf[group_request_id] = req_status
+            except BaseException:
+                await self._release_unregistered_shm_reqs(alloced_req_indexes, req_objs)
+                raise
+            # 序列化语法产物可能达数十至数百 MiB；上方已写入 SHM，此处断开引用避免流式输出期间滞留在协程帧中
+            compiled_grammar = None
             # RL：请求已登记到 req_id_to_out_inf 并即将转发下游，从 admission gate
             # 注销，避免 pause 统计里仍把它算作“等待准入”的 pending 请求。
             if self.rl_controller is not None:
@@ -629,6 +652,16 @@ class HttpServerManager(HttpRlManagerHelper, object):
             alloced_req_indexes = await self.shm_req_manager.async_alloc_req_indexes(req_num)
         return alloced_req_indexes
 
+    async def _release_unregistered_shm_reqs(
+        self,
+        alloced_req_indexes: List[int],
+        req_objs: List[Req],
+    ) -> None:
+        for obj in req_objs:
+            await self.shm_req_manager.async_put_back_req_obj(obj)
+        for req_index in alloced_req_indexes:
+            await self.shm_req_manager.async_release_req_index(req_index)
+
     async def _log_req_header(self, request_headers, group_request_id: int):
         x_request_id = request_headers.get("X-Request-Id", "")
         x_session_id = request_headers.get("X-Session-Id", "")
@@ -643,74 +676,58 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
     async def _encode(
         self,
-        prompt: Union[str, Sequence[int], np.ndarray],
+        prompt: Union[str, np.ndarray],
         multimodal_params: MultimodalParams,
         sampling_params: SamplingParams,
-    ):
+    ) -> np.ndarray:
+        # 入口统一校验：仅接受 str 或一维 np.int64 数组
+        is_valid_array = isinstance(prompt, np.ndarray) and prompt.ndim == 1 and prompt.dtype == np.int64
+        if not isinstance(prompt, str) and not is_valid_array:
+            raise InvalidRequestError("The input prompt must be a string or a one-dimensional int64 array.")
+
+        # PD Decode 节点直接透传上游已展开的预分词数组（可能含虚拟多模态 token ID）
+        if self.pd_mode.is_D() and isinstance(prompt, np.ndarray):
+            return prompt
+
+        # 阶段 1：统一获取一维 int64 文本 token 数组
         if isinstance(prompt, str):
-            # pre-verify prompt length
-            # The average character length per token is always less than 8
-            # TODO: automatically calculate the average character length per token
+            # 预先校验字符长度，单 token 平均字符数通常小于 8
+            # TODO: 根据词表自动估算平均每 token 字符数
             max_prompt_chars = self.max_req_total_len * 8
             if len(prompt) > max_prompt_chars:
                 raise InvalidRequestError(
                     f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
                     f"the request is rejected before tokenization."
                 )
-
-            if self.enable_multimodal:
-                multimodal_params.verify_resource_limits()
-                await self._alloc_multimodal_resources(multimodal_params, sampling_params)
-                prompt_ids = await asyncio.to_thread(
-                    self.tokenizer.encode,
-                    prompt,
-                    multimodal_params,
-                    add_special_tokens=sampling_params.add_special_tokens,
-                )
-            else:
-                prompt_ids = await asyncio.to_thread(
-                    self.tokenizer.encode,
-                    prompt,
-                    add_special_tokens=sampling_params.add_special_tokens,
-                )
-
-            if self.args.detail_log:
-                logger.debug(
-                    f"req_id: {sampling_params.group_request_id} prompt: {prompt}\n"
-                    f"samplingparmas: {sampling_params.to_dict()}\n"
-                    f"token_ids: {prompt_ids}"
-                )
-            return prompt_ids
-
-        if isinstance(prompt, np.ndarray):
-            if self.pd_mode.is_D() and prompt.ndim == 1 and prompt.dtype == np.int64:
-                return prompt
-            raise InvalidRequestError("PD Decode prompt arrays must be one-dimensional int64 arrays.")
-
-        # 这里的校验对多模态不是很充分, to do
-        if all(map(isinstance, prompt, repeat(int))):
-            if not self.enable_multimodal and self.pd_mode.is_P_or_NORMAL():
-                if all(e < self.vocab_size for e in prompt):
-                    return prompt
-                else:
-                    raise InvalidRequestError("The input contains token IDs outside the model vocabulary.")
-            else:
-                if self.enable_multimodal and self.pd_mode.is_P_or_NORMAL():
-                    multimodal_params.verify_resource_limits()
-                    await self._alloc_multimodal_resources(multimodal_params, sampling_params)
-                    # prompt 已是 List[int]（预分词），但仍可能携带 images/audios。
-                    # 多模态 tokenizer.encode 不会对 int 再做文本分词，而是在已有 ids 上
-                    # 展开 image/audio 占位 token（如 <img></img> -> 连续 token_id）。
-                    # 因此，这里需要再次调用 tokenizer.encode 来展开 image/audio 占位 token。
-                    return self.tokenizer.encode(
-                        prompt,
-                        multimodal_params,
-                        add_special_tokens=sampling_params.add_special_tokens,
-                    )
-                return prompt
+            prompt_ids = await asyncio.to_thread(
+                encode_to_numpy,
+                tokenizer=self.tokenizer,
+                prompt=prompt,
+                add_special_tokens=sampling_params.add_special_tokens,
+            )
         else:
-            raise InvalidRequestError("The input prompt must be a string or a list of token IDs.")
-        return
+            prompt_ids = prompt
+            # 预分词输入在多模态展开前均应位于模型基础词表范围内，防止负 ID 触发 detokenizer 崩溃或越界伪造缓存 ID
+            if prompt_ids.size > 0:
+                if int(prompt_ids.min()) < 0 or int(prompt_ids.max()) >= self.vocab_size:
+                    raise InvalidRequestError("The input contains token IDs outside the model vocabulary.")
+
+        # 阶段 2：多模态模式下分配资源并扩展虚拟 token ID（唯一扩展入口）
+        if self.enable_multimodal and self.pd_mode.is_P_or_NORMAL():
+            multimodal_params.verify_resource_limits()
+            await self._alloc_multimodal_resources(multimodal_params, sampling_params)
+            prompt_ids = self.tokenizer.expand_multimodal_token_ids(
+                prompt_ids=prompt_ids,
+                multimodal_params=multimodal_params,
+            )
+
+        if isinstance(prompt, str) and self.args.detail_log:
+            logger.debug(
+                f"req_id: {sampling_params.group_request_id} prompt: {prompt}\n"
+                f"samplingparmas: {sampling_params.to_dict()}\n"
+                f"token_ids: {prompt_ids}"
+            )
+        return prompt_ids
 
     def get_real_supported_max_req_total_len(self):
         # 得到系统真正能支持的最大长度，同时收到启动参数中模型支持长度的限制，也收到token容量的限制。
@@ -769,7 +786,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
     async def transfer_to_next_module_or_node(
         self,
-        prompt: str,
+        prompt: Union[str, np.ndarray],
         sampling_params: SamplingParams,
         original_multimodal_params: MultimodalParams,
         group_req_objs: Optional[GroupReqObjs] = None,
@@ -857,7 +874,19 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 pass
 
             # 多机 TP slave 只跟随 master 执行，不能独立判定超时并中止请求。
-            if is_first_token and not self.is_multinode_tp_slave and req_status.has_timed_out_waiting_for_inference():
+            # handle_loop 把输出（含终态 token）搬进 out_token_info_list 后，out_tokens_queue
+            # 即为空；若此时 detoken 已置 can_released_mark 且推理侧已归还引用计数，
+            # recycle_resource_loop 可能在当前协程消费首 token（is_first_token 仍为 True）前
+            # 就回收该共享请求槽。随后新请求复用此槽会重置 infer_start_time=0 并写入自己的
+            # router_arrival_time 与超时配置；当等待超时设为 0（或极小值）或事件循环严重卡顿时，
+            # 若仍调用 has_timed_out_waiting_for_inference()，会误读新请求状态并对已有打包输出的
+            # 请求错抛 ServerBusyError。因此已有输出时不再依据共享槽判定等待推理超时。
+            if (
+                is_first_token
+                and not req_status.out_token_info_list
+                and not self.is_multinode_tp_slave
+                and req_status.has_timed_out_waiting_for_inference()
+            ):
                 resource_wait_timeout_seconds = sampling_params.pd_node_resource_wait_timeout_seconds
                 raise ServerBusyError(
                     f"PD {self.args.run_mode} node is busy: request did not enter inference "

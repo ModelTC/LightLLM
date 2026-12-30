@@ -1,4 +1,5 @@
 import inspect
+import os
 import time
 import base64
 import httpx
@@ -85,23 +86,55 @@ async def fetch_resource(url, request: Request, timeout, proxy=None):
     if cached is not None:
         return cached
 
+    max_retries = max(0, int(os.getenv("LIGHTLLM_REQUEST_RETRIES", "1")))
     start_time = time.time()
     client = _get_xhttp_client(proxy)
-    async with client.stream("GET", url, timeout=timeout) as response:
-        response.raise_for_status()
-        ans_bytes = []
-        async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
-            if request is not None and await request.is_disconnected():
-                await response.aclose()
-                raise ClientDisconnected(reason=f"client disconnected during download of {url}")
-            ans_bytes.append(chunk)
-            # 接收的数据不能大于128M
-            if len(ans_bytes) > 128:
-                raise Exception(f"url {url} recv data is too big")
 
-    content = b"".join(ans_bytes)
+    for attempt in range(max_retries + 1):
+        try:
+            content = await _download_once(client, url, request, timeout)
+            break
+        except (
+            httpx.HTTPStatusError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.ReadError,
+            httpx.RemoteProtocolError,
+        ) as exc:
+            non_retryable = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code not in {
+                429,
+                500,
+                502,
+                503,
+                504,
+            }
+            if attempt >= max_retries or non_retryable:
+                raise
+            if request is not None and await request.is_disconnected():
+                raise ClientDisconnected(reason=f"client disconnected before download retry of {url}")
+            logger.warning(
+                "Resource download failed with %r, retry %d/%d",
+                exc,
+                attempt + 1,
+                max_retries,
+            )
+
     end_time = time.time()
     cost_time = end_time - start_time
     logger.info(f"Download url {url} resource cost time: {cost_time} seconds")
     URL_RESOURCE_POOL.put(url, proxy, content)
     return content
+
+
+async def _download_once(client, url, request: Request, timeout) -> bytes:
+    async with client.stream("GET", url, timeout=timeout) as response:
+        response.raise_for_status()
+        chunks = []
+        async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
+            if request is not None and await request.is_disconnected():
+                raise ClientDisconnected(reason=f"client disconnected during download of {url}")
+            chunks.append(chunk)
+            # 接收的数据不能大于128M
+            if len(chunks) > 128:
+                raise Exception(f"url {url} recv data is too big")
+        return b"".join(chunks)

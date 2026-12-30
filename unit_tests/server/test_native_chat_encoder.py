@@ -1,6 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
@@ -96,13 +97,18 @@ def test_native_image_placeholder_expands_to_virtual_token_ids(native_tokenizer,
 
     manager = HttpServerManager.__new__(HttpServerManager)
     manager.tokenizer, manager.pd_mode, manager.enable_multimodal = tokenizer, NodeRole.NORMAL, True
+    manager.vocab_size = len(native_tokenizer.tokenizer)
     manager.args = SimpleNamespace(max_image_token_count=4)
     manager._alloc_multimodal_resources = allocate
     sampling_params = SamplingParams()
-    assert manager.tokens(prompt, multimodal, sampling_params) == len(prompt) + 1
-    actual = asyncio.run(manager._encode(prompt, multimodal, sampling_params))
+    # tokens() 对预分词输入不再重跑 encode，按原长度直接叠加图像扩展长度估算
+    assert manager.tokens(prompt, multimodal, sampling_params) == len(prompt) + 2
+    actual = asyncio.run(manager._encode(np.asarray(prompt, dtype=np.int64), multimodal, sampling_params))
     slot = prompt.index(ids["image_token_id"])
-    assert actual == prompt[:slot] + [MULTIMODAL_TOKEN_ID_START, MULTIMODAL_TOKEN_ID_START + 1] + prompt[slot + 1 :]
+    assert (
+        actual.tolist()
+        == prompt[:slot] + [MULTIMODAL_TOKEN_ID_START, MULTIMODAL_TOKEN_ID_START + 1] + prompt[slot + 1 :]
+    )
 
 
 def test_custom_jinja_template_controls_thinking(native_tokenizer, tmp_path):

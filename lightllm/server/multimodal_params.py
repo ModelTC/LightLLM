@@ -47,9 +47,7 @@ class AudioItem:
 
         try:
             if self._type == "url":
-                timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
-                proxy = os.getenv("REQUEST_PROXY", None)
-                audio_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
+                audio_data = await _fetch_url_bytes(self._data, request)
             elif self._type == "base64":
                 audio_data = base64.b64decode(self._data)
             else:
@@ -147,9 +145,7 @@ class ImageItem:
 
         try:
             if self._type == "url":
-                timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
-                proxy = os.getenv("REQUEST_PROXY", None)
-                img_data = await fetch_resource(self._data, request, timeout=timeout, proxy=proxy)
+                img_data = await _fetch_url_bytes(self._data, request)
             elif self._type == "base64":
                 img_data = base64.b64decode(self._data)
             elif self._type == "image_size":
@@ -348,3 +344,9 @@ def _resize_image_dimensions_if_needed(src_w: int, src_h: int, max_image_pixels:
 
     assert new_w > 0 and new_h > 0, "resized image dimensions must be positive"
     return new_w, new_h
+
+
+async def _fetch_url_bytes(url: str, request: Request) -> bytes:
+    timeout = float(os.getenv("REQUEST_TIMEOUT", "15"))
+    proxy = os.getenv("REQUEST_PROXY", None)
+    return await fetch_resource(url, request, timeout=timeout, proxy=proxy)

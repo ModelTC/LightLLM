@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -212,13 +213,13 @@ def test_full_attention_gpu_restore_stays_outside_image(
     assert not any(start < gpu_end < end for start, end in req.mm_input_spans)
     assert radix_cache.get_refed_tokens_num() == gpu_end
 
-    hashes = compute_token_list_hash(source, 256)
+    hashes = compute_token_list_hash(np.asarray(source, dtype=np.int64), 256)
     client = cpu_cache_factory(CpuKVCacheMeta(len(hashes), 4096))
     pages, _ = client.allocate_pages(hashes, False)
     client.update_pages_status_to_ready(pages)
     manager = MultiLevelKVCacheManager.__new__(MultiLevelKVCacheManager)
     manager.cpu_cache_client = client
-    matched = manager._cpu_cache_match(compute_token_list_hash(query, 256))
+    matched = manager._cpu_cache_match(compute_token_list_hash(np.asarray(query, dtype=np.int64), 256))
     assert len(matched) * 256 == cpu_end
     # The page containing the image tail also contains the differing text.
     assert any(start < cpu_end < end for start, end in req.mm_input_spans) == same_image

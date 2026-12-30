@@ -640,16 +640,22 @@ def test_layer_group_replays_through_cuda_graph(start_args, overlap, rows_per_re
             return s0, s1
 
         s0, s1 = pair(steps[0], steps[1], capture=True)
-        graph.capture_decode(lambda left, right: (mbs[0].forward(left), mbs[1].forward(right)), s0, s1)
+        graph.capture_decode(
+            lambda infer_states: (mbs[0].forward(infer_states[0]), mbs[1].forward(infer_states[1])),
+            (s0, s1),
+        )
         for lengths0, lengths1 in [(steps[1], steps[2]), (steps[2], steps[0])]:
-            out0, out1 = graph.replay(*pair(lengths0, lengths1, replay=True))
+            out0, out1 = graph.replay(pair(lengths0, lengths1, replay=True))
             mbs[0].check(out0, lengths0)
             mbs[1].check(out1, lengths1)
     else:
         mb = mbs[0]
-        graph.capture_decode(mb.forward, mb.state(steps[0], 0, capture=True))
+        graph.capture_decode(
+            lambda infer_states: (mb.forward(infer_states[0]),),
+            (mb.state(steps[0], 0, capture=True),),
+        )
         for lengths in steps[1:] + steps[:1]:
-            mb.check(graph.replay(mb.state(lengths, 0, replay=True)), lengths)
+            mb.check(graph.replay((mb.state(lengths, 0, replay=True),))[0], lengths)
 
 
 # Dynamic verify steps of 6 rows and up to 3 rows per request: (b_req_idx, b_seq_len). After the captured
@@ -680,13 +686,13 @@ def test_layer_group_replays_dynamic_verify_layout_through_cuda_graph(start_args
         _, k, v = make_cache(2, torch.bfloat16, seed=8)
         k_ref, v_ref, kv_scales, tol = k, v, None, 0.02
 
-    def forward(state):
-        return runner.run_gqa(state, q, k, v, kv_scales=kv_scales)
+    def forward(infer_states):
+        return (runner.run_gqa(infer_states[0], q, k, v, kv_scales=kv_scales),)
 
     graph = CudaGraph(6, 6, 6, max_batch_size=6, max_len_in_batch=512)
-    graph.capture_decode(forward, _decode_state(runner, token_map, *DYNAMIC_STEPS[0], capture=True))
+    graph.capture_decode(forward, (_decode_state(runner, token_map, *DYNAMIC_STEPS[0], capture=True),))
     for req_ids, lengths in DYNAMIC_STEPS[1:]:
-        out = graph.replay(_decode_state(runner, token_map, req_ids, lengths, replay=True))
+        (out,) = graph.replay((_decode_state(runner, token_map, req_ids, lengths, replay=True),))
         q_ref = fp8_round_q(q, 2, decode_groups(req_ids, 3, True)) if fp8 else q
         expected = reference(q_ref, k_ref, v_ref, token_map, decode_rows(req_ids, lengths, True))
         keep = [i for i, r in enumerate(req_ids) if r != PAD]

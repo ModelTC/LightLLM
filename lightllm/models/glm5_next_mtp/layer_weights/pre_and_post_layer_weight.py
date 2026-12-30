@@ -1,6 +1,14 @@
 from lightllm.common.basemodel import PreAndPostLayerWeight
 from lightllm.common.basemodel.layer_weights.meta_weights import RMSNormWeight, ROWMMWeight
-from lightllm.models.glm5_next.layer_weights.pre_and_post_layer_weight import add_language_model_aliases
+
+
+def add_language_model_aliases(weights: dict) -> None:
+    """Expose GLM's nested language-model keys under LightLLM names."""
+
+    prefix = "model.language_model."
+    for name in list(weights):
+        if name.startswith(prefix):
+            weights.setdefault("model." + name[len(prefix) :], weights[name])
 
 
 class Glm5NextMTPPreAndPostLayerWeight(PreAndPostLayerWeight):

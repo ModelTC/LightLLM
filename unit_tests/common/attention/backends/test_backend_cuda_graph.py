@@ -128,6 +128,24 @@ def flashinfer_gqa():
     return ready(FlashInferGQADecodeBackend, gqa_config(), page_size=1)
 
 
+def nvfp4_cx_swa():
+    from lightllm.common.attention.backend.backends.cx_swa import NVFP4CxSWAAttConfig
+    from lightllm.common.attention.backend.backends.cx_swa.nvfp4_fa3_decode import NVFP4CxSWADecodeBackend
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("NVFP4 CxSWA requires Hopper FA3")
+    config = NVFP4CxSWAAttConfig(
+        num_heads=16,
+        v_head_dim=512,
+        softmax_scale=0.0625,
+        dtype=torch.bfloat16,
+        compress_ratio=4,
+        index_topk=512,
+        has_sinks=True,
+    )
+    return ready(backend_cls=NVFP4CxSWADecodeBackend, att_config=config)
+
+
 def flashinfer_mla():
     pytest.importorskip("flashinfer")
     from lightllm.common.attention.backend.backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
@@ -170,6 +188,31 @@ def fa3_sparse_mla():
     return ready(RopeFA3SparseMLADecodeBackend, RopeSparseMLAAttConfig(**MLA_DECODE, topk=64))
 
 
+def nvfp4_triton_gqa():
+    from lightllm.common.attention.backend.backends.gqa import gqa_att_config
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.triton_decode import NVFP4TritonDecodeBackend
+
+    if torch.cuda.get_device_capability() < (8, 9) or torch.version.hip:
+        pytest.skip("NVFP4 requires E4M3 conversion")
+    config = gqa_att_config(num_heads=8, num_kv_heads=2, head_dim=128, dtype=torch.bfloat16, llm_kv_type="nvfp4kv")
+    return ready(NVFP4TritonDecodeBackend, config)
+
+
+def nvfp4_flashinfer_gqa():
+    from lightllm.common.attention.backend.backends.gqa import gqa_att_config
+    from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4.flashinfer_decode import NVFP4FlashInferDecodeBackend
+
+    pytest.importorskip("flashinfer")
+    if (
+        torch.version.hip
+        or torch.cuda.get_device_capability() < (8, 9)
+        or torch.cuda.get_device_capability() == (10, 7)
+    ):
+        pytest.skip("NVFP4 FlashInfer unavailable")
+    config = gqa_att_config(num_heads=8, num_kv_heads=2, head_dim=128, dtype=torch.bfloat16, llm_kv_type="nvfp4kv")
+    return ready(NVFP4FlashInferDecodeBackend, config, page_size=1)
+
+
 def recurrent(replay):
     def factory():
         from lightllm.common.attention.backend.backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
@@ -200,6 +243,8 @@ def recurrent(replay):
 # Hints select kernel configs or bound nothing a replay reads: kernels read actual lengths on the GPU.
 # FlashInfer page-index buffers are valid only up to their indptr's last entry.
 CASES = {
+    "nvfp4_triton_gqa": (nvfp4_triton_gqa, list(LAYOUTS), no_extra, set()),
+    "nvfp4_flashinfer_gqa": (nvfp4_flashinfer_gqa, ["one_row"], no_extra, set()),
     "triton_gqa": (
         triton_gqa,
         ["one_row", "fixed_rows", "dynamic_rows"],
@@ -228,6 +273,7 @@ CASES = {
     "triton_mla": (triton_mla, ["one_row"], no_extra, set()),
     "flashinfer_mla": (flashinfer_mla, ["one_row"], no_extra, set()),
     "fa3_sparse_mla": (fa3_sparse_mla, ["one_row"], no_extra, set()),
+    "nvfp4_cx_swa": (nvfp4_cx_swa, list(LAYOUTS), no_extra, set()),
     "gdn_native": (
         recurrent(False),
         ["one_row", "fixed_rows", "dynamic_rows"],

@@ -1,6 +1,10 @@
 import json
 import os
-from typing import Any, Dict, Optional, List
+from typing import TYPE_CHECKING, Any, Dict, Optional, List
+
+if TYPE_CHECKING:
+    from lightllm.server.core.objs.start_args_type import StartArgs
+
 from functools import lru_cache
 from .envs_utils import get_env_start_args, cpu_cache_need_store_bounded_state
 from lightllm.utils.log_utils import init_logger
@@ -21,6 +25,16 @@ def get_generation_config_dict(model_path: str) -> Dict[str, Any]:
     if get_model_type(model_path) in ("deepseek_v4", "deepseek_v41"):
         return {key: value for key, value in generation_cfg.to_diff_dict().items() if value is not None}
     return generation_cfg.to_dict()
+
+
+def validate_kv_cache_config(args: "StartArgs") -> None:
+    """Validate dynamic KV encoding once the model's compute dtype is resolved."""
+    if args.llm_kv_type != "nvfp4kv":
+        return
+    if args.kv_quant_calibration_config_path is not None:
+        raise ValueError("nvfp4kv uses dynamic scales and does not accept a calibration file")
+    if args.data_type not in ("bf16", "bfloat16", "fp16", "float16"):
+        raise ValueError("nvfp4kv requires float16 or bfloat16")
 
 
 def auto_set_page_size(args) -> None:

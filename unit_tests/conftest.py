@@ -53,6 +53,22 @@ def runtime_start_args(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
+def cpu_rope(monkeypatch):
+    """Construct inference layers with CPU tables and no GPU worker."""
+    import torch
+
+    from lightllm.common.rope.rope import _RopeBase
+
+    init_rope = _RopeBase.__init__
+
+    def init_cpu_rope(self, config, dtype, device="cpu"):
+        init_rope(self, config, dtype=dtype, device="cpu")
+
+    monkeypatch.setattr("lightllm.utils.envs_utils.get_llm_data_type", lambda: torch.float32)
+    monkeypatch.setattr(_RopeBase, "__init__", init_cpu_rope)
+
+
+@pytest.fixture
 def kv_allocator_environment(monkeypatch: pytest.MonkeyPatch):
     """Provide a service identity and reclaim the allocator's real shared counters."""
     from lightllm.common.attention.state import AttentionStateManager

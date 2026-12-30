@@ -1,5 +1,6 @@
-import torch
+from typing import Sequence
 
+import torch
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput
 from lightllm.models.llama.model import LlamaTpPartModel
@@ -39,8 +40,6 @@ class Qwen3DFlashModel(LlamaTpPartModel):
         self.config["block_size"] = self.args.mtp_step
 
     def _init_custom(self):
-        self._cos_cached = self.main_model._cos_cached
-        self._sin_cached = self.main_model._sin_cached
         self.block_size = int(self.config["block_size"])
         self.mask_token_id = int(self.config["mask_token_id"])
 
@@ -67,9 +66,11 @@ class Qwen3DFlashModel(LlamaTpPartModel):
             for i in range(self.config["n_layer"])
         ]
 
-    def _decode(self, model_input: ModelInput) -> ModelOutput:
+    def _run_decode(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
+        assert len(model_inputs) == 1
+        model_input = model_inputs[0]
         if model_input.mtp_draft_input_hiddens is None:
-            return super()._decode(model_input)
+            return super()._run_decode(model_inputs)
 
         assert model_input.mtp_draft_input_hiddens.shape[0] == model_input.batch_size
 
@@ -77,11 +78,9 @@ class Qwen3DFlashModel(LlamaTpPartModel):
         # committed to the draft cache. Project those rows and write their KV
         # directly: no token embedding, attention state, or draft logits are
         # needed for this half of the parallel-block proposal.
-        position_ids = model_input.b_seq_len - 1
         infer_state = self.infer_state_class()
         infer_state.mtp_draft_input_hiddens = model_input.mtp_draft_input_hiddens
-        infer_state.position_cos = torch.index_select(self._cos_cached, 0, position_ids)
-        infer_state.position_sin = torch.index_select(self._sin_cached, 0, position_ids)
+        infer_state.position_ids = model_input.b_seq_len - 1
         infer_state.att_state_manager = self.att_state_manager
         infer_state.att_state_role = self.att_state_role
         infer_state.is_draft_model = True
@@ -93,7 +92,7 @@ class Qwen3DFlashModel(LlamaTpPartModel):
         for layer, layer_weight in zip(self.layers_infer, self.trans_layers_weight):
             hidden = layer.context_forward(hidden, infer_state, layer_weight)
 
-        return ModelOutput(logits=hidden.new_empty((model_input.batch_size, 1)))
+        return [ModelOutput(logits=hidden.new_empty((model_input.batch_size, 1)))]
 
     def _gen_special_model_input(self, token_num: int):
         return {"mtp_draft_input_hiddens": None}

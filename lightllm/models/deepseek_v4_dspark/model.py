@@ -1,6 +1,6 @@
 import gc
 import os
-from typing import List
+from typing import List, Sequence
 
 import torch
 from safetensors import safe_open
@@ -139,29 +139,21 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         ]
 
     def _init_custom(self):
-        self._freqs_cis_sliding = self.main_model._freqs_cis_sliding
-        self._freqs_cis_compress = self.main_model._freqs_cis_compress
-        self._cos_cached_sliding = self.main_model._cos_cached_sliding
-        self._sin_cached_sliding = self.main_model._sin_cached_sliding
-        self._cos_cached_compress = self.main_model._cos_cached_compress
-        self._sin_cached_compress = self.main_model._sin_cached_compress
         self.dsv4_workspace = self.main_model.dsv4_workspace
         self.swa_prefill_buffer = self.main_model.swa_prefill_buffer
         self.block_size = int(self.config["block_size"])
         self.mask_token_id = self.config["dspark_noise_token_id"]
-        for layer in self.layers_infer:
-            layer.freqs_cis = self._freqs_cis_sliding
-            layer.cos_compress_table = self._cos_cached_compress
-            layer.sin_compress_table = self._sin_cached_compress
         self.layers_infer[0].context_wkv_weight = self.context_wkv_weight
 
-    def _decode(self, model_input: ModelInput) -> ModelOutput:
+    def _run_decode(self, model_inputs: Sequence[ModelInput]) -> list[ModelOutput]:
+        assert len(model_inputs) == 1
+        model_input = model_inputs[0]
         if model_input.mtp_draft_input_hiddens is None:
-            return super()._decode(model_input)
+            return super()._run_decode(model_inputs)
         # KV-only commits have no collectives. Empty DP ranks only participate
         # in the subsequent full draft proposal, through the ordinary padding.
         if model_input.batch_size == 0:
-            return ModelOutput(logits=model_input.mtp_draft_input_hiddens.new_empty((0, 1)))
+            return [ModelOutput(logits=model_input.mtp_draft_input_hiddens.new_empty((0, 1)))]
 
         assert model_input.mtp_draft_input_hiddens.shape[0] == model_input.batch_size
         # The stages only write their KV cache here, so this step does not ask for attention metadata.
@@ -170,7 +162,7 @@ class DeepseekV4DSparkModel(DeepseekV4TpPartModel):
         hidden = self.pre_infer.context_forward(None, infer_state, self.pre_post_weight)
         for layer, layer_weight in zip(self.layers_infer, self.trans_layers_weight):
             hidden = layer.context_forward(hidden, infer_state, layer_weight)
-        return ModelOutput(logits=hidden.new_empty((model_input.batch_size, 1)))
+        return [ModelOutput(logits=hidden.new_empty((model_input.batch_size, 1)))]
 
     def _gen_special_model_input(self, token_num: int):
         assert token_num % self.block_size == 0

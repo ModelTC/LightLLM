@@ -12,8 +12,9 @@
 # limitations under the License.
 
 import re
+from collections import deque
 from dataclasses import dataclass
-from typing import Iterator, List, Tuple, Dict, Optional, Type
+from typing import Iterator, List, Tuple, Dict, Optional, Set, Type
 
 from lightllm.utils.config_utils import get_token_id
 
@@ -599,11 +600,37 @@ class BaseReasoningFormatDetector:
 
         self._buffer = ""
         self.stripped_think_start = False
+        self.reasoning_tokens = 0
+        self._counting_reasoning = False
+        self._think_end_token_id: Optional[int] = None
 
     @property
     def grammar_start_token(self) -> str:
         """Generated delimiter after which the final answer's grammar applies."""
         return self.think_end_token
+
+    def init_reasoning_token_count(self, requested_force_reasoning: Optional[bool]) -> None:
+        """Initialize reasoning token counting state for this detector."""
+        self.reasoning_tokens = 0
+        self._counting_reasoning = self._in_reasoning or requested_force_reasoning is True
+        self._think_end_token_id = get_token_id(self.think_end_token)
+
+    def update_reasoning_token_count(self, token_id: int, token_text: str = "") -> None:
+        """Count one generated token until the reasoning closing delimiter."""
+        if not self._counting_reasoning:
+            return
+        if token_id == self._think_end_token_id:
+            self._counting_reasoning = False
+        else:
+            self.reasoning_tokens += 1
+
+    def record_non_stream_token(self, text: str, token_id: Optional[int] = None) -> None:
+        """Record one token during non-streaming generation if the detector uses token IDs."""
+        return
+
+    def finalize_non_stream(self, fallback_text: str) -> StreamingParseResult:
+        """Return the final non-streaming parse result from recorded tokens or fallback text."""
+        return self.detect_and_parse(fallback_text)
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         """
@@ -645,7 +672,7 @@ class BaseReasoningFormatDetector:
         else:
             return StreamingParseResult(normal_text=remaining)
 
-    def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+    def parse_streaming_increment(self, new_text: str, token_id: Optional[int] = None) -> StreamingParseResult:
         """
         Streaming incremental parsing for reasoning content.
         Handles partial reasoning tags and content.
@@ -756,6 +783,269 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         )
 
 
+class DeepSeekV4ReasoningDetector(BaseReasoningFormatDetector):
+    """Detector for DeepSeek V4/V4.1 where a line-start DSML block can end reasoning without </think>."""
+
+    _DSML_TOKEN = "\uff5cDSML\uff5c"
+    _TOOL_START_TOKENS = (f"<{_DSML_TOKEN}tool_calls>", f"<{_DSML_TOKEN} calls>")
+
+    def __init__(self, stream_reasoning: bool = True, force_reasoning: bool = False):
+        super().__init__(
+            think_start_token="<think>",
+            think_end_token="</think>",
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+        )
+        self._reasoning_line_start = True
+        self._think_end_token_id = self._resolve_token_id(self.think_end_token)
+        self._dsml_token_id = self._resolve_token_id(self._DSML_TOKEN)
+        self._token_id_capable = (
+            self._think_end_token_id is not None
+            and self._dsml_token_id is not None
+            and self._think_end_token_id != self._dsml_token_id
+        )
+        # Buffer offsets corresponding to genuine special token IDs.
+        self._special_think_end_offsets: Set[int] = set()
+        self._special_dsml_offsets: Set[int] = set()
+        self._using_token_ids = False
+        # Track recent token spans so multi-token implicit DSML openers stop counting at the opener start.
+        self._tool_token_window: deque = deque()
+        self._tool_window_line_start = True
+        self._has_non_stream_tokens = False
+        self._non_stream_reasoning: List[str] = []
+        self._non_stream_normal: List[str] = []
+
+    def init_reasoning_token_count(self, requested_force_reasoning: Optional[bool]) -> None:
+        self.reasoning_tokens = 0
+        self._counting_reasoning = self._in_reasoning or requested_force_reasoning is True
+        self._tool_token_window.clear()
+        self._tool_window_line_start = True
+
+    def update_reasoning_token_count(self, token_id: int, token_text: str = "") -> None:
+        if not self._counting_reasoning:
+            return
+
+        if token_id == self._think_end_token_id:
+            self._counting_reasoning = False
+            return
+
+        if token_text:
+            dsml_offset: Optional[int] = None
+            if self._token_id_capable and token_id == self._dsml_token_id and token_text.endswith(self._DSML_TOKEN):
+                dsml_offset = len(token_text) - len(self._DSML_TOKEN)
+            self._tool_token_window.append((token_text, self.reasoning_tokens, dsml_offset))
+            window = "".join(part for part, _, _ in self._tool_token_window)
+            special_offsets: Optional[Set[int]] = None
+            if self._token_id_capable:
+                special_offsets = set()
+                cursor = 0
+                for part, _, marker_offset in self._tool_token_window:
+                    if marker_offset is not None:
+                        special_offsets.add(cursor + marker_offset)
+                    cursor += len(part)
+            boundary = self._find_tool_start(
+                text=window,
+                at_line_start=self._tool_window_line_start,
+                special_dsml_offsets=special_offsets,
+            )
+            if boundary != -1:
+                offset = 0
+                for part, count_before, _ in self._tool_token_window:
+                    if offset + len(part) > boundary:
+                        self.reasoning_tokens = count_before
+                        self._counting_reasoning = False
+                        self._tool_token_window.clear()
+                        return
+                    offset += len(part)
+            remaining = len(window)
+            max_tool_token_len = max(len(t) for t in self._TOOL_START_TOKENS)
+            while len(self._tool_token_window) > 1:
+                part, _, _ = self._tool_token_window[0]
+                if remaining - len(part) < max_tool_token_len + 1:
+                    break
+                self._tool_token_window.popleft()
+                remaining -= len(part)
+                if part:
+                    self._tool_window_line_start = part.endswith("\n")
+
+        self.reasoning_tokens += 1
+
+    def record_non_stream_token(self, text: str, token_id: Optional[int] = None) -> None:
+        self._has_non_stream_tokens = True
+        result = self.parse_streaming_increment(new_text=text, token_id=token_id)
+        if result.reasoning_text:
+            self._non_stream_reasoning.append(result.reasoning_text)
+        if result.normal_text:
+            self._non_stream_normal.append(result.normal_text)
+
+    def finalize_non_stream(self, fallback_text: str) -> StreamingParseResult:
+        if not self._has_non_stream_tokens:
+            return self.detect_and_parse(fallback_text)
+        flushed = self.flush()
+        if flushed.reasoning_text:
+            self._non_stream_reasoning.append(flushed.reasoning_text)
+        if flushed.normal_text:
+            self._non_stream_normal.append(flushed.normal_text)
+        self._has_non_stream_tokens = False
+        reasoning_text = "".join(self._non_stream_reasoning).strip()
+        normal_text = "".join(self._non_stream_normal).strip()
+        self._non_stream_reasoning.clear()
+        self._non_stream_normal.clear()
+        return StreamingParseResult(reasoning_text=reasoning_text, normal_text=normal_text)
+
+    def detect_and_parse(self, text: str) -> StreamingParseResult:
+        if not self._in_reasoning and not text.lstrip().startswith(self.think_start_token):
+            return StreamingParseResult(normal_text=text)
+
+        # Only strip a leading <think> so think tags inside DSML tool arguments remain literal.
+        processed_text = text.lstrip().removeprefix(self.think_start_token)
+        end_index = processed_text.find(self.think_end_token)
+        tool_index = self._find_tool_start(text=processed_text)
+        if tool_index != -1 and (end_index == -1 or tool_index < end_index):
+            return StreamingParseResult(
+                reasoning_text=processed_text[:tool_index].strip(),
+                normal_text=processed_text[tool_index:].strip(),
+            )
+        if end_index == -1:
+            return StreamingParseResult(reasoning_text=processed_text.strip())
+
+        reasoning_text, normal_text = processed_text.split(self.think_end_token, maxsplit=1)
+        return StreamingParseResult(
+            reasoning_text=reasoning_text.rstrip("\n"),
+            normal_text=normal_text.strip(),
+        )
+
+    def parse_streaming_increment(self, new_text: str, token_id: Optional[int] = None) -> StreamingParseResult:
+        if token_id is not None and self._token_id_capable:
+            self._using_token_ids = True
+            buf_offset = len(self._buffer)
+            if token_id == self._think_end_token_id and new_text.endswith(self.think_end_token):
+                self._special_think_end_offsets.add(buf_offset + len(new_text) - len(self.think_end_token))
+            elif token_id == self._dsml_token_id and new_text.endswith(self._DSML_TOKEN):
+                self._special_dsml_offsets.add(buf_offset + len(new_text) - len(self._DSML_TOKEN))
+
+        self._buffer += new_text
+        current_text = self._buffer
+
+        if not self.stripped_think_start and current_text.lstrip().startswith(self.think_start_token):
+            stripped = current_text.lstrip()
+            leading_ws = len(current_text) - len(stripped)
+            current_text = stripped.removeprefix(self.think_start_token)
+            self._shift_special_offsets(leading_ws + len(self.think_start_token))
+            self.stripped_think_start = True
+            self._in_reasoning = True
+            self._reasoning_line_start = True
+
+        if self._in_reasoning:
+            end_idx = current_text.find(self.think_end_token)
+            if self._using_token_ids:
+                while end_idx != -1 and end_idx not in self._special_think_end_offsets:
+                    end_idx = current_text.find(self.think_end_token, end_idx + 1)
+            special_offsets = self._special_dsml_offsets if self._using_token_ids else None
+            tool_idx = self._find_tool_start(
+                text=current_text,
+                at_line_start=self._reasoning_line_start,
+                special_dsml_offsets=special_offsets,
+            )
+            if tool_idx != -1 and (end_idx == -1 or tool_idx < end_idx):
+                self._buffer = ""
+                self._special_think_end_offsets.clear()
+                self._special_dsml_offsets.clear()
+                self._in_reasoning = False
+                self.stripped_think_start = True
+                return StreamingParseResult(
+                    reasoning_text=current_text[:tool_idx].rstrip(),
+                    normal_text=current_text[tool_idx:],
+                )
+            if end_idx != -1:
+                self._buffer = ""
+                self._special_think_end_offsets.clear()
+                self._special_dsml_offsets.clear()
+                self._in_reasoning = False
+                self.stripped_think_start = True
+                return StreamingParseResult(
+                    reasoning_text=current_text[:end_idx].rstrip(),
+                    normal_text=current_text[end_idx + len(self.think_end_token) :],
+                )
+
+        tokens: List[str] = []
+        if not self.stripped_think_start:
+            tokens.append(self.think_start_token)
+        if self._in_reasoning:
+            tokens.append(self.think_end_token)
+            tokens.extend(self._TOOL_START_TOKENS)
+
+        emitted, keep = prefix_hold(current_text, tokens)
+        # Hold trailing newlines before the held suffix so a newline right before </think>
+        # or an implicit DSML opener is stripped instead of leaking into reasoning_text.
+        if self._in_reasoning:
+            trimmed = emitted.rstrip("\n")
+            if len(trimmed) < len(emitted):
+                keep = emitted[len(trimmed) :] + keep
+                emitted = trimmed
+
+        self._buffer = keep
+        self._shift_special_offsets(len(emitted))
+        if emitted.strip():
+            self.stripped_think_start = True
+        if self._in_reasoning:
+            if emitted:
+                self._reasoning_line_start = emitted.endswith("\n")
+            return StreamingParseResult(reasoning_text=emitted)
+        return StreamingParseResult(normal_text=emitted)
+
+    def flush(self) -> StreamingParseResult:
+        self._special_think_end_offsets.clear()
+        self._special_dsml_offsets.clear()
+        return super().flush()
+
+    @staticmethod
+    def _resolve_token_id(token: str) -> Optional[int]:
+        try:
+            token_id = get_token_id(token)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if type(token_id) is not int or token_id < 0:
+            return None
+        from lightllm.server import build_prompt
+
+        if token_id == getattr(build_prompt.tokenizer, "unk_token_id", None):
+            return None
+        return token_id
+
+    def _find_tool_start(
+        self,
+        text: str,
+        at_line_start: bool = True,
+        special_dsml_offsets: Optional[Set[int]] = None,
+    ) -> int:
+        earliest = -1
+        for token in self._TOOL_START_TOKENS:
+            index = text.find(token)
+            while index != -1:
+                at_start = (index == 0 and at_line_start) or (index > 0 and text[index - 1] == "\n")
+                # Every V4/V4.1 tool opener begins with "<" + _DSML_TOKEN, so the marker sits at index + 1.
+                valid_special = special_dsml_offsets is None or (index + 1) in special_dsml_offsets
+                if at_start and valid_special:
+                    if earliest == -1 or index < earliest:
+                        earliest = index
+                    break
+                index = text.find(token, index + 1)
+        return earliest
+
+    def _shift_special_offsets(self, advance: int) -> None:
+        if advance <= 0:
+            return
+        if self._special_think_end_offsets:
+            self._special_think_end_offsets = {
+                offset - advance for offset in self._special_think_end_offsets if offset >= advance
+            }
+        if self._special_dsml_offsets:
+            self._special_dsml_offsets = {
+                offset - advance for offset in self._special_dsml_offsets if offset >= advance
+            }
+
+
 class KimiDetector(BaseReasoningFormatDetector):
     """
     Detector for Kimi Thinking model.
@@ -814,7 +1104,7 @@ class GptOssDetector(BaseReasoningFormatDetector):
             reasoning_text=reasoning_text,
         )
 
-    def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+    def parse_streaming_increment(self, new_text: str, token_id: Optional[int] = None) -> StreamingParseResult:
         events = self.parser.parse(new_text)
 
         reasoning_text = "".join([e.content for e in events if e.event_type == "reasoning"])
@@ -848,7 +1138,12 @@ class MiniMaxAppendThinkDetector(BaseReasoningFormatDetector):
         )
         self.is_first_chunk = False
 
-    def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+    def init_reasoning_token_count(self, requested_force_reasoning: Optional[bool]) -> None:
+        self.reasoning_tokens = 0
+        self._counting_reasoning = False
+        self._think_end_token_id = get_token_id(self.think_end_token)
+
+    def parse_streaming_increment(self, new_text: str, token_id: Optional[int] = None) -> StreamingParseResult:
         if not self.is_first_chunk:
             self.is_first_chunk = True
             new_text = self.think_start_token + new_text
@@ -919,7 +1214,7 @@ class ReasoningParser:
     DetectorMap: Dict[str, Type[BaseReasoningFormatDetector]] = {
         "deepseek-r1": DeepSeekR1Detector,
         "deepseek-v3": Qwen3Detector,
-        "deepseek-v4": Qwen3Detector,
+        "deepseek-v4": DeepSeekV4ReasoningDetector,
         "glm45": Qwen3Detector,
         "gpt-oss": GptOssDetector,
         "kimi": KimiDetector,
@@ -961,29 +1256,30 @@ class ReasoningParser:
             kwargs["force_reasoning"] = force_reasoning
 
         self.detector = detector_class(**kwargs)
-        self.reasoning_tokens = 0
-        reasoning_enabled = self.detector._in_reasoning or requested_force_reasoning is True
-        self._counting_reasoning = reasoning_enabled and model_type.lower() != "minimax-append-think"
-        self._think_end_token_id = get_token_id(self.detector.think_end_token)
+        self.detector.init_reasoning_token_count(requested_force_reasoning)
 
-    def update_reasoning_token_count(self, token_id: int) -> None:
+    @property
+    def reasoning_tokens(self) -> int:
+        return self.detector.reasoning_tokens
+
+    def update_reasoning_token_count(self, token_id: int, token_text: str = "") -> None:
         """Count one generated token until the reasoning closing delimiter."""
-        if not self._counting_reasoning:
-            return
+        self.detector.update_reasoning_token_count(token_id, token_text)
 
-        if token_id == self._think_end_token_id:
-            self._counting_reasoning = False
-        else:
-            self.reasoning_tokens += 1
+    def record_non_stream_token(self, chunk_text: str, token_id: Optional[int] = None) -> None:
+        """Record one generated token for token-ID-aware non-streaming parsing."""
+        self.detector.record_non_stream_token(chunk_text, token_id=token_id)
 
     def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
-        """Non-streaming call: one-time parsing"""
-        ret = self.detector.detect_and_parse(full_text)
+        """Non-streaming call: finalize recorded tokens when available, else parse full_text."""
+        ret = self.detector.finalize_non_stream(full_text)
         return ret.reasoning_text, ret.normal_text
 
-    def parse_stream_chunk(self, chunk_text: str) -> Tuple[Optional[str], Optional[str]]:
+    def parse_stream_chunk(
+        self, chunk_text: str, token_id: Optional[int] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Streaming call: incremental parsing"""
-        ret = self.detector.parse_streaming_increment(chunk_text)
+        ret = self.detector.parse_streaming_increment(chunk_text, token_id=token_id)
         return ret.reasoning_text, ret.normal_text
 
     def flush(self) -> Tuple[Optional[str], Optional[str]]:

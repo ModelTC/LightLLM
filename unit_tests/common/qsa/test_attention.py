@@ -142,7 +142,8 @@ def check_tp_selection(rank, world, rendezvous):
                 indexer_budget=2048,
                 indexer_compress_ratio=4,
                 rms_norm_eps=1e-6,
-            )
+            ),
+            rotary_dim=64,
         )
         cache = torch.randn(8192, 128, dtype=torch.bfloat16, device="cuda")
         pages = torch.randperm(8192, device="cuda").reshape(4, -1)

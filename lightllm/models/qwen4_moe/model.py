@@ -3,6 +3,7 @@ import torch
 from lightllm.common.attention.state.bounded_att.ple import PLEState, PLEStateConfig
 from lightllm.common.basemodel.infer_struct import GraphMode
 from lightllm.common.basemodel.layer_weights.meta_weights.engram import EngramPrefetch
+from lightllm.common.rope import get_rotary_dim, resolve_rope_params
 from lightllm.models.qwen3_5_moe.model import Qwen3_5MOETpPartModel
 from lightllm.utils.torch_dtype_utils import get_torch_dtype
 from .engram_hasher import Qwen4EngramHasher
@@ -37,6 +38,10 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
         ]
         config["ple_layer_ids"] = sorted(set(config.get("ple_layer_ids", ())))
         return config
+
+    def _init_some_value(self):
+        super()._init_some_value()
+        self.qsa_rope = next(layer.rope for layer in self.layers_infer if not layer.is_linear_attention_layer)
 
     def _verify_params(self):
         super()._verify_params()
@@ -145,14 +150,15 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
             )
 
             compress_ratio = config["indexer_compress_ratio"]
-            rotary_dim = int(config["head_dim"] * config["partial_rotary_factor"])
+            rope_params = resolve_rope_params(config, layer_type="full_attention")
+            rotary_dim = get_rotary_dim(rope_params, head_dim=config["head_dim"])
             states.append(
                 create_window_compressor_state(
                     config=WindowCompressorStateConfig(
                         logical_layer_ids=qsa_layers,
                         window_size=compress_ratio,
                         compress_stride=compress_ratio,
-                        # 每行保存 [raw indexer key | cos | sin]。
+                        # Each row stores the raw indexer key, cos and sin.
                         state_dim=config["indexer_head_dim"] + 2 * rotary_dim,
                         target="indexer",
                         dtype=get_torch_dtype(args.data_type),

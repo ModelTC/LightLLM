@@ -5,12 +5,6 @@ import torch.nn.functional as F
 from typing import Optional, List, Union, Tuple
 from .quantize_method import QuantizationMethod, WeightPack
 from .registry import QUANTMETHODS
-from lightllm.common.basemodel.triton_kernel.quantization.scaled_mm_per_token_kernel import fp8_scaled_mm_per_token
-from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
-    per_token_group_quant_fp8,
-    lightllm_per_token_group_quant_fp8,
-)
-from lightllm.common.basemodel.triton_kernel.quantization.fp8w8a8_block_gemm_kernel import w8a8_block_fp8_matmul
 from lightllm.utils.vllm_utils import HAS_VLLM, vllm_ops, cutlass_scaled_mm
 from lightllm.utils.sgl_utils import HAS_SGL_KERNEL, sgl_ops
 
@@ -124,6 +118,11 @@ class w8a8QuantizationMethod(BaseQuantizationMethod):
 class FP8w8a8QuantizationMethod(BaseQuantizationMethod):
     def __init__(self):
         super().__init__()
+        from lightllm.common.basemodel.triton_kernel.quantization.scaled_mm_per_token_kernel import (
+            fp8_scaled_mm_per_token,
+        )
+
+        self.fp8_scaled_mm_per_token = fp8_scaled_mm_per_token
         self.has_weight_scale = True
         self.has_weight_zero_point = False
 
@@ -155,7 +154,7 @@ class FP8w8a8QuantizationMethod(BaseQuantizationMethod):
             else:
                 out = torch.empty((m, n), dtype=input_tensor.dtype, device=input_tensor.device)
         if LIGHTLLM_USE_TRITON_FP8_SCALED_MM:
-            out = fp8_scaled_mm_per_token(x_q, qweight, x_scale, weight_scale, input_tensor.dtype, out)
+            out = self.fp8_scaled_mm_per_token(x_q, qweight, x_scale, weight_scale, input_tensor.dtype, out)
             assert bias is None, "Bias addition is not supported in fp8w8a8 quantization method for now"
         else:
             cutlass_scaled_mm(out, x_q, qweight, x_scale, weight_scale, bias)
@@ -196,6 +195,11 @@ class FP8w8a8PerTensorQuantizationMethod(BaseQuantizationMethod):
 
     def __init__(self):
         super().__init__()
+        from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import (
+            lightllm_per_token_group_quant_fp8,
+        )
+
+        self.lightllm_per_token_group_quant_fp8 = lightllm_per_token_group_quant_fp8
         self.has_weight_scale = True
         self.has_weight_zero_point = False
 
@@ -280,7 +284,7 @@ class FP8w8a8PerTensorQuantizationMethod(BaseQuantizationMethod):
         alloc_func = self.cache_manager.empty if use_custom_tensor_mananger else torch.empty
         x_q = alloc_func((m, k), dtype=torch.float8_e4m3fn, device=input_tensor.device)
         x_scale = alloc_func((m, 1), dtype=torch.float32, device=input_tensor.device)
-        lightllm_per_token_group_quant_fp8(input_tensor, k, x_q, x_scale)
+        self.lightllm_per_token_group_quant_fp8(input_tensor, k, x_q, x_scale)
         assert bias is None, f"Bias addition is not supported in {self.method_name} for now"
         return qweight, weight_scale, x_q, x_scale, m, n
 
@@ -384,6 +388,14 @@ class FP8w8a8PerTensorSglQuantizationMethod(FP8w8a8PerTensorQuantizationMethod):
 
 @QUANTMETHODS.register(["fp8w8a8-pt-triton", "fp8w8a8-pt"], platform="cuda")
 class FP8w8a8PerTensorTritonQuantizationMethod(FP8w8a8PerTensorQuantizationMethod):
+    def __init__(self):
+        super().__init__()
+        from lightllm.common.basemodel.triton_kernel.quantization.scaled_mm_per_token_kernel import (
+            fp8_scaled_mm_per_token,
+        )
+
+        self.fp8_scaled_mm_per_token = fp8_scaled_mm_per_token
+
     def apply(
         self,
         input_tensor: torch.Tensor,
@@ -401,7 +413,7 @@ class FP8w8a8PerTensorTritonQuantizationMethod(FP8w8a8PerTensorQuantizationMetho
                 out = self.cache_manager.alloc_tensor((m, n), input_tensor.dtype, device=input_tensor.device)
             else:
                 out = torch.empty((m, n), dtype=input_tensor.dtype, device=input_tensor.device)
-        return fp8_scaled_mm_per_token(
+        return self.fp8_scaled_mm_per_token(
             x_q,
             qweight,
             x_scale,
@@ -420,6 +432,9 @@ class FP8w8a8B128QuantizationMethod(BaseQuantizationMethod):
 
     def __init__(self):
         super().__init__()
+        from lightllm.common.basemodel.triton_kernel.quantization.fp8act_quant_kernel import per_token_group_quant_fp8
+
+        self.per_token_group_quant_fp8 = per_token_group_quant_fp8
         self.block_size = 128
         self.activation_quant_eps = 1e-10
         self.weight_scale_suffix = "weight_scale_inv"
@@ -451,7 +466,7 @@ class FP8w8a8B128QuantizationMethod(BaseQuantizationMethod):
         m, _ = input_tensor.shape
         n = qweight.shape[1]
         alloc_func = torch.empty if not use_custom_tensor_mananger else self.cache_manager.empty
-        qinput_tensor, input_scale = per_token_group_quant_fp8(
+        qinput_tensor, input_scale = self.per_token_group_quant_fp8(
             input_tensor,
             self.block_size,
             eps=self.activation_quant_eps,
@@ -514,6 +529,12 @@ class FP8w8a8B128VllmQuantizationMethod(FP8w8a8B128QuantizationMethod):
 
 @QUANTMETHODS.register(["fp8w8a8-b128-triton", "fp8w8a8-b128"], platform="cuda")
 class FP8w8a8B128TritonQuantizationMethod(FP8w8a8B128QuantizationMethod):
+    def __init__(self):
+        super().__init__()
+        from lightllm.common.basemodel.triton_kernel.quantization.fp8w8a8_block_gemm_kernel import w8a8_block_fp8_matmul
+
+        self.w8a8_block_fp8_matmul = w8a8_block_fp8_matmul
+
     def apply(
         self,
         input_tensor: torch.Tensor,
@@ -526,7 +547,7 @@ class FP8w8a8B128TritonQuantizationMethod(FP8w8a8B128QuantizationMethod):
         qinput_tensor, qweight, input_scale, weight_scale, out = self._dynamic_quant_input(
             input_tensor, weight_pack, out, use_custom_tensor_mananger
         )
-        w8a8_block_fp8_matmul(
+        self.w8a8_block_fp8_matmul(
             qinput_tensor,
             qweight,
             input_scale,

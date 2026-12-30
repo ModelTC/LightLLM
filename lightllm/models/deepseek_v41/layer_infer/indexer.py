@@ -26,18 +26,20 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         self.is_index_source = layer_idx in network_config["index_source_layer_ids"]
         self.candidate_source = network_config["candidate_source_layer_id"]
         self.candidate_topk_blocks = network_config["candidate_topk_blocks"]
-        self.freqs_cis = None
+        self.rope = None
 
     def write_indexer_k(self, latent, infer_state, layer_weight):
         key = layer_weight.idx_k_norm_(layer_weight.idx_wk_.mm(latent), eps=self.eps)
         rotate_and_cache_indexer_keys(
             key,
-            self.freqs_cis,
-            infer_state.mem_index,
-            infer_state.position_ids,
-            infer_state.get_compressed_kv_view(self.layer_idx_).indexer_k,
-            self.compress_ratio,
-            infer_state.get_compressed_kv_state(self.layer_idx_).config.block_token_size // self.compress_ratio,
+            self.rope.cos_cached,
+            self.rope.sin_cached,
+            full_kv_slots=infer_state.mem_index,
+            position_ids=infer_state.position_ids,
+            packed_key_cache=infer_state.get_compressed_kv_view(self.layer_idx_).indexer_k,
+            compression_ratio=self.compress_ratio,
+            keys_per_page=infer_state.get_compressed_kv_state(self.layer_idx_).config.block_token_size
+            // self.compress_ratio,
         )
 
     def build_metadata(self, x, q_lora, infer_state, layer_weight):
@@ -59,9 +61,10 @@ class DeepseekV41IndexInfer(BaseLayerInfer):
         query, weights = rotate_and_quantize_indexer_queries(
             query,
             weights,
-            self.indexer_weight_scale,
-            self.freqs_cis,
-            infer_state.position_ids,
+            head_weight_scale=self.indexer_weight_scale,
+            cos_table=self.rope.cos_cached,
+            sin_table=self.rope.sin_cached,
+            position_ids=infer_state.position_ids,
             query_fp8_out=self.alloc_tensor(query.shape, torch.float8_e4m3fn, device=x.device),
             scaled_head_weights_out=self.alloc_tensor((tokens, self.index_n_heads, 1), torch.float32, device=x.device),
         )

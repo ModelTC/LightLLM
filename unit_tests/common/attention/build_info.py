@@ -61,15 +61,21 @@ def select_backend(
     role: str = "main",
     mtp_step: int = 0,
     enable_ep_moe: bool = False,
+    hardware_platform: str = "cuda",
 ) -> AttentionBackend:
     """Select the way a model does: one FAMILY.PHASE entry on BackendSelector."""
     from lightllm.common.attention.backend import selector
 
-    registered = selector._REGISTRY.get(type(att_config))
+    registered = selector.get_platform_registry(platform_name=hardware_platform).get(type(att_config))
     att_backend = {}
     if registered is not None and backend_name != "auto":
         att_backend[f"{registered.name}.{phase}"] = backend_name
-    args = SimpleNamespace(att_backend=att_backend, mtp_step=mtp_step, enable_ep_moe=enable_ep_moe)
+    args = SimpleNamespace(
+        att_backend=att_backend,
+        mtp_step=mtp_step,
+        enable_ep_moe=enable_ep_moe,
+        hardware_platform=hardware_platform,
+    )
     return selector.BackendSelector(args, build_info=build_info, role=role).select(
         att_config,
         phase,

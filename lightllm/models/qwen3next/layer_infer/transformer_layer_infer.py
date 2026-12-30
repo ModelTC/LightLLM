@@ -1,28 +1,27 @@
-import torch
+from functools import partial
+from typing import Optional, Tuple
 
+import torch
 import torch.distributed as dist
-from lightllm.models.qwen3next.layer_weights.transformer_layer_weight import (
-    Qwen3NextTransformerLayerWeight,
-)
-from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
-from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
-from lightllm.utils.log_utils import init_logger
-from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
+
 from lightllm.common.attention.backend.backends.gdn import GDNAttInputs, NativeGDNAttConfig, ReplayGDNAttConfig
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
-from typing import Optional, Tuple
-from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
+from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.distributed import all_reduce
-from lightllm.models.llama.triton_kernel.rotary_emb import rotary_emb_fwd
+from lightllm.models.llama.layer_infer.transformer_layer_infer import LlamaTransformerLayerInfer
+from lightllm.models.qwen3next.infer_struct import Qwen3NextInferStateInfo
+from lightllm.models.qwen3next.layer_weights.transformer_layer_weight import Qwen3NextTransformerLayerWeight
+from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
+from lightllm.utils import envs_utils
 from lightllm.utils.envs_utils import get_env_start_args
-from functools import partial
-
-logger = init_logger(__name__)
 
 
 class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
+    is_linear_attention_layer: bool | None = None
+
     def __init__(self, layer_num, network_config):
-        self.partial_rotary_factor = network_config.get("partial_rotary_factor", 1.0)
+        if self.is_linear_attention_layer is None:
+            self.is_linear_attention_layer = (layer_num + 1) % network_config["full_attention_interval"] != 0
         self.n_routed_experts = network_config.get("num_experts", 0)
         self.is_moe = (
             network_config.get("num_experts", 0) > 0
@@ -33,13 +32,6 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         self.norm_topk_prob = network_config.get("norm_topk_prob", False)
 
         super().__init__(layer_num, network_config)
-        self.head_dim_ = network_config.get(
-            "head_dim", network_config["hidden_size"] // network_config["num_attention_heads"]
-        )
-        num_full_attention_layers = network_config["full_attention_interval"]
-        self.is_linear_attention_layer = (layer_num + 1) % num_full_attention_layers != 0
-        # Per-rank GDN dimensions for splitting the fused input projection. Set them on every layer:
-        # subclasses such as SenseNova Loop re-derive which layers are linear from layer_types.
         if "linear_num_value_heads" in network_config:
             self.tp_linear_num_v_heads = network_config["linear_num_value_heads"] // self.tp_world_size_
             self.linear_head_v_dim = network_config["linear_value_head_dim"]
@@ -47,6 +39,17 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
                 network_config["linear_num_key_heads"] * network_config["linear_key_head_dim"] // self.tp_world_size_
             )
         return
+
+    def init_rope(self):
+        if self.is_linear_attention_layer:
+            return
+        rope_config = RopeConfig.from_hf_config(
+            self.network_config_,
+            head_dim=self.head_dim_,
+            max_position=self.network_config_["max_seq_length"],
+            layer_type="full_attention",
+        )
+        self.rope = get_rope(rope_config, dtype=envs_utils.get_llm_data_type())
 
     def attention_config(self, model) -> LayerAttentionConfig:
         if not self.is_linear_attention_layer:
@@ -67,8 +70,9 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
 
     def _gdn_att_inputs(self, mixed_qkvzba, infer_state, layer_weight) -> GDNAttInputs:
         """Split the fused projection and gather the layer's parameters and GDN state views."""
-        qkv_dim = self.tp_linear_key_dim * 2 + self.tp_linear_num_v_heads * self.linear_head_v_dim
-        z_end = qkv_dim + self.tp_linear_num_v_heads * self.linear_head_v_dim
+        value_dim = self.tp_linear_num_v_heads * self.linear_head_v_dim
+        qkv_dim = self.tp_linear_key_dim * 2 + value_dim
+        z_end = qkv_dim + value_dim
         b_end = z_end + self.tp_linear_num_v_heads
         state = infer_state.att_state_manager.get_state(
             model_role=infer_state.att_state_role, state_type_filter="gdn", logical_layer_id=self.layer_num_
@@ -98,25 +102,24 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             self.layer_num_,
             microbatch_index=infer_state.microbatch_index,
         )
-        if not prefill and out is None:
+        if out is None:
             config = backend.att_config
             out = self.alloc_tensor(
                 (inputs.z.shape[0], config.num_v_heads, config.v_head_dim),
                 dtype=inputs.z.dtype,
                 device=inputs.z.device,
             )
-        return backend.forward(
-            infer_state,
-            infer_state.att_metadata[backend.att_config],
-            inputs,
+        self._run_att_backend(
+            backend=backend,
+            infer_state=infer_state,
+            att_inputs=inputs,
             out=out,
-            alloc_func=self.alloc_tensor,
         )
+        return out
 
     def _bind_func(self):
-        super()._bind_func()
+        self._bind_norm()
         self._bind_ffn()
-        return
 
     def _bind_ffn(self):
         if self.is_moe:
@@ -227,12 +230,10 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             eps=self.eps_,
         )
         cache_kv = cache_kv.view(-1, (self.tp_k_head_num_ + self.tp_v_head_num_), self.head_dim_)
-        rotary_emb_fwd(
+        self.rope(
+            infer_state.position_ids,
             q.view(-1, self.tp_q_head_num_, self.head_dim_),
             cache_kv[:, : self.tp_k_head_num_, :],
-            infer_state.position_cos,
-            infer_state.position_sin,
-            partial_rotary_factor=self.partial_rotary_factor,
         )
         return q, cache_kv
 
@@ -250,50 +251,6 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         o_tensor = self._tpsp_reduce(input=o_tensor, infer_state=infer_state)
         return o_tensor
 
-    def _linear_prefill_cuda_graph_wrapper(
-        self,
-        mixed_qkvzba: torch.Tensor,
-        infer_state: Qwen3NextInferStateInfo,
-        layer_weight: Qwen3NextTransformerLayerWeight,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        mixed_qkvzba = mixed_qkvzba.contiguous()
-        _mixed_qkvzba = tensor_to_no_ref_tensor(mixed_qkvzba)
-        pre_capture_graph = infer_state.prefill_cuda_graph_get_current_capture_graph()
-        pre_capture_graph.__exit__(None, None, None)
-
-        # Prefill GDN 的输出是 [tokens, num_v_heads, v_head_dim]。
-        # 不先空跑 kernel：FlashQLA 准备 varlen 元数据时会在 host 上同步，capture 期间不能这样做。
-        backend = infer_state.attention_backend_manager.get_backend(
-            model_role=infer_state.att_state_role,
-            phase="prefill",
-            logical_layer_id=self.layer_num_,
-            microbatch_index=infer_state.microbatch_index,
-        )
-        config = backend.att_config
-        num_tokens = mixed_qkvzba.shape[0]
-        o_shape = (num_tokens, config.num_v_heads, config.v_head_dim)
-        o_dtype = mixed_qkvzba.dtype
-        o_device = mixed_qkvzba.device
-
-        infer_state.prefill_cuda_graph_create_graph_obj()
-        infer_state.prefill_cuda_graph_get_current_capture_graph().__enter__()
-        o = torch.empty(o_shape, dtype=o_dtype, device=o_device)
-        _o = tensor_to_no_ref_tensor(o)
-
-        def gdn_prefill_func(new_infer_state: "Qwen3NextInferStateInfo"):
-            # 通过 new_infer_state.att_metadata 读取 model._create_inferstate() 为本步构造的
-            # attention state（含 padding 请求的 buffer idx），而不是 capture 时的 attention state。
-            inputs = self._gdn_att_inputs(_mixed_qkvzba, new_infer_state, layer_weight)
-            self._gdn_attention(inputs, new_infer_state, prefill=True, out=_o)
-
-        infer_state.prefill_cuda_graph_add_cpu_runnning_func(func=gdn_prefill_func, after_graph=pre_capture_graph)
-        # 前一段 graph 回放会写进这块投影。z 跟在 q、k、v 后面。
-        key_dim = config.num_k_heads * config.k_head_dim
-        value_dim = config.num_v_heads * config.v_head_dim
-        z_start = 2 * key_dim + value_dim
-        z = mixed_qkvzba[:, z_start : z_start + value_dim]
-        return o, z.view(-1, config.num_v_heads, config.v_head_dim)
-
     def context_attention_forward(
         self,
         input_embdings,
@@ -305,14 +262,9 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             return super().context_attention_forward(input_embdings, infer_state, layer_weight)
 
         mixed_qkvzba = self._linear_in_proj(input_embdings, layer_weight)
-
-        if torch.cuda.is_current_stream_capturing():
-            core_attn_out, z = self._linear_prefill_cuda_graph_wrapper(mixed_qkvzba, infer_state, layer_weight)
-        else:
-            inputs = self._gdn_att_inputs(mixed_qkvzba, infer_state, layer_weight)
-            z = inputs.z
-            core_attn_out = self._gdn_attention(inputs, infer_state, prefill=True)
-
+        inputs = self._gdn_att_inputs(mixed_qkvzba, infer_state, layer_weight)
+        z = inputs.z
+        core_attn_out = self._gdn_attention(inputs, infer_state, prefill=True)
         gdn_out = self._linear_post(core_attn_out, z, layer_weight)
 
         return self._reduce_linear_output(gdn_out, infer_state)

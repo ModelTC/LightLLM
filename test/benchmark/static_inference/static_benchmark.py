@@ -302,7 +302,7 @@ class StaticBenchmarkExecutor:
                 b_next_token_ids=current_next_ids,
                 mtp_draft_input_hiddens=draft_output.mtp_collector.spec_hidden,
             )
-            draft_output = self.draft_models[draft_index].forward(draft_input)
+            draft_output = self.draft_models[draft_index].forward([draft_input])[0]
             current_next_ids = self._argmax_ids(draft_output.logits).cuda(non_blocking=True)
             mtp_candidates.append(current_next_ids.detach().cpu())
 
@@ -396,7 +396,7 @@ class StaticBenchmarkExecutor:
 
             torch.cuda.synchronize()
             start = time.perf_counter()
-            output = self.model.forward(model_input)
+            output = self.model.forward([model_input])[0]
             candidate_rows = self._run_mtp_draft_decode(
                 model_input=model_input,
                 model_output=output,
@@ -437,7 +437,7 @@ class StaticBenchmarkExecutor:
             draft_input.input_ids = draft_next_ids
             draft_input.mtp_draft_input_hiddens = draft_output.mtp_collector.spec_hidden
             draft_model = self.draft_models[step % self._num_mtp_modules()]
-            draft_output = draft_model.forward(draft_input)
+            draft_output = draft_model.forward([draft_input])[0]
             draft_next_ids = self._argmax_ids(draft_output.logits).cuda(non_blocking=True)
             generated.append(draft_next_ids.detach())
 
@@ -583,16 +583,16 @@ class StaticBenchmarkExecutor:
     def _forward_prefill_input(self, model_input: ModelInput, allow_overlap: bool) -> ModelOutput:
         if allow_overlap and self.args.enable_prefill_microbatch_overlap and model_input.batch_size > 1:
             model_input0, model_input1 = self._split_prefill_input(model_input)
-            model_output0, model_output1 = self.model.microbatch_overlap_prefill(model_input0, model_input1)
+            model_output0, model_output1 = self.model.forward([model_input0, model_input1])
             return self._merge_overlap_model_outputs(model_output0, model_output1)
-        return self.model.forward(model_input)
+        return self.model.forward([model_input])[0]
 
     def _forward_decode_input(self, model_input: ModelInput, allow_overlap: bool) -> ModelOutput:
         if allow_overlap and self.args.enable_decode_microbatch_overlap:
             model_input0, model_input1 = self._split_decode_input(model_input)
-            model_output0, model_output1 = self.model.microbatch_overlap_decode(model_input0, model_input1)
+            model_output0, model_output1 = self.model.forward([model_input0, model_input1])
             return self._merge_overlap_model_outputs(model_output0, model_output1)
-        return self.model.forward(model_input)
+        return self.model.forward([model_input])[0]
 
     def _split_prefill_input(self, model_input: ModelInput):
         """在 benchmark 调用侧按请求构造两个 prefill microbatch。"""

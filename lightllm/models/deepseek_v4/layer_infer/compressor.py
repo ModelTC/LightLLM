@@ -1,6 +1,7 @@
 import torch
 import triton
 
+from lightllm.common.attention.state.full_att import NVFP4CompressedAttentionState
 from lightllm.common.basemodel import BaseLayerInfer
 from ..infer_struct import DeepseekV4InferStateInfo
 from ..layer_weights.transformer_layer_weight import DeepseekV4TransformerLayerWeight
@@ -30,14 +31,13 @@ class CompressorInfer(BaseLayerInfer):
         self.head_dim = network_config["index_head_dim" if is_in_indexer else "head_dim"]
         self.qk_rope_head_dim = network_config["qk_rope_head_dim"]
         self.eps = network_config["rms_norm_eps"]
+        self.rope = None
 
     def compress(
         self,
         x: torch.Tensor,
         infer_state: DeepseekV4InferStateInfo,
         layer_weight: DeepseekV4TransformerLayerWeight,
-        cos_table: torch.Tensor,
-        sin_table: torch.Tensor,
         use_custom_tensor_manager: bool = True,
         kv_score_out: torch.Tensor = None,
         out_buffer: torch.Tensor = None,
@@ -78,8 +78,8 @@ class CompressorInfer(BaseLayerInfer):
             head_dim=self.head_dim,
             qk_rope_head_dim=self.qk_rope_head_dim,
             compress_ratio=self.compress_ratio,
-            cos_table=cos_table,
-            sin_table=sin_table,
+            cos_table=self.rope.cos_cached,
+            sin_table=self.rope.sin_cached,
             is_in_indexer=self.is_in_indexer,
             out_buffer=out_buffer,
         )
@@ -107,6 +107,7 @@ def fused_compress(
         infer_state.mem_index.reshape(-1) // compress_ratio,
         -1,
     )
+    kv_quant_mode = "none"
     if is_in_indexer:
         if out_buffer is None:
             out_buffer = torch.empty(
@@ -119,6 +120,7 @@ def fused_compress(
         compressed = infer_state.get_compressed_kv_state(logical_layer_id=layer_idx)
         out_page_size = compressed.config.block_token_size // compress_ratio
         out_buffer = compressed.get_layer_view(logical_layer_id=layer_idx).kv
+        kv_quant_mode = "nvfp4" if isinstance(compressed, NVFP4CompressedAttentionState) else "fp8"
 
     if kv_score.shape[0] == 0:
         return out_buffer
@@ -186,6 +188,7 @@ def fused_compress(
             BYTES_PER_PAGE=out_buffer.stride(0),
             BLOCK=block_head,
             IS_IN_INDEXER=is_in_indexer,
+            KV_QUANT_MODE=kv_quant_mode,
             num_warps=4,
         )
     else:
@@ -229,6 +232,7 @@ def fused_compress(
             BYTES_PER_PAGE=out_buffer.stride(0),
             BLOCK=block_head,
             IS_IN_INDEXER=is_in_indexer,
+            KV_QUANT_MODE=kv_quant_mode,
             num_warps=4,
         )
 
