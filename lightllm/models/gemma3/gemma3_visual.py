@@ -91,7 +91,7 @@ class Gemma3VisionModel:
 
     # batch images infer
     def forward(self, x):
-        x = x.to(device=get_device(), dtype=torch.bfloat16)
+        x = x.to(device=self.device, dtype=torch.bfloat16)
         x = self.vision_tower(x, output_hidden_states=True).last_hidden_state
 
         batch_size, _, seq_length = x.shape

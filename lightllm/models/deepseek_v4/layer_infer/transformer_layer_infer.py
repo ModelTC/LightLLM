@@ -1,7 +1,6 @@
 import torch
 from lightllm.platform import (
     DeviceStream,
-    HardwareBackend,
     HardwareBackendRuntime,
     get_hardware_backend,
     get_runtime,
@@ -294,14 +293,13 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
 
     def _compress_and_index(self, q_lora, x, infer_state: DeepseekV4InferStateInfo, layer_weight):
         c4_aux = infer_state.dsv4_workspace.c4_prefill_aux if infer_state.dsv4_workspace is not None else None
-        backend: HardwareBackend = get_hardware_backend()
         if (
             infer_state.is_prefill
             and self.compress_ratio == 4
             and c4_aux is not None
-            and not backend.graph.is_capturing()
+            and not get_hardware_backend().graph.is_capturing()
         ):
-            runtime: HardwareBackendRuntime = backend.runtime
+            runtime: HardwareBackendRuntime = get_runtime()
             aux_stream: DeviceStream = self.get_prefill_aux_stream()
             main_stream: DeviceStream = runtime.current_stream()
             aux_stream.wait_stream(main_stream)  # aux waits for x / q_lora produced on main
