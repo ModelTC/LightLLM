@@ -27,7 +27,7 @@ from lightllm.platform.backend import (
     HardwareBackendRuntime,
 )
 from lightllm.platform.ops import OpDispatcher, platform_op
-from lightllm.utils.envs_utils import get_hardware_platform
+from lightllm.utils.envs_utils import get_env_hardware_platform
 
 
 def get_hardware_backend_cls() -> type[HardwareBackend]:
@@ -36,7 +36,7 @@ def get_hardware_backend_cls() -> type[HardwareBackend]:
     设计初衷：供 ``get_hardware_backend()`` 以及 ``fork`` 多进程启动前需要查询 ``visible_devices_env``
     或 ``device_count()`` 的工具（如离线算子调优）使用，避免在 ``fork`` 前初始化 CUDA/设备驱动上下文。
     """
-    platform_name: str = get_hardware_platform()
+    platform_name: str = get_env_hardware_platform()
     return _resolve_backend_cls(platform_name=platform_name)
 
 

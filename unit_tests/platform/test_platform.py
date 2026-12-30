@@ -86,7 +86,7 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
         env_calls += 1
         return active_platform
 
-    monkeypatch.setattr(target=ops_mod, name="get_hardware_platform", value=_fake_hardware_platform)
+    monkeypatch.setattr(target=ops_mod, name="get_env_hardware_platform", value=_fake_hardware_platform)
 
     @rms_norm.register(platforms=("ascend",))
     def ascend_rms_norm(x: int) -> str:
@@ -677,16 +677,16 @@ def test_int_device_resolution_uses_platform_get_device(
 
 
 def test_hardware_platform_env_decoupled_from_start_args(monkeypatch: pytest.MonkeyPatch) -> None:
-    from lightllm.utils.envs_utils import get_hardware_platform, set_hardware_platform
+    from lightllm.utils.envs_utils import get_env_hardware_platform, set_env_hardware_platform
 
     monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
     monkeypatch.delenv("LIGHTLLM_HARDWARE_PLATFORM", raising=False)
-    assert get_hardware_platform() == "cuda"
+    assert get_env_hardware_platform() == "cuda"
     assert platform_pkg.get_hardware_backend_cls() is CudaBackend
 
     # 独立脚本或外部进程可直接通过环境变量 LIGHTLLM_HARDWARE_PLATFORM 指定硬件平台
     monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "  ASCEND ")
-    assert get_hardware_platform() == "ascend"
+    assert get_env_hardware_platform() == "ascend"
     assert platform_pkg.get_hardware_backend_cls() is AscendBackend
     assert platform_pkg.get_hardware_backend_cls().runtime_cls().visible_devices_env == "ASCEND_RT_VISIBLE_DEVICES"
 
@@ -696,14 +696,14 @@ def test_hardware_platform_env_decoupled_from_start_args(monkeypatch: pytest.Mon
     assert parsed_default.hardware_platform == "cuda"
     assert StartArgs().hardware_platform == "cuda"
 
-    # 独立函数 set_hardware_platform 直接写入 LIGHTLLM_HARDWARE_PLATFORM，不依赖 LIGHTLLM_START_ARGS
-    set_hardware_platform(platform_name="  MUSA ")
-    assert get_hardware_platform() == "musa"
+    # 独立函数 set_env_hardware_platform 直接写入 LIGHTLLM_HARDWARE_PLATFORM，不依赖 LIGHTLLM_START_ARGS
+    set_env_hardware_platform(platform_name="  MUSA ")
+    assert get_env_hardware_platform() == "musa"
     assert platform_pkg.get_hardware_backend_cls() is MusaBackend
     assert platform_pkg.get_hardware_backend_cls().runtime_cls().visible_devices_env == "MUSA_VISIBLE_DEVICES"
 
     with pytest.raises(AssertionError, match="non-empty"):
-        set_hardware_platform(platform_name="   ")
+        set_env_hardware_platform(platform_name="   ")
 
 
 def test_bucketed_weight_sender_cleanup_without_start_args(monkeypatch: pytest.MonkeyPatch) -> None:

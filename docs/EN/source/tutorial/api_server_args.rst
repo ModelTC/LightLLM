@@ -922,6 +922,6 @@ Hardware Platform Parameters
 
 .. option:: --hardware_platform
 
-    Select the hardware platform backend for the server. Supported values are ``cuda``, ``musa``, and ``ascend`` (default ``cuda``). At the earliest server startup entrypoint ``launch_server``, ``set_hardware_platform`` writes this argument into ``LIGHTLLM_HARDWARE_PLATFORM`` for the server and its worker subprocesses.
+    Select the hardware platform backend for the server. Supported values are ``cuda``, ``musa``, and ``ascend`` (default ``cuda``). At the earliest server startup entrypoint ``launch_server``, ``set_env_hardware_platform`` writes this argument into ``LIGHTLLM_HARDWARE_PLATFORM`` for the server and its worker subprocesses.
 
     * ``LIGHTLLM_HARDWARE_PLATFORM``: Standalone environment variable selecting the active hardware platform (default ``cuda``, case-insensitive, takes effect on restart). ``lightllm.platform`` backend resolution and op dispatch read this variable directly without depending on ``LIGHTLLM_START_ARGS``. Server launches populate it from ``--hardware_platform``, while standalone scripts, offline kernel tuning tools, and external RL processes can set this environment variable directly.

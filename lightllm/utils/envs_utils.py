@@ -36,7 +36,7 @@ def set_env_start_args(args):
     return
 
 
-def set_hardware_platform(platform_name: str) -> None:
+def set_env_hardware_platform(platform_name: str) -> None:
     """设置当前进程激活的硬件平台环境变量 ``LIGHTLLM_HARDWARE_PLATFORM``。
 
     作用：由服务启动最前端入口（如 ``launch_server``）或独立脚本在初始化前显式写入目标平台，
@@ -47,13 +47,13 @@ def set_hardware_platform(platform_name: str) -> None:
     os.environ["LIGHTLLM_HARDWARE_PLATFORM"] = normalized
 
 
-def get_hardware_platform() -> str:
+def get_env_hardware_platform() -> str:
     """读取当前进程激活的硬件平台名称（环境变量 ``LIGHTLLM_HARDWARE_PLATFORM``，默认 ``"cuda"``，重启生效）。
 
     作用：作为 ``lightllm.platform`` 后端解析与算子分发读取目标硬件平台的独立入口，解耦对
     ``LIGHTLLM_START_ARGS`` 的依赖，使推理服务进程、离线算子调优脚本与外部 RL 进程均可统一使用。
     约束：取值为大小写不敏感的平台名（如 ``"cuda"``、``"musa"``、``"ascend"``），未设置或为空时默认
-    ``"cuda"``；服务启动时由最前端入口调用 ``set_hardware_platform`` 写入。
+    ``"cuda"``；服务启动时由最前端入口调用 ``set_env_hardware_platform`` 写入。
     """
     platform_name: str = os.getenv("LIGHTLLM_HARDWARE_PLATFORM", "cuda").strip().lower()
     return platform_name or "cuda"

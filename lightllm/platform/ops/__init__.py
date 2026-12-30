@@ -17,7 +17,7 @@ from __future__ import annotations
 import functools
 from typing import Callable, ClassVar, Generic, Optional, ParamSpec, TypeVar
 
-from lightllm.utils.envs_utils import get_hardware_platform
+from lightllm.utils.envs_utils import get_env_hardware_platform
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -108,7 +108,7 @@ class OpDispatcher(Generic[_P, _R]):
             self._active = impl
             return impl(*args, **kwargs)
 
-        platform_name: str = get_hardware_platform()
+        platform_name: str = get_env_hardware_platform()
         resolved: Optional[Callable[_P, _R]] = self._overrides.get(platform_name)
         if resolved is None:
             resolved = self._overrides.get(self.ALL_PLATFORMS)
