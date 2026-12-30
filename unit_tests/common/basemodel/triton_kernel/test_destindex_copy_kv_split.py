@@ -1,7 +1,9 @@
 import pytest
 import torch
 
-from lightllm.common.basemodel.triton_kernel.destindex_copy_kv import destindex_copy_kv_split
+from lightllm.common.basemodel.triton_kernel.destindex_copy_kv import (
+    destindex_copy_kv_split,
+)
 
 
 def _strided_indices(capacity, tokens, index_dtype):
@@ -48,3 +50,34 @@ def test_destindex_copy_kv_split_empty_indices_leave_storage_unchanged():
 
     torch.testing.assert_close(out_k, before_k)
     torch.testing.assert_close(out_v, before_v)
+
+
+@pytest.mark.parametrize("seq_len", [1025, 2051])
+@pytest.mark.parametrize("heads,head_dim", [(1, 128), (2, 128), (3, 96), (4, 64)])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_destindex_copy_kv_batched_paths(seq_len, heads, head_dim, index_dtype):
+    from lightllm.common.basemodel.triton_kernel.destindex_copy_kv import (
+        destindex_copy_kv,
+    )
+
+    device = "cuda"
+    slots = seq_len + 128
+    dest = _strided_indices(slots, seq_len, index_dtype)
+
+    k = torch.randn((seq_len, heads, head_dim), device=device, dtype=torch.bfloat16)
+    out = torch.zeros((slots, heads, head_dim), device=device, dtype=torch.bfloat16)
+    destindex_copy_kv(k, dest, out)
+    expected = torch.zeros_like(out)
+    expected[dest.long()] = k
+    assert torch.equal(out, expected)
+
+    kv = torch.randn((seq_len, 2 * heads, head_dim), device=device, dtype=torch.bfloat16)
+    out_k = torch.zeros((slots, heads, head_dim), device=device, dtype=torch.bfloat16)
+    out_v = torch.zeros((slots, heads, head_dim), device=device, dtype=torch.bfloat16)
+    destindex_copy_kv_split(kv, dest, out_k, out_v)
+    expected_k = torch.zeros_like(out_k)
+    expected_v = torch.zeros_like(out_v)
+    expected_k[dest.long()] = kv[:, :heads, :]
+    expected_v[dest.long()] = kv[:, heads:, :]
+    assert torch.equal(out_k, expected_k)
+    assert torch.equal(out_v, expected_v)
