@@ -33,7 +33,9 @@ class VerifyInputs:
   - **Ordinary calls.** With `>= 3` arguments, **require** explicit `param_name=value` syntax. With `< 3` arguments, naming is optional.
   - **Triton operators.** Name **every** argument to `kernel[grid](...)`, including tensors, scalars, `tl.constexpr` arguments such as `TOPK` and `BLOCK` and launch settings such as `num_warps`. Use `param_name=value` throughout.
   - **Unpacking.** Avoid unnecessary `*args`, `*activations` and `**kwargs` expansions that obscure the actual parameter list.
-  - **Type annotations.** Annotate the parameters of new functions.
+  - **Parameter and return type annotations.** Annotate both parameters and **return types** of new functions and methods—especially main framework flows, abstract base classes, public APIs, and reusable helpers (use `-> None` for void returns).
+  - **Avoid vague `Any` returns.** Keep return types accurate instead of defaulting to `-> Any` when an object has a clear contract. For polymorphic, multi-hardware, or plugin interfaces, prefer concrete types, `Protocol`, `TypedDict`, or `TypeVar`/`ParamSpec` generics so readers and IDEs can immediately inspect the contract.
+  - **Preserve type continuity on main flows.** When a main framework flow calls an older reusable helper that lacks a return annotation, prefer adding the return annotation to that helper (when safe) or annotating the receiving variable at the main call site so readability is not broken.
   - **Exceptions.** Exempt Python built-ins such as `len`, `min`, `isinstance` and `str`, positional-only arguments of C or third-party libraries, and unambiguous idiomatic methods with one argument such as `.append(x)` from keyword checks.
 
 ```python
@@ -91,7 +93,7 @@ def build_batch(req_ids: list[int]) -> Batch:
   - Pass configuration, thresholds, tile sizes and state explicitly or define them in a class, configuration object or local scope.
   - Keep local values local. Reuse alone is insufficient reason to introduce an uppercase module constant or hidden mutable state.
   - Obtain explicit user agreement or instructions before adding a necessary module-level variable or constant.
-  - **Verification and exemptions.** Scan added or modified module-level assignments (`Assign`/`AnnAssign`) file by file rather than skimming by eye. `logger`, `__all__` and type aliases (such as `TypeAlias`) are exempt.
+  - **Verification and exemptions.** Scan added or modified module-level assignments (`Assign`/`AnnAssign`) file by file rather than skimming by eye. `logger`, `__all__`, and typing definitions (such as `TypeAlias`, `TypeVar`, and `ParamSpec`) are exempt.
   - **Automatic-edit boundary** (when automatic edits are enabled):
     - **Edit directly:** Inline thresholds, retry counts and default configuration constants used only within the same file, class or module default parameters into parameter defaults, local variables or class attributes (updating test references within the diff).
     - **Confirm with the user:** Mutable process-level global state genuinely shared across objects or modules (such as global locks, rate-limit timestamps or singleton caches), or top-level constants tied to external contracts or aligned with existing public constants in adjacent modules.
@@ -575,4 +577,178 @@ with BreakableCudaGraph(mem_pool=self.mempool) as graph:
     graph_input_tensors = [torch.empty_like(e) for e in input_tensors]
     graph_out_tensors = prefill_func(graph_input_tensors, infer_state)
     graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
+```
+
+## D-18. Keep class variables immutable and limited to class-level contracts; do not store mutable state or hoist local single-use constants onto classes
+
+- **Source.** [Coding convention D-18](../../contribute-code/SKILL.md) (complements `D-04`).
+- **Scope.** Added or modified class definitions and class attributes in this change (leave untouched legacy code alone).
+- **Checks**
+  - **Immutable after class definition.** Class variables such as `HardwareBackend.platform_name` should represent permanent class-level metadata or constants that are never reassigned or mutated at runtime after the class is defined.
+  - **Do not hoist local single-use constants onto classes.** Reserve class variables for genuine class-level metadata, public contract tokens, or subclass-overridable hooks (such as `platform_name`, `runtime_cls`, `graph_cls`, or `ALL_PLATFORMS`). Do not promote single-method constants, driver bitmasks, or flags (e.g., `_CUDA_HOST_REGISTER_PORTABLE = 1`, `_CUDA_HOST_REGISTER_MAPPED = 2`) into class variables—write them inline at the call site with a concise comment so readers do not have to jump back to the class header.
+  - **Do not use class variables as disguised globals.** Never store mutable runtime state—such as dictionaries, lists, sets, counters, caches, or runtime flags—on class attributes (e.g., `class Foo: _cache = {}`). Mutable class variables share the same hazards as module-level globals (`D-04`): cross-instance and subclass state leakage, concurrency races, and test pollution. Keep runtime state on instances initialized in `__init__` (`self._xxx`).
+  - **Signal intent with `ClassVar` and immutable types.** Annotate read-only class constants with `typing.ClassVar[...]` and prefer immutable types (`str`, `int`, `float`, `bool`, `tuple`, `frozenset`). When process-wide shared state is needed, encapsulate it in an instantiable class held explicitly or exposed via `@lru_cache(maxsize=1)` rather than storing mutable containers on class attributes.
+  - **Reasonable boundaries and exemptions.** Instance field declarations on `@dataclass`, `NamedTuple`, `TypedDict`, and `Enum` members are not shared mutable class variables (though mutable `@dataclass` defaults must still use `field(default_factory=...)`). If mutable class-level state is genuinely required, obtain explicit user confirmation as under `D-04`.
+
+```python
+# Avoid: storing mutable runtime state on classes, or hoisting single-use method flags to class variables.
+class PlatformOpRegistry:
+    _dispatchers: dict[str, object] = {}  # Shared across all instances and subclasses like a global.
+    active_platform: Optional[str] = None
+
+
+class CudaRuntime:
+    _CUDA_HOST_REGISTER_PORTABLE: ClassVar[int] = 1  # Single-use local flag; keep inline instead.
+    _CUDA_HOST_REGISTER_MAPPED: ClassVar[int] = 2
+
+
+# Prefer: reserve class variables for class-level contracts (ClassVar), keep mutable state on instances,
+# and write single-use flags inline with a brief comment.
+class HardwareBackend:
+    platform_name: ClassVar[str]
+
+
+class CudaBackend(HardwareBackend):
+    platform_name: ClassVar[str] = "cuda"
+
+
+class CudaRuntime:
+    def register_host_memory(self, address: int, size_bytes: int) -> None:
+        # 1 (PORTABLE) | 2 (MAPPED)
+        torch.cuda.check_error(torch.cuda.cudart().cudaHostRegister(address, size_bytes, 1 | 2))
+
+
+class OpRegistry:
+    def __init__(self) -> None:
+        self._dispatchers: dict[str, OpDispatcher] = {}
+        self._active_platform: Optional[str] = None
+```
+
+## D-19. Prefer annotating key local variables receiving function call returns (`a: Type = b()`)
+
+- **Source.** [Coding convention D-19](../../contribute-code/SKILL.md) (complements `D-02`).
+- **Severity.** **Recommended (not mandatory, follow whenever practical)**—in review-only mode, report as a readability suggestion rather than a standalone merge blocker; **when automatic edits are enabled, apply these annotations directly wherever the concrete type is clear and respects module layering**.
+- **Scope.** Added or modified main framework flows, orchestration paths, public APIs, and reusable helpers in this change (leave untouched legacy code alone).
+- **Checks**
+  - **Prefer annotating non-obvious call returns.** When assigning the result of a function or method call whose concrete type is not immediately obvious from the right-hand side—such as factories, registry lookups, dynamic loaders, or cross-module helpers—prefer writing `var: Type = call(...)` whenever practical so readers reviewing a plain diff or skimming a core flow can follow the types without jumping to definitions.
+  - **Avoid redundant noise.** Simple literals, built-ins, or direct constructor calls whose type is already explicit on the right-hand side (such as `registry = PlatformRegistry()`, `count = len(items)`, or `flag = False`) do not need redundant annotations; empty containers whose element type cannot be inferred (such as `modules: list[str] = []`) are still good candidates to annotate.
+  - **Respect layering boundaries.** Never introduce upward or circular imports solely to annotate a local variable (e.g., Layer-0 infrastructure must not import `lightllm.server` or `lightllm.models`); instead, ensure the called helper itself carries an accurate return annotation.
+
+```python
+# Avoid: chaining factory and registry calls in a main flow without annotating received types.
+def get_hardware_backend() -> HardwareBackend:
+    platform_registry = get_platform_registry()
+    op_registry = get_op_registry()
+    spec = platform_registry.get(name=platform_name)
+    backend_cls = spec.load_backend_cls()
+    backend = backend_cls()
+    return backend
+
+
+# Prefer: annotate key call-return variables inline (a: Type = b()) so dataflow types read directly.
+def get_hardware_backend() -> HardwareBackend:
+    platform_registry: PlatformRegistry = get_platform_registry()
+    op_registry: OpRegistry = get_op_registry()
+    spec: PlatformSpec = platform_registry.get(name=platform_name)
+    backend_cls: type[HardwareBackend] = spec.load_backend_cls()
+    backend: HardwareBackend = backend_cls()
+    return backend
+```
+
+## D-20. Add concise Chinese docstrings (Google-style I/O + bullet notes) for important or non-obvious new/modified functions
+
+- **Source.** [Coding convention D-20](../../contribute-code/SKILL.md).
+- **Severity.** **Recommended for missing docstrings (judgment-based, incremental only); mandatory for stale/misleading docstrings**—apply strictly to newly added or modified functions and methods in the diff; do **not** require or apply docstring rewrites on untouched legacy functions.
+- **Scope.** Added or modified functions, methods, `@platform_op` / Triton kernel wrappers, abstract base interfaces, and orchestration entry points in this change.
+- **Checks**
+  - **Keep it tiered and concise ("enough is enough").** Judge by interface importance and whether inputs, outputs, and behavior are already clear from the name and `D-02` type annotations—avoid expanding every medium helper into a long docstring:
+    - **Omit**: self-explanatory short private helpers, trivial properties, and subclass overrides (e.g. `AscendRuntime.empty_cache`) that match the base class contract unchanged (document only subclass-specific caveats or overrides).
+    - **1–2 line summary**: ordinary functions whose purpose benefits from a brief Chinese description (keeping technical terms, identifiers, and formulas in English/backticks) without needing parameter lists.
+    - **Full docstring**: important boundaries, multi-argument operators, or functions with non-obvious shapes, in-place behavior, side effects, sync/CUDA Graph constraints, or custom math.
+  - **Use Google style for parameter inputs/outputs and a concise bullet list for supplementary notes.** Lead with a one-line summary of responsibility (never restating the function name), then clarify what the signature and types cannot express:
+    - **Parameters, returns, and exceptions (Google style, all-or-nothing `Args:`):** Use `Args:` and `Returns:` (plus `Raises:` when non-obvious failure contracts exist) to document parameter/return semantics, tensor `shape`/`dtype`/contiguity/units, valid bounds, `None` meaning, and in-place mutation (e.g. `out is x`). When a 1–2 line summary suffices, omit the entire `Args:`/`Returns:` block; once you open an `Args:` block, list all parameters completely (keep obvious ones to a brief phrase rather than leaving half the signature undocumented) and do not duplicate `D-02` type annotations unless adding concrete detail such as shape/dtype.
+    - **Supplementary notes (concise bullet list):** Use brief `- ` bullets when needed for cross-cutting behavior—side effects, state/lock ownership, GPU-CPU synchronization, CUDA Graph compatibility, fallback conditions, a **concise mathematical description or formula** (including computation order and key rounding semantics) for uncommon, custom, or fused operators (such as `gated_rms_norm`, variant norms, or quantized kernels), or a short concrete example (3–5 lines) for complex indexing, alignment/padding, or chunking math.
+  - **Reserve "设计初衷" (design rationale) for major functions or explicit user requests.** Only include a "设计初衷" block on major entry points, core orchestration/base interfaces, or when the user explicitly asks for it; avoid padding ordinary functions with design-rationale essays.
+  - **Distinguish missing vs. stale comments, and avoid boilerplate.** Never repeat the function name, duplicate `D-02` type annotations, or write zero-information lines (`device: 设备编号`, `Returns: 返回结果`). Inline comments inside function bodies should explain *why* (invariants, hardware constraints, sync/locking order), not translate code line by line. During review, only add or suggest missing docstrings for clearly important or non-obvious functions, whereas **any existing docstring rendered stale or contradictory by modified parameters, semantics, or side effects must be updated**.
+
+```python
+# Avoid: missing key contracts on a multi-argument op, or padding trivial helpers with empty Args/Returns / "设计初衷".
+@platform_op(register_as_all=True)
+def gated_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    eps: float,
+    z: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    group_size: Optional[int] = None,
+    norm_before_gate: bool = True,
+    gate_type: str = "silu",
+    round_before_gate: bool = False,
+) -> torch.Tensor:
+    """执行 gated_rms_norm。"""
+    ...
+
+
+def _normalize_device_id(device: int) -> int:
+    """归一化设备编号。
+
+    Args:
+        device: 设备编号。
+
+    Returns:
+        设备编号。
+
+    设计初衷：
+    - 为了统一设备编号格式...  # 简单私有函数不要强加“设计初衷”或零信息量复述
+    """
+    return device
+
+
+# Prefer: one-line summary + concise bullet math notes + Google-style Args/Returns; omit boilerplate on trivial overrides.
+@platform_op(register_as_all=True)
+def gated_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    eps: float,
+    z: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    group_size: Optional[int] = None,
+    norm_before_gate: bool = True,
+    gate_type: str = "silu",
+    round_before_gate: bool = False,
+) -> torch.Tensor:
+    """执行带门控与可选分组的 RMSNorm。
+
+    数学定义（按组大小 ``G = group_size or N`` 在 FP32 下计算
+    ``RMSNorm_G(u) = u / sqrt(mean(u^2) + eps)``，门控 ``g = silu(z)`` 或 ``sigmoid(z)``）：
+    - ``norm_before_gate=True``：``y = (RMSNorm_G(x) * weight + bias) * g``；
+    - ``norm_before_gate=False``：``y = RMSNorm_G(x * g) * weight + bias``；
+    - ``round_before_gate=True``：在乘 ``weight`` 前（以及 ``norm_before_gate=True`` 时乘 ``g`` 前）
+      按 ``x.dtype`` 舍入以对齐 Triton 实现。
+
+    Args:
+        x: 输入张量，末维为 ``N``（支持 2D/3D 与非连续切片）。
+        weight: 缩放权重，形状 ``(N,)``。
+        bias: 可选偏置，非 ``None`` 时形状为 ``(N,)``。
+        eps: 方差数值稳定项。
+        z: 门控张量，与 ``x`` 元素总数一致且末维为 ``N``（支持 2D/3D 与非连续切片）。
+        out: 可选输出缓冲区，形状须与 ``x`` 一致（支持原地 ``out is x``）；
+            非 ``None`` 时写入并返回 ``out``（输出 dtype 取 ``out.dtype``）。
+        group_size: 分组归一化大小，须整除 ``N``；为 ``None`` 时按整维 ``N`` 归一化。
+        norm_before_gate: ``True`` 表示先归一化再乘门控，``False`` 表示先乘门控再归一化。
+        gate_type: 门控激活类型，仅支持 ``"silu"`` 或 ``"sigmoid"``。
+        round_before_gate: 是否按 ``x.dtype`` 执行中间舍入（对齐 Qwen4 Triton 语义）。
+
+    Returns:
+        与 ``x`` 同形状的归一化结果张量；若传入 ``out`` 则直接返回 ``out``，空张量直接返回空输出。
+    """
+    ...
+
+
+class AscendRuntime(HardwareBackendRuntime):
+    # 与基类契约完全一致的简单覆写直接省略重复 docstring
+    def empty_cache(self) -> None:
+        torch.npu.empty_cache()
 ```

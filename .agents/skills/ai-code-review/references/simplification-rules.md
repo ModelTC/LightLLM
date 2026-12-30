@@ -225,3 +225,94 @@ def _call(self, method: str, *args):
 - **Exceptions.** (1) Cross-node RPCs or untrusted external network boundaries; (2) Normal business return values or capacity-protection signals (such as `("busy", (503, msg))` / `ServerBusyError` when `/dev/shm` is full, cache misses or expired write leases), which are still handled per their business contract.
 
 <!-- Add further cases using the format “### S-08. …” -->
+
+### S-08. Order classes and definitions top-down by architectural hierarchy
+
+- **Signals.** A module defines a top-level facade or controller alongside its core sub-components and low-level protocols, specs, or type aliases (e.g., `HardwareBackend`, `HardwareBackendRuntime`, and several `Protocol` definitions), but lays them out bottom-up—burying the main entry class at the bottom of the file behind hundreds of lines of leaf types.
+- **Problem.** With `from __future__ import annotations`, Python evaluates type annotations lazily, so composition relationships do not require leaf types to be declared first. Putting leaf types first forces readers and reviewers to scroll through low-level details before seeing the top-level structure of the module.
+- **Recommendation.** Together with `D-05` (public before private), organize multi-layer modules **top-down**: **top-level facade/controller → core sub-components/abstract bases → low-level contracts/protocols/type aliases → private helpers**, using brief section comments to mark each layer:
+
+```python
+from __future__ import annotations
+
+# --- Top-level facade ---
+class HardwareBackend: ...
+
+# --- Core subsystem ABCs and capabilities ---
+class HardwareBackendRuntime(ABC): ...
+class HardwareBackendGraph(ABC): ...
+class DeviceCapabilities: ...
+
+# --- Low-level device types and cross-hardware protocols ---
+DeviceLike = Union[int, str, torch.device]
+class DeviceStream(Protocol): ...
+```
+
+- **Trade-offs.** Requires `from __future__ import annotations` (or forward string annotations where evaluated at runtime) in exchange for letting readers understand the module's primary abstraction on the first screen.
+- **Exceptions.** (1) Direct inheritance (`class Sub(Base)`) still requires the base class to be defined before its subclass at runtime; (2) Small flat data-only modules, or untouched legacy files (never reorder legacy code outside the current diff).
+
+<!-- Add further cases using the format “### S-09. …” -->
+
+### S-09. Remove unused interfaces in new code; document the rationale when deliberately reserved
+
+- **Signals.** Newly added methods, properties, module-level pass-through wrappers, empty config classes, or `__all__` exports have **no callers in production paths**—for example, `list_*`, `get_*`, or `discover_*` helpers added purely for symmetry or "just in case", or helpers only exercised by unit tests.
+- **Problem.** Unused public interfaces inflate API surface area, add reading noise, create accidental compatibility burdens during future refactors, and often overlap with `D-03` (keeping test-only code out of production).
+- **Recommendation**
+  1. **Delete by default.** Audit every newly introduced public method and function; if it has no production caller and no clear reservation purpose, remove it (along with tests that existed solely to cover it).
+  2. **Document deliberate extension points.** When an interface is intentionally reserved for incremental rollout, external plugins, or subclass hooks, keeping it is acceptable **only with a clear Chinese docstring/comment** explaining its design intent, expected callers, and why it is retained.
+
+```python
+# Avoid: adding unused ornamental helpers or one-line wrappers with no production caller.
+class PlatformRegistry:
+    def list_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._backends.keys()))
+
+
+# Prefer 1: delete it until an actual caller needs it.
+# Prefer 2: if deliberately reserved as an extension hook, document its design intent clearly.
+class HardwareBackendRuntime(ABC):
+    def dist_init_kwargs(self, target_device: torch.device) -> dict[str, Any]:
+        """返回传递给 init_process_group 的平台专属附加参数。
+
+        设计初衷：供 HCCL 等需额外传 pg_options 或 device_id 的后端子类覆写，无需复制建组流程；
+        CUDA 默认返回空字典以避免触发 device-bound split 影响 RL 动态建组。
+        """
+        return {}
+```
+
+- **Trade-offs.** Prefer YAGNI: adding a 3-line method later when a real caller appears is cheaper than carrying dead API surface today.
+- **Exceptions.** (1) Methods required to satisfy an ABC or `Protocol` contract; (2) External protocol, CLI, HTTP, or entry-point callbacks; (3) Untouched legacy code outside the current diff.
+
+### S-10. Decouple hardware platform backends; allow inheriting from CUDA classes only for fully CUDA-compatible hardware
+
+- **Signals.** Under `lightllm/platform/backends/`, a backend implementation exhibits any of the following patterns:
+  - Creating a generic intermediate base class or directory such as `cuda_like` / `CudaLikeBackend` to share code across multiple hardware platforms;
+  - A non-CUDA-compatible hardware backend (such as Ascend NPU or another distinct accelerator stack) inherits from `CudaBackend`, `CudaRuntime`, `CudaGraph`, or from another concrete hardware backend to reuse boilerplate.
+- **Problem.** Different hardware ecosystems (runtime APIs, collective libraries, device graphs, capability models, and memory semantics) evolve independently. Introducing cross-backend inheritance or intermediate base classes couples unrelated hardware platforms together, hides platform-specific differences behind MRO overrides, and turns changes to one backend into regressions on others.
+- **Recommendation**
+  1. **Decouple backends by default.** Each hardware platform implements its own `HardwareBackend`, `HardwareBackendRuntime`, and `HardwareBackendGraph` subclasses independently (inheriting directly from the abstract bases in `lightllm/platform/backend.py`), with zero cross-backend inheritance.
+  2. **Keep `cuda/` concrete and direct.** Implement `CudaBackend`, `CudaRuntime`, and `CudaGraph` directly under `lightllm/platform/backends/cuda/` without an extra `cuda_like` abstraction layer.
+  3. **Narrow exception for fully CUDA-compatible hardware.** Only hardware that is genuinely drop-in compatible with the `torch.cuda` runtime/graph ecosystem (such as MUSA) may inherit from the `cuda` backend classes (`CudaBackend` / `CudaRuntime` / `CudaGraph`) to make small, targeted overrides (e.g., `platform_name` and `_detect_capabilities`). No other cross-backend inheritance is permitted.
+
+```python
+# Avoid: creating an intermediate cuda_like base, or letting non-CUDA hardware inherit from CUDA/another backend.
+class CudaLikeBackend(HardwareBackend): ...
+class AscendBackend(CudaBackend): ...
+
+# Prefer: decoupled concrete backends; only fully CUDA-compatible hardware may inherit from CudaBackend for small tweaks.
+# backends/cuda/__init__.py
+class CudaBackend(HardwareBackend): ...
+
+# backends/musa/__init__.py (fully CUDA-compatible hardware -> small override on CudaBackend is allowed)
+class MusaBackend(CudaBackend):
+    platform_name: ClassVar[str] = "musa"
+    def _detect_capabilities(self, runtime: CudaRuntime) -> DeviceCapabilities: ...
+
+# backends/ascend/__init__.py (non-CUDA hardware -> completely independent implementation)
+class AscendBackend(HardwareBackend): ...
+```
+
+- **Trade-offs.** Accept modest boilerplate duplication across non-CUDA hardware backends (`runtime.py`, `graph.py`, capability probing) in exchange for clean hardware isolation and independent evolution, while avoiding pointless full duplication for hardware that is genuinely CUDA-drop-in compatible.
+- **Exceptions.** Only hardware backends that are **fully CUDA-compatible** may inherit from the `cuda` backend classes for minor adjustments; all other backends must remain strictly decoupled from `cuda` and from one another.
+
+<!-- Add further cases using the format “### S-11. …” -->

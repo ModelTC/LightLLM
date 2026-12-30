@@ -248,7 +248,8 @@ class StartArgs:
     enable_torch_memory_saver: bool = field(default=False)
     enable_weight_cpu_backup: bool = field(default=False)
     offload_ngram_embedding: bool = field(default=False)
-    hardware_platform: str = field(default="cuda", metadata={"choices": ["cuda", "musa"]})
+    # 目标硬件平台名（对应 lightllm/platform/backends/ 下的后端实现，支持 cuda/musa/ascend），由 lightllm.platform 消费
+    hardware_platform: str = field(default="cuda", metadata={"choices": ["cuda", "musa", "ascend"]})
     enable_torch_fallback: bool = field(default=False)
     enable_triton_fallback: bool = field(default=False)
 
@@ -264,3 +265,9 @@ class StartArgs:
     disable_linear_att_small_page_cpu_cache: bool = field(default=False)
     linear_att_cache_size: Optional[int] = field(default=None)
     linear_att_ssm_data_type: Optional[str] = field(default="float32", metadata={"choices": ["bfloat16", "float32"]})
+
+    def __post_init__(self) -> None:
+        if self.att_backend:
+            from lightllm.common.attention.backend.selector import validate_backend_overrides
+
+            validate_backend_overrides(overrides=self.att_backend, platform_name=self.hardware_platform)

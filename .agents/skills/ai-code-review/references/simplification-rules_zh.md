@@ -225,3 +225,94 @@ def _call(self, method: str, *args):
 - **例外情况**：① 跨节点或外部不可信网络边界的 RPC；② 正常业务返回值或容量保护信号（如 `/dev/shm` 已满时服务端返回的 `("busy", (503, msg))` / `ServerBusyError`、缓存未命中、写租约 `expired` 等），仍按业务契约处理。
 
 <!-- 在此按 “### S-08：...” 格式继续添加简化规则 -->
+
+### S-08：按架构层级自顶向下排布文件内的类与定义
+
+- **识别信号**：单个模块中同时包含顶层门面/主控对象、核心子组件类以及底层协议/数据结构/辅助类型（例如 `HardwareBackend`、`HardwareBackendRuntime` 与多个 `Protocol`），但文件按自底向上排布——将大量底层 `Protocol`、细粒度配置或叶子结构堆在文件前半段，真正的顶层主类被埋在文件末尾。
+- **常见过度设计 / 问题**：Python 文件在开启 `from __future__ import annotations` 后类型注解本身延迟求值，类之间的组合关系并不受定义先后顺序限制；沿用 C/C++ 式的“叶子类型在前、主类垫底”排布，会迫使读者先翻过几百行底层细节才能看到模块的顶层全貌，大幅降低阅读和 review 效率。
+- **推荐处置方案**：与 `D-05`（公开在前、私有在后）协同，按**“总门面 / 主控对象 → 核心子组件 / 抽象基类 → 底层契约 / Protocol / 类型别名 → 私有辅助实现”**的自顶向下顺序组织文件，并用简短块注释清晰分层：
+
+```python
+from __future__ import annotations
+
+# --- 顶层门面 ---
+class HardwareBackend: ...
+
+# --- 核心子系统抽象与能力画像 ---
+class HardwareBackendRuntime(ABC): ...
+class HardwareBackendGraph(ABC): ...
+class DeviceCapabilities: ...
+
+# --- 底层设备类型与跨硬件协议 ---
+DeviceLike = Union[int, str, torch.device]
+class DeviceStream(Protocol): ...
+```
+
+- **允许的权衡**：文件头部需开启 `from __future__ import annotations`（或在少数运行期求值位置使用字符串前向引用），换取读者打开文件第一眼即可掌握核心架构与主控入口。
+- **例外情况**：① 存在直接继承关系时（`class Sub(Base)`），父类在 Python 运行期必须先于子类定义；② 仅包含少量扁平数据结构定义的文件，或未改动的历史旧文件（不要为了顺手调顺序去搬动本次未触碰的老代码）。
+
+<!-- 在此按 “### S-09：...” 格式继续添加简化规则 -->
+
+### S-09：删除新代码中从未被调用的无意义接口；确需预留的接口须写明保留意义
+
+- **识别信号**：本次改动新增的类方法、属性、模块级便捷转发函数、空壳配置类或 `__all__` 导出项，在真实生产路径中**从未被调用**（例如仅为了“接口对称性”、“以后可能用到”而顺手添加的 `list_*` / `get_*` / `discover_*` 封装，或只在单元测试里调用过的辅助方法）。
+- **常见过度设计 / 问题**：过早暴露未被消费的公开接口会平白扩大 API 维护面、增加阅读噪音，后续一旦演进还会背负不必要的兼容性包袱，且往往与 `D-03`（测试代码不进正式实现）冲突。
+- **推荐处置方案**：
+  1. **默认直接删除**：核查本次新增的每个公开方法与函数；若生产路径无调用且无明确预留理由，直接删除（同步精简对应测试，不为了保住无用接口而写测试）。
+  2. **有意预留须完整注释**：若确属渐进式架构演进或给外部插件/子类预留的扩展点（如模板方法钩子、尚未全面接入的新框架入口），允许保留，但**必须在函数/类上写明完整的中文注释**，说明其设计初衷、预期调用方与保留意义，便于后续维护者判断去留。
+
+```python
+# 避免：顺手新增无生产调用方的装饰性查询接口或单行转发函数
+class PlatformRegistry:
+    def list_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._backends.keys()))
+
+
+# 推荐 1：没有真实需求直接删掉，需要时再加
+# 推荐 2：若确需为外部扩展预留钩子，须写完整中文注释说明设计初衷与预期消费方
+class HardwareBackendRuntime(ABC):
+    def dist_init_kwargs(self, target_device: torch.device) -> dict[str, Any]:
+        """返回传递给 init_process_group 的平台专属附加参数。
+
+        设计初衷：供 HCCL 等需额外传 pg_options 或 device_id 的后端子类覆写，无需复制建组流程；
+        CUDA 默认返回空字典以避免触发 device-bound split 影响 RL 动态建组。
+        """
+        return {}
+```
+
+- **允许的权衡**：坚持 YAGNI（用到再加），宁可未来需要时再补一个 3 行方法，也不要提前堆积无人调用的接口。
+- **例外情况**：① 实现抽象基类或 `Protocol` 契约所必需的方法；② 外部标准协议、CLI/HTTP/entry-point 回调入口；③ 本次未改动的老代码。
+
+### S-10：硬件后端实现须完全解耦禁止相互继承，仅完全兼容 CUDA 的硬件允许继承 CUDA 类做小幅修改
+
+- **识别信号**：在 `lightllm/platform/backends/` 下新增或修改硬件后端实现时出现以下任一模式：
+  - 为了在多个硬件间复用代码，抽象出 `cuda_like` / `CudaLikeBackend` 等中间基类或宽泛目录；
+  - 非完全兼容 CUDA 的硬件后端（例如昇腾 Ascend NPU 或其他异构加速卡）为了复用模板代码，继承 `CudaBackend` / `CudaRuntime` / `CudaGraph` 或继承另一个具体硬件后端类。
+- **常见过度设计 / 问题**：不同硬件生态的运行时 API、通信库、设备图机制、能力模型与演进节奏差异很大；引入中间基类或跨硬件后端相互继承会把原本独立的硬件实现强耦合在一起，改动一个硬件后端极易误伤另一个硬件，阅读时也必须跳多个父类才能还原完整行为。
+- **推荐处置方案**：
+  1. **各硬件后端默认完全解耦、各自独立实现**：不同硬件的 `HardwareBackend`、`HardwareBackendRuntime`、`HardwareBackendGraph` 直接继承 `lightllm/platform/backend.py` 中的抽象基类，禁止不同 backends 之间相互继承。
+  2. **`cuda/` 直接落地具体实现**：在 `lightllm/platform/backends/cuda/` 下直接实现 `CudaBackend`、`CudaRuntime`、`CudaGraph`，不额外包一层 `cuda_like` 中间抽象。
+  3. **唯一例外（完全兼容 CUDA 的硬件）**：仅对完全兼容 `torch.cuda` 生态的硬件（例如通过 `torchada` 兼容层运行的 MUSA），允许在各自后端目录中直接继承 `cuda/` 中的具体类（如 `CudaBackend` / `CudaRuntime` / `CudaGraph`）做小幅度覆写（例如仅调整 `platform_name` 与 `_detect_capabilities`）；其余硬件一律不允许跨后端继承。
+
+```python
+# 避免：抽取 cuda_like 中间基类，或让非 CUDA 兼容硬件继承 CUDA / 其他硬件后端
+class CudaLikeBackend(HardwareBackend): ...
+class AscendBackend(CudaBackend): ...
+
+# 推荐：除完全兼容 CUDA 的硬件外，各硬件后端完全解耦、各自独立实现
+# backends/cuda/__init__.py
+class CudaBackend(HardwareBackend): ...
+
+# backends/musa/__init__.py（完全兼容 CUDA 的硬件，允许继承 CudaBackend 做小幅修改）
+class MusaBackend(CudaBackend):
+    platform_name: ClassVar[str] = "musa"
+    def _detect_capabilities(self, runtime: CudaRuntime) -> DeviceCapabilities: ...
+
+# backends/ascend/__init__.py（非 CUDA 兼容硬件，必须完全独立解耦实现）
+class AscendBackend(HardwareBackend): ...
+```
+
+- **允许的权衡**：接受不同非 CUDA 兼容硬件之间保留适度的模板代码重复（如 `runtime.py`、`graph.py` 与能力探测框架），换取清晰的硬件边界与独立演进能力；同时对真正完全兼容 CUDA 的硬件免去整套 CUDA 封装的机械复制。
+- **例外情况**：仅**完全兼容 CUDA 的硬件**允许继承 `cuda` 后端类做小幅修改，其他任何硬件后端均禁止继承 `cuda` 或相互继承。
+
+<!-- 在此按 “### S-11：...” 格式继续添加简化规则 -->

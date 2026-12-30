@@ -1,0 +1,553 @@
+import ast
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+import lightllm.platform as platform_pkg
+from lightllm.platform import ops as ops_mod
+from lightllm.platform.backend import (
+    DeviceCapabilities,
+    HardwareBackend,
+    HardwareBackendGraph,
+    HardwareBackendRuntime,
+)
+from lightllm.platform.backends.ascend import AscendBackend
+from lightllm.platform.backends.cuda import CudaBackend
+from lightllm.platform.backends.cuda.graph import CudaGraph
+from lightllm.platform.backends.cuda.runtime import CudaRuntime
+from lightllm.platform.backends.musa import MusaBackend
+from lightllm.platform.backends.musa.graph import MusaGraph
+from lightllm.platform.backends.musa.runtime import MusaRuntime
+from lightllm.platform.ops import OpDispatcher, platform_op
+from lightllm.server.api_cli import make_argument_parser
+from lightllm.server.core.objs.start_args_type import StartArgs
+
+
+def test_cli_hardware_platform_roundtrip():
+    parser = make_argument_parser()
+
+    default_parsed = parser.parse_args(["--model_dir", "/tmp/dummy"])
+    default_args = StartArgs(**vars(default_parsed))
+    assert default_args.hardware_platform == "cuda"
+
+    for platform_name in ("musa", "ascend"):
+        parsed = parser.parse_args(["--model_dir", "/tmp/dummy", "--hardware_platform", platform_name])
+        start_args = StartArgs(**vars(parsed))
+        assert start_args.hardware_platform == platform_name
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--model_dir", "/tmp/dummy", "--hardware_platform", "unsupported_hw"])
+
+
+def test_resolve_backend_cls_and_unknown_platform():
+    assert platform_pkg._resolve_backend_cls(platform_name="cuda") is CudaBackend
+    assert platform_pkg._resolve_backend_cls(platform_name="musa") is MusaBackend
+    assert platform_pkg._resolve_backend_cls(platform_name="ascend") is AscendBackend
+
+    with pytest.raises(ValueError, match="Unsupported hardware platform"):
+        platform_pkg._resolve_backend_cls(platform_name="missing")
+
+
+def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(monkeypatch):
+    # 1. 纯声明不可直接运行，未注册任何实现时直接抛 NotImplementedError
+    monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
+
+    @platform_op()
+    def rms_norm(x: int) -> str:
+        raise AssertionError("declaration body must never be called")
+
+    assert isinstance(rms_norm, OpDispatcher)
+    assert rms_norm.__name__ == "rms_norm"
+    with pytest.raises(NotImplementedError, match="has no implementation registered"):
+        rms_norm(1)
+
+    with pytest.raises(ValueError, match="platforms must be non-empty"):
+        rms_norm.register(platforms=())
+    with pytest.raises(ValueError, match="alone for universal fallback"):
+        rms_norm.register(platforms=("all", "cuda"))
+
+    # 2. 仅注册 "all" 通用回退实现时，不依赖 LIGHTLLM_START_ARGS 即可直接执行
+    @rms_norm.register(platforms=("all",))
+    def generic_rms_norm(x: int) -> str:
+        return f"all_norm:{x}"
+
+    assert rms_norm(1) == "all_norm:1"
+
+    # 3. 再注册定制平台实现后，优先匹配当前平台，未命中则回退到 "all"
+    env_calls = 0
+    active_platform = "ascend"
+
+    def _fake_start_args():
+        nonlocal env_calls
+        env_calls += 1
+        return SimpleNamespace(hardware_platform=active_platform)
+
+    monkeypatch.setattr(target=ops_mod, name="get_env_start_args", value=_fake_start_args)
+
+    @rms_norm.register(platforms=("ascend",))
+    def ascend_rms_norm(x: int) -> str:
+        return f"ascend_norm:{x}"
+
+    # 默认禁止重复注册，且多平台部分写入必须原子回滚
+    with pytest.raises(ValueError, match="already registered"):
+        rms_norm.register(platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
+
+    # 首次调用触发一次 env 读取并绑定，后续热路径直调不再读取 env
+    assert rms_norm(2) == "ascend_norm:2"
+    assert rms_norm(3) == "ascend_norm:3"
+    assert env_calls == 1
+
+    # 显式 replace=True 允许替换已有实现，并自动刷新下一次调用绑定
+    @rms_norm.register(platforms=("ascend",), replace=True)
+    def fast_ascend_rms_norm(x: int) -> str:
+        return f"fast_ascend_norm:{x}"
+
+    assert rms_norm(4) == "fast_ascend_norm:4"
+    assert rms_norm(5) == "fast_ascend_norm:5"
+    assert env_calls == 2
+
+    # 未定制平台（含失败回滚的 rocm）有 "all" 时回退 "all"，无 "all" 时抛 NotImplementedError
+    @platform_op(register_as_all=True)
+    def op_with_all(x: int) -> str:
+        return f"all:{x}"
+
+    # register_as_all=True 已占 "all" 槽位：再次注册 "all" 默认报错，replace=True 可替换
+    with pytest.raises(ValueError, match="already registered"):
+        op_with_all.register(platforms=("all",))(lambda x: f"dup_all:{x}")
+
+    op_with_all.register(platforms=("ascend",))(lambda x: f"ascend:{x}")
+    with pytest.raises(ValueError, match="already registered"):
+        op_with_all.register(platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
+
+    @platform_op()
+    def op_without_all(x: int) -> str:
+        raise AssertionError("declaration body must never be called")
+
+    op_without_all.register(platforms=("ascend",))(lambda x: f"ascend:{x}")
+
+    active_platform = "rocm"
+    assert op_with_all(7) == "all:7"
+    with pytest.raises(NotImplementedError, match="for platform 'rocm'"):
+        op_without_all(7)
+
+    # register_as_all=True 允许用 replace=True 替换 "all" 回退实现
+    op_with_all.register(platforms=("all",), replace=True)(lambda x: f"all_v2:{x}")
+    assert op_with_all(8) == "all_v2:8"
+
+
+def test_get_hardware_backend_end_to_end(monkeypatch):
+    init_count = 0
+    available = False
+
+    platform_pkg.get_hardware_backend.cache_clear()
+    try:
+
+        @platform_op()
+        def e2e_norm(x: int) -> str:
+            raise NotImplementedError
+
+        @platform_op(register_as_all=True)
+        def e2e_fallback(x: int) -> str:
+            return f"all_fallback:{x}"
+
+        class _FakeAscendRuntime(_FakeRuntime):
+            def __init__(self) -> None:
+                super().__init__(available=available, device_type="npu", dist_backend="hccl")
+
+        class _FakeAscendBackend(HardwareBackend):
+            platform_name = "ascend"
+            runtime_cls = _FakeAscendRuntime
+            graph_cls = _FakeGraph
+
+            def __init__(self) -> None:
+                nonlocal init_count
+                init_count += 1
+                super().__init__()
+
+            def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+                return DeviceCapabilities(
+                    supports_bf16=True,
+                    supports_fp8=False,
+                    supports_nvfp4=False,
+                    supports_tma=False,
+                    supports_graph=True,
+                    default_pd_trans_mode="hccl",
+                )
+
+        e2e_norm.register(platforms=("ascend",))(lambda x: f"ascend_norm:{x}")
+
+        monkeypatch.setattr(
+            target=platform_pkg,
+            name="_resolve_backend_cls",
+            value=lambda *, platform_name: _FakeAscendBackend,
+        )
+        monkeypatch.setattr(
+            target=platform_pkg,
+            name="get_env_start_args",
+            value=lambda: SimpleNamespace(hardware_platform="ascend"),
+        )
+        monkeypatch.setattr(
+            target=ops_mod,
+            name="get_env_start_args",
+            value=lambda: SimpleNamespace(hardware_platform="ascend"),
+        )
+
+        # 硬件不可用时快速失败且不被 lru_cache 缓存
+        with pytest.raises(RuntimeError, match="is not available"):
+            platform_pkg.get_hardware_backend()
+        assert init_count == 1
+
+        # 硬件可用时成功初始化并缓存单例
+        available = True
+        first = platform_pkg.get_hardware_backend()
+        second = platform_pkg.get_hardware_backend()
+        assert first is second
+        assert init_count == 2
+        assert first.name == "ascend"
+        assert first.runtime.device_type == "npu"
+        assert first.runtime.dist_backend == "hccl"
+        assert first.capabilities.default_pd_trans_mode == "hccl"
+
+        # 验证算子分发：norm 走平台实现，fallback 回退 "all"
+        assert e2e_norm(4) == "ascend_norm:4"
+        assert e2e_fallback(4) == "all_fallback:4"
+    finally:
+        platform_pkg.get_hardware_backend.cache_clear()
+
+
+def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
+    # S-10：CUDA 直接继承抽象基类；完全兼容 CUDA 的 MUSA 可直接继承 CUDA 后端/运行时/图类做小幅覆写
+    assert CudaBackend.__bases__ == (HardwareBackend,)
+    assert issubclass(MusaBackend, CudaBackend)
+    assert issubclass(MusaRuntime, CudaRuntime)
+    assert issubclass(MusaGraph, CudaGraph)
+    assert not issubclass(AscendBackend, CudaBackend)
+
+    # 1. 构造期不触发 _detect_capabilities，首次访问 capabilities 时才探测且后续命中缓存
+    detect_calls = 0
+    orig_detect = CudaBackend._detect_capabilities
+
+    def _counting_detect(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+        nonlocal detect_calls
+        detect_calls += 1
+        return orig_detect(self, runtime=runtime)
+
+    monkeypatch.setattr(target=CudaBackend, name="_detect_capabilities", value=_counting_detect)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    unavail_cuda = CudaBackend()
+    assert detect_calls == 0
+    assert type(unavail_cuda.runtime) is CudaRuntime
+    assert type(unavail_cuda.graph) is CudaGraph
+    first_caps = unavail_cuda.capabilities
+    second_caps = unavail_cuda.capabilities
+    assert detect_calls == 1
+    assert first_caps is second_caps
+    assert first_caps == DeviceCapabilities(
+        supports_bf16=False,
+        supports_fp8=False,
+        supports_nvfp4=False,
+        supports_tma=False,
+        supports_graph=False,
+        default_pd_trans_mode="nccl",
+    )
+    monkeypatch.setattr(target=CudaBackend, name="_detect_capabilities", value=orig_detect)
+    unavail_musa = MusaBackend()
+    assert isinstance(unavail_musa.runtime, MusaRuntime)
+    assert isinstance(unavail_musa.graph, MusaGraph)
+    assert unavail_musa.capabilities.supports_graph is False
+
+    # 2. Ada SM 8.9 -> FP8 True, TMA False, NVFP4 False
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device_id=0: "NVIDIA L40S")
+    ada_caps = CudaBackend().capabilities
+    assert ada_caps.supports_fp8 is True
+    assert ada_caps.supports_tma is False
+    assert ada_caps.supports_nvfp4 is False
+
+    # 3. Hopper SM 9.0 -> FP8 True, TMA True, NVFP4 False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device_id=0: "NVIDIA H200")
+    h200_caps = CudaBackend().capabilities
+    assert h200_caps.supports_fp8 is True
+    assert h200_caps.supports_tma is True
+    assert h200_caps.supports_nvfp4 is False
+
+    # 4. RTX 5090 -> TMA False, NVFP4 True
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device_id=0: "NVIDIA GeForce RTX 5090")
+    rtx5090_caps = CudaBackend().capabilities
+    assert rtx5090_caps.supports_nvfp4 is True
+    assert rtx5090_caps.supports_tma is False
+
+    # 5. HIP 环境不误报 NVIDIA FP8/TMA/NVFP4
+    monkeypatch.setattr(torch.version, "hip", "6.2")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 4))
+    hip_caps = CudaBackend().capabilities
+    assert hip_caps.supports_fp8 is False
+    assert hip_caps.supports_tma is False
+    assert hip_caps.supports_nvfp4 is False
+
+    # 6. MUSA 能力画像
+    musa_caps = MusaBackend().capabilities
+    assert musa_caps.supports_bf16 is True
+    assert musa_caps.supports_fp8 is False
+    assert musa_caps.supports_graph is True
+
+    # 7. _parse 校验
+    runtime = _FakeRuntime()
+    assert runtime._parse(1) == torch.device("cuda", 1)
+    assert runtime._parse("cuda") == torch.device("cuda", 0)
+    assert runtime._parse("cuda:2") == torch.device("cuda", 2)
+    assert runtime._parse(torch.device("cuda", 3)) == torch.device("cuda", 3)
+
+    with pytest.raises(TypeError, match="Invalid device"):
+        runtime._parse(True)
+    with pytest.raises(ValueError, match="Expected device type"):
+        runtime._parse("cpu")
+
+
+def test_ascend_backend_placeholder_capabilities_and_runtime(monkeypatch):
+    # 未安装 torch_npu 时安全降级，不抛异常
+    unavail = AscendBackend()
+    assert unavail.name == "ascend"
+    assert type(unavail.runtime) is AscendBackend.runtime_cls
+    assert type(unavail.graph) is AscendBackend.graph_cls
+    assert unavail.runtime.device_type == "npu"
+    assert unavail.runtime.dist_backend == "hccl"
+    assert unavail.capabilities == DeviceCapabilities(
+        supports_bf16=False,
+        supports_fp8=False,
+        supports_nvfp4=False,
+        supports_tma=False,
+        supports_graph=False,
+        default_pd_trans_mode="hccl",
+    )
+
+    # 模拟 torch_npu 可用时返回对应能力画像
+    monkeypatch.setattr(target=unavail.runtime.__class__, name="is_available", value=lambda self: True)
+    avail = AscendBackend()
+    assert avail.capabilities == DeviceCapabilities(
+        supports_bf16=True,
+        supports_fp8=False,
+        supports_nvfp4=False,
+        supports_tma=False,
+        supports_graph=True,
+        default_pd_trans_mode="hccl",
+    )
+
+
+def test_host_memory_registration_default_and_cuda_runtime(monkeypatch):
+    # 1. 基类默认抛 NotImplementedError（如未适配的 AscendRuntime / _FakeRuntime）
+    fake_runtime = _FakeRuntime()
+    with pytest.raises(NotImplementedError, match="register_host_memory"):
+        fake_runtime.register_host_memory(address=4096, size_bytes=4096)
+    with pytest.raises(NotImplementedError, match="unregister_host_memory"):
+        fake_runtime.unregister_host_memory(address=4096)
+    with pytest.raises(NotImplementedError, match="get_host_device_pointer"):
+        fake_runtime.get_host_device_pointer(address=4096)
+
+    ascend_runtime = AscendBackend.runtime_cls()
+    with pytest.raises(NotImplementedError, match="register_host_memory"):
+        ascend_runtime.register_host_memory(address=4096, size_bytes=4096)
+    with pytest.raises(NotImplementedError, match="unregister_host_memory"):
+        ascend_runtime.unregister_host_memory(address=4096)
+    with pytest.raises(NotImplementedError, match="get_host_device_pointer"):
+        ascend_runtime.get_host_device_pointer(address=4096)
+
+    # 2. CudaRuntime / MusaRuntime 参数校验与 cudart 调用
+    calls: list[tuple[str, tuple[int, ...]]] = []
+
+    class _FakeCudaRt:
+        def cudaHostRegister(self, address: int, size_bytes: int, flags: int) -> int:
+            calls.append(("register", (address, size_bytes, flags)))
+            return 0
+
+        def cudaHostUnregister(self, address: int) -> int:
+            calls.append(("unregister", (address,)))
+            return 0
+
+    class _FakeDevicePtrFn:
+        def __call__(self, dev_ptr_ref, host_ptr, flags: int) -> int:
+            calls.append(("get_device_ptr", (int(host_ptr.value), int(flags))))
+            dev_ptr_ref._obj.value = int(host_ptr.value) + 0x100
+            return 0
+
+    class _FakeLib:
+        def __init__(self) -> None:
+            self.cudaHostGetDevicePointer = _FakeDevicePtrFn()
+
+    monkeypatch.setattr(target=torch.cuda, name="cudart", value=lambda: _FakeCudaRt())
+    monkeypatch.setattr(target=torch.cuda, name="check_error", value=lambda err: None)
+    monkeypatch.setattr(target=CudaRuntime, name="_load_cudart_lib", value=lambda self: _FakeLib())
+
+    cuda_runtime = CudaRuntime()
+    with pytest.raises(AssertionError, match="address must be positive"):
+        cuda_runtime.register_host_memory(address=0, size_bytes=4096)
+    with pytest.raises(AssertionError, match="size_bytes must be positive"):
+        cuda_runtime.register_host_memory(address=4096, size_bytes=0)
+    with pytest.raises(AssertionError, match="address must be positive"):
+        cuda_runtime.unregister_host_memory(address=0)
+    with pytest.raises(AssertionError, match="address must be positive"):
+        cuda_runtime.get_host_device_pointer(address=0)
+
+    cuda_runtime.register_host_memory(address=0x1000, size_bytes=4096)
+    assert cuda_runtime.get_host_device_pointer(address=0x1000) == 0x1100
+    cuda_runtime.unregister_host_memory(address=0x1000)
+
+    musa_runtime = MusaRuntime()
+    musa_runtime.register_host_memory(address=0x2000, size_bytes=8192)
+    assert musa_runtime.get_host_device_pointer(address=0x2000) == 0x2100
+    musa_runtime.unregister_host_memory(address=0x2000)
+
+    assert calls == [
+        ("register", (0x1000, 4096, 3)),
+        ("get_device_ptr", (0x1000, 0)),
+        ("unregister", (0x1000,)),
+        ("register", (0x2000, 8192, 3)),
+        ("get_device_ptr", (0x2000, 0)),
+        ("unregister", (0x2000,)),
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for real cudaHostRegister roundtrip")
+def test_cuda_runtime_real_host_memory_register_roundtrip():
+    runtime = CudaRuntime()
+    buf = torch.empty(1024, dtype=torch.float32, device="cpu")
+    storage = buf.untyped_storage()
+    address = storage.data_ptr()
+    size_bytes = storage.nbytes()
+    runtime.register_host_memory(address=address, size_bytes=size_bytes)
+    try:
+        assert buf.is_pinned()
+        device_ptr = runtime.get_host_device_pointer(address=address)
+        assert device_ptr > 0
+    finally:
+        runtime.unregister_host_memory(address=address)
+
+
+def test_platform_package_has_no_upward_imports_or_module_globals():
+    platform_root = Path(__file__).resolve().parents[2] / "lightllm" / "platform"
+    forbidden_prefixes = ("lightllm.models", "lightllm.server")
+    allowed_module_bindings = {"logger", "__all__", "DeviceLike"}
+    allowed_typing_factories = {"TypeVar", "ParamSpec"}
+    import_violations: list[str] = []
+    global_violations: list[str] = []
+
+    for py_file in sorted(platform_root.rglob("*.py")):
+        rel_path = py_file.relative_to(platform_root)
+        tree = ast.parse(source=py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith(forbidden_prefixes):
+                        import_violations.append(f"{rel_path}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                if node.module.startswith(forbidden_prefixes):
+                    import_violations.append(f"{rel_path}:{node.lineno} imports {node.module}")
+
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                is_typing_def = (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id in allowed_typing_factories
+                )
+                if is_typing_def:
+                    continue
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id not in allowed_module_bindings:
+                        global_violations.append(f"{rel_path}:{node.lineno} assigns module global {target.id!r}")
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.target.id not in allowed_module_bindings:
+                    global_violations.append(f"{rel_path}:{node.lineno} assigns module global {node.target.id!r}")
+
+    assert import_violations == [], f"Layer-0 lightllm/platform must not import upper layers: {import_violations}"
+    assert global_violations == [], f"lightllm/platform must not define module-level globals: {global_violations}"
+
+
+class _FakeRuntime(HardwareBackendRuntime):
+    def __init__(
+        self,
+        available: bool = True,
+        device_type: str = "cuda",
+        dist_backend: str = "nccl",
+    ) -> None:
+        self._available = available
+        self._device_type = device_type
+        self._dist_backend = dist_backend
+
+    # --- 平台标识与分布式通信 ---
+    @property
+    def device_type(self) -> str:
+        return self._device_type
+
+    @property
+    def dist_backend(self) -> str:
+        return self._dist_backend
+
+    # --- 设备探测与上下文管理 ---
+    def is_available(self) -> bool:
+        return self._available
+
+    def device_count(self) -> int:
+        return 1
+
+    def current_device(self) -> int:
+        return 0
+
+    def set_device(self, device) -> None:
+        return None
+
+    def get_device_name(self, device_id=None) -> str:
+        return "fake"
+
+    def get_device_properties(self, device):
+        return None
+
+    # --- 显存与锁页主机内存 ---
+    def mem_get_info(self, device) -> tuple[int, int]:
+        return (0, 0)
+
+    def empty_cache(self) -> None:
+        return None
+
+    # --- 流、事件与同步 ---
+    def create_stream(self, **kwargs):
+        return None
+
+    def stream(self, stream):
+        raise NotImplementedError
+
+    def current_stream(self, device_id=None):
+        return None
+
+    def create_event(self, **kwargs):
+        return None
+
+    def synchronize(self, device=None) -> None:
+        return None
+
+    # --- 随机数状态 ---
+    def manual_seed_all(self, seed: int) -> None:
+        return None
+
+
+class _FakeGraph(HardwareBackendGraph):
+    def create_graph(self):
+        return None
+
+    def graph(self, graph_obj, pool=None, stream=None):
+        raise NotImplementedError
+
+    def graph_pool_handle(self):
+        return None
+
+    def is_capturing(self) -> bool:
+        return False

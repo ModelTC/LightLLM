@@ -1,0 +1,1508 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LightLLM 多硬件后端与算子接入开发指南</title>
+  <style>
+    :root {
+      --background: #f6f8fc;
+      --card: #ffffff;
+      --content: #f1f5f9;
+      --border: #d9e2ef;
+      --card-border: #e5ecf6;
+      --foreground: #182230;
+      --muted-foreground: #526075;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --secondary: #e0ebff;
+      --secondary-foreground: #1d4ed8;
+      --code-bg: #0f172a;
+      --code-foreground: #e2e8f0;
+      --success: #15803d;
+      --warning: #b45309;
+      --error: #b91c1c;
+      --chart-1: #2563eb;
+      --chart-2: #0f766e;
+      --chart-3: #7c3aed;
+      --chart-4: #d97706;
+      --chart-5: #dc2626;
+      --chart-6: #0284c7;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.05);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #0b1120;
+        --card: #111827;
+        --content: #1e293b;
+        --border: #2c3a4f;
+        --card-border: #253347;
+        --foreground: #e5edf7;
+        --muted-foreground: #94a3b8;
+        --primary: #3b82f6;
+        --primary-foreground: #ffffff;
+        --secondary: #1e3a5f;
+        --secondary-foreground: #93c5fd;
+        --code-bg: #090e1a;
+        --code-foreground: #e2e8f0;
+        --success: #4ade80;
+        --warning: #fbbf24;
+        --error: #f87171;
+        --chart-1: #60a5fa;
+        --chart-2: #2dd4bf;
+        --chart-3: #a78bfa;
+        --chart-4: #fbbf24;
+        --chart-5: #f87171;
+        --chart-6: #38bdf8;
+        --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 20px 18px 64px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: var(--shadow);
+    }
+
+    .stack-md > * + * { margin-top: 16px; }
+    .stack-sm > * + * { margin-top: 10px; }
+    .stack-xs > * + * { margin-top: 6px; }
+
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .badge-info { color: var(--primary); border-color: var(--primary); }
+    .badge-ok { color: var(--success); border-color: var(--success); }
+    .badge-warn { color: var(--warning); border-color: var(--warning); }
+    .badge-err { color: var(--error); border-color: var(--error); }
+
+    h1 {
+      margin: 8px 0 6px;
+      font-size: 24px;
+      line-height: 1.3;
+    }
+    h2 {
+      margin: 0;
+      font-size: 17px;
+      line-height: 1.4;
+    }
+    h3 {
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.4;
+    }
+    p { margin: 0; }
+
+    .muted { color: var(--muted-foreground); }
+    .small { font-size: 12px; }
+    .inline-code {
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--content);
+      border: 1px solid var(--card-border);
+    }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      padding-top: 12px;
+      border-top: 1px solid var(--card-border);
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .grid-5-7 {
+      display: grid;
+      grid-template-columns: 5fr 7fr;
+      gap: 14px;
+    }
+    @media (max-width: 960px) {
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .grid-5-7 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 600px) {
+      .grid-4, .grid-3 { grid-template-columns: 1fr; }
+    }
+
+    .subcard {
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      min-width: 0;
+    }
+
+    .subcard-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--primary);
+      margin-bottom: 4px;
+    }
+
+    .nav-tabs {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      white-space: nowrap;
+      padding-bottom: 4px;
+    }
+
+    .tab-btn, .pill-toggle, .btn-sm {
+      cursor: pointer;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      font-size: 13px;
+      font-weight: 500;
+      transition: all 0.15s ease;
+    }
+
+    .tab-btn {
+      padding: 8px 14px;
+      background: var(--card);
+      color: var(--muted-foreground);
+    }
+    .tab-btn[data-active="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .tab-btn[data-active="false"]:hover {
+      color: var(--foreground);
+      border-color: var(--primary);
+    }
+
+    .pill-toggle {
+      padding: 6px 12px;
+      font-size: 12px;
+      background: var(--content);
+      color: var(--muted-foreground);
+    }
+    .pill-toggle[data-active="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+
+    .btn-sm {
+      padding: 4px 9px;
+      font-size: 12px;
+      background: var(--card);
+      color: var(--muted-foreground);
+    }
+    .btn-sm:hover {
+      color: var(--foreground);
+      border-color: var(--primary);
+    }
+
+    .hidden { display: none !important; }
+
+    .row-between {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .svg-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+    .svg-wrap svg {
+      width: 100%;
+      min-width: 720px;
+      height: auto;
+      display: block;
+    }
+
+    .tree-list {
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      border-radius: 10px;
+      padding: 10px;
+      overflow-x: auto;
+    }
+    .tree-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      text-align: left;
+      padding: 7px 10px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--foreground);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .tree-item:hover { background: var(--card); }
+    .tree-item[data-selected="true"] {
+      background: var(--secondary);
+      color: var(--secondary-foreground);
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+
+    .code-wrap { position: relative; }
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      z-index: 2;
+      padding: 3px 9px;
+      font-size: 12px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(30, 41, 59, 0.9);
+      color: #cbd5e1;
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: #ffffff; border-color: #60a5fa; }
+
+    pre.code-box {
+      margin: 0;
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: var(--code-bg);
+      color: var(--code-foreground);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      line-height: 1.55;
+      overflow-x: auto;
+      tab-size: 4;
+    }
+
+    .divider {
+      border-top: 1px solid var(--card-border);
+      padding-top: 14px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--card-border);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted-foreground);
+      font-weight: 600;
+      border-bottom-color: var(--border);
+    }
+
+    .ul-clean {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 12px;
+      color: var(--muted-foreground);
+    }
+    .ul-clean li + li { margin-top: 4px; }
+
+    .ul-mono {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--muted-foreground);
+    }
+    .ul-mono li + li { margin-top: 4px; }
+
+    select {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--foreground);
+      font-size: 12px;
+    }
+
+    .check-label {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .check-label:hover { border-color: var(--primary); }
+
+    .progress-track {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--content);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--primary);
+      transition: width 0.2s ease;
+    }
+
+    .kv-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+
+    .tag-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding-top: 10px;
+      border-top: 1px solid var(--card-border);
+    }
+    .tag {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <div class="container stack-md">
+
+    <!-- Top Header -->
+    <header class="card stack-sm">
+      <div class="badges">
+        <span class="badge badge-info">Layer-0 Platform Framework</span>
+        <span class="badge badge-ok">零全局状态 · 静态懒导入</span>
+        <span class="badge badge-warn">S-10 硬件彻底解耦</span>
+      </div>
+      <h1>LightLLM 多硬件后端与算子接入开发指南</h1>
+      <p class="muted">
+        面向单进程单硬件的极简多设备扩展框架：硬件后端（<code class="inline-code">lightllm/platform/backends/</code>）、公共算子契约（<code class="inline-code">lightllm/platform/ops/</code>）与按硬件静态 Attention 登记表（<code class="inline-code">registries/</code>）全仓显式可读、热路径零查表。
+      </p>
+
+      <div class="grid-4">
+        <div class="subcard">
+          <div class="subcard-title">01 · 单进程显式懒导入</div>
+          <p class="small muted">废除 <code class="inline-code">entry_points</code> 与全局注册表，通过显式 <code class="inline-code">if / elif</code> 按需导入，100% 支持 IDE 静态跳转。</p>
+        </div>
+        <div class="subcard">
+          <div class="subcard-title">02 · S-10 硬件彻底解耦</div>
+          <p class="small muted">异构硬件后端各自独立实现、禁止相互继承；仅完全兼容 CUDA 的硬件（如 MUSA）允许继承 <code class="inline-code">cuda/</code> 做小幅覆写。</p>
+        </div>
+        <div class="subcard">
+          <div class="subcard-title">03 · 算子首次自绑定</div>
+          <p class="small muted"><code class="inline-code">@platform_op</code> 声明契约，首次调用读取平台一次性绑定 <code class="inline-code">_active</code>，推理热路径直调零查表。</p>
+        </div>
+        <div class="subcard">
+          <div class="subcard-title">04 · 严格 Layer-0 边界</div>
+          <p class="small muted"><code class="inline-code">lightllm/platform/</code> 严禁导入 <code class="inline-code">models</code>/<code class="inline-code">server</code>，禁止模块级可变全局变量（由 AST 单测硬保障）。</p>
+        </div>
+      </div>
+    </header>
+
+    <!-- Navigation Tabs -->
+    <nav class="nav-tabs" role="tablist" aria-label="文档章节导航">
+      <button type="button" class="tab-btn" data-tab="overview" data-active="true">1. 整体架构与目录</button>
+      <button type="button" class="tab-btn" data-tab="backend" data-active="false">2. 添加硬件后端</button>
+      <button type="button" class="tab-btn" data-tab="ops" data-active="false">3. 添加算子与覆写</button>
+      <button type="button" class="tab-btn" data-tab="attention" data-active="false">4. Attention 静态登记表</button>
+      <button type="button" class="tab-btn" data-tab="checklist" data-active="false">5. 规范红线与自检</button>
+    </nav>
+
+    <!-- ========================================================= -->
+    <!-- TAB 1: OVERVIEW -->
+    <!-- ========================================================= -->
+    <section id="tab-overview" class="tab-panel stack-md">
+      <div class="card stack-sm">
+        <div class="row-between">
+          <div>
+            <h2>分层架构与单向依赖图</h2>
+            <p class="small muted">依赖严格自上而下，Layer-0 零上行依赖；所有硬件专属库与 Attention 登记表均按需懒加载。</p>
+          </div>
+          <span class="small muted" style="font-family: ui-monospace, monospace;">AST 静态测试强制门禁</span>
+        </div>
+
+        <div class="svg-wrap">
+          <svg viewBox="0 0 920 404" role="img" aria-label="LightLLM 多硬件平台与算子分层架构图">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
+              </marker>
+              <marker id="arrow-primary" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)" />
+              </marker>
+            </defs>
+
+            <!-- Layer 2 -->
+            <rect x="16" y="12" width="888" height="84" rx="10" fill="var(--content)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="32" y="34" font-size="12" font-weight="700" fill="var(--muted-foreground)">上层调用方（Server / Models / Attention）</text>
+
+            <rect x="32" y="46" width="256" height="38" rx="7" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.5" />
+            <text x="160" y="69" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">api_cli.py / StartArgs（CLI 与跨参校验）</text>
+
+            <rect x="316" y="46" width="276" height="38" rx="7" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.5" />
+            <text x="454" y="69" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">models / basemodel（直调 ops.norm 等）</text>
+
+            <rect x="620" y="46" width="268" height="38" rx="7" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.5" />
+            <text x="754" y="69" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">attention/backend/selector.py</text>
+
+            <!-- Attention Static Registries -->
+            <rect x="608" y="128" width="296" height="92" rx="10" fill="var(--content)" stroke="var(--chart-3)" stroke-width="1.5" stroke-dasharray="5 3" />
+            <text x="624" y="149" font-size="12" font-weight="700" fill="var(--chart-3)">attention/backend/registries/（按需懒导入）</text>
+            <rect x="624" y="160" width="82" height="44" rx="6" fill="var(--card)" stroke="var(--border)" />
+            <text x="665" y="180" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">cuda.py</text>
+            <text x="665" y="196" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">16 族</text>
+            <rect x="716" y="160" width="82" height="44" rx="6" fill="var(--card)" stroke="var(--border)" />
+            <text x="757" y="180" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">musa.py</text>
+            <text x="757" y="196" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">复用 CUDA</text>
+            <rect x="808" y="160" width="82" height="44" rx="6" fill="var(--card)" stroke="var(--border)" />
+            <text x="849" y="180" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">ascend.py</text>
+            <text x="849" y="196" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">独立解耦</text>
+
+            <!-- Layer 0 -->
+            <rect x="16" y="128" width="572" height="260" rx="10" fill="var(--content)" stroke="var(--primary)" stroke-width="2" />
+            <text x="32" y="149" font-size="12" font-weight="700" fill="var(--primary)">Layer-0：lightllm/platform/（严禁导入 models / server · 零可变全局变量）</text>
+
+            <rect x="32" y="162" width="166" height="58" rx="7" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5" />
+            <text x="115" y="184" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">platform/__init__.py</text>
+            <text x="115" y="202" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">get_hardware_backend()</text>
+
+            <rect x="212" y="162" width="176" height="58" rx="7" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="300" y="184" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">platform/backend.py</text>
+            <text x="300" y="202" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">ABC + 延迟 Capabilities</text>
+
+            <rect x="402" y="162" width="170" height="58" rx="7" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.5" />
+            <text x="487" y="184" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">platform/ops/</text>
+            <text x="487" y="202" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">OpDispatcher + norm.py</text>
+
+            <rect x="32" y="244" width="540" height="128" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="48" y="266" font-size="12" font-weight="700" fill="var(--foreground)">platform/backends/（按 --hardware_platform 显式懒导入）</text>
+
+            <rect x="48" y="280" width="156" height="76" rx="7" fill="var(--content)" stroke="var(--chart-1)" stroke-width="1.5" />
+            <text x="126" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">cuda/</text>
+            <text x="126" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Backend / Runtime</text>
+            <text x="126" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Graph / ops/</text>
+
+            <rect x="224" y="280" width="156" height="76" rx="7" fill="var(--content)" stroke="var(--chart-4)" stroke-width="1.5" />
+            <text x="302" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">musa/</text>
+            <text x="302" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">继承 cuda/ (S-10)</text>
+            <text x="302" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">ops/</text>
+
+            <rect x="400" y="280" width="156" height="76" rx="7" fill="var(--content)" stroke="var(--chart-5)" stroke-width="1.5" />
+            <text x="478" y="302" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">ascend/</text>
+            <text x="478" y="320" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">完全独立解耦 (S-10)</text>
+            <text x="478" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Graph / ops/</text>
+
+            <line x1="224" y1="318" x2="206" y2="318" stroke="var(--chart-4)" stroke-width="1.5" marker-end="url(#arrow)" />
+
+            <!-- Runtime flow -->
+            <rect x="608" y="244" width="296" height="144" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="624" y="268" font-size="12" font-weight="700" fill="var(--foreground)">启动与热路径执行顺序</text>
+            <text x="624" y="294" font-size="12" fill="var(--muted-foreground)">1. StartArgs.__post_init__ 按平台校验 --att_backend</text>
+            <text x="624" y="318" font-size="12" fill="var(--muted-foreground)">2. get_hardware_backend() 懒导入后端 + 验活</text>
+            <text x="624" y="342" font-size="12" fill="var(--muted-foreground)">3. 算子首次调用绑定 _active，后续零查表直调</text>
+            <text x="624" y="366" font-size="12" fill="var(--primary)">4. .capabilities 首次访问才延迟探测并缓存</text>
+
+            <!-- Vertical arrows -->
+            <line x1="115" y1="84" x2="115" y2="158" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrow-primary)" />
+            <line x1="487" y1="84" x2="487" y2="158" stroke="var(--muted-foreground)" stroke-width="1.5" marker-end="url(#arrow)" />
+            <line x1="754" y1="84" x2="754" y2="124" stroke="var(--muted-foreground)" stroke-width="1.5" marker-end="url(#arrow)" />
+            <line x1="115" y1="220" x2="115" y2="241" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrow-primary)" />
+          </svg>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <div class="row-between">
+          <h2>交互式目录结构说明（点击左侧节点查看职责）</h2>
+          <span class="small muted">2 个核心包目录</span>
+        </div>
+        <div class="grid-2">
+          <div id="dir-tree" class="tree-list stack-xs"></div>
+          <div id="dir-detail" class="subcard stack-sm"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- TAB 2: ADD HARDWARE BACKEND -->
+    <!-- ========================================================= -->
+    <section id="tab-backend" class="tab-panel hidden stack-md">
+      <div class="card stack-md">
+        <div class="row-between">
+          <div>
+            <h2>第一步：按 S-10 规范选择接入模式</h2>
+            <p class="small muted">切换硬件类型，自动生成对应继承结构与完整文件模板。</p>
+          </div>
+          <div class="badges">
+            <button type="button" class="pill-toggle" data-hw-mode="independent" data-active="true">
+              异构独立硬件（如 Ascend / Cambricon）
+            </button>
+            <button type="button" class="pill-toggle" data-hw-mode="cuda_compat" data-active="false">
+              完全兼容 CUDA 硬件（如 MUSA）
+            </button>
+          </div>
+        </div>
+
+        <div id="hw-mode-banner" class="subcard"></div>
+        <div id="hw-steps-container" class="stack-md"></div>
+      </div>
+
+      <div class="card stack-sm">
+        <h2><code>HardwareBackendRuntime</code> 接口 5 大功能分组（所有子类须同构排布）</h2>
+        <p class="small muted">位于 <code class="inline-code">lightllm/platform/backend.py</code>，所有子类（<code class="inline-code">CudaRuntime</code> / <code class="inline-code">AscendRuntime</code> 等）须按完全相同的分块注释与方法顺序组织。</p>
+        <div class="grid-3">
+          <div class="subcard">
+            <div class="subcard-title">1. 平台标识与分布式通信</div>
+            <ul class="ul-mono">
+              <li>• device_type (abstract property)</li>
+              <li>• dist_backend (abstract property)</li>
+              <li>• dist_init_kwargs(target_device) [钩子]</li>
+              <li>• init_process_group(...) [模板方法]</li>
+            </ul>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">2. 设备探测与上下文管理</div>
+            <ul class="ul-mono">
+              <li>• is_available() -&gt; bool</li>
+              <li>• device_count() -&gt; int</li>
+              <li>• current_device() -&gt; int</li>
+              <li>• set_device(device) -&gt; None</li>
+              <li>• target_device(device_id) [基类实现]</li>
+              <li>• get_device_name / get_device_properties</li>
+            </ul>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">3. 显存与锁页主机内存</div>
+            <ul class="ul-mono">
+              <li>• mem_get_info(device) -&gt; tuple[int, int]</li>
+              <li>• empty_cache() -&gt; None</li>
+              <li>• register_host_memory(addr, size) [默认 NotImpl]</li>
+              <li>• unregister_host_memory(addr) [默认 NotImpl]</li>
+              <li>• get_host_device_pointer(addr) [默认 NotImpl]</li>
+            </ul>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">4. 流、事件与同步</div>
+            <ul class="ul-mono">
+              <li>• create_stream(**kwargs) -&gt; DeviceStream</li>
+              <li>• stream(stream) -&gt; ContextManager</li>
+              <li>• current_stream(device_id) -&gt; DeviceStream</li>
+              <li>• create_event(**kwargs) -&gt; DeviceEvent</li>
+              <li>• synchronize(device) -&gt; None</li>
+            </ul>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">5. 随机数状态 &amp; 内部辅助</div>
+            <ul class="ul-mono">
+              <li>• manual_seed_all(seed: int) -&gt; None</li>
+              <li>• _parse(device) [基类私有，拦截 bool/跨设备]</li>
+            </ul>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">HardwareBackend 模板与延迟能力</div>
+            <ul class="ul-mono">
+              <li>• platform_name / runtime_cls / graph_cls (ClassVar)</li>
+              <li>• __init__() 仅构造 runtime &amp; graph</li>
+              <li>• .capabilities 首次访问才延迟探测并缓存</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- TAB 3: ADD OPS -->
+    <!-- ========================================================= -->
+    <section id="tab-ops" class="tab-panel hidden stack-md">
+      <div class="card stack-md">
+        <div class="row-between">
+          <div>
+            <h2>交互式 <code>OpDispatcher</code> 分派模拟器</h2>
+            <p class="small muted">实时模拟“当前平台定制实现 → <code class="inline-code">"all"</code> 通用回退 → <code class="inline-code">NotImplementedError</code>”与首次绑定机制。</p>
+          </div>
+          <span class="badge badge-ok">热路径 0 次 dict 查找</span>
+        </div>
+
+        <div class="grid-5-7">
+          <div class="subcard stack-sm small">
+            <div class="stack-xs">
+              <label for="sim-platform" style="font-weight: 600;">运行参数 <code class="inline-code">--hardware_platform</code></label>
+              <select id="sim-platform">
+                <option value="cuda">cuda</option>
+                <option value="musa">musa</option>
+                <option value="ascend" selected>ascend</option>
+                <option value="rocm">rocm（未定制新硬件）</option>
+              </select>
+            </div>
+            <div class="divider stack-xs">
+              <div style="font-weight: 600;">已注册的实现槽位（<code class="inline-code">self._overrides</code>）</div>
+              <label style="display:flex;gap:8px;align-items:center;cursor:pointer;">
+                <input id="sim-has-all" type="checkbox" checked />
+                <span><code class="inline-code">"all"</code> 通用回退（<code class="inline-code">register_as_all=True</code>）</span>
+              </label>
+              <label style="display:flex;gap:8px;align-items:center;cursor:pointer;">
+                <input id="sim-has-cuda" type="checkbox" checked />
+                <span><code class="inline-code">"cuda"</code> 定制 Triton kernel</span>
+              </label>
+              <label style="display:flex;gap:8px;align-items:center;cursor:pointer;">
+                <input id="sim-has-ascend" type="checkbox" checked />
+                <span><code class="inline-code">"ascend"</code> 定制 CANN/NPU kernel</span>
+              </label>
+              <label style="display:flex;gap:8px;align-items:center;cursor:pointer;">
+                <input id="sim-has-replace" type="checkbox" />
+                <span>当前平台以 <code class="inline-code">replace=True</code> 覆写定制实现</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="sim-output" class="subcard stack-sm small"></div>
+        </div>
+      </div>
+
+      <div class="card stack-md">
+        <h2>新增公共算子与多硬件实现的 3 个标准步骤</h2>
+
+        <div class="stack-xs">
+          <div class="row-between">
+            <h3>步骤 1：在 <code>lightllm/platform/ops/&lt;category&gt;.py</code> 原地声明算子契约</h3>
+            <span class="small muted">参考：lightllm/platform/ops/norm.py</span>
+          </div>
+          <p class="small muted">
+            顶层<strong>严禁导入</strong> <code class="inline-code">triton</code> / <code class="inline-code">flash_attn</code> / <code class="inline-code">sgl_kernel</code> 等硬件专属库。若有纯 PyTorch 跨平台实现，直接传 <code class="inline-code">register_as_all=True</code>；若无合理通用实现（纯契约占位），传 <code class="inline-code">@platform_op()</code> 即可。
+          </p>
+          <div class="code-wrap">
+            <button type="button" class="copy-btn">复制</button>
+            <pre class="code-box"><code># lightllm/platform/ops/norm.py（已有 6 个归一化算子均按此规范实现）
+from typing import Optional
+import torch
+from lightllm.platform.ops import platform_op
+
+# 场景 A：自带纯 PyTorch 跨平台基础实现，一步注册为 "all" 通用回退
+@platform_op(register_as_all=True)
+def rms_norm(
+    x: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    eps: float,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    x_fp32: torch.Tensor = x.to(torch.float32)
+    var: torch.Tensor = x_fp32.pow(2).mean(dim=-1, keepdim=True)
+    y_fp32: torch.Tensor = x_fp32 * torch.rsqrt(var + eps)
+    if weight is not None:
+        y_fp32 = y_fp32 * weight.to(torch.float32)
+    res: torch.Tensor = y_fp32.to(x.dtype if out is None else out.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+# 场景 B：纯接口契约声明（不可直接运行，强制由各硬件后端注册）
+@platform_op()
+def custom_hw_fused_op(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    raise NotImplementedError</code></pre>
+          </div>
+        </div>
+
+        <div class="divider stack-xs">
+          <div class="row-between">
+            <h3>步骤 2：在各硬件后端 <code>backends/&lt;hw&gt;/ops/&lt;category&gt;.py</code> 注册定制实现</h3>
+            <span class="small muted">默认禁止重复注册 · 支持多平台原子回滚</span>
+          </div>
+          <p class="small muted">
+            直接导入公共算子对象并用 <code class="inline-code">@rms_norm.register(platforms=(...,))</code> 注册（IDE 可跳转并校验签名，告别字符串键）。
+          </p>
+          <div class="grid-2">
+            <div class="code-wrap">
+              <button type="button" class="copy-btn">复制</button>
+              <pre class="code-box"><code># lightllm/platform/backends/cuda/ops/norm.py
+from typing import Optional
+import torch
+from lightllm.platform.ops.norm import rms_norm
+
+@rms_norm.register(platforms=("cuda",))
+def cuda_rms_norm(
+    x: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    eps: float,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import (
+        rmsnorm_forward,
+    )
+    return rmsnorm_forward(x=x, weight=weight, eps=eps, out=out)</code></pre>
+            </div>
+            <div class="code-wrap">
+              <button type="button" class="copy-btn">复制</button>
+              <pre class="code-box"><code># lightllm/platform/backends/ascend/ops/norm.py
+from typing import Optional
+import torch
+from lightllm.platform.ops.norm import rms_norm
+
+@rms_norm.register(platforms=("ascend",))
+def ascend_rms_norm(
+    x: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    eps: float,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    import torch_npu
+    res, _ = torch_npu.npu_rms_norm(x, weight, epsilon=eps)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="divider stack-xs">
+          <h3>步骤 3：上层调用（零分支、热路径直调）</h3>
+          <div class="code-wrap">
+            <button type="button" class="copy-btn">复制</button>
+            <pre class="code-box"><code>from lightllm.platform.ops.norm import rms_norm
+
+# 首次调用：OpDispatcher._bind_and_call 按当前 hardware_platform 绑定 self._active
+# 后续调用：直接 self._active(*args, **kwargs)，零环境变量读取、零字典查找
+out = rms_norm(x=hidden_states, weight=self.weight, eps=eps, out=out)</code></pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <h2>已落地示例：<code>lightllm/platform/ops/norm.py</code>（6 个公共归一化算子）</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>算子名</th>
+                <th>对应既有 Kernel</th>
+                <th>基础实现</th>
+                <th>关键边界契约</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>rms_norm</code></td><td><code>rmsnorm_forward</code></td><td>PyTorch ("all")</td><td class="muted">支持 <code>weight=None</code>（Gemma4）、原位 <code>out is x</code>、非连续切片</td></tr>
+              <tr><td><code>grouped_gemma_rms_norm</code></td><td><code>grouped_gemma_rmsnorm</code></td><td>PyTorch ("all")</td><td class="muted">按 <code>branches</code> 分组 + <code>(1 + weight)</code>（Qwen4 MoE/MTP）</td></tr>
+              <tr><td><code>gated_rms_norm</code></td><td><code>gated_rmsnorm_forward</code></td><td>PyTorch ("all")</td><td class="muted"><code>silu</code>/<code>sigmoid</code>、<code>group_size</code>、<code>norm_before_gate</code>、<code>round_before_gate</code>、非连续 3D <code>z</code></td></tr>
+              <tr><td><code>layer_norm</code></td><td><code>layernorm_forward</code></td><td>PyTorch ("all")</td><td class="muted">标准 <code>F.layer_norm</code>，支持可选 <code>weight</code>/<code>bias</code>/<code>out</code></td></tr>
+              <tr><td><code>qk_rms_norm</code></td><td><code>qk_rmsnorm_forward</code></td><td>PyTorch ("all")</td><td class="muted">按 <code>head_dim = weight.shape[0]</code> 原位逐头归一化，兼容非连续切片</td></tr>
+              <tr><td><code>fused_qk_rms_norm</code></td><td><code>qk_rmsnorm_fused_forward</code></td><td>PyTorch ("all")</td><td class="muted">GQA Q/K 原位融合，<code>fp32_multiply</code> 区分 Llama/Qwen 与 Gemma 精度</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- TAB 4: ATTENTION REGISTRIES -->
+    <!-- ========================================================= -->
+    <section id="tab-attention" class="tab-panel hidden stack-md">
+      <div class="card stack-sm">
+        <div class="row-between">
+          <h2>添加硬件专属 Attention Backend（静态分表 · 按需懒导入）</h2>
+          <span class="small muted">目录：lightllm/common/attention/backend/registries/</span>
+        </div>
+        <p class="small muted">
+          已废除运行期动态注册 <code class="inline-code">register_attention_backend</code>。各硬件平台各自维护静态配置表，由 <code class="inline-code">get_platform_registry(platform_name)</code> 显式按需懒导入，并在构造 <code class="inline-code">StartArgs</code>（<code class="inline-code">__post_init__</code>）时按 <code class="inline-code">--hardware_platform</code> 统一校验 <code class="inline-code">--att_backend</code>（与参数书写先后顺序无关）。
+        </p>
+
+        <div class="grid-2">
+          <div class="stack-xs">
+            <div class="small" style="font-weight:600;">1. 按 S-05 拆分 prefill / decode 实现类（直接继承阶段基类）</div>
+            <div class="code-wrap">
+              <button type="button" class="copy-btn">复制</button>
+              <pre class="code-box"><code># lightllm/common/attention/backend/backends/gqa/gqa_noquant/ascend_prefill.py
+from lightllm.common.attention.backend.backend import PrefillAttentionBackend
+from . import GQAAttConfig, GQAAttInputs
+
+class AscendGQAPrefillBackend(
+    PrefillAttentionBackend[GQAAttConfig, AscendGQAMetadata, GQAAttInputs]
+):
+    @classmethod
+    def check_att_config_supported(cls, role, att_config, build_info) -> None:
+        ...  # 纯配置检查（无设备调用）
+
+    @classmethod
+    def check_runtime_available(cls, role, att_config, build_info) -> None:
+        import torch_npu  # 算子库在方法内懒导入
+
+    def create_att_metadata(self, infer_state): ...
+    def forward(self, infer_state, att_metadata, att_inputs, out, alloc_func=...): ...</code></pre>
+            </div>
+          </div>
+
+          <div class="stack-xs">
+            <div class="small" style="font-weight:600;">2. 静态登记到 <code class="inline-code">registries/&lt;hw&gt;.py</code> 并接入分支</div>
+            <div class="code-wrap">
+              <button type="button" class="copy-btn">复制</button>
+              <pre class="code-box"><code># lightllm/common/attention/backend/registries/ascend.py
+from ..backends.gqa.gqa_noquant import GQAAttConfig
+from ..backends.gqa.gqa_noquant.ascend_prefill import AscendGQAPrefillBackend
+from ..backends.gqa.gqa_noquant.ascend_decode import AscendGQADecodeBackend
+from . import Family
+
+REGISTRY: dict[type, Family] = {
+    GQAAttConfig: Family(
+        "gqa",
+        {
+            "prefill": {"ascend_fa": (AscendGQAPrefillBackend,)},
+            "decode": {"ascend_fa": (AscendGQADecodeBackend,)},
+        },
+        prefill_auto_priority=("ascend_fa",),
+        decode_auto_priority=("ascend_fa",),
+    ),
+}
+
+__all__ = ["REGISTRY"]
+# 启动命令（参数先后顺序任意）：
+# --hardware_platform ascend --att_backend gqa.prefill=ascend_fa</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <h2>各硬件登记表组织策略（对齐 S-10）</h2>
+        <div class="grid-3">
+          <div class="subcard">
+            <div class="subcard-title">cuda.py（标准全量表）</div>
+            <p class="small muted">保留全部 16 组 <code class="inline-code">AttConfig</code> 登记（GQA / INTX / FP8 / NVFP4 / MLA / Sparse MLA / CxSWA / GDN / KDA / QSA），与 <code class="inline-code">origin/main</code> 完全等价。</p>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">musa.py（CUDA 兼容复用）</div>
+            <p class="small muted">默认直接复用 <code class="inline-code">cuda.REGISTRY</code>；后续若需为 MUSA 收窄候选或调整优先级，可直接在 <code class="inline-code">musa.py</code> 内做小幅覆写，不污染 <code class="inline-code">cuda.py</code>。</p>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">ascend.py（完全解耦独立表）</div>
+            <p class="small muted">不导入任何 CUDA Attention Backend；查询 <code class="inline-code">ascend</code> 平台表时完全不会触发 <code class="inline-code">registries/cuda.py</code> 导入（由子进程单测门禁保障）。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- TAB 5: RULES & CHECKLIST -->
+    <!-- ========================================================= -->
+    <section id="tab-checklist" class="tab-panel hidden stack-md">
+      <div class="card stack-sm">
+        <h2>必须遵守的仓库设计与代码规范</h2>
+        <div class="grid-2">
+          <div class="subcard">
+            <div class="subcard-title">S-10 · 硬件后端解耦</div>
+            <p class="small muted">异构硬件后端须独立解耦实现，禁止相互继承或抽取 <code class="inline-code">cuda_like</code> 中间基类；仅完全兼容 CUDA 的硬件（如 MUSA）允许继承 <code class="inline-code">cuda/</code> 做小幅修改。</p>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">S-05 · Attention Backend 分文件直接继承</div>
+            <p class="small muted">按 <code class="inline-code">&lt;impl&gt;_prefill.py</code> / <code class="inline-code">&lt;impl&gt;_decode.py</code> 拆分，直接继承阶段基类，禁止中间基类、mixin 或跨后端继承。</p>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">S-08 &amp; D-05 · 自顶向下 + 公开在前</div>
+            <p class="small muted">多层模块按“顶层门面 → 核心抽象 → 底层 Protocol/类型 → 私有辅助”排布；类内公开接口在前、私有方法靠后。</p>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">S-09 &amp; D-03 · 零无用接口与零测试兼容钩子</div>
+            <p class="small muted">无生产调用方的接口默认删除，有意预留须写完整中文设计注释；生产代码严禁为单测留兼容钩子（如 <code class="inline-code">__getattr__</code> 垫片）。</p>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">D-04 &amp; D-18 · 零模块全局变量 &amp; 不可变类变量</div>
+            <p class="small muted"><code class="inline-code">platform/</code> 禁止模块级可变全局变量；类变量仅用于类级永久契约（标注 <code class="inline-code">ClassVar</code>），局部单用标志位/位掩码（如 <code class="inline-code">1 | 2</code>）直接内联写死并注释。</p>
+          </div>
+          <div class="subcard">
+            <div class="subcard-title">D-02 / D-15 / D-19 · 类型清晰与直接属性访问</div>
+            <p class="small muted">参数与返回值完整标注类型（避免裸 <code class="inline-code">Any</code>），主流程关键调用尽量写 <code class="inline-code">a: Type = b()</code>；已知 <code class="inline-code">args</code> 字段直接写 <code class="inline-code">args.hardware_platform</code>，不滥用 <code class="inline-code">getattr</code>。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <div class="row-between">
+          <div>
+            <h2>PR 提交前交互式自检清单</h2>
+            <p class="small muted">勾选确认每一项，确保新增后端/算子一次性通过自动化 Review。</p>
+          </div>
+          <div class="badges">
+            <span id="check-progress-text" class="small" style="font-family: ui-monospace, monospace; font-weight: 700; color: var(--primary);">0 / 8</span>
+            <button type="button" id="check-reset-btn" class="btn-sm">重置</button>
+          </div>
+        </div>
+        <div class="progress-track">
+          <div id="check-progress-bar" class="progress-fill" style="width: 0%;"></div>
+        </div>
+        <div id="checklist-items" class="stack-xs"></div>
+
+        <div class="divider stack-xs">
+          <div class="small" style="font-weight: 600;">标准本地验证命令</div>
+          <div class="code-wrap">
+            <button type="button" class="copy-btn">复制</button>
+            <pre class="code-box"><code># 1. 语法与格式静态检查
+python3 -m py_compile lightllm/platform/**/*.py lightllm/common/attention/backend/registries/*.py
+pre-commit run black --files &lt;changed_files&gt;
+pre-commit run flake8 --files &lt;changed_files&gt;
+
+# 2. 平台框架 + 算子 + Attention 选择器全量单测（含 Layer-0 AST 门禁与懒导入测试）
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD pytest \
+  unit_tests/platform/ \
+  unit_tests/common/attention/test_attention_selector.py -q</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    // --- 1. Tab Switching ---
+    const tabBtns = document.querySelectorAll(".tab-btn");
+    const tabPanels = document.querySelectorAll(".tab-panel");
+    tabBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        tabBtns.forEach((b) => (b.dataset.active = b.dataset.tab === target ? "true" : "false"));
+        tabPanels.forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${target}`));
+      });
+    });
+
+    // --- 2. Interactive Directory Tree ---
+    const dirNodes = [
+      {
+        id: "platform-init",
+        label: "lightllm/platform/__init__.py",
+        indent: 0,
+        badge: "统一入口",
+        role: "进程级硬件后端编排与对外公共出口",
+        details: [
+          "get_hardware_backend() 使用 @lru_cache(maxsize=1) 保证单例且初始化失败不缓存。",
+          "_resolve_backend_cls() 通过显式 if / elif 按 --hardware_platform 懒导入后端类。",
+          "构造后端后立即校验 backend.runtime.is_available()，硬件不可用时快速失败。",
+        ],
+        symbols: ["get_hardware_backend", "_resolve_backend_cls"],
+      },
+      {
+        id: "platform-backend",
+        label: "lightllm/platform/backend.py",
+        indent: 0,
+        badge: "核心抽象",
+        role: "自顶向下定义 Layer-0 硬件抽象契约（S-08）",
+        details: [
+          "HardwareBackend(ABC)：声明 ClassVar 三件套（platform_name/runtime_cls/graph_cls），构造期仅实例化 runtime 与 graph，.capabilities 首次访问时延迟探测并缓存。",
+          "HardwareBackendRuntime(ABC)：按 5 大功能分组组织（通信 / 设备上下文 / 显存与锁页主机内存 / 流事件同步 / 随机种子）。",
+          "HardwareBackendGraph(ABC) + DeviceCapabilities(frozen dataclass) + 跨硬件 Protocol。",
+        ],
+        symbols: ["HardwareBackend", "HardwareBackendRuntime", "HardwareBackendGraph", "DeviceCapabilities"],
+      },
+      {
+        id: "platform-ops",
+        label: "lightllm/platform/ops/__init__.py",
+        indent: 0,
+        badge: "算子分发",
+        role: "原地算子契约分派器（OpDispatcher + @platform_op）",
+        details: [
+          "@platform_op() 默认为纯契约声明不可运行；@platform_op(register_as_all=True) 同时注册 'all' 跨平台基础实现。",
+          "OpDispatcher.register(platforms=..., replace=False) 默认防重且支持多平台原子回滚。",
+          "首次调用时读取 get_env_start_args().hardware_platform 绑定 self._active，后续推理热路径直调零查表。",
+        ],
+        symbols: ["OpDispatcher", "platform_op", "ALL_PLATFORMS"],
+      },
+      {
+        id: "platform-ops-norm",
+        label: "lightllm/platform/ops/norm.py",
+        indent: 1,
+        badge: "算子契约",
+        role: "归一化公共算子契约与纯 PyTorch 基础实现",
+        details: [
+          "统一声明 rms_norm、grouped_gemma_rms_norm、gated_rms_norm、layer_norm、qk_rms_norm、fused_qk_rms_norm。",
+          "全部提供纯 PyTorch 'all' 通用实现，已通过 H200 真机 bf16/fp16 与既有 Triton kernel 数值对照验证。",
+          "顶层零 triton/flash_attn 导入，严守 Layer-0 边界。",
+        ],
+        symbols: ["rms_norm", "grouped_gemma_rms_norm", "gated_rms_norm", "layer_norm", "qk_rms_norm", "fused_qk_rms_norm"],
+      },
+      {
+        id: "backends-cuda",
+        label: "lightllm/platform/backends/cuda/",
+        indent: 1,
+        badge: "CUDA",
+        role: "NVIDIA CUDA 标准后端（__init__.py / runtime.py / graph.py / ops/）",
+        details: [
+          "CudaBackend 直接继承 HardwareBackend，探测 Ada FP8 / Hopper TMA / Blackwell NVFP4 / RTX 5090 关 TMA / HIP 降级。",
+          "CudaRuntime 实现完整 5 组接口，含 register_host_memory / unregister_host_memory / get_host_device_pointer。",
+          "cuda/ops/ 承接后续迁入的 CUDA 专属算子实现。",
+        ],
+        symbols: ["CudaBackend", "CudaRuntime", "CudaGraph"],
+      },
+      {
+        id: "backends-musa",
+        label: "lightllm/platform/backends/musa/",
+        indent: 1,
+        badge: "CUDA 兼容",
+        role: "摩尔线程 MUSA 后端（__init__.py / runtime.py / graph.py / ops/）",
+        details: [
+          "按 S-10 唯一例外：MUSA 通过 torchada 完全兼容 CUDA，三件套分别继承 CudaBackend / CudaRuntime / CudaGraph。",
+          "仅覆写 platform_name='musa'、runtime_cls/graph_cls 与 _detect_capabilities（关闭 NVIDIA 专属能力标记）。",
+          "与 cuda/、ascend/ 保持完全同构的四件套目录布局。",
+        ],
+        symbols: ["MusaBackend", "MusaRuntime", "MusaGraph"],
+      },
+      {
+        id: "backends-ascend",
+        label: "lightllm/platform/backends/ascend/",
+        indent: 1,
+        badge: "独立解耦",
+        role: "华为昇腾 Ascend NPU 后端（__init__.py / runtime.py / graph.py / ops/）",
+        details: [
+          "按 S-10 与 CUDA 彻底解耦：直接继承 HardwareBackend / HardwareBackendRuntime / HardwareBackendGraph。",
+          "基于 torch_npu 与 hccl，未安装 torch_npu 时 is_available() 安全返回 False。",
+          "锁页主机内存接口默认继承基类 NotImplementedError，待 CANN ACL 适配时直接覆写。",
+        ],
+        symbols: ["AscendBackend", "AscendRuntime", "AscendGraph"],
+      },
+      {
+        id: "att-registries",
+        label: "lightllm/common/attention/backend/registries/",
+        indent: 0,
+        badge: "Attention 静态表",
+        role: "按硬件平台拆分的 Attention Backend 静态登记表（__init__.py / cuda.py / musa.py / ascend.py）",
+        details: [
+          "get_platform_registry(platform_name) 使用显式 if / elif 按需懒导入对应平台文件。",
+          "查询 ascend 时完全不会导入 cuda.py 及 60+ CUDA Attention Backend 模块（子进程单测门禁）。",
+          "selector.py 瘦身为纯选择逻辑，StartArgs.__post_init__ 支持 --att_backend 与 --hardware_platform 任意顺序校验。",
+        ],
+        symbols: ["get_platform_registry", "Family", "BackendSelector", "validate_backend_overrides"],
+      },
+    ];
+
+    const treeEl = document.getElementById("dir-tree");
+    const detailEl = document.getElementById("dir-detail");
+
+    function renderDirDetail(node) {
+      detailEl.innerHTML = `
+        <div class="row-between" style="padding-bottom: 8px; border-bottom: 1px solid var(--card-border);">
+          <code style="font-size: 13px; font-weight: 700; color: var(--primary); word-break: break-all;">${node.label}</code>
+          <span class="badge badge-info">${node.badge}</span>
+        </div>
+        <div style="font-weight: 600;">${node.role}</div>
+        <ul class="ul-clean">
+          ${node.details.map((d) => `<li>${d}</li>`).join("")}
+        </ul>
+        <div class="tag-list">
+          ${node.symbols.map((s) => `<span class="tag">${s}</span>`).join("")}
+        </div>
+      `;
+    }
+
+    function renderTree(selectedId) {
+      treeEl.innerHTML = dirNodes
+        .map(
+          (n) => `
+          <button type="button"
+            class="tree-item"
+            style="padding-left: ${10 + n.indent * 18}px"
+            data-id="${n.id}"
+            data-selected="${n.id === selectedId ? "true" : "false"}">
+            <span>${n.indent > 0 ? "├─ " : ""}${n.label}</span>
+            <span style="opacity: 0.78; flex-shrink: 0;">${n.badge}</span>
+          </button>`
+        )
+        .join("");
+      treeEl.querySelectorAll(".tree-item").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const picked = dirNodes.find((x) => x.id === btn.dataset.id);
+          renderTree(picked.id);
+          renderDirDetail(picked);
+        });
+      });
+    }
+    renderTree(dirNodes[0].id);
+    renderDirDetail(dirNodes[0]);
+
+    // --- 3. S-10 Hardware Backend Decision Toggle ---
+    const hwModeBanner = document.getElementById("hw-mode-banner");
+    const hwStepsContainer = document.getElementById("hw-steps-container");
+    const hwBtns = document.querySelectorAll("[data-hw-mode]");
+
+    const hwTemplates = {
+      independent: {
+        borderColor: "var(--primary)",
+        bannerTitle: "S-10 模式 A：异构独立硬件（以 new_npu 为例，对照 backends/ascend/）",
+        bannerDesc:
+          "必须完全解耦实现：Backend / Runtime / Graph 分别直接继承 HardwareBackend / HardwareBackendRuntime / HardwareBackendGraph，严禁继承 cuda/ 或导入任何 CUDA 模块。",
+        initCode: `# lightllm/platform/backends/new_npu/__init__.py
+from __future__ import annotations
+from typing import ClassVar
+from lightllm.platform.backend import DeviceCapabilities, HardwareBackend, HardwareBackendRuntime
+from lightllm.platform.backends.new_npu.graph import NewNpuGraph
+from lightllm.platform.backends.new_npu.runtime import NewNpuRuntime
+
+
+class NewNpuBackend(HardwareBackend):
+    """NewNPU 平台后端实现（S-10 独立解耦）。"""
+
+    platform_name: ClassVar[str] = "new_npu"
+    runtime_cls: ClassVar[type[NewNpuRuntime]] = NewNpuRuntime
+    graph_cls: ClassVar[type[NewNpuGraph]] = NewNpuGraph
+
+    def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+        if not runtime.is_available():
+            return DeviceCapabilities(
+                supports_bf16=False, supports_fp8=False, supports_nvfp4=False,
+                supports_tma=False, supports_graph=False, default_pd_trans_mode="hccl",
+            )
+        return DeviceCapabilities(
+            supports_bf16=True, supports_fp8=False, supports_nvfp4=False,
+            supports_tma=False, supports_graph=True, default_pd_trans_mode="hccl",
+        )`,
+        runtimeCode: `# lightllm/platform/backends/new_npu/runtime.py
+from __future__ import annotations
+import importlib
+from typing import Any, ContextManager, Optional
+import torch
+from lightllm.platform.backend import (
+    DeviceEvent, DeviceLike, DeviceProperties, DeviceStream, HardwareBackendRuntime,
+)
+
+
+class NewNpuRuntime(HardwareBackendRuntime):
+    # --- 平台标识与分布式通信 ---
+    @property
+    def device_type(self) -> str:
+        return "npu"
+
+    @property
+    def dist_backend(self) -> str:
+        return "hccl"
+
+    # --- 设备探测与上下文管理 ---
+    def is_available(self) -> bool:
+        try:
+            importlib.import_module("torch_new_npu")
+        except ImportError:
+            return False
+        return hasattr(torch, "npu") and bool(torch.npu.is_available())
+    # ... 依次实现其余分组：显存与锁页主机内存 / 流、事件与同步 / 随机数状态`,
+        wireCode: `# 1) lightllm/platform/__init__.py -> _resolve_backend_cls
+if platform_name == "new_npu":
+    from lightllm.platform.backends.new_npu import NewNpuBackend
+    return NewNpuBackend
+
+# 2) lightllm/server/api_cli.py & start_args_type.py -> --hardware_platform choices
+choices=["cuda", "musa", "ascend", "new_npu"]
+
+# 3) lightllm/common/attention/backend/registries/new_npu.py
+from . import Family
+REGISTRY: dict[type, Family] = {}  # 按 S-10 独立声明，零 CUDA 导入
+
+# 4) lightllm/common/attention/backend/registries/__init__.py -> get_platform_registry
+if platform_name == "new_npu":
+    from .new_npu import REGISTRY
+    return REGISTRY`,
+      },
+      cuda_compat: {
+        borderColor: "var(--warning)",
+        bannerTitle: "S-10 模式 B（唯一例外）：完全兼容 CUDA 生态的硬件（以 musa 为例，对照 backends/musa/）",
+        bannerDesc:
+          "仅当硬件运行时（如 torchada）完整兼容 torch.cuda 语义时，允许在独立目录 backends/<hw>/ 下分别继承 CudaBackend / CudaRuntime / CudaGraph 做小幅覆写，并保持完全同构的四件套目录结构。",
+        initCode: `# lightllm/platform/backends/musa/__init__.py
+from __future__ import annotations
+from typing import ClassVar
+import torch
+from lightllm.platform.backend import DeviceCapabilities, HardwareBackendRuntime
+from lightllm.platform.backends.cuda import CudaBackend
+from lightllm.platform.backends.musa.graph import MusaGraph
+from lightllm.platform.backends.musa.runtime import MusaRuntime
+
+
+class MusaBackend(CudaBackend):
+    """MUSA 平台后端实现（继承 CudaBackend，关闭 NVIDIA 专属能力标记）。"""
+
+    platform_name: ClassVar[str] = "musa"
+    runtime_cls: ClassVar[type[MusaRuntime]] = MusaRuntime
+    graph_cls: ClassVar[type[MusaGraph]] = MusaGraph
+
+    def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+        if not runtime.is_available():
+            return DeviceCapabilities(
+                supports_bf16=False, supports_fp8=False, supports_nvfp4=False,
+                supports_tma=False, supports_graph=False, default_pd_trans_mode="nccl",
+            )
+        return DeviceCapabilities(
+            supports_bf16=bool(torch.cuda.is_bf16_supported()),
+            supports_fp8=False, supports_nvfp4=False, supports_tma=False,
+            supports_graph=True, default_pd_trans_mode="nccl",
+        )`,
+        runtimeCode: `# lightllm/platform/backends/musa/runtime.py & graph.py
+from __future__ import annotations
+from lightllm.platform.backends.cuda.runtime import CudaRuntime
+
+class MusaRuntime(CudaRuntime):
+    """MUSA 运行时实现，默认继承 CudaRuntime；仅在出现 MUSA 差异时按 5 大分组就近覆写。"""
+
+# lightllm/platform/backends/musa/graph.py
+from __future__ import annotations
+from lightllm.platform.backends.cuda.graph import CudaGraph
+
+class MusaGraph(CudaGraph):
+    """MUSA 设备图实现，默认继承 CudaGraph。"""`,
+        wireCode: `# 1) lightllm/platform/__init__.py -> _resolve_backend_cls
+if platform_name == "musa":
+    from lightllm.platform.backends.musa import MusaBackend
+    return MusaBackend
+
+# 2) lightllm/common/attention/backend/registries/musa.py
+from .cuda import REGISTRY as REGISTRY  # 兼容 CUDA 时复用；后续需收窄候选可在此小幅覆写
+
+# 3) lightllm/common/attention/backend/registries/__init__.py -> get_platform_registry
+if platform_name == "musa":
+    from .musa import REGISTRY
+    return REGISTRY`,
+      },
+    };
+
+    function bindCopyButtons(scope = document) {
+      scope.querySelectorAll(".copy-btn").forEach((btn) => {
+        if (btn.dataset.bound) return;
+        btn.dataset.bound = "1";
+        btn.addEventListener("click", () => {
+          const code = btn.parentElement.querySelector("code").innerText;
+          navigator.clipboard?.writeText(code).then(() => {
+            const old = btn.textContent;
+            btn.textContent = "已复制";
+            setTimeout(() => (btn.textContent = old), 1200);
+          });
+        });
+      });
+    }
+
+    function renderHwMode(mode) {
+      const t = hwTemplates[mode];
+      hwBtns.forEach((b) => (b.dataset.active = b.dataset.hwMode === mode ? "true" : "false"));
+      hwModeBanner.style.borderColor = t.borderColor;
+      hwModeBanner.innerHTML = `
+        <div class="small" style="font-weight: 700; margin-bottom: 4px;">${t.bannerTitle}</div>
+        <div class="small muted">${t.bannerDesc}</div>
+      `;
+      hwStepsContainer.innerHTML = `
+        <div class="stack-xs">
+          <h3>步骤 1：建立后端四件套目录并实现 <code>__init__.py</code></h3>
+          <p class="small muted">统一目录结构：<code class="inline-code">backends/&lt;hw&gt;/{__init__.py, runtime.py, graph.py, ops/__init__.py}</code>。借助基类 <code class="inline-code">HardwareBackend</code> 模板构造，无需重写 <code class="inline-code">__init__</code>。</p>
+          <div class="code-wrap">
+            <button type="button" class="copy-btn">复制</button>
+            <pre class="code-box"><code>${t.initCode.replace(/</g, "&lt;")}</code></pre>
+          </div>
+        </div>
+        <div class="divider stack-xs">
+          <h3>步骤 2：实现 <code>runtime.py</code> 与 <code>graph.py</code>（及 <code>ops/__init__.py</code> 占位）</h3>
+          <div class="code-wrap">
+            <button type="button" class="copy-btn">复制</button>
+            <pre class="code-box"><code>${t.runtimeCode.replace(/</g, "&lt;")}</code></pre>
+          </div>
+        </div>
+        <div class="divider stack-xs">
+          <h3>步骤 3：在显式懒导入入口与 CLI choices 挂载分支 &amp; 补充单测</h3>
+          <div class="code-wrap">
+            <button type="button" class="copy-btn">复制</button>
+            <pre class="code-box"><code>${t.wireCode.replace(/</g, "&lt;")}</code></pre>
+          </div>
+        </div>
+      `;
+      bindCopyButtons(hwStepsContainer);
+    }
+
+    hwBtns.forEach((btn) => btn.addEventListener("click", () => renderHwMode(btn.dataset.hwMode)));
+    renderHwMode("independent");
+
+    // --- 4. OpDispatcher Live Simulator ---
+    const simPlatform = document.getElementById("sim-platform");
+    const simHasAll = document.getElementById("sim-has-all");
+    const simHasCuda = document.getElementById("sim-has-cuda");
+    const simHasAscend = document.getElementById("sim-has-ascend");
+    const simHasReplace = document.getElementById("sim-has-replace");
+    const simOutput = document.getElementById("sim-output");
+
+    function updateSim() {
+      const p = simPlatform.value;
+      const overrides = {};
+      if (simHasAll.checked) overrides["all"] = "rms_norm (PyTorch 通用实现)";
+      if (simHasCuda.checked) overrides["cuda"] = "cuda_rms_norm (Triton)";
+      if (simHasAscend.checked) overrides["ascend"] = "ascend_rms_norm (CANN)";
+      if (simHasReplace.checked) overrides[p] = `fast_${p}_rms_norm (replace=True)`;
+
+      const keys = Object.keys(overrides);
+      let statusBadge = "";
+      let resolvedName = "";
+      let envReads = "";
+      let explanation = "";
+
+      if (keys.length === 0) {
+        statusBadge = `<span class="badge badge-err">NotImplementedError</span>`;
+        resolvedName = "无任何已注册实现（纯契约声明不可直接运行）";
+        envReads = "0 次（直接快速报错）";
+        explanation = "未注册任何实现时，_bind_and_call 立即抛出 NotImplementedError，不会误执行纯声明函数体。";
+      } else if (keys.length === 1 && "all" in overrides) {
+        statusBadge = `<span class="badge badge-ok">直接绑定 "all"</span>`;
+        resolvedName = overrides["all"];
+        envReads = "0 次（无需读取 LIGHTLLM_START_ARGS）";
+        explanation = "仅存在唯一的 'all' 通用实现，OpDispatcher 直接将 self._active 绑定到该实现，单测无需配置环境变量即可运行。";
+      } else if (p in overrides) {
+        statusBadge = `<span class="badge badge-ok">命中平台定制实现</span>`;
+        resolvedName = overrides[p];
+        envReads = "仅首次调用读 1 次，之后永久直调";
+        explanation = simHasReplace.checked
+          ? `通过 register(platforms=('${p}',), replace=True) 覆盖了 '${p}' 槽位并自动重置 self._active；首次调用读取 hardware_platform='${p}' 后绑定到新实现。`
+          : `首次调用读取 hardware_platform='${p}'，命中 _overrides['${p}'] 并覆盖 self._active，后续推理热路径零查表。`;
+      } else if ("all" in overrides) {
+        statusBadge = `<span class="badge badge-warn">回退到 "all" 通用实现</span>`;
+        resolvedName = overrides["all"];
+        envReads = "仅首次调用读 1 次，之后永久直调";
+        explanation = `当前平台 '${p}' 未注册定制 kernel，自动回退到 _overrides['all'] 并绑定 self._active，保证新硬件零改动跑通。`;
+      } else {
+        statusBadge = `<span class="badge badge-err">NotImplementedError</span>`;
+        resolvedName = `平台 '${p}' 既无定制实现，也无 "all" 回退`;
+        envReads = "读 1 次后抛异常";
+        explanation = `需要在 backends/${p}/ops/ 注册 @op.register(platforms=('${p}',))，或在声明处启用 register_as_all=True。`;
+      }
+
+      const tableRows = keys.length
+        ? keys
+            .map(
+              (k) => `<div class="kv-row">
+                <span style="color: var(--primary);">"${k}"</span>
+                <span>${overrides[k]}</span>
+              </div>`
+            )
+            .join("")
+        : `<div class="muted" style="font-style: italic;">_overrides = {}（空）</div>`;
+
+      simOutput.innerHTML = `
+        <div class="row-between" style="padding-bottom: 8px; border-bottom: 1px solid var(--card-border);">
+          <span style="font-weight: 700;">分派结果（hardware_platform = "${p}"）</span>
+          ${statusBadge}
+        </div>
+        <div class="stack-xs">
+          <div><span class="muted">最终绑定目标：</span><code style="font-weight: 700;">${resolvedName}</code></div>
+          <div><span class="muted">环境变量读取次数：</span><span>${envReads}</span></div>
+        </div>
+        <p class="muted">${explanation}</p>
+        <div class="divider stack-xs">
+          <div class="muted" style="font-weight: 600;">当前 _overrides 表快照：</div>
+          ${tableRows}
+        </div>
+      `;
+    }
+
+    [simPlatform, simHasAll, simHasCuda, simHasAscend, simHasReplace].forEach((el) =>
+      el.addEventListener("change", updateSim)
+    );
+    updateSim();
+
+    // --- 5. Interactive Checklist ---
+    const checklistData = [
+      { id: "c1", rule: "S-10", text: "异构硬件后端完全独立解耦，未继承 cuda/；仅完全兼容 CUDA 的硬件继承 cuda/ 小幅覆写。" },
+      { id: "c2", rule: "Layer-0", text: "lightllm/platform/ 下所有文件未导入 lightllm.models 或 lightllm.server（AST 单测通过）。" },
+      { id: "c3", rule: "D-04 / D-18", text: "无模块级可变全局变量；类变量仅用不可变 ClassVar 契约，局部单用标志位直接内联。" },
+      { id: "c4", rule: "Runtime 分组", text: "HardwareBackendRuntime 子类严格按 5 大功能分组与分块注释组织，保持同构。" },
+      { id: "c5", rule: "Lazy Capabilities", text: "HardwareBackend.__init__ 未提前探测设备能力，延迟到首次访问 .capabilities。" },
+      { id: "c6", rule: "Ops 契约", text: "platform/ops/*.py 顶层未导入 triton/flash_attn 等硬件库；基础实现与既有 kernel 已做数值对照。" },
+      { id: "c7", rule: "Attention 懒导入", text: "新增平台 Attention 静态表独立成文件，查询非 CUDA 平台时不会提前导入 registries/cuda.py。" },
+      { id: "c8", rule: "验证完备", text: "py_compile、pre-commit (black/flake8) 与 unit_tests/platform/、test_attention_selector.py 全部通过。" },
+    ];
+
+    const checklistEl = document.getElementById("checklist-items");
+    const progressText = document.getElementById("check-progress-text");
+    const progressBar = document.getElementById("check-progress-bar");
+    const resetBtn = document.getElementById("check-reset-btn");
+
+    function updateProgress() {
+      const checked = checklistEl.querySelectorAll("input:checked").length;
+      const total = checklistData.length;
+      progressText.textContent = `${checked} / ${total}`;
+      progressBar.style.width = `${Math.round((checked / total) * 100)}%`;
+    }
+
+    checklistEl.innerHTML = checklistData
+      .map(
+        (item) => `
+        <label class="check-label">
+          <input type="checkbox" style="margin-top: 3px;" />
+          <div>
+            <span style="font-family: ui-monospace, monospace; font-weight: 700; color: var(--primary); margin-right: 6px;">[${item.rule}]</span>
+            <span>${item.text}</span>
+          </div>
+        </label>`
+      )
+      .join("");
+
+    checklistEl.querySelectorAll("input").forEach((cb) => cb.addEventListener("change", updateProgress));
+    resetBtn.addEventListener("click", () => {
+      checklistEl.querySelectorAll("input").forEach((cb) => (cb.checked = false));
+      updateProgress();
+    });
+    updateProgress();
+
+    bindCopyButtons(document);
+  </script>
+</body>
+</html>
