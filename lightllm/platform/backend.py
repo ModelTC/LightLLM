@@ -112,6 +112,13 @@ class HardwareBackendRuntime(ABC):
 
         设计初衷：将“先切换当前设备、再按平台通信后端建组、并合入平台附加参数”的标准流程收敛到
         基类，减少各硬件后端与调用方的重复模板代码；若某平台需要完全不同的建组逻辑，可直接覆写。
+
+        Args:
+            host: TCPStore 协调节点地址。
+            port: TCPStore 协调端口。
+            rank: 当前进程全局 rank 编号。
+            world_size: 进程组总进程数。
+            device_id: 当前进程需要绑定的本机设备索引。
         """
         target_device: torch.device = self.target_device(device_id=device_id)
         self.set_device(device=target_device)
@@ -171,6 +178,13 @@ class HardwareBackendRuntime(ABC):
         设计初衷：供 CPU KV Cache、bounded attention 页池、Engram 主机存储等场景锁定既有主机
         内存以支持异步 DMA / UVA 访问；并非所有硬件均支持原地注册任意主机内存，默认抛
         ``NotImplementedError``，由支持该能力的平台子类覆写。
+
+        Args:
+            address: 主机内存起始虚拟地址（正整数指针值）。
+            size_bytes: 待注册区间长度（单位：字节，正整数）。
+
+        Raises:
+            NotImplementedError: 当前硬件平台尚未实现主机内存原地锁页注册。
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not support register_host_memory.")
 
@@ -179,6 +193,12 @@ class HardwareBackendRuntime(ABC):
 
         设计初衷：与 ``register_host_memory`` 配对使用，用于释放锁页内存或注册失败时回滚；
         默认抛 ``NotImplementedError``，由支持锁页主机内存注册的平台子类覆写。
+
+        Args:
+            address: 调用 ``register_host_memory`` 时传入的起始主机虚拟地址。
+
+        Raises:
+            NotImplementedError: 当前硬件平台尚未实现主机内存注销。
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not support unregister_host_memory.")
 
@@ -188,6 +208,15 @@ class HardwareBackendRuntime(ABC):
         设计初衷：供 CPU KV Cache（如 ``/dev/shm`` 共享内存）等需在设备核函数中按设备指针访问已锁页
         主机内存的场景使用；在非 UVA 或主机/设备地址空间分离的硬件上，设备侧指针可能与主机地址不同。
         默认抛 ``NotImplementedError``，由支持该能力的平台子类覆写。
+
+        Args:
+            address: 已通过 ``register_host_memory`` 注册的主机虚拟地址。
+
+        Returns:
+            设备核函数可直接寻址的整型指针值。
+
+        Raises:
+            NotImplementedError: 当前硬件平台尚未实现主机内存设备侧指针查询。
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not support get_host_device_pointer.")
 
@@ -262,7 +291,16 @@ class HardwareBackendGraph(ABC):
         pool: Optional[object] = None,
         stream: Optional[DeviceStream] = None,
     ) -> ContextManager[None]:
-        """返回进入设备图捕获模式的上下文管理器，可选共享内存池句柄与指定捕获流。"""
+        """返回进入设备图捕获模式的上下文管理器。
+
+        Args:
+            graph_obj: 由 ``create_graph()`` 创建的目标设备图实例。
+            pool: 可选的图内存池句柄（由 ``graph_pool_handle()`` 返回），用于多图共享显存池。
+            stream: 可选的捕获执行流；为 ``None`` 时由底层运行时创建或选用默认捕获流。
+
+        Returns:
+            用于 ``with`` 语句包裹捕获区间的上下文管理器。
+        """
 
     def replay_graph(self, graph_obj: DeviceGraph) -> None:
         """回放已捕获的设备图；默认直接调用 ``graph_obj.replay()``，特殊平台可覆写。"""

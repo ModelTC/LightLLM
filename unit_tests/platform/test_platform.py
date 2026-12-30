@@ -90,9 +90,11 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
     def ascend_rms_norm(x: int) -> str:
         return f"ascend_norm:{x}"
 
-    # 默认禁止重复注册，且多平台部分写入必须原子回滚
+    # 默认禁止重复注册，且多平台部分写入必须原子回滚；同一调用内重复平台名即使 replace=True 也拒绝
     with pytest.raises(ValueError, match="already registered"):
         rms_norm.register(platforms=("rocm", "ascend"))(lambda x: f"dup:{x}")
+    with pytest.raises(ValueError, match="Duplicate platform"):
+        rms_norm.register(platforms=("ascend", "ascend"), replace=True)(lambda x: f"dup:{x}")
 
     # 首次调用触发一次 env 读取并绑定，后续热路径直调不再读取 env
     assert rms_norm(2) == "ascend_norm:2"

@@ -637,9 +637,12 @@ def test_platform_registry_mapping_is_decoupled_and_cli_order_independent(monkey
         selector.get_platform_registry(platform_name="missing_hw")
 
     # 1. 空 Ascend 静态表时，选择与校验均明确拒绝且不影响 CUDA 表
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match="No attention backend registered for GQAAttConfig on platform 'ascend'"):
         select_backend(gqa(), "prefill", "auto", build_info=build_info(), hardware_platform="ascend")
-    with pytest.raises(ValueError, match="unknown attention backend key 'gqa.prefill'"):
+    with pytest.raises(
+        ValueError,
+        match="unknown attention backend key 'gqa.prefill'; no attention backends are registered for platform 'ascend'",
+    ):
         selector.validate_backend_overrides({"gqa.prefill": "fa3"}, platform_name="ascend")
 
     # 2. 在 Ascend 静态表中登记独立实现，验证解耦选择与 CLI 参数顺序无关
