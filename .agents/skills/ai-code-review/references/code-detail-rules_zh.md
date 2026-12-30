@@ -785,3 +785,39 @@ if need_quant:
     quant_mode = "nvfp4" if isinstance(state, NVFP4State) else "fp8"
 _pack_kernel[(n,)](..., QUANT_MODE=quant_mode)
 ```
+
+## D-22：函数/方法声明中尽量避免使用裸 `*` 强制关键字参数分隔符
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的函数与方法声明（未改动的老函数签名保持不动）。
+- **检查要点**：
+  - **尽量不写裸 `*,`**：不要在参数列表中插入单独的 `*` 分隔符（例如 `def fn(a, b=0, *, c, d=1):` 或 `def fn(*, a, b):`）来强制关键字传参，或把必填参数硬塞在带默认值的可选参数后面；这种写法视觉割裂、可读性差且不美观。
+  - **必填参数前置，靠 `D-02` 约定具名调用**：按自然顺序将必填参数放在带默认值的可选参数之前；仓库已通过 `D-02` 约束调用方显式使用 `param=value` 具名传参，无需靠语法层的裸 `*,` 做隔离。
+  - **合理边界（不误报）**：
+    - 紧跟在真实可变位置参数 `*args` 之后的关键字参数（如 `def wrapper(*args, flag: bool = False):`）属于 Python 语法必然，不属于裸 `*` 分隔符；
+    - 子类覆写或回调接口为匹配未改动父类、标准库或第三方库既有 `*,` 签名而保留的写法予以豁免；
+    - 不得在未同步检查调用方的情况下重排既有公开或跨模块接口的参数顺序；自动化修改模式下，调整对外或既有公共签名须留给用户确认。
+
+```python
+# 避免：在参数列表中插入裸 `*,`（尤其是把必填参数放到默认参数之后）
+def create_gdn_state(
+    config: ConvSSMStateConfig,
+    request_capacity: int,
+    mtp_step: int = 0,
+    *,
+    device: str | torch.device,
+    ssm_state_mode: str = "native",
+) -> GDNState:
+    ...
+
+
+# 推荐：将必填参数放在可选默认参数之前，调用处遵循 D-02 具名传参
+def create_gdn_state(
+    config: ConvSSMStateConfig,
+    request_capacity: int,
+    device: str | torch.device,
+    mtp_step: int = 0,
+    ssm_state_mode: str = "native",
+) -> GDNState:
+    ...
+```
