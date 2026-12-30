@@ -1065,8 +1065,8 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--hardware_platform",
         type=str,
         default="cuda",
-        choices=["cuda", "musa"],
-        help="""Hardware platform: cuda | musa""",
+        choices=["cuda", "musa", "ascend"],
+        help="""Hardware platform name (cuda, musa, ascend).""",
     )
     parser.add_argument(
         "--enable_torch_fallback",
@@ -1110,7 +1110,10 @@ def make_argument_parser() -> argparse.ArgumentParser:
 
 
 class _AttentionBackendOverrides(argparse.Action):
-    """把重复出现的 --att_backend FAMILY.PHASE=NAME 收成字典，并对照登记表检查。
+    """把重复出现的 --att_backend FAMILY.PHASE=NAME 收成字典，仅校验语法与重复键。
+
+    跨参数合法性（对照 ``--hardware_platform`` 对应的登记表）在构造 ``StartArgs`` 时统一校验，
+    避免命令行上 ``--att_backend`` 与 ``--hardware_platform`` 的书写先后顺序影响结果。
 
     --att_backend gqa.prefill=fa3 gdn.prefill=flashqla
         得到 {"gqa.prefill": "fa3", "gdn.prefill": "flashqla"}。
@@ -1122,13 +1125,9 @@ class _AttentionBackendOverrides(argparse.Action):
         没有等号，解析失败。
     --att_backend gqa.prefill=fa3 --att_backend gqa.prefill=triton
         同一个键写了两次，解析失败。
-    --att_backend gqa.prefill=flashqla
-        flashqla 不属于 gqa.prefill，解析失败。gqa.prefill 可以写 fa3、flashinfer、triton、auto。
     """
 
     def __call__(self, parser, namespace, values, option_string=None):
-        from lightllm.common.attention.backend.selector import validate_backend_overrides
-
         # 命令行上可以写多次 --att_backend，后一次接在已经收下的字典后面。
         collected = dict(getattr(namespace, self.dest) or {})
         for entry in values:
@@ -1139,8 +1138,4 @@ class _AttentionBackendOverrides(argparse.Action):
             if family_phase in collected:
                 raise argparse.ArgumentError(self, f"duplicate attention backend key {family_phase!r}")
             collected[family_phase] = name
-        try:
-            validate_backend_overrides(collected)
-        except ValueError as error:
-            raise argparse.ArgumentError(self, str(error)) from error
         setattr(namespace, self.dest, collected)

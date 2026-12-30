@@ -328,6 +328,7 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     # Full-attention overrides do not change the sparse attention defaults.
     model.args = SimpleNamespace(
         llm_kv_type=kv_type,
+        hardware_platform="cuda",
         att_backend={
             "gqa.prefill": "fa3",
             "gqa.decode": "triton",

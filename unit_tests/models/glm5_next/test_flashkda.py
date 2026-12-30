@@ -65,7 +65,7 @@ def kda_attention(model) -> KDAAttention:
     from lightllm.common.attention.backend import selector
 
     config = att_config(model)
-    family = selector._REGISTRY[type(config)]
+    family = selector.get_platform_registry()[type(config)]
     prefill = (getattr(model.args, "att_backend", None) or {}).get(f"{family.name}.prefill", "auto")
     return KDAAttention(config, prefill=prefill)
 

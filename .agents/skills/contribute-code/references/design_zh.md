@@ -13,3 +13,6 @@
 | S-05 Attention backend | [具体后端](../../../../lightllm/common/attention/backend/backends/) 分为 `<impl>_prefill.py` 与 `<impl>_decode.py`，分别直接继承 `PrefillAttentionBackend` 和 `DecodeAttentionBackend`。`__init__.py` 放配置和输入结构。各自维护 metadata、构造、可用性检查和 forward。共享逻辑用无状态函数，回退直接调用 kernel，避免中间基类、mixin 或继承其他具体后端。 |
 | S-06 多态边界 | 基类和通用包装器只调用统一接口，专属状态及行为留给子类。工厂和注册表可选择具体类型，执行路径不按子类类型分支或读取其私有字段。 |
 | S-07 节点内 RPyC | 同节点 RPyC 与 D-06 ZMQ 一样属于信任域：复用启动建立的长连接并配置较长 `sync_request_timeout`（如 150s），不套 `asyncio.wait_for`；出错捕获 `BaseException` 记日志后直接 `os._exit(1)`，不做重连重试或吞异常降级。 |
+| S-08 自顶向下排布 | 多层模块与 `D-05` 协同按架构层级自顶向下组织：顶层门面/主控对象在前，核心子组件/抽象基类居中，底层协议/类型别名与私有辅助靠后（配合 `from __future__ import annotations`）；直接继承的父类仍须先于子类定义。 |
+| S-09 清理未用接口 | 新增代码中从未被生产路径调用、无实际意义的接口直接删除；确属渐进演进或外部插件预留的扩展接口，须写明完整的中文注释说明其设计初衷与保留意义。 |
+| S-10 硬件后端解耦 | [lightllm/platform/backends/](../../../../lightllm/platform/backends/) 下各硬件后端实现须完全解耦、各自独立实现，禁止相互继承或抽取 `cuda_like` 等中间基类；仅完全兼容 CUDA 的硬件（如 MUSA）允许继承 `cuda` 后端类做小幅度修改，其余硬件一律不允许。 |
