@@ -364,4 +364,43 @@ def create_state(config: FormatAConfig | FormatBConfig, ...) -> FormatAState | F
 - **允许的权衡**：**容忍平行独立类之间保留适度的样板代码重复**，优先换取老路径零侵入、消除全链路 `if/else` 污染，以及各变体单文件自包含、可独立演进。
 - **例外情况**：变体间仅改变标量超参（如窗口长度、分组大小、压缩比）而不改变内部结构、存储布局或核心逻辑时，保留为同一类的配置字段，无需拆类。
 
-<!-- 在此按 “### S-12：...” 格式继续添加简化规则 -->
+### S-12：通用模块禁止用特定模型的魔数/巧合值特判行为，须由正交的语义配置属性推导
+
+- **识别信号**：在通用后端、状态管理、调度器或跨模型复用的模块中，出现以下任一模式：
+  - 用某个参数的特定魔数反推另一项原本正交的能力或策略（例如写 `if config.compress_ratio == 128:` 表示“全量读取、不走 TopK”，或用 `head_dim == 512`、`num_heads == 64` 暗指某种特定模型分支）；
+  - 在容量校验、缓冲预算、步级元数据或分块计算中硬编码某款当前模型的具体数值（如写死 `// 128`、`+ 128`、`in (0, 4, 128)`），而不是由 `window_size`、`compress_ratio`、`index_topk` 等配置变量推导；
+  - 通用后端直接按带魔数后缀的模型私有字段分支（如直接读取 `infer_state.dsv4_c128_indices`），把特定模型的配置巧合写死进公共层。
+- **常见过度设计 / 问题**：这类特判依赖的是“当前某款模型刚好满足该数值组合”的偶然巧合，把两个本来正交的维度隐式耦合在一起。一旦新模型调整了窗口大小、换了压缩倍率（如 C1/C2/C64），或在同一压缩倍率下改变是否启用 TopK，所有魔数特判都会失效或静默走错路径，扩展性极差。
+- **推荐处置方案**：
+  1. **正交能力显式建模**：将独立的策略/能力作为 Config 的一等字段或派生语义属性表达（例如将 `index_topk`、`window_size`、`compress_ratio` 分开定义，并提供 `has_compressed_cache`、`use_shared_compressed_indices` 等语义属性），由各模型在构造 Config 时显式声明，通用层只读语义属性而非判断魔数；
+  2. **预算与逻辑由配置变量参数化**：容量检查、索引宽度与分块公式统一基于 `window_size`、`compress_ratio`、`index_topk` 等配置变量计算，不把某款模型的具体值写死在条件或算式里；
+  3. **模型特化收口到模型侧接口**：若底层元数据构造确实因模型而异，通用层只调用抽象接口方法（如 `infer_state.get_shared_lengths(config.compress_ratio)`），把模型侧的差异留在模型实现内部。
+
+```python
+# 避免：在通用后端用特定模型的魔数 128 特判策略和预算，把“是否 TopK”与“压缩倍率 == 128”隐式绑死
+if att_config.compress_ratio == 128:
+    entries = max(1, build_info.max_seq_len // 128)
+    if align64(entries) + 128 > staged_capacity:
+        raise NotImplementedError(...)
+    shared = infer_state.dsv4_swa_lengths + infer_state.dsv4_c128_lengths
+
+
+# 推荐：用正交的语义配置字段（window_size / compress_ratio / index_topk）与派生属性驱动通用逻辑
+if att_config.has_compressed_cache:
+    entries = max(1, build_info.max_seq_len // att_config.compress_ratio)
+    if att_config.index_topk is not None:
+        entries = min(entries, att_config.index_topk)
+    if align64(entries) + att_config.window_size > staged_capacity:
+        raise NotImplementedError(...)
+
+shared = (
+    infer_state.get_shared_lengths(att_config.compress_ratio)
+    if att_config.use_shared_compressed_indices
+    else None
+)
+```
+
+- **允许的权衡**：在 Config 上增加少量语义清晰的正交字段或只读属性，换取通用模块彻底摆脱具体模型魔数、天然适配任意参数组合与新模型演进。
+- **例外情况**：底层硬件指令或固定融合算子本身存在物理/编译期硬约束时（如 MMA/TensorCore 瓦片对齐、特定融合 kernel 仅支持固定 head dim），可在该算子的准入校验（`__post_init__` 或 `check_att_config_supported`）中明确拦截并报错，但不应把该数值当成其他正交策略的判断条件。
+
+<!-- 在此按 “### S-13：...” 格式继续添加简化规则 -->
