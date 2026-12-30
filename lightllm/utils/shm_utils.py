@@ -74,12 +74,12 @@ def create_or_link_shm(name, expected_size, force_mode=None, init_fn=None):
     lock_name = f"/tmp/{name}.lock"
 
     if force_mode == "create":
-        with FileLock(lock_name):
+        with FileLock(lock_name).acquire(poll_interval=0.001):
             return _force_create_shm(name=name, expected_size=expected_size, init_fn=init_fn)
     elif force_mode == "link":
         return _force_link_shm(name=name, expected_size=expected_size)
     else:
-        with FileLock(lock_name):
+        with FileLock(lock_name).acquire(poll_interval=0.001):
             return _smart_create_or_link_shm(name=name, expected_size=expected_size, init_fn=init_fn)
 
 
