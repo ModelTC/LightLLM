@@ -2,6 +2,7 @@ import torch.distributed as dist
 import os
 import torch
 import requests
+from packaging.version import parse as parse_version
 
 # 规范 rank 的含义，在 llm 推理的相关代码中下述的 rank 的含义如下：
 # global_rank 全局 rank 序列id， 如两节点 8卡，会存在 0 - 15 16个global_rank
@@ -300,6 +301,17 @@ def _init_nccl_env():
     return
 
 
+def _pg_options_param_name(torch_version: str) -> str:
+    """PyTorch renamed pg_options to backend_options in 2.6.0.
+
+    https://github.com/pytorch/pytorch/commit/a0c7029a75628cd5fa8df83c0de0ea98ee7fd844
+
+    The versions are compared as versions, not as strings: "2.10.0" sorts below "2.6" lexicographically,
+    so a string comparison picks pg_options on PyTorch 2.10 and newer.
+    """
+    return "backend_options" if parse_version(torch_version) >= parse_version("2.6.0") else "pg_options"
+
+
 # copy from https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/utils/common.py#L1675
 def init_custom_process_group(
     backend=None,
@@ -345,12 +357,12 @@ def init_custom_process_group(
 
         # Use a PrefixStore to avoid accidental overrides of keys used by
         # different systems (e.g. RPC) in case the store is multi-tenant.
-        store = PrefixStore(group_name, store)
+        # PrefixStore needs a string prefix, and group_name is optional here, so only wrap it when a
+        # name was given; PyTorch picks a name of its own otherwise.
+        if group_name is not None:
+            store = PrefixStore(group_name, store)
 
-    # NOTE: The pg_options parameter was renamed into backend_options in PyTorch 2.6.0
-    # https://github.com/pytorch/pytorch/commit/a0c7029a75628cd5fa8df83c0de0ea98ee7fd844
-    # We need to determine the appropriate parameter name based on PyTorch version
-    pg_options_param_name = "backend_options" if str(torch.__version__) >= "2.6" else "pg_options"
+    pg_options_param_name = _pg_options_param_name(torch.__version__)
     pg, _ = _new_process_group_helper(
         world_size,
         rank,
