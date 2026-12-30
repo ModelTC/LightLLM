@@ -88,7 +88,7 @@ def build_batch(req_ids: list[int]) -> Batch:
 - **Scope.** Module-level definitions unless explicitly requested by the user.
 - **Checks**
   - Avoid mutable module state, global dictionaries, lists and singleton caches, along with global configuration constants and aliases for magic numbers.
-  - Pass configuration, thresholds, tile sizes and state explicitly or define them in a class, configuration object or local scope. In particular, place operator/backend configuration constants (such as dimensions, entry byte size and staging buffer size: `rope_dim`, `entry_bytes`, `staged_bytes`) as defaulted fields on the corresponding `*AttConfig` / `*Config` class and validate them in `__post_init__`, avoiding module-level constants while allowing callers to pass overrides explicitly.
+  - Pass configuration, thresholds, tile sizes and state explicitly or define them in a class, configuration object or local scope. In particular, defaults that describe module behavior, data layout or resource budgets belong on the corresponding configuration class (such as `*Config` or `*AttConfig`) as defaulted fields validated at construction time—avoiding module-level constants while naturally allowing callers to override them.
   - Keep local values local. Reuse alone is insufficient reason to introduce an uppercase module constant or hidden mutable state.
   - Obtain explicit user agreement or instructions before adding a necessary module-level variable or constant.
   - **Verification and exemptions.** Scan added or modified module-level assignments (`Assign`/`AnnAssign`) file by file rather than skimming by eye. `logger`, `__all__` and type aliases (such as `TypeAlias`) are exempt.
@@ -99,19 +99,14 @@ def build_batch(req_ids: list[int]) -> Batch:
 ```python
 # Avoid introducing unrequested module-level constants or mutable caches.
 _DEFAULT_BLOCK_SIZE = 128
-NVFP4_ENTRY_BYTES = 384
-NVFP4_STAGED_BYTES = 64 * 1024 * 1024
+DEFAULT_STAGED_BYTES = 64 * 1024 * 1024
 _TEMP_CACHE: dict[str, object] = {}
 
 
-# Place defaults on the corresponding Config class or function parameters so callers can override them.
+# Put defaults on the corresponding config class or function parameters so callers can override them.
 @dataclass(frozen=True)
-class NVFP4CxSWAAttConfig(CxSWAAttConfig):
-    # Trailing RoPE channels kept in BF16.
-    rope_dim: int = 64
-    # Encoded byte size per NVFP4 shared KV entry.
-    entry_bytes: int = 384
-    # Bounded staging buffer size in bytes for dequantized KV.
+class MyBackendConfig:
+    # Staging buffer size in bytes; callers may override per memory budget.
     staged_bytes: int = 64 * 1024 * 1024
 
 
@@ -589,26 +584,26 @@ with BreakableCudaGraph(mem_pool=self.mempool) as graph:
     graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
 ```
 
-## D-18. Avoid scheme-specific boolean flags (such as `nvfp4: bool`); use an extensible `quant_mode` parameter
+## D-18. Name multi-option switches after the dimension as an extensible mode parameter, not a concrete-scheme boolean
 
 - **Source.** Review-specific rule.
-- **Scope.** Added or modified model inference code, operator entry points, `@triton.jit` kernel parameters and local variables.
+- **Scope.** Naming and typing of added or modified function parameters, local variables and `@triton.jit` compile-time switches.
 - **Checks**
-  - **Use an explicit mode parameter instead of a concrete-scheme boolean.** When a function or Triton kernel selects among multiple quantization or encoding paths (such as FP8, NVFP4 or unquantized), do not introduce a boolean named after one specific scheme (such as `nvfp4 = False` or `NVFP4: tl.constexpr = False`). Use a self-describing, extensible mode parameter instead (such as `kv_quant_mode: Literal["none", "fp8", "nvfp4"]` or `KV_QUANT_MODE: tl.constexpr = "fp8"`).
-  - **Why.** `nvfp4 = False` leaves the alternate behavior ambiguous (whether it means FP8, BF16 or unquantized—especially misleading on non-quantized paths like an indexer) and forces signature changes whenever another quantization scheme is added.
-  - **Reasonable boundary.** Inherently binary flags (such as `causal: bool`, `has_sinks: bool`, `is_prefill: bool` or `write: bool`) should remain `bool`.
+  - **Distinguish binary predicates from extensible choice dimensions.** Reserve `bool` for genuinely binary on/off semantics. When a variable or parameter selects among multiple implementation, quantization or algorithm variants, do not name a `bool` after one specific variant (such as `nvfp4 = False` or `use_v2 = False`). Name it after the **abstract dimension** (such as `quant_mode`, `layout_mode` or `QUANT_MODE: tl.constexpr`) using self-describing literal or enum values (such as `"none"`, `"fp8"`, `"nvfp4"`).
+  - **Why.** With a concrete-scheme boolean, `False` hides what actually happens (another default scheme or no transformation at all, which misleads readers on inapplicable paths) and forces breaking signature changes once a third option is introduced. Dimension-named mode parameters keep every path explicit and extensible.
+  - **Reasonable boundary.** Inherently binary flags (such as `causal: bool`, `is_prefill: bool`, `has_sinks: bool` or `write: bool`) should stay `bool`.
 
 ```python
-# Avoid using a concrete scheme name as a boolean variable and kernel flag.
+# Avoid naming a multi-option switch after one concrete variant; False is ambiguous and non-extensible.
 nvfp4 = False
-if not is_in_indexer:
+if need_quant:
     nvfp4 = ...
-_compress_norm_rope_pack_kernel[(token_num,)](..., NVFP4=nvfp4)
+_pack_kernel[(n,)](..., NVFP4=nvfp4)
 
 
-# Prefer an explicit, extensible kv_quant_mode / KV_QUANT_MODE parameter.
-kv_quant_mode = "none"
-if not is_in_indexer:
-    kv_quant_mode = "nvfp4" if isinstance(compressed, NVFP4CompressedAttentionState) else "fp8"
-_compress_norm_rope_pack_kernel[(token_num,)](..., KV_QUANT_MODE=kv_quant_mode)
+# Prefer a dimension-named mode parameter whose values are self-describing and extensible.
+quant_mode = "none"
+if need_quant:
+    quant_mode = "nvfp4" if isinstance(state, NVFP4State) else "fp8"
+_pack_kernel[(n,)](..., QUANT_MODE=quant_mode)
 ```

@@ -88,7 +88,7 @@ def build_batch(req_ids: list[int]) -> Batch:
 - **适用范围**：模块顶层（除非用户明确要求）。
 - **检查要点**：
   - 不要随意在模块顶层定义全局变量（如模块级可变状态、全局字典/列表/缓存单例）或全局常数（如顶层配置常量、魔法数字别名）。
-  - 配置、阈值、分块大小或状态优先通过参数显式传递，或放在类/配置对象/局部作用域内部定义；特别是算子/后端的配置常量（如维度、单条字节数、临时区大小 `rope_dim` / `entry_bytes` / `staged_bytes`），应优先放在对应 `*AttConfig` / `*Config` 类中作为带默认值字段并在 `__post_init__` 中校验，既避免模块顶层全局常数，也方便外界显式传入覆盖。
+  - 配置、阈值、分块大小或状态优先通过参数显式传递，或放在类/配置对象/局部作用域内部定义；特别是描述模块行为、数据布局或资源预算的默认常数，应归属到对应的配置类（如 `*Config` / `*AttConfig`）作为带默认值字段并在构造期校验，既避免散落为模块顶层全局常量，也天然保留外部调用方按需传入覆盖的能力。
   - 不要为了复用顺手把局部值抽成模块顶层的全大写常数，也不要自行引入隐藏的模块级可变全局状态。
   - 如确有必要新增模块级全局变量或全局常数，须先得到用户明确同意或指令。
   - **核查方式与豁免**：审查时须逐文件扫描本次 diff 新增/修改的模块顶层赋值（`Assign`/`AnnAssign`），不要仅靠肉眼跳过；`logger`、`__all__` 及类型别名（如 `TypeAlias`）豁免。
@@ -99,19 +99,14 @@ def build_batch(req_ids: list[int]) -> Batch:
 ```python
 # 避免：模块顶层新增未要求的全局常数或可变缓存
 _DEFAULT_BLOCK_SIZE = 128
-NVFP4_ENTRY_BYTES = 384
-NVFP4_STAGED_BYTES = 64 * 1024 * 1024
+DEFAULT_STAGED_BYTES = 64 * 1024 * 1024
 _TEMP_CACHE: dict[str, object] = {}
 
 
-# 推荐：放在对应 Config 类字段或函数参数默认值中，支持外界传入
+# 推荐：归属到对应配置类字段或函数参数默认值，既无全局常量又允许外部传入覆盖
 @dataclass(frozen=True)
-class NVFP4CxSWAAttConfig(CxSWAAttConfig):
-    # 末尾保留 BF16 精度的 RoPE 通道数。
-    rope_dim: int = 64
-    # 单条 NVFP4 共享 KV 的编码字节数。
-    entry_bytes: int = 384
-    # 反量化选中 KV 使用的有界临时区大小（字节）。
+class MyBackendConfig:
+    # 临时缓冲区大小（字节），支持调用方按显存预算覆盖。
     staged_bytes: int = 64 * 1024 * 1024
 
 
@@ -589,26 +584,26 @@ with BreakableCudaGraph(mem_pool=self.mempool) as graph:
     graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
 ```
 
-## D-18：禁止用单一具体方案名作布尔变量/开关（如 `nvfp4: bool`），改用可扩展的 `quant_mode` 类参数
+## D-18：多选一策略禁止以单一具体方案命名布尔开关，须使用表达维度的可扩展模式参数
 
 - **来源**：Review 自定义规范
-- **适用范围**：本次改动中新增或修改的模型推理代码、算子入口函数及 `@triton.jit` kernel 参数与局部变量命名。
+- **适用范围**：本次改动中新增或修改的函数参数、局部变量以及 `@triton.jit` kernel 编译期开关的命名与类型设计。
 - **检查要点**：
-  - **用显式模式参数替代具体方案布尔标志**：当函数或 Triton kernel 需要区分多种量化/编码路径（例如 FP8、NVFP4、不量化）时，不要定义以某一种具体方案命名的布尔变量或开关（如 `nvfp4 = False`、`NVFP4: tl.constexpr = False`）；应改为语义自解释且可扩展的模式参数（如 `kv_quant_mode: Literal["none", "fp8", "nvfp4"]`、`KV_QUANT_MODE: tl.constexpr = "fp8"`）。
-  - **原因**：`nvfp4 = False` 无法表达“实际走的是 FP8、BF16 还是不量化”（在 indexer 等不量化路径上传 `nvfp4=False` 更具误导性），且后续新增其他量化格式时必须破坏接口签名。
-  - **合理边界**：本身就是天然二元真/假语义的开关（如 `causal: bool`、`has_sinks: bool`、`is_prefill: bool`、`write: bool`）仍应使用 `bool`。
+  - **区分“二元开关”与“多选一维度”**：布尔变量只应用于天然只有真/假语义的开关；当变量或参数实际表达的是“在多种实现/量化/算法方案中择一”时，**禁止**拿某一种具体方案名做成 `bool`（如 `nvfp4 = False`、`use_v2 = False`），应改为表达**抽象维度本身**的模式/枚举参数（如 `quant_mode`、`layout_mode`、`QUANT_MODE: tl.constexpr`），取值为语义自解释的字面量或枚举（如 `"none"` / `"fp8"` / `"nvfp4"`）。
+  - **原因**：以单一具体方案名作布尔值时，`False` 的真实含义是不透明的（可能是旧默认方案，也可能根本不适用该处理，极易误导读者），且一旦接入第三种方案就必须破坏接口签名；按维度命名模式参数能让每条路径语义清晰、自然可扩展。
+  - **合理边界**：本身就是天然二元语义的开关（如 `causal: bool`、`is_prefill: bool`、`has_sinks: bool`、`write: bool`）仍应保持 `bool`，不要过度包装成字符串。
 
 ```python
-# 避免：用具体方案名 nvfp4 作为布尔变量和 kernel 开关，False 语义模糊且不可扩展
+# 避免：用单一具体方案名作布尔开关，False 含义模糊（是默认方案还是不量化？）且不可扩展
 nvfp4 = False
-if not is_in_indexer:
+if need_quant:
     nvfp4 = ...
-_compress_norm_rope_pack_kernel[(token_num,)](..., NVFP4=nvfp4)
+_pack_kernel[(n,)](..., NVFP4=nvfp4)
 
 
-# 推荐：使用显式、可扩展的 kv_quant_mode / KV_QUANT_MODE 表达量化模式
-kv_quant_mode = "none"
-if not is_in_indexer:
-    kv_quant_mode = "nvfp4" if isinstance(compressed, NVFP4CompressedAttentionState) else "fp8"
-_compress_norm_rope_pack_kernel[(token_num,)](..., KV_QUANT_MODE=kv_quant_mode)
+# 推荐：按抽象维度命名模式参数，所有取值语义自解释且易于扩展新方案
+quant_mode = "none"
+if need_quant:
+    quant_mode = "nvfp4" if isinstance(state, NVFP4State) else "fp8"
+_pack_kernel[(n,)](..., QUANT_MODE=quant_mode)
 ```

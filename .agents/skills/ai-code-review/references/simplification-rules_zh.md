@@ -224,62 +224,53 @@ def _call(self, method: str, *args):
 - **允许的权衡**：一旦同节点 RPyC 调用失败即终止当前进程，换取极简、无隐藏损坏状态的调用链路，不做局部自愈。
 - **例外情况**：① 跨节点或外部不可信网络边界的 RPC；② 正常业务返回值或容量保护信号（如 `/dev/shm` 已满时服务端返回的 `("busy", (503, msg))` / `ServerBusyError`、缓存未命中、写租约 `expired` 等），仍按业务契约处理。
 
-### S-08：Attention State 与不同 KV 编码方案优先拆分为独立类，禁止抽公共中间类或靠 `kv_format` 字符串 `if/else`
+### S-08：多变体场景优先用独立类在创建边界定型，避免抽公共中间类与透传类型字符串做 `if/else`
 
-- **识别信号**：在 `lightllm/common/attention/state/` 或模型 KV 配置中新增编码/量化方案（如在 FP8 旁新增 NVFP4）时出现以下任一模式：
-  - 将原有具体 State 改写成空壳子类，向上抽出一层公共中间类（如 `PackedSlidingWindowState` / `PackedSlidingWindowConfig`）承载多种编码；
-  - 在 Config / State 中新增 `kv_format: str` 等格式字符串字段，并在字节布局、对齐、`__post_init__`、`get_state_type`、配置工厂与下游调用链里反复写 `if kv_format == ... else ...`；
-  - `create_*_state` 工厂函数依据字符串字段（如 `config.kv_format`）而非配置类本身分发。
-- **常见过度设计 / 问题**：不同 KV 编码在量化分组、scale 排布与行对齐上差异大；强抽公共中间类或透传 `kv_format` 字符串做 `if/else`，既侵入既有编码路径、放大回归面（违背 `S-04`），又把创建期就能确定下来的类型差异泄漏成全链路的分支判断。
-- **推荐处置方案**：与 `S-05` 对称，对齐 `packed_mla/fp8_e8m0_packed_mla_state.py`、`qsa/fp8_per_head_state.py`、`sliding_window/nvfp4_swa_state.py` 与 `compressed_att/nvfp4_compressed_att_state.py`：
-  1. **不同编码拆为独立类、直接继承类别基类**：每种编码拥有独立的 `*Config` 与 `*State` 类，直接继承 `FullAttentionState` 或 `BoundedAttentionState`，不抽公共中间 State 基类，保持原有编码类不动；
-  2. **边界选类、运行期靠类本身区分**：只在配置/State/AttConfig 创建边界按参数实例化对应具体类（如 `FP8E8M0SlidingWindowConfig` vs `NVFP4SlidingWindowConfig`、`DSV4AttentionConfig` vs `NVFP4DSV4AttentionConfig`），工厂通过 `isinstance(config, ...)` 分发，`infer_struct` 通过 `state_class=FullAttentionState / BoundedAttentionState` 配合 `state_type_filter` 查询，不引入 `kv_format` 中间字符串；
-  3. **仅复用无状态搬运函数与纯视图**：页面/窗口搬运算子（如 `transfer_packed_pages`、`copy_swa_window`）与纯视图结构（如 `CompressedAttentionLayerView`）可共享，不通过公共父类复用状态逻辑。
+- **识别信号**：为一个既有抽象新增不同实现变体（例如同一 State/模块下新增新的存储编码、数据布局或策略变体）时，出现以下任一模式：
+  - 为了复用样板代码，把原有具体类改成空壳子类并向上抽出一层公共中间类，把多个变体的差异塞进同一父类里；
+  - 在 Config、State 或模块对象中新增类型/格式字符串字段（如 `kv_format`、`layout_type`、`variant`），并在布局计算、校验、工厂与下游调用链里反复写 `if format == ... else ...`；
+  - 在创建边界把外部参数转译成一套内部格式字符串后层层透传，而不是直接实例化不同的具体类。
+- **常见过度设计 / 问题**：用“公共中间类 + 类型字符串 `if/else`”强行合并内部结构或演进节奏不同的变体，既会侵入原本稳定的老实现、放大回归面（违背 `S-04`），又会把本可在创建期一次性确定的类型差异泄漏为全链路的分支判断，导致后续每加一种变体都要回头修改父类和所有 `if/else` 分支。
+- **推荐处置方案**（与 `S-05` 思想一脉相承，从 Backend 推广至 State、Config 等多变体模块）：
+  1. **平行拆分为独立具体类**：内部结构或编码规则不同的变体，各自独立成 `*Config` / `*State`（或具体实现类）并直接继承顶层类别基类（如 `FullAttentionState`、`BoundedAttentionState`），不抽公共中间父类，尽量保持老实现零改动；
+  2. **选择只发生在创建边界**：在工厂或配置构建入口一次性根据参数决定实例化哪个具体类，工厂按 `isinstance(config, ...)` 分发；后续链路依靠对象类型与统一契约运行，不透传中间格式字符串做 `if/else`；
+  3. **共性靠无状态纯函数复用**：可复用的底层搬运、校验或视图逻辑抽为无状态函数/纯数据结构显式调用，而不是通过继承层次强行合并状态类。
 
 ```python
-# 避免：抽出公共中间类并在 Config/State 与调用链中靠 kv_format 字符串反复 if/else
+# 避免：抽公共中间类并靠类型字符串在父类与调用链中反复 if/else
 @dataclass(frozen=True)
-class PackedSlidingWindowConfig:
-    kv_format: str = "fp8_group64_e8m0"
+class PackedCacheConfig:
+    format: str = "format_a"
 
     @property
-    def kv_data_bytes(self) -> int:
-        if self.kv_format == "nvfp4_block16":
-            return (self.kv_dim - self.rope_dim) // 2 + self.rope_dim * 2
-        return self.kv_dim + self.rope_dim
+    def entry_bytes(self) -> int:
+        if self.format == "format_b":
+            return ...
+        return ...
 
 
-class FP8E8M0SlidingWindowState(PackedSlidingWindowState):
+class FormatAState(PackedCacheConfigBaseState):
     pass
 
 
-class NVFP4SlidingWindowState(PackedSlidingWindowState):
+class FormatBState(PackedCacheConfigBaseState):
     pass
 
 
-# 推荐：各自独立 Config/State 直接继承 BoundedAttentionState，工厂按 isinstance 分发，无需 kv_format
-class FP8E8M0SlidingWindowState(BoundedAttentionState): ...
-class NVFP4SlidingWindowState(BoundedAttentionState): ...
+# 推荐：各变体独立成类并直接继承顶层基类，在创建边界按类型分发，消除中间字符串 if/else
+class FormatAState(CategoryBaseState): ...
+class FormatBState(CategoryBaseState): ...
 
 
-def create_sliding_window_state(
-    config: FP8E8M0SlidingWindowConfig | NVFP4SlidingWindowConfig,
-    request_capacity: int,
-    mtp_step: int = 0,
-    device: str | torch.device = "cuda",
-) -> FP8E8M0SlidingWindowState | NVFP4SlidingWindowState:
-    if isinstance(config, FP8E8M0SlidingWindowConfig):
-        return FP8E8M0SlidingWindowState(
-            config=config, request_capacity=request_capacity, mtp_step=mtp_step, device=device
-        )
-    if isinstance(config, NVFP4SlidingWindowConfig):
-        return NVFP4SlidingWindowState(
-            config=config, request_capacity=request_capacity, mtp_step=mtp_step, device=device
-        )
-    raise TypeError(f"unsupported sliding window config: {type(config).__name__}")
+def create_state(config: FormatAConfig | FormatBConfig, ...) -> FormatAState | FormatBState:
+    if isinstance(config, FormatAConfig):
+        return FormatAState(config=config, ...)
+    if isinstance(config, FormatBConfig):
+        return FormatBState(config=config, ...)
+    raise TypeError(f"unsupported config: {type(config).__name__}")
 ```
 
-- **允许的权衡**：**容忍独立 State 文件之间保留适度的模板代码重复**（如页池初始化、CPU/DP/PD 传输包装），优先换取老路径零侵入、无 `kv_format` `if/else` 污染与单文件自包含。
-- **例外情况**：仅调整标量超参（如 `window_size`、`compress_ratio`、`group_size`）而不改变编码结构与存储布局时，保留为同一 Config/State 的字段，不拆类。
+- **允许的权衡**：**容忍平行独立类之间保留适度的样板代码重复**，优先换取老路径零侵入、消除全链路 `if/else` 污染，以及各变体单文件自包含、可独立演进。
+- **例外情况**：变体间仅改变标量超参（如窗口长度、分组大小、压缩比）而不改变内部结构、存储布局或核心逻辑时，保留为同一类的配置字段，无需拆类。
 
 <!-- 在此按 “### S-09：...” 格式继续添加简化规则 -->

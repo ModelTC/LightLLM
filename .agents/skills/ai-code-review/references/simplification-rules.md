@@ -224,62 +224,53 @@ def _call(self, method: str, *args):
 - **Trade-offs.** Terminating the current process on an intra-node RPyC failure trades local self-healing for a simple call path free of hidden corrupted state.
 - **Exceptions.** (1) Cross-node RPCs or untrusted external network boundaries; (2) Normal business return values or capacity-protection signals (such as `("busy", (503, msg))` / `ServerBusyError` when `/dev/shm` is full, cache misses or expired write leases), which are still handled per their business contract.
 
-### S-08. Split attention states and KV encoding variants into separate classes instead of shared bases or `kv_format` `if/else`
+### S-08. Prefer separate concrete classes selected at the creation boundary over shared intermediate bases and type-string `if/else`
 
-- **Signals.** Look for any of the following when adding a new KV encoding or quantization scheme (such as NVFP4 alongside FP8) under `lightllm/common/attention/state/` or model KV configs.
-  - Turning an existing concrete state into a hollow subclass and extracting a shared intermediate base class (such as `PackedSlidingWindowState` or `PackedSlidingWindowConfig`) to host multiple encodings.
-  - Adding a `kv_format: str` field to configs or states and branching with `if kv_format == ... else ...` across byte-layout calculations, alignment, `__post_init__`, `get_state_type`, config factories and downstream callers.
-  - Dispatching in `create_*_state` on a format string attribute (such as `config.kv_format`) instead of the config class itself.
-- **Problem.** Different KV encodings have distinct quantization groups, scale layouts and alignment rules. Extracting a shared intermediate base or threading a `kv_format` string for `if/else` branching intrudes on verified legacy paths (violating `S-04`) and leaks a one-time creation-boundary choice into branches across the codebase.
-- **Recommendation.** Mirror `S-05` and follow existing state implementations such as `packed_mla/fp8_e8m0_packed_mla_state.py`, `qsa/fp8_per_head_state.py`, `sliding_window/nvfp4_swa_state.py` and `compressed_att/nvfp4_compressed_att_state.py`.
-  1. **Use separate classes inheriting directly from the category base.** Give each encoding its own `*Config` and `*State` class inheriting directly from `FullAttentionState` or `BoundedAttentionState`, with no shared intermediate state base and minimal or zero changes to existing state files.
-  2. **Select classes at the creation boundary.** Instantiate concrete config/state/att-config classes at creation time (e.g., `FP8E8M0SlidingWindowConfig` vs `NVFP4SlidingWindowConfig`, `DSV4AttentionConfig` vs `NVFP4DSV4AttentionConfig`), dispatch factories with `isinstance(config, ...)` and query via `att_state_manager.get_state(..., state_class=FullAttentionState / BoundedAttentionState)` plus `state_type_filter`, eliminating intermediate `kv_format` strings.
-  3. **Share only stateless transfer helpers and pure data views.** Reuse stateless transfer kernels (such as `transfer_packed_pages` and `copy_swa_window`) and pure view dataclasses (such as `CompressedAttentionLayerView`) rather than sharing state logic through inheritance.
+- **Signals.** Look for any of the following when adding a new implementation variant under an existing abstraction (such as a new storage encoding, data layout or strategy variant for a state or module).
+  - Turning an existing concrete class into a hollow subclass and extracting a shared intermediate base class solely to reuse boilerplate while mixing variant differences inside that parent.
+  - Adding a type/format string field (such as `kv_format`, `layout_type` or `variant`) to configs, states or objects and branching with `if format == ... else ...` across layout calculations, validation, factories and downstream callers.
+  - Translating external arguments into an internal format string and threading it down the call stack instead of instantiating distinct concrete classes once at the boundary.
+- **Problem.** Combining variants with different internal structures or evolution paths via a shared intermediate base and string `if/else` branches intrudes on stable legacy code (violating `S-04`) and turns a one-time creation decision into scattered branches across the codebase, forcing every new variant to edit the shared parent and every branch site.
+- **Recommendation.** Generalize the principle behind `S-05` from attention backends to states, configs and other multi-variant abstractions.
+  1. **Use parallel standalone classes.** Give variants with distinct layouts or encoding rules separate `*Config` / `*State` (or concrete) classes inheriting directly from the top-level category base (such as `FullAttentionState` or `BoundedAttentionState`), without an intermediate base class and with minimal or zero edits to existing implementations.
+  2. **Make the choice once at the creation boundary.** Select and instantiate the concrete class at the factory/config entry point, dispatch factories by `isinstance(config, ...)`, and let downstream code rely on concrete types and shared interfaces rather than passing intermediate format strings for `if/else`.
+  3. **Reuse shared logic through stateless pure functions.** Extract truly common transfer, helper or view logic into stateless functions or pure data structures instead of coupling state classes through inheritance.
 
 ```python
-# Avoid extracting a shared intermediate base and branching on a kv_format string.
+# Avoid extracting a shared intermediate base and branching on a format string across the call stack.
 @dataclass(frozen=True)
-class PackedSlidingWindowConfig:
-    kv_format: str = "fp8_group64_e8m0"
+class PackedCacheConfig:
+    format: str = "format_a"
 
     @property
-    def kv_data_bytes(self) -> int:
-        if self.kv_format == "nvfp4_block16":
-            return (self.kv_dim - self.rope_dim) // 2 + self.rope_dim * 2
-        return self.kv_dim + self.rope_dim
+    def entry_bytes(self) -> int:
+        if self.format == "format_b":
+            return ...
+        return ...
 
 
-class FP8E8M0SlidingWindowState(PackedSlidingWindowState):
+class FormatAState(PackedCacheConfigBaseState):
     pass
 
 
-class NVFP4SlidingWindowState(PackedSlidingWindowState):
+class FormatBState(PackedCacheConfigBaseState):
     pass
 
 
-# Prefer standalone Config/State classes inheriting directly from BoundedAttentionState with type dispatch.
-class FP8E8M0SlidingWindowState(BoundedAttentionState): ...
-class NVFP4SlidingWindowState(BoundedAttentionState): ...
+# Prefer parallel standalone classes inheriting directly from the top-level base, dispatched by type at creation.
+class FormatAState(CategoryBaseState): ...
+class FormatBState(CategoryBaseState): ...
 
 
-def create_sliding_window_state(
-    config: FP8E8M0SlidingWindowConfig | NVFP4SlidingWindowConfig,
-    request_capacity: int,
-    mtp_step: int = 0,
-    device: str | torch.device = "cuda",
-) -> FP8E8M0SlidingWindowState | NVFP4SlidingWindowState:
-    if isinstance(config, FP8E8M0SlidingWindowConfig):
-        return FP8E8M0SlidingWindowState(
-            config=config, request_capacity=request_capacity, mtp_step=mtp_step, device=device
-        )
-    if isinstance(config, NVFP4SlidingWindowConfig):
-        return NVFP4SlidingWindowState(
-            config=config, request_capacity=request_capacity, mtp_step=mtp_step, device=device
-        )
-    raise TypeError(f"unsupported sliding window config: {type(config).__name__}")
+def create_state(config: FormatAConfig | FormatBConfig, ...) -> FormatAState | FormatBState:
+    if isinstance(config, FormatAConfig):
+        return FormatAState(config=config, ...)
+    if isinstance(config, FormatBConfig):
+        return FormatBState(config=config, ...)
+    raise TypeError(f"unsupported config: {type(config).__name__}")
 ```
 
-- **Trade-offs.** **Allow modest boilerplate duplication across standalone state files** (such as page-pool setup and CPU/DP/PD transfer wrappers) in exchange for zero intrusion on legacy encodings, no `kv_format` `if/else` sprawl and self-contained files.
-- **Exceptions.** When a variant only changes scalar parameters (such as `window_size`, `compress_ratio` or `group_size`) without changing the encoding layout, keep it as a field on the same Config/State rather than splitting classes.
+- **Trade-offs.** **Allow modest boilerplate duplication across parallel standalone classes** in exchange for zero intrusion on existing variants, no format-string `if/else` sprawl, and self-contained files that can evolve independently.
+- **Exceptions.** When variants differ only in scalar hyperparameters (such as window size, group size or ratio) without changing internal layout or core behavior, keep them as fields on the same class instead of splitting classes.
 
 <!-- Add further cases using the format “### S-09. …” -->
