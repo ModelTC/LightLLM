@@ -393,7 +393,7 @@ def test_pd_first_token_updates_constraint_before_sampling(
         is_master_in_dp=is_master_in_dp,
     )
     monkeypatch.setattr(infer_batch.g_infer_context, "requests_mapping", {req.req_idx: req})
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(synchronize=lambda: None))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: SimpleNamespace(synchronize=lambda: None))
 
     # Exercise the real PD receive handler and InferReqUpdatePack.handle()
     # before any sampling preparation can update the constraint.

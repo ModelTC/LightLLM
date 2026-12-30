@@ -53,8 +53,6 @@ class AscendRuntime(HardwareBackendRuntime):
         return torch.npu.device(self._parse(device))
 
     def get_device_name(self, device_id: Optional[int] = None) -> str:
-        if device_id is None:
-            device_id = self.current_device()
         return torch.npu.get_device_name(device_id)
 
     def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
@@ -65,24 +63,15 @@ class AscendRuntime(HardwareBackendRuntime):
         return torch.npu.mem_get_info(self._parse(device))
 
     def memory_allocated(self, device: Optional[DeviceLike] = None) -> int:
-        if device is None:
-            return int(torch.npu.memory_allocated())
         return int(torch.npu.memory_allocated(self._parse(device)))
 
     def memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
-        if device is None:
-            return int(torch.npu.memory_reserved())
         return int(torch.npu.memory_reserved(self._parse(device)))
 
     def max_memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
-        if device is None:
-            return int(torch.npu.max_memory_reserved())
         return int(torch.npu.max_memory_reserved(self._parse(device)))
 
     def reset_peak_memory_stats(self, device: Optional[DeviceLike] = None) -> None:
-        if device is None:
-            torch.npu.reset_peak_memory_stats()
-            return
         torch.npu.reset_peak_memory_stats(self._parse(device))
 
     def empty_cache(self) -> None:
@@ -96,17 +85,12 @@ class AscendRuntime(HardwareBackendRuntime):
         return torch.npu.stream(stream)
 
     def current_stream(self, device_id: Optional[int] = None) -> DeviceStream:
-        if device_id is None:
-            return torch.npu.current_stream()
         return torch.npu.current_stream(device_id)
 
     def create_event(self, **kwargs: Any) -> DeviceEvent:
         return torch.npu.Event(**kwargs)
 
     def synchronize(self, device: Optional[DeviceLike] = None) -> None:
-        if device is None:
-            torch.npu.synchronize()
-            return
         torch.npu.synchronize(self._parse(device))
 
     # --- 随机数状态 ---

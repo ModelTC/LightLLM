@@ -295,12 +295,14 @@ class HardwareBackendRuntime(ABC):
         """为当前平台下所有可见设备统一设置随机数种子，保证采样可复现。"""
 
     # --- 内部辅助方法 ---
-    def _parse(self, device: DeviceLike) -> torch.device:
-        """将 ``int`` / ``str`` / ``torch.device`` 统一规范为带索引的本平台 ``torch.device``。
+    def _parse(self, device: Optional[DeviceLike]) -> Optional[torch.device]:
+        """将 ``None`` / ``int`` / ``str`` / ``torch.device`` 统一规范为带索引的本平台 ``torch.device``。
 
-        设计初衷：拦截 ``bool`` 误传（Python 中 ``bool`` 是 ``int`` 子类）及跨平台设备类型混用，
-        让子类实现 ``mem_get_info`` / ``set_device`` 等接口时无需重复编写入参校验。
+        设计初衷：``None`` 原样透传给底层默认设备语义，同时拦截 ``bool`` 误传（Python 中 ``bool`` 是 ``int`` 子类）
+        及跨平台设备类型混用，让子类实现 ``mem_get_info`` / ``set_device`` / ``synchronize`` 等接口时无需重复编写入参校验。
         """
+        if device is None:
+            return None
         if isinstance(device, bool):
             raise TypeError(f"Invalid device: {device}")
         if isinstance(device, torch.device):

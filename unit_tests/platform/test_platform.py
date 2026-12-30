@@ -297,6 +297,7 @@ def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
 
     # 7. _parse 校验
     runtime = _FakeRuntime()
+    assert runtime._parse(None) is None
     assert runtime._parse(1) == torch.device("cuda", 1)
     assert runtime._parse("cuda") == torch.device("cuda", 0)
     assert runtime._parse("cuda:2") == torch.device("cuda", 2)
@@ -459,13 +460,13 @@ def test_runtime_device_helpers_and_package_shortcuts(monkeypatch):
     cuda_rt.reset_peak_memory_stats(2)
     assert recorded == [
         ("device", torch.device("cuda", 1)),
-        ("mem", ()),
+        ("mem", (None,)),
         ("mem", (torch.device("cuda", 2),)),
-        ("reserved", ()),
+        ("reserved", (None,)),
         ("reserved", (torch.device("cuda", 2),)),
-        ("max_reserved", ()),
+        ("max_reserved", (None,)),
         ("max_reserved", (torch.device("cuda", 2),)),
-        ("reset_peak", ()),
+        ("reset_peak", (None,)),
         ("reset_peak", (torch.device("cuda", 2),)),
     ]
     with pytest.raises(ValueError, match="Expected device type"):
