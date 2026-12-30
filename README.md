@@ -43,7 +43,7 @@ Learn more in the release blogs: [v1.1.0 blog](https://www.light-ai.top/lightllm
 
 ## FAQ
 
-Please refer to the [FAQ](https://lightllm-en.readthedocs.io/en/latest/faq.html) for more information.
+Please refer to the [FAQ](https://lightllm-en.readthedocs.io/en/latest/) for more information.
 
 ## Projects using LightLLM
 
