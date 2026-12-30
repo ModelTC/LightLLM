@@ -21,6 +21,8 @@ class AscendGraph(HardwareBackendGraph):
         pool: Optional[object] = None,
         stream: Optional[DeviceStream] = None,
     ) -> ContextManager[None]:
+        if stream is None:
+            return torch.npu.graph(graph_obj, pool=pool)
         return torch.npu.graph(graph_obj, pool=pool, stream=stream)
 
     def graph_pool_handle(self) -> object:

@@ -43,6 +43,7 @@ from lightllm.utils.torch_memory_saver_utils import (
     MemoryTag,
 )
 from lightllm.common.attention.backend.manager import AttentionBackendManager
+from lightllm.platform import DeviceEvent, HardwareBackendRuntime, get_device, get_runtime
 
 if TYPE_CHECKING:
     from easydict import EasyDict
@@ -178,7 +179,7 @@ class TpPartBaseModel:
                 request_capacity=self.max_req_num + 1,
                 tp_rank=self.tp_rank_,
                 tp_world_size=self.tp_world_size_,
-                device="cuda",
+                device=get_device(),
             )
             for state in (*full_states, *bounded_states):
                 self.att_state_manager.register_state(self.att_state_role, state)
@@ -442,7 +443,7 @@ class TpPartBaseModel:
             infer_states, self.attention_backend_manager.create_att_metadata(infer_states)
         ):
             infer_state.att_metadata = att_metadata
-        prefill_mem_indexes_ready_event = torch.cuda.Event()
+        prefill_mem_indexes_ready_event: DeviceEvent = get_runtime().create_event()
         prefill_mem_indexes_ready_event.record()
 
         # 3. Run forward and unpad each microbatch back to its original length.
@@ -818,21 +819,23 @@ class TpPartBaseModel:
         torch.distributed.barrier()
 
         # 模拟最大长度进行 prefill，观察是否出现 OOM
+        runtime: HardwareBackendRuntime = get_runtime()
+        device: torch.device = runtime.target_device()
         try:
             logger.info("begin check max_len infer")
-            dummy_input_ids = torch.ones(self.batch_max_tokens, dtype=torch.int64, device="cuda")
-            b_req_idx = torch.tensor([self.req_manager.alloc()], dtype=torch.int32, device="cuda")
+            dummy_input_ids = torch.ones(self.batch_max_tokens, dtype=torch.int64, device=device)
+            b_req_idx = torch.tensor([self.req_manager.alloc()], dtype=torch.int32, device=device)
             page_size = self.att_state_manager.full_att_allocator.page_size
             alloc_token_num = triton.cdiv(len(dummy_input_ids), page_size) * page_size
-            mem_indexes = self.att_state_manager.full_att_allocator.alloc(alloc_token_num).cuda()
+            mem_indexes = runtime.to_device(tensor=self.att_state_manager.full_att_allocator.alloc(alloc_token_num))
             self.req_manager.req_to_token_indexs[b_req_idx[0], : len(mem_indexes)] = mem_indexes
-            b_seq_len = torch.ones(1, dtype=torch.int32, device="cuda")
+            b_seq_len = torch.ones(1, dtype=torch.int32, device=device)
             b_seq_len[:] = self.batch_max_tokens
-            b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device="cuda")
-            b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device="cuda")
+            b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device=device)
+            b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device=device)
             total_token_num = self.batch_max_tokens
-            b_mtp_index = torch.zeros(1, dtype=torch.int32, device="cuda")
-            b_is_decode_req = torch.zeros(1, dtype=torch.bool, device="cuda")
+            b_mtp_index = torch.zeros(1, dtype=torch.int32, device=device)
+            b_is_decode_req = torch.zeros(1, dtype=torch.bool, device=device)
             model_input = ModelInput(
                 batch_size=1,
                 total_token_num=total_token_num,
@@ -868,7 +871,7 @@ class TpPartBaseModel:
             )
             logger.error(exception_str)
             raise Exception(exception_str)
-        torch.cuda.empty_cache()
+        runtime.empty_cache()
         return
 
     def autotune_layers(self):
@@ -893,25 +896,27 @@ class TpPartBaseModel:
 
         layer_num_bak = self.layers_num
         self.layers_num = self.autotune_layers()
+        runtime: HardwareBackendRuntime = get_runtime()
+        device: torch.device = runtime.target_device()
         for input_len in tqdm(warmup_lengths, desc="warming up"):
             try:
-                rand_gen = torch.Generator(device="cuda")
+                rand_gen = torch.Generator(device=device)
                 rand_gen.manual_seed(input_len)
                 dummy_input_ids = torch.randint(
-                    0, 10000, (input_len,), dtype=torch.int64, device="cuda", generator=rand_gen
+                    0, 10000, (input_len,), dtype=torch.int64, device=device, generator=rand_gen
                 )
-                b_req_idx = torch.tensor([self.req_manager.alloc()], dtype=torch.int32, device="cuda")
+                b_req_idx = torch.tensor([self.req_manager.alloc()], dtype=torch.int32, device=device)
                 page_size = self.att_state_manager.full_att_allocator.page_size
                 alloc_token_num = triton.cdiv(len(dummy_input_ids), page_size) * page_size
-                mem_indexes = self.att_state_manager.full_att_allocator.alloc(alloc_token_num).cuda()
+                mem_indexes = runtime.to_device(tensor=self.att_state_manager.full_att_allocator.alloc(alloc_token_num))
                 self.req_manager.req_to_token_indexs[b_req_idx[0], : len(mem_indexes)] = mem_indexes
-                b_seq_len = torch.ones(1, dtype=torch.int32, device="cuda")
+                b_seq_len = torch.ones(1, dtype=torch.int32, device=device)
                 b_seq_len[:] = input_len
-                b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device="cuda")
-                b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device="cuda")
+                b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device=device)
+                b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device=device)
                 total_token_num = input_len
-                b_mtp_index = torch.zeros(1, dtype=torch.int32, device="cuda")
-                b_is_decode_req = torch.zeros(1, dtype=torch.bool, device="cuda")
+                b_mtp_index = torch.zeros(1, dtype=torch.int32, device=device)
+                b_is_decode_req = torch.zeros(1, dtype=torch.bool, device=device)
                 model_input = ModelInput(
                     batch_size=1,
                     total_token_num=total_token_num,
@@ -937,14 +942,14 @@ class TpPartBaseModel:
                 self.req_manager.free_all()
                 self.att_state_manager.full_att_allocator.free_all()
                 gc.collect()
-                torch.cuda.empty_cache()
+                runtime.empty_cache()
             except Exception as e:
                 logger.warning(f"autotune warmup for length {input_len} failed: {str(e)}")
                 logger.exception(str(e))
                 self.req_manager.free_all()
                 self.att_state_manager.full_att_allocator.free_all()
                 gc.collect()
-                torch.cuda.empty_cache()
+                runtime.empty_cache()
         self.layers_num = layer_num_bak
         torch.distributed.barrier()
         Autotuner.end_autotune_warmup()
@@ -959,19 +964,21 @@ class TpPartBaseModel:
         torch.distributed.barrier()
 
         # prefill init padding req.
+        runtime: HardwareBackendRuntime = get_runtime()
+        device: torch.device = runtime.target_device()
         prefill_input_len = 1
         batch_size = 1
-        dummy_input_ids = torch.ones((batch_size,), dtype=torch.int64, device="cuda")
+        dummy_input_ids = torch.ones((batch_size,), dtype=torch.int64, device=device)
         b_req_idx = torch.tensor(
-            [self.req_manager.HOLD_REQUEST_ID for _ in range(batch_size)], dtype=torch.int32, device="cuda"
+            [self.req_manager.HOLD_REQUEST_ID for _ in range(batch_size)], dtype=torch.int32, device=device
         )
-        b_seq_len = torch.ones(batch_size, dtype=torch.int32, device="cuda")
-        b_ready_cache_len = torch.zeros(batch_size, dtype=torch.int32, device="cuda")
+        b_seq_len = torch.ones(batch_size, dtype=torch.int32, device=device)
+        b_ready_cache_len = torch.zeros(batch_size, dtype=torch.int32, device=device)
         b_q_seq_len = b_seq_len - b_ready_cache_len
         b_prefill_start_loc = b_q_seq_len.cumsum(dim=0, dtype=torch.int32) - b_q_seq_len
         total_token_num = prefill_input_len * batch_size
-        b_mtp_index = torch.zeros(batch_size, dtype=torch.int32, device="cuda")
-        b_is_decode_req = torch.zeros(batch_size, dtype=torch.bool, device="cuda")
+        b_mtp_index = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        b_is_decode_req = torch.zeros(batch_size, dtype=torch.bool, device=device)
         model_input = ModelInput(
             batch_size=batch_size,
             total_token_num=total_token_num,
@@ -1003,7 +1010,7 @@ class TpPartBaseModel:
         del b_mtp_index
         del b_prefill_start_loc
         del b_q_seq_len
-        torch.cuda.empty_cache()
+        runtime.empty_cache()
         return
 
     def _gen_special_model_input(self, token_num: int):
@@ -1011,7 +1018,7 @@ class TpPartBaseModel:
 
         if self.is_mtp_draft_model:
             special_model_input["mtp_draft_input_hiddens"] = torch.randn(
-                token_num, self.config["hidden_size"], dtype=self.data_type, device="cuda"
+                token_num, self.config["hidden_size"], dtype=self.data_type, device=get_device()
             )
         else:
             special_model_input["mtp_draft_input_hiddens"] = None

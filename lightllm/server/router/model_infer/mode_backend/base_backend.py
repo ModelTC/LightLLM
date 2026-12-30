@@ -7,6 +7,7 @@ from typing import List, Tuple, Callable, Optional
 from transformers.configuration_utils import PretrainedConfig
 from lightllm.utils.config_utils import is_hybrid_att_model
 from lightllm.utils.infer_utils import set_random_seed
+from lightllm.platform import HardwareBackendRuntime, get_runtime, to_device
 from lightllm.utils.log_utils import init_logger
 from lightllm.models import get_draft_model_class, get_model
 from lightllm.server.router.model_infer.infer_batch import InferReq, InferReqUpdatePack
@@ -212,7 +213,8 @@ class ModeBackend:
                     mgr.init_capture_buffer(kv_cache_size=kv_cache_size)
         for item in models:
             item.init_runtime()
-        torch.cuda.empty_cache()
+        runtime: HardwareBackendRuntime = get_runtime()
+        runtime.empty_cache()
         set_model_init_status(True)
         set_random_seed(2147483647)
         # 请求侧按模型配置生成 Hybrid 哈希，必须与推理侧选择的缓存路径一致。
@@ -258,24 +260,26 @@ class ModeBackend:
             cache_placement_controller=cache_placement_controller,
             token_lookback_depth=getattr(self.model, "token_lookback_depth", 0),
         )
+        device = runtime.target_device()
+        dist_backend = runtime.dist_backend
         # 初始化 dp 模式使用的通信 tensor, 对于非dp模式，不会使用到
         if self.dp_size > 1:
-            self.dp_reduce_tensor = torch.tensor([0], dtype=torch.int32, device="cuda", requires_grad=False)
-            self.dp_gather_item_tensor = torch.empty(2, dtype=torch.int32, device="cuda")
-            self.dp_all_gather_tensor = torch.empty(2 * self.global_world_size, dtype=torch.int32, device="cuda")
+            self.dp_reduce_tensor = torch.tensor([0], dtype=torch.int32, device=device, requires_grad=False)
+            self.dp_gather_item_tensor = torch.empty(2, dtype=torch.int32, device=device)
+            self.dp_all_gather_tensor = torch.empty(2 * self.global_world_size, dtype=torch.int32, device=device)
 
         # 用于协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
-        self.node_broadcast_tensor = torch.tensor([0], dtype=torch.int32, device="cuda", requires_grad=False)
-        self.node_nccl_group = create_new_group_for_current_node("nccl")
+        self.node_broadcast_tensor = torch.tensor([0], dtype=torch.int32, device=device, requires_grad=False)
+        self.node_nccl_group = create_new_group_for_current_node(dist_backend)
 
         # 用于在多节点tp模式下协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
         if self.is_multinode_tp:
-            self.multinode_tp_gather_item_tensor = torch.tensor([0], dtype=torch.int32, device="cuda")
+            self.multinode_tp_gather_item_tensor = torch.tensor([0], dtype=torch.int32, device=device)
             self.multinode_tp_all_gather_tensor = torch.tensor(
-                [0 for _ in range(self.global_world_size)], dtype=torch.int32, device="cuda", requires_grad=False
+                [0 for _ in range(self.global_world_size)], dtype=torch.int32, device=device, requires_grad=False
             )
             self.multinode_tp_nccl_group = dist.new_group(
-                [rank for rank in range(self.global_world_size)], backend="nccl"
+                [rank for rank in range(self.global_world_size)], backend=dist_backend
             )
 
         if self.args.run_mode in ["prefill", "decode"] or self.args.enable_dp_prompt_cache_fetch:
@@ -335,7 +339,7 @@ class ModeBackend:
         from lightllm.server.router.model_infer.mode_backend.dp_backend.dp_shared_kv_trans import DPKVSharedMoudle
         from lightllm.server.router.model_infer.shared_att_resources_utils import load_att_resources
 
-        torch.cuda.set_device(get_current_device_id())
+        get_runtime().set_device(device=get_current_device_id())
 
         self.dp_kv_shared_module = DPKVSharedMoudle(
             max_req_num=self.args.running_max_req_size,
@@ -1075,9 +1079,10 @@ class ModeBackend:
         next_token_ranks = self._get_next_token_ranks(logits, next_token_ids)
         b_has_out = None
         if is_prefill:
-            b_has_out = g_pin_mem_manager.gen_from_list(
+            b_has_out_cpu = g_pin_mem_manager.gen_from_list(
                 key="b_has_out", data=b_prefill_has_output_cpu, dtype=torch.bool
-            ).cuda(non_blocking=True)
+            )
+            b_has_out = to_device(tensor=b_has_out_cpu, non_blocking=True)
 
         scatter_token(
             next_token_ids=next_token_ids,

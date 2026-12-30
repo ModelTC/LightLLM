@@ -2,6 +2,7 @@ from typing import List
 
 import torch
 
+from lightllm.platform import get_device
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -48,7 +49,7 @@ class ReqManager:
         self.page_size = page_size = get_env_start_args().page_size
         max_sequence_length = (max_sequence_length + page_size - 1) // page_size * page_size
         self.req_to_token_indexs = torch.zeros(
-            (max_request_num + 1, max_sequence_length), dtype=torch.int32, device="cuda"
+            (max_request_num + 1, max_sequence_length), dtype=torch.int32, device=get_device()
         )
         self.req_sampling_params_manager = ReqSamplingParamsManager(max_request_num)
         self.max_request_num = max_request_num

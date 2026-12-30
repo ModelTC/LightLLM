@@ -13,6 +13,7 @@ from lightllm.server.router.model_infer.mode_backend.overlap_events import Overl
 from lightllm.common.basemodel.triton_kernel.gather_token_id import scatter_token
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from ..chunked_prefill.impl import ChunkedPrefillBackend
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.utils.envs_utils import get_env_start_args
 
 
@@ -31,6 +32,7 @@ class DiversehBackend(ChunkedPrefillBackend):
         self.classed_req_strict_prefill = True
 
     def beam_prefill(self, event_pack: OverlapEventPack, prefill_reqs: List[InferReq]):
+        runtime: HardwareBackendRuntime = get_runtime()
         # 第一阶段
         group_reqs = [g_infer_context.requests_mapping[req.req_id] for req in prefill_reqs if req.is_master_req()]
 
@@ -38,7 +40,7 @@ class DiversehBackend(ChunkedPrefillBackend):
             group_reqs, is_chuncked_mode=not self.disable_chunked_prefill
         )
 
-        with torch.cuda.stream(g_infer_context.get_overlap_stream()):
+        with runtime.stream(g_infer_context.get_overlap_stream()):
             model_output = self.model.forward([model_input])[0]
             logits = model_output.logits
 
@@ -48,15 +50,12 @@ class DiversehBackend(ChunkedPrefillBackend):
             b_req_idx = [req.req_idx for req in run_reqs]
             b_has_out = [model_input.b_prefill_has_output_cpu[i] for i in batch_idx]
 
-            batch_idx = g_pin_mem_manager.gen_from_list(key="batch_idx_", data=batch_idx, dtype=torch.int64).cuda(
-                non_blocking=True
-            )
-            b_req_idx = g_pin_mem_manager.gen_from_list(key="b_req_idx_", data=b_req_idx, dtype=torch.int32).cuda(
-                non_blocking=True
-            )
-            b_has_out = g_pin_mem_manager.gen_from_list(key="b_has_out_", data=b_has_out, dtype=torch.bool).cuda(
-                non_blocking=True
-            )
+            batch_idx_cpu = g_pin_mem_manager.gen_from_list(key="batch_idx_", data=batch_idx, dtype=torch.int64)
+            batch_idx = runtime.to_device(tensor=batch_idx_cpu, non_blocking=True)
+            b_req_idx_cpu = g_pin_mem_manager.gen_from_list(key="b_req_idx_", data=b_req_idx, dtype=torch.int32)
+            b_req_idx = runtime.to_device(tensor=b_req_idx_cpu, non_blocking=True)
+            b_has_out_cpu = g_pin_mem_manager.gen_from_list(key="b_has_out_", data=b_has_out, dtype=torch.bool)
+            b_has_out = runtime.to_device(tensor=b_has_out_cpu, non_blocking=True)
 
             logits = logits[batch_idx]
             b_mtp_index = model_input.b_mtp_index[batch_idx]
@@ -82,7 +81,7 @@ class DiversehBackend(ChunkedPrefillBackend):
                 next_token_ranks=next_token_ranks,
             )
 
-            sync_event = torch.cuda.Event()
+            sync_event = runtime.create_event()
             sync_event.record()
 
         # 第二阶段
@@ -128,12 +127,13 @@ class DiversehBackend(ChunkedPrefillBackend):
         # 一些可以复用的通用功能函数
 
     def _diverse_pre_post_handle(self, run_reqs: List[InferReq], is_chuncked_mode: bool) -> List[InferReqUpdatePack]:
+        runtime: HardwareBackendRuntime = get_runtime()
         # TODO: beam_prefill 的 event.synchronize() 与这里的 wait_stream、current_stream().synchronize()
         # 同步点偏多，以后可以尝试减少这些同步点来提升效率。
         # diverse 会把 master/slave 已有前缀重新指向共享 KV，属于旧索引重写。
         # 先在当前流等待上一轮模型读取结束，随后 CPU 缓存模式的批量上传、纯 GPU
         # 模式的直接写入都沿当前流排序；普通请求仅追加新索引，不需要这一等待。
-        torch.cuda.current_stream().wait_stream(g_infer_context.get_overlap_stream())
+        runtime.current_stream().wait_stream(g_infer_context.get_overlap_stream())
         update_func_objs: List[InferReqUpdatePack] = []
         # 通用状态预先填充
         is_master_in_dp = self.is_master_in_dp
@@ -179,7 +179,7 @@ class DiversehBackend(ChunkedPrefillBackend):
                 update_func_objs.append(pack)
 
         # TODO: 分析 master/slave 状态更新后同步当前流的必要性，以及对 overlap 并行的影响。
-        torch.cuda.current_stream().synchronize()
+        runtime.current_stream().synchronize()
         return update_func_objs
 
     def _master_req_to_radix_cache(self, master_req: InferReq):

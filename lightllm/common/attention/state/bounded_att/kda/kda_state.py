@@ -6,6 +6,7 @@ from math import prod
 
 import torch
 
+from lightllm.platform import get_device, is_on_device
 from lightllm.utils.log_utils import init_logger
 
 from ...utils import deepcopy_result, dtype_name
@@ -38,10 +39,11 @@ class KDAState(BoundedAttentionState):
         config: ConvSSMStateConfig,
         request_capacity: int,
         mtp_step: int = 0,
-        device: str | torch.device = "cuda",
+        device: str | torch.device | None = None,
     ) -> None:
         """按请求容量创建 Conv/SSM 运行态和 MTP 游标；大小页池延后初始化。"""
         assert isinstance(config, ConvSSMStateConfig), "config must be ConvSSMStateConfig"
+        target_device = get_device() if device is None else device
         self.config = config
         self.state_name: str | None = None  # 由 AttentionStateManager.register_state() 绑定时设置。
         self.request_capacity = request_capacity  # 包含预留的 HOLD 请求槽位。
@@ -55,7 +57,7 @@ class KDAState(BoundedAttentionState):
         self.conv_state = torch.zeros(
             (storage_layer_count, request_capacity, config.conv_channels, config.conv_width + mtp_step),
             dtype=config.conv_dtype,
-            device=device,
+            device=target_device,
         )
         self.ssm_state = torch.zeros(
             (
@@ -66,9 +68,9 @@ class KDAState(BoundedAttentionState):
                 config.value_dim,
             ),
             dtype=config.ssm_dtype,
-            device=device,
+            device=target_device,
         )
-        self.mtp_state_index = torch.zeros(request_capacity, dtype=torch.int32, device=device)
+        self.mtp_state_index = torch.zeros(request_capacity, dtype=torch.int32, device=target_device)
         self.big_pages_pool = None
         self.small_pages_pool = None
 
@@ -182,7 +184,7 @@ class KDAState(BoundedAttentionState):
         req_verify_width: torch.Tensor,
     ) -> None:
         """用 CUDA 请求索引和 int32 接受步数选择 SSM 候选位置；步数包含基准输入步。"""
-        assert req_indices.is_cuda and accepted_steps.is_cuda, "commit inputs must be CUDA tensors"
+        assert is_on_device(req_indices) and is_on_device(accepted_steps), "commit inputs must be CUDA tensors"
         if self.mtp_enabled:
             self.mtp_state_index[req_indices] = accepted_steps - 1
 

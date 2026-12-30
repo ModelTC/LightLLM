@@ -1,8 +1,9 @@
 import torch
 import torch.distributed as dist
-from typing import Dict, Iterable, Literal, Tuple, Union, List
+from typing import Dict, Iterable, Literal, Optional, Tuple, Union, List
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 from lightllm.common.basemodel.layer_weights.base_layer_weight import BaseLayerWeight
+from lightllm.platform import DeviceLike
 from lightllm.utils.dist_utils import get_current_rank_in_dp, get_dp_world_size
 from .cache_tensor_manager import g_cache_manager
 from lightllm.utils.envs_utils import get_env_start_args
@@ -25,7 +26,7 @@ class BaseLayerInfer:
         self,
         shape: Union[torch.Size, Iterable[int]],
         dtype: torch.dtype,
-        device: str = "cuda",
+        device: Optional[DeviceLike] = None,
     ) -> torch.Tensor:
         """ """
         return g_cache_manager.alloc_tensor(shape, dtype, device=device)

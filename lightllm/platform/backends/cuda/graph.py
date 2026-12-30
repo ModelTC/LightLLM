@@ -21,7 +21,9 @@ class CudaGraph(HardwareBackendGraph):
         pool: Optional[object] = None,
         stream: Optional[DeviceStream] = None,
     ) -> ContextManager[None]:
-        # 第一参数保持位置传参以兼容 torchada 等 CUDA 兼容层对形参名的差异
+        # 第一参数保持位置传参以兼容 torchada 等 CUDA 兼容层对形参名的差异；stream 为 None 时省略以匹配默认签名
+        if stream is None:
+            return torch.cuda.graph(graph_obj, pool=pool)
         return torch.cuda.graph(graph_obj, pool=pool, stream=stream)
 
     def graph_pool_handle(self) -> tuple[int, int]:

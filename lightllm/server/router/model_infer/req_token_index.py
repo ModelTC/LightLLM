@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 import torch
 
+from lightllm.platform import DeviceStream, get_runtime
+
 if TYPE_CHECKING:
     from lightllm.server.router.model_infer.infer_batch import InferReq
 
@@ -16,7 +18,7 @@ class ReqTokenIndex(ABC):
     GPU 索引读写固定在索引流，返回 GPU 视图前让调用流等待，Helper 不维护逐请求 CUDA 事件。
     """
 
-    def __init__(self, infer_req: "InferReq", index_stream: torch.cuda.Stream):
+    def __init__(self, infer_req: "InferReq", index_stream: DeviceStream):
         # 仅保存固定槽位编号和 GPU 行视图，避免反向持有 InferReq 形成循环引用。
         self.req_idx = infer_req.req_idx
         self.gpu_indexes = infer_req.req_manager.req_to_token_indexs[self.req_idx]
@@ -102,7 +104,7 @@ class ReqTokenIndex(ABC):
                 gpu_slices.append(token_index.gpu_indexes[start:end])
                 pending_uploads.append((token_index, end))
         if pending_uploads:
-            with torch.cuda.stream(index_stream):
+            with get_runtime().stream(index_stream):
                 if copy_batch is None:
                     for destination, source in zip(gpu_slices, cpu_slices):
                         destination.copy_(source, non_blocking=True)
@@ -118,7 +120,7 @@ class ReqTokenIndex(ABC):
         self.gpu_index_submitted_len = end
 
     def _wait_for_index_stream(self) -> None:
-        current_stream = torch.cuda.current_stream(self._index_stream.device)
+        current_stream: DeviceStream = get_runtime().current_stream(device_id=self._index_stream.device.index)
         if current_stream != self._index_stream:
             current_stream.wait_stream(self._index_stream)
 
@@ -146,7 +148,7 @@ class ReqTokenIndex(ABC):
 class PinMemCacheReqTokenIndex(ReqTokenIndex):
     """按请求保存普通 CPU token 缓存，上传时复制待提交区间到独立 pinned 区间。"""
 
-    def __init__(self, infer_req: "InferReq", index_stream: torch.cuda.Stream):
+    def __init__(self, infer_req: "InferReq", index_stream: DeviceStream):
         super().__init__(infer_req, index_stream)
         self.input_len = infer_req.shm_req.input_len
         self._cpu_buffer: Optional[torch.Tensor] = None
@@ -220,7 +222,7 @@ class PinMemPageCacheReqTokenIndex(PinMemCacheReqTokenIndex):
     # 同一进程使用统一的 page_size，所有请求共享首次初始化的页内偏移。
     _page_offsets: Optional[torch.Tensor] = None
 
-    def __init__(self, infer_req: "InferReq", index_stream: torch.cuda.Stream):
+    def __init__(self, infer_req: "InferReq", index_stream: DeviceStream):
         super().__init__(infer_req, index_stream)
         self.page_size = infer_req.req_manager.page_size
         if PinMemPageCacheReqTokenIndex._page_offsets is None:
@@ -298,7 +300,7 @@ class PureGpuReqTokenIndex(ReqTokenIndex):
         end = start + append_len
         # copy_ 会向 PyTorch pinned allocator 登记流使用，H2D 完成前不会回收源内存。
         # 普通 CPU 输入已形成独立 pinned 副本；直接复用的 pinned 输入在传输完成前不能改写。
-        with torch.cuda.stream(self._index_stream):
+        with get_runtime().stream(self._index_stream):
             self.gpu_indexes[start:end].copy_(mem_indexes, non_blocking=True)
         self.token_index_len = end
         self._mark_gpu_indexes_submitted(end)
@@ -307,7 +309,7 @@ class PureGpuReqTokenIndex(ReqTokenIndex):
     def get_cpu_token_indexes(self, start: int, end: int) -> torch.Tensor:
         assert end <= self.token_index_len, "Read range exceeds recorded token indexes"
         # 阻塞到 D2H 完成，GPU 索引拷回后得到独立 CPU 快照。
-        with torch.cuda.stream(self._index_stream):
+        with get_runtime().stream(self._index_stream):
             return self.gpu_indexes[start:end].detach().cpu()
 
     def get_gpu_token_indexes(self, start: int, end: int) -> torch.Tensor:
@@ -330,7 +332,7 @@ class PureGpuReqTokenIndex(ReqTokenIndex):
         self.token_index_len = self.gpu_index_submitted_len = 0
 
 
-def create_req_token_index(infer_req: "InferReq", index_stream: torch.cuda.Stream) -> ReqTokenIndex:
+def create_req_token_index(infer_req: "InferReq", index_stream: DeviceStream) -> ReqTokenIndex:
     """从请求参数选择实现；索引流由调用方显式指定，内部不选择默认流或当前流。"""
     mode = infer_req.args.req_token_index_mode
     if mode == "pin_mem_cache":

@@ -30,6 +30,7 @@ from typing import TypedDict
 import torch
 import zmq
 from torch.multiprocessing.reductions import reduce_tensor
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.utils.rl.torch_cuda_ipc import (
     cuda_device_to_uuid,
     get_current_device_id,
@@ -128,7 +129,7 @@ class BucketedWeightSender:
 
                 # fill the tensor bucket
                 if offset + weight.nbytes > self.bucket_size:
-                    torch.cuda.synchronize()
+                    get_runtime().synchronize()
                     self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
                     self.socket.recv()
                     bucket_meta = {}
@@ -149,7 +150,7 @@ class BucketedWeightSender:
                 offset += weight.nbytes
 
             # send the last bucket
-            torch.cuda.synchronize()
+            get_runtime().synchronize()
             self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": True})
             self.socket.recv()
         finally:
@@ -199,8 +200,10 @@ class BucketedWeightSender:
             del self.shm
             self.shm = None
         gc.collect()
-        torch.cuda.ipc_collect()
-        torch.cuda.empty_cache()
+        runtime: HardwareBackendRuntime = get_runtime()
+        if runtime.device_type == "cuda":
+            torch.cuda.ipc_collect()
+        runtime.empty_cache()
 
 
 class BucketedWeightReceiver:
@@ -258,7 +261,7 @@ class BucketedWeightReceiver:
                     else:
                         tensor = tensor.to(self.device)
                     weights.append((name, tensor))
-                torch.cuda.synchronize()
+                get_runtime().synchronize()
                 self.socket.send(b"")
                 on_bucket_received(dict(weights))
                 del weights, tensor
@@ -295,7 +298,8 @@ class BucketedWeightReceiver:
             self.socket = None
         # Synchronize before releasing the buffer to ensure all async ops
         # referencing it (e.g. clone, .to()) have completed.
-        torch.cuda.synchronize()
+        runtime: HardwareBackendRuntime = get_runtime()
+        runtime.synchronize()
         del self.buffer
         self.buffer = None
         if self.shm is not None:
@@ -303,5 +307,6 @@ class BucketedWeightReceiver:
             del self.shm
             self.shm = None
         gc.collect()
-        torch.cuda.ipc_collect()
-        torch.cuda.empty_cache()
+        if runtime.device_type == "cuda":
+            torch.cuda.ipc_collect()
+        runtime.empty_cache()

@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 # this line makes it possible to directly load `libcudart.so` using `ctypes`
 import torch  # noqa
 
+from lightllm.platform import DeviceEvent, DeviceStream, HardwareBackendRuntime, get_runtime
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -44,7 +45,7 @@ class PinnedH2DBatchCopier:
 
     _native_batch_available = True
     # 原生 batch 禁止 legacy 默认流，仅在默认流调用时按设备延迟创建上传流。
-    _upload_streams: Dict[torch.device, torch.cuda.Stream] = {}
+    _upload_streams: Dict[torch.device, DeviceStream] = {}
     # 只在原生 H2D 成功提交、需要后台保活时创建线程池，导入和 copy_ 回退均不创建。
     _release_pool: Optional[ThreadPoolExecutor] = None
     _release_pool_lock = Lock()
@@ -59,26 +60,27 @@ class PinnedH2DBatchCopier:
         """
         if not dst_gpu_tensors:
             return
-        stream = torch.cuda.current_stream()
-        if cls._native_batch_available and stream.cuda_stream == 0:
+        runtime: HardwareBackendRuntime = get_runtime()
+        stream: DeviceStream = runtime.current_stream()
+        if cls._native_batch_available and hasattr(stream, "cuda_stream") and stream.cuda_stream == 0:
             # 原生 API 不接受 legacy 默认流；上传流先等待当前流，提交后再交回依赖。
-            upload_stream = cls._get_upload_stream(stream.device)
+            upload_stream: DeviceStream = cls._get_upload_stream(stream.device)
             upload_stream.wait_stream(stream)
-            with torch.cuda.stream(upload_stream):
+            with runtime.stream(upload_stream):
                 cls._copy_on_stream(dst_gpu_tensors, src_pinned_tensors, upload_stream)
             stream.wait_stream(upload_stream)
         else:
             cls._copy_on_stream(dst_gpu_tensors, src_pinned_tensors, stream)
 
     @classmethod
-    def _get_upload_stream(cls, device: torch.device) -> torch.cuda.Stream:
+    def _get_upload_stream(cls, device: torch.device) -> DeviceStream:
         if device not in cls._upload_streams:
-            cls._upload_streams[device] = torch.cuda.Stream(device=device)
+            cls._upload_streams[device] = get_runtime().create_stream(device=device)
         return cls._upload_streams[device]
 
     @classmethod
     def _copy_on_stream(
-        cls, dst_gpu_tensors: List[torch.Tensor], src_pinned_tensors: List[torch.Tensor], stream: torch.cuda.Stream
+        cls, dst_gpu_tensors: List[torch.Tensor], src_pinned_tensors: List[torch.Tensor], stream: DeviceStream
     ):
         """在已选定的当前流提交，沿用原生保活和 PyTorch 回退。"""
         if cls._native_batch_available and cls._try_native_batch_h2d(dst_gpu_tensors, src_pinned_tensors, stream):
@@ -91,9 +93,12 @@ class PinnedH2DBatchCopier:
 
     @classmethod
     def _try_native_batch_h2d(
-        cls, dst_gpu_tensors: List[torch.Tensor], src_pinned_tensors: List[torch.Tensor], stream: torch.cuda.Stream
+        cls, dst_gpu_tensors: List[torch.Tensor], src_pinned_tensors: List[torch.Tensor], stream: DeviceStream
     ) -> bool:
         """尝试原生批量提交；接口准备或提交失败时禁用该路径，让调用方回退到 copy_。"""
+        if not hasattr(stream, "cuda_stream"):
+            cls._native_batch_available = False
+            return False
         try:
             from cuda.bindings import runtime as cuda_runtime
 
@@ -127,11 +132,11 @@ class PinnedH2DBatchCopier:
         return True
 
     @classmethod
-    def _protect_pinned_sources(cls, src_pinned_tensors: List[torch.Tensor], stream: torch.cuda.Stream):
+    def _protect_pinned_sources(cls, src_pinned_tensors: List[torch.Tensor], stream: DeviceStream):
         """每批 raw H2D 在上传流记录一个完成事件，由复用线程池接管源 Tensor 引用。"""
         # blocking=True 让后台线程休眠等待；Event.synchronize 会释放 GIL，不阻塞主推理线程。
         # 事件排在 raw batch 之后，覆盖此前所有源读取；调用方的 wait_stream 负责 GPU 数据依赖。
-        event = torch.cuda.Event(blocking=True)
+        event: DeviceEvent = get_runtime().create_event(blocking=True)
         event.record(stream)
         # 必须复制容器：调用方可能立即清空自己的列表，切片本身仍持有整块 pinned storage。
         cls._get_release_pool().submit(cls._wait_and_release_pinned_sources, event, list(src_pinned_tensors))
@@ -146,7 +151,7 @@ class PinnedH2DBatchCopier:
         return cls._release_pool
 
     @classmethod
-    def _wait_and_release_pinned_sources(cls, event: torch.cuda.Event, sources: List[torch.Tensor]):
+    def _wait_and_release_pinned_sources(cls, event: DeviceEvent, sources: List[torch.Tensor]):
         """只管理 CPU 源的生命周期，不修改请求状态，也不向流提交新的 GPU 工作。"""
         event.synchronize()
         # 普通工作线程可安全释放 Tensor；不受 CUDA host callback 禁止调用 CUDA API 的限制。

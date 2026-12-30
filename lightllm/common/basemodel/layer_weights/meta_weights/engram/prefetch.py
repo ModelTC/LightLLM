@@ -1,12 +1,14 @@
 import torch
 
+from lightllm.platform import DeviceStream, HardwareBackendRuntime, get_runtime
+
 
 class EngramPrefetch:
     """Run one local lookup ahead for each active decode batch."""
 
     def __init__(self, layers):
         self._layers = tuple(layers)
-        self._stream = torch.cuda.Stream()
+        self._stream: DeviceStream = get_runtime().create_stream()
 
     def start(self, row_ids_for_layer) -> "PrefetchSession":
         lookups = ((layer, weight, row_ids_for_layer(layer)) for layer, weight in self._layers)
@@ -16,7 +18,7 @@ class EngramPrefetch:
 class PrefetchSession:
     """Track the next prefetched layer for one decode batch."""
 
-    def __init__(self, stream, lookups):
+    def __init__(self, stream: DeviceStream, lookups):
         self._stream = stream
         self._lookups = lookups
         self._submit_next()
@@ -27,9 +29,10 @@ class PrefetchSession:
         if lookup is None:
             return
         layer, embedding_weight, row_ids = lookup
+        runtime: HardwareBackendRuntime = get_runtime()
         stream = self._stream
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
+        stream.wait_stream(runtime.current_stream())
+        with runtime.stream(stream):
             embedding_shard = embedding_weight._lookup_shard(row_ids)
             row_ids.record_stream(stream)
             ready = stream.record_event()
@@ -43,7 +46,7 @@ class PrefetchSession:
         _, embedding_shard, ready = pending
         # Submit the next layer before waiting for this layer's copy on the compute stream.
         self._submit_next()
-        current = torch.cuda.current_stream()
+        current: DeviceStream = get_runtime().current_stream()
         current.wait_event(ready)
         embedding_shard.record_stream(current)
         return embedding_shard

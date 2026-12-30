@@ -5,6 +5,7 @@ import traceback
 from typing import Any, Literal, Optional
 import torch
 
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -100,7 +101,8 @@ class ProcessProfiler:
                 return
             self._process_torch_profiler_active_tid = _get_thread_id()
 
-        torch.cuda.synchronize()
+        runtime: HardwareBackendRuntime = get_runtime()
+        runtime.synchronize()
         worker_name = f"{self.name}_tid{_get_thread_id()}" if self.use_multi_thread else self.name
 
         trace_handler = torch.profiler.tensorboard_trace_handler(
@@ -122,12 +124,13 @@ class ProcessProfiler:
 
         self._local.profiler_obj = p
         p.start()
-        torch.cuda.synchronize()
+        runtime.synchronize()
 
     def _nvtx_start(self) -> None:
-        torch.cuda.synchronize()
+        runtime: HardwareBackendRuntime = get_runtime()
+        runtime.synchronize()
         self._local.nvtx_range_id = torch.cuda.nvtx.range_start(self._nvtx_toplevel_mark)
-        torch.cuda.synchronize()
+        runtime.synchronize()
 
     def _thread_start(self) -> None:
         if self._local.is_active:
@@ -153,7 +156,8 @@ class ProcessProfiler:
         if self._process_torch_profiler_active_tid != _get_thread_id():
             return
 
-        torch.cuda.synchronize()
+        runtime: HardwareBackendRuntime = get_runtime()
+        runtime.synchronize()
         logger.info(f"[{self.name} @ tid={_get_thread_id()}] Saving trace (blocking)...")
         try:
             if self._local.profiler_obj:
@@ -164,14 +168,15 @@ class ProcessProfiler:
             self._local.profiler_obj = None  # Explicitly release reference to allow GC
             self._process_torch_profiler_active_tid = None
 
-        torch.cuda.synchronize()
+        runtime.synchronize()
 
     def _nvtx_stop(self) -> None:
-        torch.cuda.synchronize()
+        runtime: HardwareBackendRuntime = get_runtime()
+        runtime.synchronize()
         if self._local.nvtx_range_id is not None:
             torch.cuda.nvtx.range_end(self._local.nvtx_range_id)
             self._local.nvtx_range_id = None
-        torch.cuda.synchronize()
+        runtime.synchronize()
 
     def _thread_stop(self) -> None:
         if not self._local.is_active:

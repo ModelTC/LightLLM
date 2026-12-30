@@ -3,6 +3,7 @@
 import multiprocessing as mp
 import os
 import torch
+from lightllm.platform import HardwareBackendRuntime, get_device, get_runtime
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -27,16 +28,18 @@ def _validate_fa3():
         return False, "flash_attn_varlen_func is None"
 
     batch, heads, seq, dim = 1, 4, 8, 64
-    q = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, device="cuda")
-    k = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, device="cuda")
-    v = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, device="cuda")
+    runtime: HardwareBackendRuntime = get_runtime()
+    device = runtime.target_device()
+    q = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, device=device)
+    k = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, device=device)
+    v = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, device=device)
 
     expected = _compute_ground_truth(q, k, v)
 
     q_flat = q.transpose(1, 2).reshape(batch * seq, heads, dim)
     k_flat = k.transpose(1, 2).reshape(batch * seq, heads, dim)
     v_flat = v.transpose(1, 2).reshape(batch * seq, heads, dim)
-    cu_seqlens = torch.arange(0, batch * seq + 1, seq, dtype=torch.int32, device="cuda")
+    cu_seqlens = torch.arange(0, batch * seq + 1, seq, dtype=torch.int32, device=device)
 
     out = flash_attn_varlen_func(
         q=q_flat,
@@ -50,7 +53,7 @@ def _validate_fa3():
         causal=True,
     )
     out = out.reshape(batch, seq, heads, dim).transpose(1, 2)
-    torch.cuda.synchronize()
+    runtime.synchronize()
 
     if not torch.allclose(out, expected, rtol=1e-2, atol=1e-2):
         return (
@@ -77,12 +80,13 @@ def _validate_triton():
         tl.store(output_ptr + row * n_cols + offs, out, mask=mask)
 
     rows, cols = 32, 64
-    x = torch.randn(rows, cols, dtype=torch.float32, device="cuda")
+    runtime: HardwareBackendRuntime = get_runtime()
+    x = torch.randn(rows, cols, dtype=torch.float32, device=runtime.target_device())
     expected = torch.softmax(x, dim=-1)
     out = torch.empty_like(x)
 
     _softmax_kernel[(rows,)](x, out, cols, BLOCK=triton.next_power_of_2(cols))
-    torch.cuda.synchronize()
+    runtime.synchronize()
 
     if not torch.allclose(out, expected, rtol=1e-3, atol=1e-3):
         return (
@@ -95,10 +99,9 @@ def _validate_triton():
 def _validate_xformers():
     """Validate Xformers Attn with ground truth."""
     try:
-        import torch
-
-        if not torch.cuda.is_available():
-            return False, "CUDA not available"
+        runtime: HardwareBackendRuntime = get_runtime()
+        if not runtime.is_available():
+            return False, "Device backend not available"
 
         import xformers.ops as xformers_ops
         from xformers.ops import fmha
@@ -107,7 +110,7 @@ def _validate_xformers():
 
     batch, heads, seq, dim = 1, 4, 8, 64
     dtype = torch.bfloat16
-    device = "cuda"
+    device = runtime.target_device()
 
     q = torch.randn(batch, heads, seq, dim, dtype=dtype, device=device)
     k = torch.randn(batch, heads, seq, dim, dtype=dtype, device=device)
@@ -145,7 +148,7 @@ def _validate_sdpa():
 
     batch, heads, seq, dim = 1, 4, 8, 64
     dtype = torch.bfloat16
-    device = "cuda"
+    device = get_device()
 
     q = torch.randn(batch, heads, seq, dim, dtype=dtype, device=device)
     k = torch.randn(batch, heads, seq, dim, dtype=dtype, device=device)

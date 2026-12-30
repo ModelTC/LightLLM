@@ -9,7 +9,7 @@ def create_window_compressor_state(
     config: WindowCompressorStateConfig,
     request_capacity: int,
     mtp_step: int = 0,
-    device: str | torch.device = "cuda",
+    device: str | torch.device | None = None,
 ) -> WindowCompressorState:
     return WindowCompressorState(
         config=config,

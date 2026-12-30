@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, List
 
 import torch
 
+from lightllm.platform import is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 
 from ...types import AxisMapping, TransferRegion
@@ -256,11 +257,11 @@ class FP8PerHeadQSAFullAttentionState(FullAttentionState):
 
     def write_full_att_kv(self, logical_layer_id: int, token_indices: torch.Tensor, kv: torch.Tensor) -> None:
         """按静态 per-head FP8 标定参数量化输入 K/V 并写入指定物理 token 位置。"""
-        assert token_indices.is_cuda, "token indices must reside on CUDA"
+        assert is_on_device(token_indices), "token indices must reside on CUDA"
         storage_layer_index = self.get_storage_layer_index(logical_layer_id=logical_layer_id)
         if not len(token_indices):
             return
-        assert self.k_storage.is_cuda, "KV writes require CUDA storage"
+        assert is_on_device(self.k_storage), "KV writes require CUDA storage"
         from lightllm.common.basemodel.triton_kernel.destindex_copy_kv_fp8 import destindex_copy_kv_fp8
 
         destindex_copy_kv_fp8(
@@ -274,7 +275,7 @@ class FP8PerHeadQSAFullAttentionState(FullAttentionState):
 
     def copy_full_att_tokens(self, src_indices: torch.Tensor, dst_indices: torch.Tensor) -> None:
         """复制全部所辖层的 FP8 K/V 与 pooled indexer key 完整 token 槽位。"""
-        assert src_indices.is_cuda and dst_indices.is_cuda, "token indices must reside on CUDA"
+        assert is_on_device(src_indices) and is_on_device(dst_indices), "token indices must reside on CUDA"
         assert (
             src_indices.ndim == dst_indices.ndim == 1 and src_indices.numel() == dst_indices.numel()
         ), "token copies require equal one-dimensional index tensors"
@@ -282,7 +283,7 @@ class FP8PerHeadQSAFullAttentionState(FullAttentionState):
             torch.int32,
             torch.int64,
         ), "token indices must be integer tensors"
-        assert self.k_storage.is_cuda, "token copies require CUDA storage"
+        assert is_on_device(self.k_storage), "token copies require CUDA storage"
         if not src_indices.numel():
             return
         from lightllm.common.basemodel.triton_kernel.kv_move import copy_kv_buffer_to_kv_buffer
@@ -370,7 +371,9 @@ class FP8PerHeadQSAFullAttentionState(FullAttentionState):
         assert (
             type(remote_dp_full_att_state) is type(self) and remote_dp_full_att_state.config == self.config
         ), "DP copy requires the same encoding and equivalent TP state configurations"
-        assert src_token_indices.is_cuda and dst_token_indices.is_cuda, "DP token indices must reside on CUDA"
+        assert is_on_device(src_token_indices) and is_on_device(
+            dst_token_indices
+        ), "DP token indices must reside on CUDA"
         assert src_token_indices.numel() == dst_token_indices.numel(), "source and destination token counts differ"
         copy_qsa_tokens(
             src_k_storage=remote_dp_full_att_state.k_storage,
@@ -402,7 +405,7 @@ class FP8PerHeadQSAFullAttentionState(FullAttentionState):
         layout: StateTransferLayout,
     ) -> None:
         """按 token 索引将 FP8 K/V 与 indexer_k 直接写入指定 PD 页。"""
-        assert pd_page_buffers.is_cuda, "PD pages must reside on CUDA"
+        assert is_on_device(pd_page_buffers), "PD pages must reside on CUDA"
         transfer_qsa_pages(
             k_storage=self.k_storage,
             v_storage=self.v_storage,
@@ -422,7 +425,7 @@ class FP8PerHeadQSAFullAttentionState(FullAttentionState):
         layout: StateTransferLayout,
     ) -> None:
         """从指定 PD 页将 FP8 K/V 与 indexer_k 直接恢复到 GPU 物理槽位。"""
-        assert pd_page_buffers.is_cuda, "PD pages must reside on CUDA"
+        assert is_on_device(pd_page_buffers), "PD pages must reside on CUDA"
         transfer_qsa_pages(
             k_storage=self.k_storage,
             v_storage=self.v_storage,

@@ -57,6 +57,7 @@ import numpy as np
 import torch
 
 from lightllm.common.basemodel.triton_kernel.logprobs_capture import scatter_prompt_logprobs_to_cpu
+from lightllm.platform import get_device, is_on_device
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -118,8 +119,9 @@ class PromptLogprobsCaptureManager:
         self.top_logprobs = torch.empty(
             (kv_cache_size, self.max_topk), dtype=torch.float32, device="cpu", pin_memory=True
         )
-        self.top_token_ids_ptr = torch.tensor([self.top_token_ids.data_ptr()], dtype=torch.uint64, device="cuda")
-        self.top_logprobs_ptr = torch.tensor([self.top_logprobs.data_ptr()], dtype=torch.uint64, device="cuda")
+        device: torch.device = get_device()
+        self.top_token_ids_ptr = torch.tensor([self.top_token_ids.data_ptr()], dtype=torch.uint64, device=device)
+        self.top_logprobs_ptr = torch.tensor([self.top_logprobs.data_ptr()], dtype=torch.uint64, device=device)
 
         pinned_bytes = self.top_token_ids.numel() * self.top_token_ids.element_size()
         pinned_bytes += self.top_logprobs.numel() * self.top_logprobs.element_size()
@@ -149,7 +151,7 @@ class PromptLogprobsCaptureManager:
     def extract(self, mem_indexes: torch.Tensor, topk: int) -> Tuple[np.ndarray, np.ndarray]:
         if not self.is_buffer_initialized():
             return
-        indexes = mem_indexes.cpu() if mem_indexes.is_cuda else mem_indexes
+        indexes = mem_indexes.cpu() if is_on_device(mem_indexes) else mem_indexes
         return (
             self.top_token_ids[indexes, :topk].numpy(),
             self.top_logprobs[indexes, :topk].numpy(),
@@ -163,7 +165,7 @@ class PromptLogprobsCaptureManager:
     ) -> None:
         if not self.is_buffer_initialized():
             return
-        source = source_indexes.cpu() if source_indexes.is_cuda else source_indexes
-        destination = destination_indexes.cpu() if destination_indexes.is_cuda else destination_indexes
+        source = source_indexes.cpu() if is_on_device(source_indexes) else source_indexes
+        destination = destination_indexes.cpu() if is_on_device(destination_indexes) else destination_indexes
         self.top_token_ids[destination, :topk] = self.top_token_ids[source, :topk]
         self.top_logprobs[destination, :topk] = self.top_logprobs[source, :topk]

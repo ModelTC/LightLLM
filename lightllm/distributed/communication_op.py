@@ -35,6 +35,7 @@ from lightllm.utils.dist_utils import (
     get_dp_world_size,
     create_new_group_for_current_dp,
 )
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.utils.device_utils import get_device_sm_count, is_sm100_gpu
 from lightllm.utils.torch_dtype_utils import get_torch_dtype
 
@@ -55,7 +56,8 @@ class CustomProcessGroup:
         self.symm_mem_reduce = None
         self.flashinfer_reduce = None
         self.dp_world_size = get_dp_world_size()
-        self.device_group = create_new_group_for_current_dp("nccl")
+        runtime: HardwareBackendRuntime = get_runtime()
+        self.device_group = create_new_group_for_current_dp(runtime.dist_backend)
 
         self.autotune_group = dist.new_group([i for i in range(get_global_world_size())], backend="gloo")
 
@@ -68,7 +70,7 @@ class CustomProcessGroup:
         from .symm_mem_all_reduce import SymmMemAllreduce
 
         data_type = get_torch_dtype(get_env_start_args().data_type)
-        symm = SymmMemAllreduce(self.device_group, torch.cuda.current_device(), dtype=data_type)
+        symm = SymmMemAllreduce(self.device_group, get_runtime().current_device(), dtype=data_type)
         if not symm.disabled:
             self.symm_mem_reduce = symm
             logger.info("Enable SymmMem ALLReduce.")
@@ -79,7 +81,7 @@ class CustomProcessGroup:
         from .flashinfer_all_reduce import FlashInferAllReduce
 
         fi_cpu_group = create_new_group_for_current_dp("gloo")
-        fi = FlashInferAllReduce(fi_cpu_group, torch.cuda.current_device())
+        fi = FlashInferAllReduce(fi_cpu_group, get_runtime().current_device())
         if not fi.disabled:
             self.flashinfer_reduce = fi
             logger.info("Enable FlashInfer ALLReduce.")
@@ -189,7 +191,7 @@ class DistributeGroupManager:
         # communicator. The default process group's warmup does not cover this group.
         dist.barrier(
             group=deepep_group,
-            device_ids=[torch.cuda.current_device()],
+            device_ids=[get_runtime().current_device()],
         )
         self.ll_num_tokens = num_max_dispatch_tokens_per_rank
         self.ll_hidden = hidden_size

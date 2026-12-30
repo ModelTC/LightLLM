@@ -9,6 +9,7 @@ from typing import ClassVar
 
 import torch
 
+from lightllm.platform import get_device, is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 
 from ...utils import deepcopy_result
@@ -66,13 +67,13 @@ class FP8E8M0PackedMLAState(FullAttentionState):
         self,
         layout_config: FP8E8M0PackedMLAConfig,
         page_size: int = 1,
-        device: str | torch.device = "cuda",
+        device: str | torch.device | None = None,
     ) -> None:
         """只准备布局和逻辑层映射，实际存储由管理器确定 token 容量后统一分配。"""
         self.config = layout_config
         self.state_name: str | None = None
         self.page_size = page_size
-        self.device = torch.device(device=device)
+        self.device = get_device() if device is None else torch.device(device=device)
         self.capacity = 0
         self.storage: torch.Tensor | None = None
         self._logical_to_storage_layer = {
@@ -129,7 +130,7 @@ class FP8E8M0PackedMLAState(FullAttentionState):
             write_fp8_e8m0_packed_kv,
         )
 
-        assert token_indices.is_cuda, "token indices must reside on CUDA"
+        assert is_on_device(token_indices), "token indices must reside on CUDA"
         if token_indices.numel() == 0:
             return
         write_fp8_e8m0_packed_kv(
@@ -142,7 +143,7 @@ class FP8E8M0PackedMLAState(FullAttentionState):
         """按 CUDA 索引复制完整物理行，包含 indexer、scale 和 padding；两组索引不得重叠。"""
         from lightllm.common.basemodel.triton_kernel.kv_move import copy_kv_buffer_to_kv_buffer
 
-        assert src_indices.is_cuda and dst_indices.is_cuda, "token indices must reside on CUDA"
+        assert is_on_device(src_indices) and is_on_device(dst_indices), "token indices must reside on CUDA"
         if src_indices.numel() == 0:
             return
         copy_kv_buffer_to_kv_buffer(
@@ -213,7 +214,9 @@ class FP8E8M0PackedMLAState(FullAttentionState):
         assert (
             type(remote_dp_full_att_state) is type(self) and remote_dp_full_att_state.config == self.config
         ), "DP copy requires the same encoding and equivalent TP state configurations"
-        assert src_token_indices.is_cuda and dst_token_indices.is_cuda, "DP token indices must reside on CUDA"
+        assert is_on_device(src_token_indices) and is_on_device(
+            dst_token_indices
+        ), "DP token indices must reside on CUDA"
         copy_packed_tokens(
             src_storage=remote_dp_full_att_state.storage,
             dst_storage=self.storage,
@@ -239,7 +242,7 @@ class FP8E8M0PackedMLAState(FullAttentionState):
         layout: StateTransferLayout,
     ) -> None:
         """将完整有效 token 编码写入指定 PD 页，网络发送与同步由调用方负责。"""
-        assert pd_page_buffers.is_cuda, "PD pages must reside on CUDA"
+        assert is_on_device(pd_page_buffers), "PD pages must reside on CUDA"
         transfer_packed_pages(
             kv_storage=self.storage[..., : self.config.payload_bytes],
             token_indices=token_indices,
@@ -257,7 +260,7 @@ class FP8E8M0PackedMLAState(FullAttentionState):
         layout: StateTransferLayout,
     ) -> None:
         """从指定 PD 页恢复完整有效 token 编码，保留其他 token 与行尾 padding。"""
-        assert pd_page_buffers.is_cuda, "PD pages must reside on CUDA"
+        assert is_on_device(pd_page_buffers), "PD pages must reside on CUDA"
         transfer_packed_pages(
             kv_storage=self.storage[..., : self.config.payload_bytes],
             token_indices=token_indices,

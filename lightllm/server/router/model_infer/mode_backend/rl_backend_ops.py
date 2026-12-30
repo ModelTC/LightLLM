@@ -3,6 +3,7 @@ from typing import List, Optional
 
 import torch
 
+from lightllm.platform import get_device, get_runtime
 from lightllm.utils.dist_utils import init_custom_process_group
 from lightllm.utils.rl.serialization import LocalSerializedTensor, MultiprocessingSerializer
 from lightllm.utils.rl.tensor_bucket import FlattenedTensorBucket, FlattenedTensorMetadata
@@ -58,11 +59,11 @@ class RlBackendOps:
         return self.MEMORY_TAG_ORDER if tags is None else tags
 
     def _clear_cuda_cache(self):
-        torch.cuda.empty_cache()
+        get_runtime().empty_cache()
         gc.collect()
 
     def _pause_memory_tags(self, tags: Optional[List[MemoryTag]]):
-        torch.cuda.synchronize()
+        get_runtime().synchronize()
         for tag in self._iter_memory_tags(tags):
             self.backend.model.torch_memory_saver.pause(tag=tag)
         self._clear_cuda_cache()
@@ -151,9 +152,10 @@ class RlBackendOps:
         try:
             weights = {}
             handles = []
+            device = get_device()
             for name, dtype, shape in zip(request.names, request.dtypes, request.shapes):
                 target_dtype = dtype if isinstance(dtype, torch.dtype) else getattr(torch, dtype)
-                weight = torch.empty(shape, dtype=target_dtype, device="cuda")
+                weight = torch.empty(shape, dtype=target_dtype, device=device)
                 handles.append(
                     torch.distributed.broadcast(
                         weight,
@@ -274,8 +276,9 @@ class RlBackendOps:
     def update_weights_from_tensor(self, request: UpdateWeightsFromTensorReq):
         try:
             monkey_patch_torch_reductions()
-            device_module = torch.get_device_module("cuda")
-            infered_device = device_module.current_device()
+            runtime = get_runtime()
+            infered_device = runtime.current_device()
+            target_device = runtime.target_device(device_id=infered_device)
 
             if request.load_format == "flattened_bucket":
                 with cuda_rebuild_device_fallback(infered_device):
@@ -296,7 +299,7 @@ class RlBackendOps:
                     request.serialized_named_tensors[self.backend.rank_in_dp]
                 )
                 named_tensors = {
-                    name: _unwrap_tensor(tensor, tp_rank=self.backend.rank_in_dp, device=infered_device)
+                    name: _unwrap_tensor(tensor, tp_rank=self.backend.rank_in_dp, device=target_device)
                     for name, tensor in self._iter_named_tensors(named_tensors)
                 }
 
@@ -322,7 +325,7 @@ class RlBackendOps:
             if zmq_handle in (None, "", "auto"):
                 zmq_handle = get_zmq_handle()
             use_shm = request.use_shm
-            recv_device = torch.device("cuda", self.backend.current_device_id)
+            recv_device = get_device(device_id=self.backend.current_device_id)
             self.logger.debug(
                 "[LightLLM] RlBackendOps.update_weights_from_ipc: request.ipc_handle=%r, "
                 "resolved zmq_handle=%r, cuda_device_id=%s",

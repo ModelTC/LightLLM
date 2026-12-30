@@ -69,6 +69,22 @@ class AscendRuntime(HardwareBackendRuntime):
             return int(torch.npu.memory_allocated())
         return int(torch.npu.memory_allocated(self._parse(device)))
 
+    def memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
+        if device is None:
+            return int(torch.npu.memory_reserved())
+        return int(torch.npu.memory_reserved(self._parse(device)))
+
+    def max_memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
+        if device is None:
+            return int(torch.npu.max_memory_reserved())
+        return int(torch.npu.max_memory_reserved(self._parse(device)))
+
+    def reset_peak_memory_stats(self, device: Optional[DeviceLike] = None) -> None:
+        if device is None:
+            torch.npu.reset_peak_memory_stats()
+            return
+        torch.npu.reset_peak_memory_stats(self._parse(device))
+
     def empty_cache(self) -> None:
         torch.npu.empty_cache()
 
@@ -81,7 +97,7 @@ class AscendRuntime(HardwareBackendRuntime):
 
     def current_stream(self, device_id: Optional[int] = None) -> DeviceStream:
         if device_id is None:
-            device_id = self.current_device()
+            return torch.npu.current_stream()
         return torch.npu.current_stream(device_id)
 
     def create_event(self, **kwargs: Any) -> DeviceEvent:

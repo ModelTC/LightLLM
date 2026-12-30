@@ -9,6 +9,7 @@ import pickle
 from typing import List, Dict, Union
 from lightllm.utils.log_utils import init_logger
 from lightllm.common.attention.state import AttentionStateManager
+from lightllm.platform import DeviceEvent, HardwareBackendRuntime, get_runtime
 from lightllm.server.router.model_infer.shared_att_resources_utils import load_att_resources
 from lightllm.server.router.model_infer.mode_backend.pd.resource_io import allocate_transfer_buffer, copy_page
 from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask
@@ -55,7 +56,7 @@ def _init_env(
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::prefill_trans:Device{device_id}")
 
     try:
-        torch.cuda.set_device(device_id)
+        get_runtime().set_device(device=device_id)
         graceful_registry(inspect.currentframe().f_code.co_name)
         task_out_queue.put("proc_start")
 
@@ -103,11 +104,14 @@ class _PrefillTransModule:
         self.task_out_queue = task_out_queue
         self.resource_managers = resource_managers
 
+        runtime: HardwareBackendRuntime = get_runtime()
         kv_move_buffer = allocate_transfer_buffer(
-            self.resource_managers[device_id], self.args.pd_kv_page_num, device=f"cuda:{device_id}"
+            self.resource_managers[device_id],
+            self.args.pd_kv_page_num,
+            device=runtime.target_device(device_id=device_id),
         )
         self.kv_move_buffer = kv_move_buffer
-        self.copy_cuda_stream = torch.cuda.Stream(priority=-1)
+        self.copy_cuda_stream = runtime.create_stream(priority=-1)
         pd_operator = self.resource_managers[device_id].get_pd_operator()
         pd_page_kind_payload_bytes = {}
         for kind in ("kv", "att_state"):
@@ -151,10 +155,15 @@ class _PrefillTransModule:
         return
 
     def _warmup(self):
+        runtime: HardwareBackendRuntime = get_runtime()
         for dp_index in range(self.args.dp // self.args.nnodes):
-            with torch.cuda.stream(stream=self.copy_cuda_stream):
+            with runtime.stream(stream=self.copy_cuda_stream):
                 cpu_token_indices = torch.tensor([0], dtype=torch.long, device="cpu")
-                token_indices = cpu_token_indices.cuda(device=self.kv_move_buffer.device, non_blocking=True)
+                token_indices = runtime.to_device(
+                    tensor=cpu_token_indices,
+                    device_id=self.kv_move_buffer.device.index,
+                    non_blocking=True,
+                )
                 copy_page(
                     node_att_managers=self.resource_managers,
                     pd_page_buffers=self.kv_move_buffer,
@@ -164,7 +173,7 @@ class _PrefillTransModule:
                     dp_rank_in_node=dp_index,
                     tp_world_size=self.dp_world_size,
                 )
-                torch.cuda.current_stream().synchronize()
+                runtime.current_stream().synchronize()
         return
 
     def _abort(self, request_id: int, error_info: str = "aborted req"):
@@ -183,7 +192,7 @@ class _PrefillTransModule:
 
     @log_exception
     def recv_task_loop(self):
-        torch.cuda.set_device(self.device_id)
+        get_runtime().set_device(device=self.device_id)
 
         while True:
             obj: Union[PDChunckedTransTask, PDAbortReq] = self.task_in_queue.get()
@@ -208,18 +217,23 @@ class _PrefillTransModule:
 
     @log_exception
     def local_copy_kv_loop(self):
-        torch.cuda.set_device(self.device_id)
+        runtime: HardwareBackendRuntime = get_runtime()
+        runtime.set_device(device=self.device_id)
         while True:
             trans_task: PDChunckedTransTask = self.local_copy_kv_queue.get()
 
             # 将kv 数据拷贝到 page 上，然后传输给 decode node，让其进行读取。
-            with torch.cuda.stream(stream=self.copy_cuda_stream):
+            with runtime.stream(stream=self.copy_cuda_stream):
                 # 只有 KV 页使用 token 索引；att_state 直接按请求槽位搬运运行态。
                 token_indices = None
                 if trans_task.page_kind == "kv":
                     cpu_token_indices = torch.tensor(trans_task.mem_indexes, dtype=torch.long, device="cpu")
                     # 索引上传和后续页拷贝使用同一流，保证执行顺序。
-                    token_indices = cpu_token_indices.cuda(device=self.kv_move_buffer.device, non_blocking=True)
+                    token_indices = runtime.to_device(
+                        tensor=cpu_token_indices,
+                        device_id=self.kv_move_buffer.device.index,
+                        non_blocking=True,
+                    )
                 copy_page(
                     node_att_managers=self.resource_managers,
                     pd_page_buffers=self.kv_move_buffer,
@@ -232,7 +246,7 @@ class _PrefillTransModule:
                     req_idx=trans_task.req_idx,
                     state_token_len=trans_task.end_kv_index if trans_task.page_kind == "att_state" else None,
                 )
-                sync_event = torch.cuda.Event()
+                sync_event = runtime.create_event()
                 sync_event.record()
 
             self.ready_transfer_queue.put((sync_event, trans_task))
@@ -240,11 +254,11 @@ class _PrefillTransModule:
 
     @log_exception
     def ready_transfer_loop(self):
-        torch.cuda.set_device(self.device_id)
+        get_runtime().set_device(device=self.device_id)
         while True:
             sync_event, trans_task = self.ready_transfer_queue.get()
             trans_task: PDChunckedTransTask = trans_task
-            sync_event: torch.cuda.Event = sync_event
+            sync_event: DeviceEvent = sync_event
             sync_event.synchronize()
             key = trans_task.get_key()
             try:
@@ -347,7 +361,7 @@ class _PrefillTransModule:
 
     @log_exception
     def write_peer_kv_loop(self):
-        torch.cuda.set_device(self.device_id)
+        get_runtime().set_device(device=self.device_id)
         while True:
             trans_task = self.write_peer_kv_queue.get()
             trans_task: PDChunckedTransTask = trans_task
@@ -454,7 +468,7 @@ class _PrefillTransModule:
 
     @log_exception
     def success_loop(self):
-        torch.cuda.set_device(self.device_id)
+        get_runtime().set_device(device=self.device_id)
         while True:
             trans_task: PDChunckedTransTask = self.success_queue.get()
             # 写回后，回收页面
@@ -476,7 +490,7 @@ class _PrefillTransModule:
 
     @log_exception
     def fail_loop(self):
-        torch.cuda.set_device(self.device_id)
+        get_runtime().set_device(device=self.device_id)
         while True:
             trans_task: PDChunckedTransTask = self.failed_queue.get()
 

@@ -60,6 +60,22 @@ class CudaRuntime(HardwareBackendRuntime):
             return int(torch.cuda.memory_allocated())
         return int(torch.cuda.memory_allocated(self._parse(device)))
 
+    def memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
+        if device is None:
+            return int(torch.cuda.memory_reserved())
+        return int(torch.cuda.memory_reserved(self._parse(device)))
+
+    def max_memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
+        if device is None:
+            return int(torch.cuda.max_memory_reserved())
+        return int(torch.cuda.max_memory_reserved(self._parse(device)))
+
+    def reset_peak_memory_stats(self, device: Optional[DeviceLike] = None) -> None:
+        if device is None:
+            torch.cuda.reset_peak_memory_stats()
+            return
+        torch.cuda.reset_peak_memory_stats(self._parse(device))
+
     def empty_cache(self) -> None:
         torch.cuda.empty_cache()
 
@@ -97,7 +113,7 @@ class CudaRuntime(HardwareBackendRuntime):
 
     def current_stream(self, device_id: Optional[int] = None) -> torch.cuda.Stream:
         if device_id is None:
-            device_id = self.current_device()
+            return torch.cuda.current_stream()
         return torch.cuda.current_stream(device_id)
 
     def create_event(self, **kwargs: Any) -> torch.cuda.Event:

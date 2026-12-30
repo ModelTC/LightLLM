@@ -205,6 +205,18 @@ class HardwareBackendRuntime(ABC):
         """返回指定设备（或当前设备）已分配的显存字节数，供容量测算与显存统计使用。"""
 
     @abstractmethod
+    def memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
+        """返回指定设备（或当前设备）缓存分配器已预留的显存字节数。"""
+
+    @abstractmethod
+    def max_memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
+        """返回指定设备（或当前设备）自上次重置以来的峰值预留显存字节数。"""
+
+    @abstractmethod
+    def reset_peak_memory_stats(self, device: Optional[DeviceLike] = None) -> None:
+        """重置指定设备（或当前设备）的峰值显存统计信息。"""
+
+    @abstractmethod
     def empty_cache(self) -> None:
         """释放当前平台缓存分配器中未占用的空闲显存块。"""
 
@@ -391,6 +403,10 @@ class DeviceProperties(Protocol):
 
 class DeviceStream(Protocol):
     """跨硬件异步执行流对象的最小契约（如 ``torch.cuda.Stream`` / ``torch.npu.Stream``）。"""
+
+    @property
+    def device(self) -> torch.device:
+        """返回该流绑定的目标设备对象。"""
 
     def synchronize(self) -> None:
         """等待该流上已提交的全部任务执行完毕。"""

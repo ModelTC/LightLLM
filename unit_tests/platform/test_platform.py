@@ -437,16 +437,43 @@ def test_runtime_device_helpers_and_package_shortcuts(monkeypatch):
         name="memory_allocated",
         value=lambda *args: (recorded.append(("mem", args)), 4096)[1],
     )
+    monkeypatch.setattr(
+        target=torch.cuda,
+        name="memory_reserved",
+        value=lambda *args: (recorded.append(("reserved", args)), 8192)[1],
+    )
+    monkeypatch.setattr(
+        target=torch.cuda,
+        name="max_memory_reserved",
+        value=lambda *args: (recorded.append(("max_reserved", args)), 16384)[1],
+    )
+    monkeypatch.setattr(
+        target=torch.cuda,
+        name="reset_peak_memory_stats",
+        value=lambda *args: recorded.append(("reset_peak", args)),
+    )
 
     cuda_rt = CudaRuntime()
     with cuda_rt.device_context(1):
         pass
     assert cuda_rt.memory_allocated() == 4096
     assert cuda_rt.memory_allocated(2) == 4096
+    assert cuda_rt.memory_reserved() == 8192
+    assert cuda_rt.memory_reserved(2) == 8192
+    assert cuda_rt.max_memory_reserved() == 16384
+    assert cuda_rt.max_memory_reserved(2) == 16384
+    cuda_rt.reset_peak_memory_stats()
+    cuda_rt.reset_peak_memory_stats(2)
     assert recorded == [
         ("device", torch.device("cuda", 1)),
         ("mem", ()),
         ("mem", (torch.device("cuda", 2),)),
+        ("reserved", ()),
+        ("reserved", (torch.device("cuda", 2),)),
+        ("max_reserved", ()),
+        ("max_reserved", (torch.device("cuda", 2),)),
+        ("reset_peak", ()),
+        ("reset_peak", (torch.device("cuda", 2),)),
     ]
     with pytest.raises(ValueError, match="Expected device type"):
         cuda_rt.device_context("cpu")
@@ -618,6 +645,15 @@ class _FakeRuntime(HardwareBackendRuntime):
 
     def memory_allocated(self, device=None) -> int:
         return 0
+
+    def memory_reserved(self, device=None) -> int:
+        return 0
+
+    def max_memory_reserved(self, device=None) -> int:
+        return 0
+
+    def reset_peak_memory_stats(self, device=None) -> None:
+        return None
 
     def empty_cache(self) -> None:
         return None

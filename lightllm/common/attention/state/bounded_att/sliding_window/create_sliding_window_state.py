@@ -12,7 +12,7 @@ def create_sliding_window_state(
     config: FP8E8M0SlidingWindowConfig | NVFP4SlidingWindowConfig,
     request_capacity: int,
     mtp_step: int = 0,
-    device: str | torch.device = "cuda",
+    device: str | torch.device | None = None,
 ) -> FP8E8M0SlidingWindowState | NVFP4SlidingWindowState:
     if isinstance(config, FP8E8M0SlidingWindowConfig):
         return FP8E8M0SlidingWindowState(

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, List
 
 import torch
 
+from lightllm.platform import get_device, is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 
 from ...types import AxisMapping, TransferRegion
@@ -97,7 +98,7 @@ class NVFP4CompressedAttentionState(FullAttentionState):
         self,
         layout_config: NVFP4CompressedAttentionConfig,
         page_size: int = 1,
-        device: str | torch.device = "cuda",
+        device: str | torch.device | None = None,
     ) -> None:
         """只准备压缩 KV 配置和层映射，存储由统一容量分配阶段创建。"""
         self.config = layout_config
@@ -108,7 +109,7 @@ class NVFP4CompressedAttentionState(FullAttentionState):
             for logical_layer_id in logical_layer_group
         }
         self.page_size = page_size
-        self.device = torch.device(device=device)
+        self.device = get_device() if device is None else torch.device(device=device)
         self.capacity = 0
         self.storage: torch.Tensor | None = None
 
@@ -178,7 +179,7 @@ class NVFP4CompressedAttentionState(FullAttentionState):
 
     def copy_full_att_tokens(self, src_indices: torch.Tensor, dst_indices: torch.Tensor) -> None:
         """复制完整压缩块；调用方保证块内索引完整、顺序对应且源目标不重叠。"""
-        assert src_indices.is_cuda and dst_indices.is_cuda, "token indices must reside on CUDA"
+        assert is_on_device(src_indices) and is_on_device(dst_indices), "token indices must reside on CUDA"
         assert (
             src_indices.ndim == dst_indices.ndim == 1 and src_indices.numel() == dst_indices.numel()
         ), "token copies require equal one-dimensional index tensors"
@@ -189,7 +190,7 @@ class NVFP4CompressedAttentionState(FullAttentionState):
             torch.int32,
             torch.int64,
         ), "token indices must be integer tensors"
-        assert self.storage.is_cuda, "token copies require CUDA storage"
+        assert is_on_device(self.storage), "token copies require CUDA storage"
         if not src_indices.numel():
             return
         copy_packed_tokens(
@@ -286,7 +287,9 @@ class NVFP4CompressedAttentionState(FullAttentionState):
         assert (
             type(remote_dp_full_att_state) is type(self) and remote_dp_full_att_state.config == self.config
         ), "DP copy requires the same encoding and equivalent TP state configurations"
-        assert src_token_indices.is_cuda and dst_token_indices.is_cuda, "DP token indices must reside on CUDA"
+        assert is_on_device(src_token_indices) and is_on_device(
+            dst_token_indices
+        ), "DP token indices must reside on CUDA"
         assert src_token_indices.numel() == dst_token_indices.numel(), "source and destination token counts differ"
         assert (
             src_token_indices.numel() % self.config.block_token_size == 0
@@ -317,7 +320,7 @@ class NVFP4CompressedAttentionState(FullAttentionState):
         layout: StateTransferLayout,
     ) -> None:
         """按布局直接写出有效 token 及配套字段，不创建中间 KV 存储。"""
-        assert pd_page_buffers.is_cuda, "PD pages must reside on CUDA"
+        assert is_on_device(pd_page_buffers), "PD pages must reside on CUDA"
         alignment = self.config.block_token_size
         padding = (-token_indices.numel()) % alignment
         if token_indices.numel() and padding:
@@ -345,7 +348,7 @@ class NVFP4CompressedAttentionState(FullAttentionState):
         layout: StateTransferLayout,
     ) -> None:
         """按布局直接恢复有效 token 及配套字段，保留未参与的存储区域。"""
-        assert pd_page_buffers.is_cuda, "PD pages must reside on CUDA"
+        assert is_on_device(pd_page_buffers), "PD pages must reside on CUDA"
         alignment = self.config.block_token_size
         padding = (-token_indices.numel()) % alignment
         if token_indices.numel() and padding:

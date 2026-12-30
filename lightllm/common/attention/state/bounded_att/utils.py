@@ -7,6 +7,7 @@ from math import prod
 
 import torch
 
+from lightllm.platform import get_runtime
 from lightllm.utils.cuda_host_memory import register_cpu_tensor_storage
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
@@ -100,6 +101,6 @@ def register_page_pool_tensor(tensor: torch.Tensor) -> None:
     register_cpu_tensor_storage(tensor, chunked=True)
     logger.info(
         f"Registered shared bounded attention page pool: bytes={tensor.untyped_storage().nbytes()}, "
-        f"cuda_device={torch.cuda.current_device()}, "
+        f"device={get_runtime().current_device()}, "
         "flags=Portable|Mapped; registration applies to this process's mapping"
     )

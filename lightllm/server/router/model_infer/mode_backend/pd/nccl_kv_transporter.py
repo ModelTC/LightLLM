@@ -13,6 +13,7 @@ from rpyc.utils.classic import obtain
 from rpyc.utils.server import ThreadedServer
 
 from lightllm.distributed.pynccl import PyNcclCommunicator, StatelessP2PProcessGroup
+from lightllm.platform import DeviceEvent, DeviceStream, HardwareBackendRuntime, get_runtime
 from lightllm.server.pd_io_struct import PDChunckedTransTask, PDAgentMetadata
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
@@ -277,7 +278,7 @@ class NcclKVTransporter:
 class _NcclXferHandle:
     peer_name: str
     mode: str
-    finish_cuda_event: Optional[torch.cuda.Event] = None
+    finish_cuda_event: Optional[DeviceEvent] = None
     status: str = "PROC"
     error_info: Optional[str] = None
 
@@ -319,7 +320,7 @@ class _NcclPeer:
         self.transporter = transporter
         self.peer_name = peer_name
         self.comm: Optional[PyNcclCommunicator] = None
-        self.stream: Optional[torch.cuda.Stream] = None
+        self.stream: Optional[DeviceStream] = None
         self.recv_queue: Optional["queue.Queue[Optional[PDChunckedTransTask]]"] = None
         self._lock = threading.Lock()
 
@@ -332,7 +333,7 @@ class _NcclPeer:
         stream = self._get_stream()
 
         comm.send(page_tensor, dst=1, stream=stream)
-        send_finish_cuda_event = torch.cuda.Event()
+        send_finish_cuda_event = get_runtime().create_event()
         send_finish_cuda_event.record(stream)
 
         if self.transporter.args.pd_detail_log:
@@ -365,11 +366,12 @@ class _NcclPeer:
             comm.destroy()
         return
 
-    def _get_stream(self) -> torch.cuda.Stream:
+    def _get_stream(self) -> DeviceStream:
         with self._lock:
             if self.stream is None:
-                torch.cuda.set_device(self.transporter.tp_idx)
-                self.stream = torch.cuda.Stream()
+                runtime: HardwareBackendRuntime = get_runtime()
+                runtime.set_device(device=self.transporter.tp_idx)
+                self.stream = runtime.create_stream()
             return self.stream
 
     def _get_recv_queue(self) -> "queue.Queue[Optional[PDChunckedTransTask]]":
@@ -382,7 +384,7 @@ class _NcclPeer:
             return self.recv_queue
 
     def _recv_page_loop(self, recv_queue: "queue.Queue[Optional[PDChunckedTransTask]]"):
-        torch.cuda.set_device(self.transporter.tp_idx)
+        get_runtime().set_device(device=self.transporter.tp_idx)
         while True:
             trans_task = recv_queue.get()
             if trans_task is None:
@@ -397,7 +399,7 @@ class _NcclPeer:
             comm = self._ensure_comm(is_server=False)
             stream = self._get_stream()
             comm.recv(page_tensor, src=0, stream=stream)
-            finish_cuda_event = torch.cuda.Event()
+            finish_cuda_event = get_runtime().create_event()
             finish_cuda_event.record(stream)
             # 必须在 record 返回后才发布；CUDA event 自身不会等待未来的 record。
             trans_task.xfer_handle.finish_cuda_event = finish_cuda_event

@@ -7,6 +7,7 @@ from typing import List
 import torch
 
 from lightllm.common.attention.state.types import PageKind
+from lightllm.platform import DeviceLike, HardwareBackendRuntime, get_device, get_runtime, is_on_device
 
 from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
@@ -200,7 +201,7 @@ class AttentionStateManager:
         args: StartArgs | EasyDict,
         token_capacity: int | None,
         mem_fraction: float,
-        device: str | torch.device | int = "cuda",
+        device: DeviceLike | None = None,
     ) -> None:
         """全部模型完成资源准备后，规划共享容量并初始化缓存存储。
 
@@ -219,9 +220,10 @@ class AttentionStateManager:
             pd_reserved_bytes = self.get_pd_operator().get_page_bytes() * args.pd_kv_page_num
         if token_capacity is None:
             # 权重和固定运行态已分配，用当前设备剩余显存扣除保留比例及 PD buffer。
-            torch.cuda.empty_cache()
-            gpu_device = torch.device("cuda", get_current_device_id())
-            free_bytes, total_bytes = torch.cuda.mem_get_info(gpu_device)
+            runtime: HardwareBackendRuntime = get_runtime()
+            runtime.empty_cache()
+            gpu_device: torch.device = runtime.target_device(device_id=get_current_device_id())
+            free_bytes, total_bytes = runtime.mem_get_info(device=gpu_device)
             budget = int(free_bytes - total_bytes * (1 - mem_fraction)) - pd_reserved_bytes
 
             # 按每页开销直接计算容量，预留一个 HOLD 页；静态量化参数占比较小，不单独扣减。
@@ -267,7 +269,7 @@ class AttentionStateManager:
         page_size: int,
         big_page_tokens: int,
         small_page_capacity: int = 0,
-        device: str | torch.device | int = "cuda",
+        device: DeviceLike | None = None,
     ) -> None:
         """在 State 对象创建完成后分配 full-attention 存储、共享 allocator 和 bounded 大小页。
 
@@ -277,10 +279,11 @@ class AttentionStateManager:
         assert self.full_att_allocator is None, "resources already initialized"
         full_states = self.get_full_attention_states()
         assert full_states, "the shared token index domain requires a full-attention State"
+        resolved_device: torch.device = get_device() if device is None else torch.device(device)
         for state in full_states:
             # 管理器统一设置实际页规格和设备；State 的分配接口只接收 token 容量。
             state.page_size = page_size
-            state.device = torch.device(device)
+            state.device = resolved_device
             state.allocate_storage(token_capacity)
         self.full_att_allocator = FullAttKVAllocator(token_capacity, page_size)
 
@@ -293,6 +296,9 @@ class AttentionStateManager:
             self.bounded_att_small_page_allocator = (
                 StatePageAllocator(small_page_capacity) if small_page_capacity else None
             )
+            pin_memory: bool = (
+                resolved_device.type not in ("cpu", "meta") and resolved_device.type == get_runtime().device_type
+            )
             for state in bounded_states:
                 # 无快照区域的 State 在合法缓存边界无需历史，不为它分配大小页 Tensor。
                 # 共享槽位 allocator 仍供其他 State 和缓存流程使用，不随单个 State 重复创建。
@@ -301,7 +307,7 @@ class AttentionStateManager:
                 state.initialize_page_pools(
                     big_page_capacity=big_page_capacity,
                     small_page_capacity=small_page_capacity,
-                    pin_memory=torch.device(device).type == "cuda",
+                    pin_memory=pin_memory,
                 )
             self.bounded_att_cpu_load_big_page_slot = big_page_capacity - 2
             self.bounded_att_cpu_offload_big_page_slot = big_page_capacity - 1
@@ -419,7 +425,7 @@ class AttentionStateManager:
         req_verify_width 与请求逐行对齐，是每个请求这次送去验证的 token 数。Replay 用它剪掉未接受尾部。
         """
         assert (
-            req_indices.is_cuda and accepted_steps.is_cuda and req_verify_width.is_cuda
+            is_on_device(req_indices) and is_on_device(accepted_steps) and is_on_device(req_verify_width)
         ), "commit inputs must be CUDA tensors"
         assert role in MODEL_ROLES, f"unknown model role {role}"
         for state in self.get_bounded_attention_states(role):

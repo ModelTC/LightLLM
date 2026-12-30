@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from lightllm.platform import get_runtime
 from lightllm.server.router.model_infer.mode_backend.pd.decode_node_impl import decode_trans_process
 from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl import prefill_trans_process
 
@@ -30,19 +31,18 @@ def test_pd_uploads_cpu_indices_on_copy_stream_and_skips_runtime_pages(
     )
     uploads = []
     copies = []
-    original_cuda = torch.Tensor.cuda
+    runtime = get_runtime()
+    original_to_device = runtime.to_device
 
-    def track_upload(tensor: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
-        uploads.append(
-            (tensor.device.type, tensor.is_pinned(), kwargs.get("non_blocking"), torch.cuda.current_stream())
-        )
-        return original_cuda(tensor, *args, **kwargs)
+    def track_upload(tensor: torch.Tensor, device_id=None, non_blocking: bool = False) -> torch.Tensor:
+        uploads.append((tensor.device.type, tensor.is_pinned(), non_blocking, torch.cuda.current_stream()))
+        return original_to_device(tensor=tensor, device_id=device_id, non_blocking=non_blocking)
 
     def capture_copy(**kwargs: object) -> None:
         indices = kwargs["token_indices"]
         copies.append((kwargs, None if indices is None else indices.clone()))
 
-    monkeypatch.setattr(torch.Tensor, "cuda", track_upload)
+    monkeypatch.setattr(runtime, "to_device", track_upload)
     monkeypatch.setattr(implementation, "copy_page", capture_copy)
     monkeypatch.setattr(implementation, "create_kv_transporter", lambda **kwargs: SimpleNamespace())
     monkeypatch.setattr(implementation.threading.Thread, "start", lambda self: None)
