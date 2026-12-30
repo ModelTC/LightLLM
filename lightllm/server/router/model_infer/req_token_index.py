@@ -18,7 +18,7 @@ class ReqTokenIndex(ABC):
     GPU 索引读写固定在索引流，返回 GPU 视图前让调用流等待，Helper 不维护逐请求 CUDA 事件。
     """
 
-    def __init__(self, infer_req: "InferReq", index_stream: DeviceStream):
+    def __init__(self, infer_req: "InferReq", index_stream: DeviceStream) -> None:
         # 仅保存固定槽位编号和 GPU 行视图，避免反向持有 InferReq 形成循环引用。
         self.req_idx = infer_req.req_idx
         self.gpu_indexes = infer_req.req_manager.req_to_token_indexs[self.req_idx]
@@ -148,7 +148,7 @@ class ReqTokenIndex(ABC):
 class PinMemCacheReqTokenIndex(ReqTokenIndex):
     """按请求保存普通 CPU token 缓存，上传时复制待提交区间到独立 pinned 区间。"""
 
-    def __init__(self, infer_req: "InferReq", index_stream: DeviceStream):
+    def __init__(self, infer_req: "InferReq", index_stream: DeviceStream) -> None:
         super().__init__(infer_req, index_stream)
         self.input_len = infer_req.shm_req.input_len
         self._cpu_buffer: Optional[torch.Tensor] = None
@@ -222,7 +222,7 @@ class PinMemPageCacheReqTokenIndex(PinMemCacheReqTokenIndex):
     # 同一进程使用统一的 page_size，所有请求共享首次初始化的页内偏移。
     _page_offsets: Optional[torch.Tensor] = None
 
-    def __init__(self, infer_req: "InferReq", index_stream: DeviceStream):
+    def __init__(self, infer_req: "InferReq", index_stream: DeviceStream) -> None:
         super().__init__(infer_req, index_stream)
         self.page_size = infer_req.req_manager.page_size
         if PinMemPageCacheReqTokenIndex._page_offsets is None:

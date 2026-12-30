@@ -80,12 +80,12 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
     env_calls = 0
     active_platform = "ascend"
 
-    def _fake_start_args():
+    def _fake_hardware_platform() -> str:
         nonlocal env_calls
         env_calls += 1
-        return SimpleNamespace(hardware_platform=active_platform)
+        return active_platform
 
-    monkeypatch.setattr(target=ops_mod, name="get_env_start_args", value=_fake_start_args)
+    monkeypatch.setattr(target=ops_mod, name="get_hardware_platform", value=_fake_hardware_platform)
 
     @rms_norm.register(platforms=("ascend",))
     def ascend_rms_norm(x: int) -> str:
@@ -186,16 +186,8 @@ def test_get_hardware_backend_end_to_end(monkeypatch):
             name="_resolve_backend_cls",
             value=lambda *, platform_name: _FakeAscendBackend,
         )
-        monkeypatch.setattr(
-            target=platform_pkg,
-            name="get_env_start_args",
-            value=lambda: SimpleNamespace(hardware_platform="ascend"),
-        )
-        monkeypatch.setattr(
-            target=ops_mod,
-            name="get_env_start_args",
-            value=lambda: SimpleNamespace(hardware_platform="ascend"),
-        )
+        monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "ascend")
+        monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
 
         # 硬件不可用时快速失败且不被 lru_cache 缓存
         with pytest.raises(RuntimeError, match="is not available"):
@@ -504,11 +496,8 @@ def test_runtime_device_helpers_and_package_shortcuts(monkeypatch):
 
     platform_pkg.get_hardware_backend.cache_clear()
     try:
-        monkeypatch.setattr(
-            target=platform_pkg,
-            name="get_env_start_args",
-            value=lambda: SimpleNamespace(hardware_platform="cpu_test"),
-        )
+        monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "cpu_test")
+        monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
         monkeypatch.setattr(
             target=platform_pkg,
             name="_resolve_backend_cls",
@@ -517,7 +506,10 @@ def test_runtime_device_helpers_and_package_shortcuts(monkeypatch):
 
         assert platform_pkg.get_runtime() is cpu_runtime
         assert platform_pkg.get_device() == torch.device("cpu", 0)
-        assert platform_pkg.get_device(device_id=0) == torch.device("cpu", 0)
+        assert platform_pkg.get_device(0) == torch.device("cpu", 0)
+        assert platform_pkg.get_device("cpu") == torch.device("cpu")
+        meta_dev = torch.device("meta")
+        assert platform_pkg.get_device(meta_dev) is meta_dev
 
         t = torch.zeros(4, dtype=torch.float32, device="cpu")
         assert platform_pkg.is_on_device(t) is True
@@ -591,6 +583,182 @@ def test_platform_package_has_no_upward_imports_or_module_globals():
 
     assert import_violations == [], f"Layer-0 lightllm/platform must not import upper layers: {import_violations}"
     assert global_violations == [], f"lightllm/platform must not define module-level globals: {global_violations}"
+
+
+def test_int_device_resolution_uses_platform_get_device(
+    kv_allocator_environment: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lightllm.common.attention.state.manager as state_manager_mod
+    import lightllm.common.basemodel.layer_infer.cache_tensor_manager as cache_mgr_mod
+    from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState
+    from lightllm.common.rope.config import RopeConfig
+    from lightllm.common.rope.rope import Rope, get_rope
+
+    seen_backend_device_ids: list[int | None] = []
+
+    class _RecordingRuntime(_FakeRuntime):
+        def target_device(self, device_id: int | None = None) -> torch.device:
+            seen_backend_device_ids.append(device_id)
+            if device_id is None:
+                return torch.device("cpu")
+            if isinstance(device_id, bool):
+                raise TypeError("bool is not a valid device_id")
+            return torch.device("cpu")
+
+    class _RecordingBackend(HardwareBackend):
+        platform_name = "cpu_test"
+        runtime_cls = _RecordingRuntime
+        graph_cls = _FakeGraph
+
+        def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+            return DeviceCapabilities(
+                supports_bf16=False,
+                supports_fp8=False,
+                supports_nvfp4=False,
+                supports_tma=False,
+                supports_graph=False,
+            )
+
+    platform_pkg.get_hardware_backend.cache_clear()
+    monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "cpu_test")
+    monkeypatch.setattr(
+        target=platform_pkg,
+        name="_resolve_backend_cls",
+        value=lambda *, platform_name: _RecordingBackend,
+    )
+
+    try:
+        # 1. AttentionStateManager.allocate_storage: int / None 走后端 target_device，"cpu" 不触发后端探测
+        gqa_cfg = GQAAttentionConfig(
+            logical_layer_groups=((0,),),
+            global_head_num=1,
+            head_dim=4,
+            dtype=torch.float32,
+        )
+        for dev, expected_calls in ((0, [0]), (None, [None]), ("cpu", [])):
+            seen_backend_device_ids.clear()
+            mgr = state_manager_mod.AttentionStateManager(request_capacity=2)
+            state = GQAFullAttentionState(layout_config=gqa_cfg, page_size=1, device="cpu")
+            mgr.register_state(model_role="main", state=state)
+            mgr.finish_state_registration()
+            mgr.allocate_storage(token_capacity=4, page_size=1, big_page_tokens=0, device=dev)
+            assert seen_backend_device_ids == expected_calls
+            assert state.device == torch.device("cpu")
+
+        with pytest.raises(TypeError):
+            _FakeRuntime().target_device(device_id=True)
+
+        # 2. CacheTensorManager.alloc_tensor: int / None 走后端 target_device，"cpu" 不触发后端探测
+        cache_mgr = cache_mgr_mod.CacheTensorManager()
+        seen_backend_device_ids.clear()
+        t_int = cache_mgr.alloc_tensor(shape=(2, 4), data_type=torch.float32, device=0)
+        t_none = cache_mgr.alloc_tensor(shape=(2, 4), data_type=torch.float32, device=None)
+        t_cpu = cache_mgr.alloc_tensor(shape=(2, 4), data_type=torch.float32, device="cpu")
+        assert seen_backend_device_ids == [0, None]
+        assert t_int.device == t_none.device == t_cpu.device == torch.device("cpu")
+
+        # 3. Rope / get_rope: int / None 走后端 target_device，"cpu" 不触发后端探测
+        rope_cfg = RopeConfig.from_hf_config(model_config={"rope_theta": 10000.0}, head_dim=8, max_position=16)
+        Rope.clear_cache()
+        try:
+            seen_backend_device_ids.clear()
+            r_int = get_rope(config=rope_cfg, dtype=torch.float32, device=0)
+            r_none = get_rope(config=rope_cfg, dtype=torch.float32, device=None)
+            r_cpu = get_rope(config=rope_cfg, dtype=torch.float32, device="cpu")
+            assert seen_backend_device_ids == [0, None]
+            assert r_int.cos_cached.device == r_none.cos_cached.device == r_cpu.cos_cached.device == torch.device("cpu")
+        finally:
+            Rope.clear_cache()
+    finally:
+        platform_pkg.get_hardware_backend.cache_clear()
+
+
+def test_hardware_platform_env_decoupled_from_start_args(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils.envs_utils import get_hardware_platform, set_hardware_platform
+
+    monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
+    monkeypatch.delenv("LIGHTLLM_HARDWARE_PLATFORM", raising=False)
+    assert get_hardware_platform() == "cuda"
+    assert platform_pkg.get_hardware_backend_cls() is CudaBackend
+
+    # 独立脚本或外部进程可直接通过环境变量 LIGHTLLM_HARDWARE_PLATFORM 指定硬件平台
+    monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "  ASCEND ")
+    assert get_hardware_platform() == "ascend"
+    assert platform_pkg.get_hardware_backend_cls() is AscendBackend
+    assert platform_pkg.get_hardware_backend_cls().runtime_cls().visible_devices_env == "ASCEND_RT_VISIBLE_DEVICES"
+
+    # CLI 与 StartArgs 保持固定默认值 "cuda"，不反向读取环境变量
+    parser = make_argument_parser()
+    parsed_default = parser.parse_args(["--model_dir", "/tmp/dummy"])
+    assert parsed_default.hardware_platform == "cuda"
+    assert StartArgs().hardware_platform == "cuda"
+
+    # 独立函数 set_hardware_platform 直接写入 LIGHTLLM_HARDWARE_PLATFORM，不依赖 LIGHTLLM_START_ARGS
+    set_hardware_platform(platform_name="  MUSA ")
+    assert get_hardware_platform() == "musa"
+    assert platform_pkg.get_hardware_backend_cls() is MusaBackend
+    assert platform_pkg.get_hardware_backend_cls().runtime_cls().visible_devices_env == "MUSA_VISIBLE_DEVICES"
+
+    with pytest.raises(AssertionError, match="non-empty"):
+        set_hardware_platform(platform_name="   ")
+
+
+def test_bucketed_weight_sender_cleanup_without_start_args(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils.rl.bucketed_weight_transfer import BucketedWeightSender
+
+    monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
+    monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "ascend")
+    platform_pkg.get_hardware_backend.cache_clear()
+
+    calls: list[str] = []
+
+    class _TrackedRuntime(_FakeRuntime):
+        def empty_cache(self) -> None:
+            calls.append("empty_cache")
+
+    class _TrackedBackend(HardwareBackend):
+        platform_name = "ascend"
+        runtime_cls = _TrackedRuntime
+        graph_cls = _FakeGraph
+
+        def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+            return DeviceCapabilities(
+                supports_bf16=True,
+                supports_fp8=False,
+                supports_nvfp4=False,
+                supports_tma=False,
+                supports_graph=False,
+            )
+
+    monkeypatch.setattr(
+        target=platform_pkg,
+        name="_resolve_backend_cls",
+        value=lambda *, platform_name: _TrackedBackend,
+    )
+    monkeypatch.setattr(target=torch.cuda, name="ipc_collect", value=lambda: calls.append("ipc_collect"))
+
+    try:
+        sender = BucketedWeightSender(zmq_handle="ipc:///tmp/unused-test-rl.sock", use_shm=True)
+        sender._cleanup()
+        assert calls == ["ipc_collect", "empty_cache"]
+    finally:
+        platform_pkg.get_hardware_backend.cache_clear()
+
+
+def test_get_current_device_name_uses_platform_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils import device_utils
+
+    class _NamedRuntime(_FakeRuntime):
+        def get_device_name(self, device_id=None) -> str:
+            return "NVIDIA GeForce RTX 4090"
+
+    monkeypatch.setattr(target=platform_pkg, name="get_runtime", value=lambda: _NamedRuntime())
+    device_utils.get_current_device_name.cache_clear()
+    try:
+        assert device_utils.get_current_device_name() == "NVIDIA_GeForce_RTX_4090_D"
+    finally:
+        device_utils.get_current_device_name.cache_clear()
 
 
 class _FakeRuntime(HardwareBackendRuntime):

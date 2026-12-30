@@ -260,8 +260,8 @@ class ModeBackend:
             cache_placement_controller=cache_placement_controller,
             token_lookback_depth=getattr(self.model, "token_lookback_depth", 0),
         )
-        device = runtime.target_device()
-        dist_backend = runtime.dist_backend
+        device: torch.device = runtime.target_device()
+        dist_backend: str = runtime.dist_backend
         # 初始化 dp 模式使用的通信 tensor, 对于非dp模式，不会使用到
         if self.dp_size > 1:
             self.dp_reduce_tensor = torch.tensor([0], dtype=torch.int32, device=device, requires_grad=False)

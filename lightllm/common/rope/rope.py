@@ -15,16 +15,13 @@ if TYPE_CHECKING:
 class _RopeBase:
     """Share cos/sin tables across Rope and MRope instances."""
 
-    _tables: dict[tuple[RopeTableKey, torch.dtype, DeviceLike], tuple[torch.Tensor, torch.Tensor]] = {}
+    _tables: dict[tuple[RopeTableKey, torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def __init__(self, config: RopeConfig, dtype: torch.dtype, device: Optional[DeviceLike] = None) -> None:
         self.config = config
-        if device is None:
-            from lightllm.platform import get_device
+        from lightllm.platform import get_device
 
-            target_device: DeviceLike = get_device()
-        else:
-            target_device = device
+        target_device: torch.device = get_device(device)
         key = (config.table_key(), dtype, target_device)
         if key not in self._tables:
             cos, sin = config.build_cos_sin()

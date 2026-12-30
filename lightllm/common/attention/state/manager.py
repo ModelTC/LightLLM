@@ -279,7 +279,7 @@ class AttentionStateManager:
         assert self.full_att_allocator is None, "resources already initialized"
         full_states = self.get_full_attention_states()
         assert full_states, "the shared token index domain requires a full-attention State"
-        resolved_device: torch.device = get_device() if device is None else torch.device(device)
+        resolved_device: torch.device = get_device(device)
         for state in full_states:
             # 管理器统一设置实际页规格和设备；State 的分配接口只接收 token 容量。
             state.page_size = page_size

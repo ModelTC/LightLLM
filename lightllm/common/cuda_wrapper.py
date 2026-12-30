@@ -81,7 +81,7 @@ class PinnedH2DBatchCopier:
     @classmethod
     def _copy_on_stream(
         cls, dst_gpu_tensors: List[torch.Tensor], src_pinned_tensors: List[torch.Tensor], stream: DeviceStream
-    ):
+    ) -> None:
         """在已选定的当前流提交，沿用原生保活和 PyTorch 回退。"""
         if cls._native_batch_available and cls._try_native_batch_h2d(dst_gpu_tensors, src_pinned_tensors, stream):
             cls._protect_pinned_sources(src_pinned_tensors, stream)
@@ -132,7 +132,7 @@ class PinnedH2DBatchCopier:
         return True
 
     @classmethod
-    def _protect_pinned_sources(cls, src_pinned_tensors: List[torch.Tensor], stream: DeviceStream):
+    def _protect_pinned_sources(cls, src_pinned_tensors: List[torch.Tensor], stream: DeviceStream) -> None:
         """每批 raw H2D 在上传流记录一个完成事件，由复用线程池接管源 Tensor 引用。"""
         # blocking=True 让后台线程休眠等待；Event.synchronize 会释放 GIL，不阻塞主推理线程。
         # 事件排在 raw batch 之后，覆盖此前所有源读取；调用方的 wait_stream 负责 GPU 数据依赖。
@@ -151,7 +151,7 @@ class PinnedH2DBatchCopier:
         return cls._release_pool
 
     @classmethod
-    def _wait_and_release_pinned_sources(cls, event: DeviceEvent, sources: List[torch.Tensor]):
+    def _wait_and_release_pinned_sources(cls, event: DeviceEvent, sources: List[torch.Tensor]) -> None:
         """只管理 CPU 源的生命周期，不修改请求状态，也不向流提交新的 GPU 工作。"""
         event.synchronize()
         # 普通工作线程可安全释放 Tensor；不受 CUDA host callback 禁止调用 CUDA API 的限制。

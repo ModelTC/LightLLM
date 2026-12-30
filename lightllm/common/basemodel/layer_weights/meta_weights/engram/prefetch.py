@@ -1,3 +1,5 @@
+from typing import Any, Iterator
+
 import torch
 
 from lightllm.platform import DeviceStream, HardwareBackendRuntime, get_runtime
@@ -18,7 +20,7 @@ class EngramPrefetch:
 class PrefetchSession:
     """Track the next prefetched layer for one decode batch."""
 
-    def __init__(self, stream: DeviceStream, lookups):
+    def __init__(self, stream: DeviceStream, lookups: Iterator[tuple[int, Any, torch.Tensor]]) -> None:
         self._stream = stream
         self._lookups = lookups
         self._submit_next()

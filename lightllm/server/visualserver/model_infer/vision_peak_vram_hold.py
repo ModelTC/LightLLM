@@ -46,7 +46,7 @@ class VisionPeakVramHolder:
     ) -> int:
         runtime: HardwareBackendRuntime = get_runtime()
         runtime.set_device(device=device_id)
-        baseline_reserved = runtime.memory_reserved(device=device_id)
+        baseline_reserved: int = runtime.memory_reserved(device=device_id)
         runtime.reset_peak_memory_stats(device=device_id)
 
         gloo_group = dist.new_group(ranks=list(range(vit_tp)), backend="gloo")
@@ -73,7 +73,7 @@ class VisionPeakVramHolder:
             if tp_rank_id == 0:
                 self._free_image_items(image_items)
 
-        peak_reserved = runtime.max_memory_reserved(device=device_id)
+        peak_reserved: int = runtime.max_memory_reserved(device=device_id)
         return int(max(0, peak_reserved - baseline_reserved))
 
     def _worst_case_image_size(self, max_image_pixels: int) -> Tuple[int, int]:

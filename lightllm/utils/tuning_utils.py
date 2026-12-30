@@ -5,7 +5,7 @@ import multiprocessing as mp
 from multiprocessing.pool import Pool
 from multiprocessing.pool import util, worker
 from typing import Callable, Any, Dict, List
-from lightllm.platform import HardwareBackendRuntime, get_runtime
+from lightllm.platform import HardwareBackendRuntime, get_hardware_backend_cls, get_runtime
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.watchdog_utils import Watchdog
 
@@ -34,7 +34,9 @@ def run_func(func, args):
 def mp_tuning(func, args: Dict[str, Any]):
     # 修复 pool 中的进程无法启动子进程进行 kernel tuning 的问题
     Pool._repopulate_pool_static = fix_repopulate_pool_static
-    device_count: int = get_runtime().device_count()
+    # 在 fork 子进程池前通过 runtime_cls() 查询卡数，避免提前触发 is_available() 污染 CUDA fork 上下文
+    runtime: HardwareBackendRuntime = get_hardware_backend_cls().runtime_cls()
+    device_count: int = runtime.device_count()
 
     with mp.Pool(processes=device_count) as pool:
         tasks = []
@@ -96,7 +98,8 @@ def tuning_configs(device_id, device_count, **configs):
     test_kwargs = configs.pop("test_func_args")
     get_test_configs_func = configs.pop("get_test_configs_func")
 
-    runtime: HardwareBackendRuntime = get_runtime()
+    # 在设置可见卡环境变量及 fork worker 子进程前仅读取平台环境变量名，不触发驱动初始化
+    runtime: HardwareBackendRuntime = get_hardware_backend_cls().runtime_cls()
     os.environ[runtime.visible_devices_env] = str(device_id)
     best_config, best_cost_time = None, float("inf")
     queue = mp.Queue()

@@ -90,8 +90,7 @@ if torch.__version__ >= "2.1.0" and (not _disable_gpu_tensor_cache):
             data_type: torch.dtype,
             device: Optional[DeviceLike] = None,
         ) -> torch.Tensor:
-            if device is None:
-                device = get_device()
+            device = get_device(device)
             # shape 类型转换
             if isinstance(shape, list):
                 shape = torch.Size(shape)
@@ -161,8 +160,7 @@ else:
             dtype: torch.dtype,
             device: Optional[DeviceLike] = None,
         ) -> torch.Tensor:
-            if device is None:
-                device = get_device()
+            device = get_device(device)
             return torch.empty(shape, dtype=dtype, device=device, requires_grad=False)
 
         def alloc_tensor(
@@ -171,8 +169,7 @@ else:
             data_type: torch.dtype,
             device: Optional[DeviceLike] = None,
         ) -> torch.Tensor:
-            if device is None:
-                device = get_device()
+            device = get_device(device)
             return torch.empty(shape, dtype=data_type, device=device, requires_grad=False)
 
 

@@ -112,20 +112,16 @@ def is_nvidia():
 
 
 @lru_cache(maxsize=None)
-def get_current_device_name():
+def get_current_device_name() -> str:
     from lightllm.platform import get_runtime
 
-    runtime: "HardwareBackendRuntime" = get_runtime()
-    if runtime.is_available():
-        gpu_name: str = runtime.get_device_name()
-        # 4090 trans to 4090 D
-        if "4090" in gpu_name and "4090 D" not in gpu_name:
-            gpu_name = gpu_name.replace("4090", "4090 D")
+    gpu_name: str = get_runtime().get_device_name()
+    # 4090 trans to 4090 D
+    if "4090" in gpu_name and "4090 D" not in gpu_name:
+        gpu_name = gpu_name.replace("4090", "4090 D")
 
-        gpu_name = gpu_name.replace(" ", "_")
-        return gpu_name
-    else:
-        return None
+    gpu_name = gpu_name.replace(" ", "_")
+    return gpu_name
 
 
 @lru_cache(maxsize=None)

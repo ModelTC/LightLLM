@@ -3,7 +3,7 @@ from typing import List, Optional
 
 import torch
 
-from lightllm.platform import get_device, get_runtime
+from lightllm.platform import HardwareBackendRuntime, get_device, get_runtime
 from lightllm.utils.dist_utils import init_custom_process_group
 from lightllm.utils.rl.serialization import LocalSerializedTensor, MultiprocessingSerializer
 from lightllm.utils.rl.tensor_bucket import FlattenedTensorBucket, FlattenedTensorMetadata
@@ -276,9 +276,9 @@ class RlBackendOps:
     def update_weights_from_tensor(self, request: UpdateWeightsFromTensorReq):
         try:
             monkey_patch_torch_reductions()
-            runtime = get_runtime()
-            infered_device = runtime.current_device()
-            target_device = runtime.target_device(device_id=infered_device)
+            runtime: HardwareBackendRuntime = get_runtime()
+            infered_device: int = runtime.current_device()
+            target_device: torch.device = runtime.target_device(device_id=infered_device)
 
             if request.load_format == "flattened_bucket":
                 with cuda_rebuild_device_fallback(infered_device):
@@ -299,7 +299,7 @@ class RlBackendOps:
                     request.serialized_named_tensors[self.backend.rank_in_dp]
                 )
                 named_tensors = {
-                    name: _unwrap_tensor(tensor, tp_rank=self.backend.rank_in_dp, device=target_device)
+                    name: _unwrap_tensor(tensor=tensor, tp_rank=self.backend.rank_in_dp, device=target_device)
                     for name, tensor in self._iter_named_tensors(named_tensors)
                 }
 
@@ -325,7 +325,7 @@ class RlBackendOps:
             if zmq_handle in (None, "", "auto"):
                 zmq_handle = get_zmq_handle()
             use_shm = request.use_shm
-            recv_device = get_device(device_id=self.backend.current_device_id)
+            recv_device: torch.device = get_device(self.backend.current_device_id)
             self.logger.debug(
                 "[LightLLM] RlBackendOps.update_weights_from_ipc: request.ipc_handle=%r, "
                 "resolved zmq_handle=%r, cuda_device_id=%s",

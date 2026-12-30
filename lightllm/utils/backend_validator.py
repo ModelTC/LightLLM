@@ -29,7 +29,7 @@ def _validate_fa3():
 
     batch, heads, seq, dim = 1, 4, 8, 64
     runtime: HardwareBackendRuntime = get_runtime()
-    device = runtime.target_device()
+    device: torch.device = runtime.target_device()
     q = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, device=device)
     k = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, device=device)
     v = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, device=device)
@@ -100,8 +100,6 @@ def _validate_xformers():
     """Validate Xformers Attn with ground truth."""
     try:
         runtime: HardwareBackendRuntime = get_runtime()
-        if not runtime.is_available():
-            return False, "Device backend not available"
 
         import xformers.ops as xformers_ops
         from xformers.ops import fmha
@@ -110,7 +108,7 @@ def _validate_xformers():
 
     batch, heads, seq, dim = 1, 4, 8, 64
     dtype = torch.bfloat16
-    device = runtime.target_device()
+    device: torch.device = runtime.target_device()
 
     q = torch.randn(batch, heads, seq, dim, dtype=dtype, device=device)
     k = torch.randn(batch, heads, seq, dim, dtype=dtype, device=device)
@@ -148,7 +146,7 @@ def _validate_sdpa():
 
     batch, heads, seq, dim = 1, 4, 8, 64
     dtype = torch.bfloat16
-    device = get_device()
+    device: torch.device = get_device()
 
     q = torch.randn(batch, heads, seq, dim, dtype=dtype, device=device)
     k = torch.randn(batch, heads, seq, dim, dtype=dtype, device=device)

@@ -35,7 +35,8 @@ class BaseLayerWeight:
                 assert attr.verify_load(), f"Loading {attr_name} of layers {layer_num} fails."
 
     def _cuda(self, cpu_tensor):
+        cast_tensor = cpu_tensor.contiguous().to(self.data_type_)
         return to_device(
-            tensor=cpu_tensor.contiguous().to(self.data_type_),
+            tensor=cast_tensor,
             device_id=get_current_device_id(),
         )

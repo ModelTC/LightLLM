@@ -223,11 +223,7 @@ def test_norm_op_can_be_overridden_per_platform(monkeypatch):
     saved_overrides = dict(rms_norm._overrides)
     saved_active = rms_norm._active
     try:
-        monkeypatch.setattr(
-            target=ops_mod,
-            name="get_env_start_args",
-            value=lambda: SimpleNamespace(hardware_platform="fake_accel"),
-        )
+        monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "fake_accel")
         called = 0
 
         @rms_norm.register(platforms=("fake_accel",))

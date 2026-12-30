@@ -827,7 +827,8 @@ class TpPartBaseModel:
             b_req_idx = torch.tensor([self.req_manager.alloc()], dtype=torch.int32, device=device)
             page_size = self.att_state_manager.full_att_allocator.page_size
             alloc_token_num = triton.cdiv(len(dummy_input_ids), page_size) * page_size
-            mem_indexes = runtime.to_device(tensor=self.att_state_manager.full_att_allocator.alloc(alloc_token_num))
+            cpu_mem_indexes = self.att_state_manager.full_att_allocator.alloc(alloc_token_num)
+            mem_indexes = runtime.to_device(tensor=cpu_mem_indexes)
             self.req_manager.req_to_token_indexs[b_req_idx[0], : len(mem_indexes)] = mem_indexes
             b_seq_len = torch.ones(1, dtype=torch.int32, device=device)
             b_seq_len[:] = self.batch_max_tokens
@@ -908,7 +909,8 @@ class TpPartBaseModel:
                 b_req_idx = torch.tensor([self.req_manager.alloc()], dtype=torch.int32, device=device)
                 page_size = self.att_state_manager.full_att_allocator.page_size
                 alloc_token_num = triton.cdiv(len(dummy_input_ids), page_size) * page_size
-                mem_indexes = runtime.to_device(tensor=self.att_state_manager.full_att_allocator.alloc(alloc_token_num))
+                cpu_mem_indexes = self.att_state_manager.full_att_allocator.alloc(alloc_token_num)
+                mem_indexes = runtime.to_device(tensor=cpu_mem_indexes)
                 self.req_manager.req_to_token_indexs[b_req_idx[0], : len(mem_indexes)] = mem_indexes
                 b_seq_len = torch.ones(1, dtype=torch.int32, device=device)
                 b_seq_len[:] = input_len

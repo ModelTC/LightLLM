@@ -26,8 +26,8 @@ class MultiLevelKvCacheModule(object):
 
         self.backend: ModeBackend = backend
         runtime: HardwareBackendRuntime = get_runtime()
-        device = runtime.target_device()
-        dist_backend = runtime.dist_backend
+        device: torch.device = runtime.target_device()
+        dist_backend: str = runtime.dist_backend
         self.gloo_group = create_new_group_for_current_dp("gloo")
         self.filter_group = create_new_group_for_current_dp("gloo")
         self.init_sync_group = create_new_group_for_current_dp(dist_backend)

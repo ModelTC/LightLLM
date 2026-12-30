@@ -10,10 +10,6 @@ from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
-# Portable 允许同一进程中的多个 CUDA 上下文使用已注册的内存。
-# 多个进程共享同一块内存时，各进程仍需分别注册自己的地址映射。
-CUDA_HOST_REGISTER_PORTABLE = 1
-CUDA_HOST_REGISTER_MAPPED = 2
 HOST_REGISTER_CHUNK_BYTES = 128 * 1024 * 1024
 
 
