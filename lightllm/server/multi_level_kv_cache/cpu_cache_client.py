@@ -43,26 +43,40 @@ class CpuKvCacheClient(object):
 
     def get_one_empty_page(self, hash_key: int, disk_offload_enable: bool) -> Optional[int]:
         assert self.page_hash_dict.get(hash_key) is None
-        head = self.page_items.head
-        tail = self.page_items.tail
-        cur_page: _CpuPageStatus = head.get_next_item()
-        if cur_page.self_index == tail.self_index:
+        page_index = self._take_reusable_page(disk_offload_enable=disk_offload_enable)
+        if page_index is None:
             return None
+        cur_page = self.page_items.linked_items[page_index]
+        cur_page.hash_key = hash_key
+        cur_page.status = cur_page.LOADING
+        cur_page.ref_count = 1
+        self.page_hash_dict.put(hash_key, page_index)
+        return page_index
 
-        if cur_page.can_realloc(disk_offload_enable=disk_offload_enable):
-            page_index = cur_page.self_index
-            if not cur_page.is_empty():
-                self.page_hash_dict.remove(cur_page.hash_key)
-            cur_page.hash_key = hash_key
-            cur_page.status = cur_page.LOADING
-            assert cur_page.ref_count == 0
-            cur_page.ref_count += 1
-            if cur_page.ref_count == 1:
-                cur_page.del_self_from_list()
-            self.page_hash_dict.put(hash_key, page_index)
-            return page_index
-        else:
-            return None
+    def reserve_disk_pages(
+        self, hash_keys: List[int], overlap: int, disk_offload_enable: bool
+    ) -> Tuple[List[int], List[int]]:
+        """持锁分配块首临时页和缺失页。临时页从 LRU 摘下，不注册哈希，避免被其他请求命中。"""
+        scratch = []
+        pages = []
+        for _ in range(overlap):
+            index = self._take_reusable_page(disk_offload_enable=disk_offload_enable)
+            if index is None:
+                return scratch, pages
+            scratch.append(index)
+        for key in hash_keys:
+            # 查询磁盘期间其他请求可能已分配该页，不能覆盖已有数据或并发写入。
+            if self.page_hash_dict.get(key) is not None:
+                break
+            index = self.get_one_empty_page(hash_key=key, disk_offload_enable=disk_offload_enable)
+            if index is None:
+                break
+            pages.append(index)
+        return scratch, pages
+
+    def release_disk_scratch(self, pages: List[int]) -> None:
+        for index in pages:
+            self.page_items.add_item_to_head(index=index)
 
     def allocate_one_page(
         self, page_items: List[_LinkedListItem], hash_key: int, disk_offload_enable: bool
@@ -263,6 +277,19 @@ class CpuKvCacheClient(object):
                         self.page_items.add_item_to_tail(cur_page.self_index)
 
         return
+
+    def _take_reusable_page(self, disk_offload_enable: bool) -> Optional[int]:
+        cur_page: _CpuPageStatus = self.page_items.head.get_next_item()
+        if cur_page.self_index == self.page_items.tail.self_index:
+            return None
+        if not cur_page.can_realloc(disk_offload_enable=disk_offload_enable):
+            return None
+        if not cur_page.is_empty():
+            self.page_hash_dict.remove(cur_page.hash_key)
+            cur_page.hash_key = 0
+            cur_page.status = cur_page.EMPTY
+        cur_page.del_self_from_list()
+        return cur_page.self_index
 
     def _create_cpu_status_list(self, init_shm_data: bool):
         self.page_items = ShmLinkedList(

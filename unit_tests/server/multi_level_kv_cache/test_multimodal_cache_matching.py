@@ -1,4 +1,5 @@
 import time
+from typing import Callable, List
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,64 @@ def test_disk_load_uses_block_aligned_suffix_after_full_query():
     worker.service = SimpleNamespace(_n=3, query=query, create=create)
     assert worker.query_loadable_pages(hashes, start_pos=4) == 5
     assert worker.load_pages(hashes[:9], page_indexes[:9], start_pos=4)
+
+
+@pytest.mark.parametrize("success", [True, False])
+@pytest.mark.parametrize("hits,capacity", [(1, 7), (5, 8), (3, 6), (2, 3), (2, 4)])
+def test_disk_match_preserves_cpu_hits(cpu_cache_factory: Callable, hits: int, capacity: int, success: bool) -> None:
+    client = cpu_cache_factory(CpuKVCacheMeta(page_num=capacity, page_bytes=16))
+    hashes = list(range(100, 106))
+    prefix, _ = client.allocate_pages(hash_keys=hashes[:hits], disk_offload_enable=False)
+    client.update_pages_status_to_ready(page_list=prefix, deref=False)
+    client.cpu_kv_cache_tensor[prefix] = 42
+    destinations = []
+
+    def load_pages(hashs: List[int], page_indexes: List[int], start_pos: int) -> bool:
+        assert hashs[start_pos:] == hashes[hits // 3 * 3 :]
+        destinations.extend(page_indexes[start_pos:])
+        # 模拟读失败前已经写入部分数据的情况。
+        client.cpu_kv_cache_tensor[destinations] = 99
+        return success
+
+    manager = MultiLevelKVCacheManager.__new__(MultiLevelKVCacheManager)
+    manager.args = SimpleNamespace(enable_disk_cache=True)
+    manager.cpu_cache_client = client
+    manager.disk_cache_worker = SimpleNamespace(
+        service=SimpleNamespace(_n=3),
+        query_loadable_pages=lambda hashs, start_pos: len(hashs) - start_pos,
+        load_pages=load_pages,
+    )
+    result, count = manager._disk_cache_match(token_hash_list=hashes, all_pages=prefix.copy())
+    assert not set(prefix).intersection(destinations)
+    assert torch.all(client.cpu_kv_cache_tensor[prefix] == 42)
+    assert result[:hits] == prefix
+    expected = min(len(hashes) - hits, max(0, capacity - hits - hits % 3))
+    assert count == (expected if success else 0)
+    assert len(result) == hits + count
+    if count:
+        assert torch.all(client.cpu_kv_cache_tensor[result[hits:]] == 99)
+    client.recycle_pages(page_list=result)
+    # 临时页和请求页均可再次分配。
+    pages, _ = client.allocate_pages(hash_keys=list(range(capacity)), disk_offload_enable=False)
+    assert sorted(pages) == list(range(capacity))
+
+
+def test_disk_match_skips_page_claimed_during_query(cpu_cache_factory: Callable) -> None:
+    client = cpu_cache_factory(CpuKVCacheMeta(page_num=4, page_bytes=16))
+    manager = MultiLevelKVCacheManager.__new__(MultiLevelKVCacheManager)
+    manager.args = SimpleNamespace(enable_disk_cache=True)
+    manager.cpu_cache_client = client
+
+    def query_loadable_pages(hashs: List[int], start_pos: int) -> int:
+        pages, _ = client.allocate_pages(hash_keys=hashs, disk_offload_enable=False)
+        client.update_pages_status_to_ready(page_list=pages, deref=False)
+        return len(hashs) - start_pos
+
+    manager.disk_cache_worker = SimpleNamespace(
+        service=SimpleNamespace(_n=3), query_loadable_pages=query_loadable_pages
+    )
+    assert manager._disk_cache_match(token_hash_list=[11, 22], all_pages=[]) == ([], 0)
+    assert client.page_items.linked_items[client.page_hash_dict.get(11)].ref_count == 1
 
 
 def test_disk_roundtrip_preserves_raw_pages_before_mm_boundary_trim(cpu_cache_factory, tmp_path, monkeypatch):

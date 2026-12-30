@@ -99,43 +99,39 @@ class MultiLevelKVCacheManager:
         if loadable_len == 0:
             return all_pages, 0
 
-        missing_hash_keys = token_hash_list[cpu_hit_len : cpu_hit_len + loadable_len]
-        self.cpu_cache_client.lock.acquire_sleep1ms()
-        allocated_pages, _ = self.cpu_cache_client.allocate_pages(
-            hash_keys=missing_hash_keys, disk_offload_enable=self.args.enable_disk_cache
+        # 磁盘按整块读，块首已命中的 CPU 页可能正在被其他请求读取。
+        overlap = cpu_hit_len % self.disk_cache_worker.service._n
+        load_start_pos = cpu_hit_len - overlap
+        client = self.cpu_cache_client
+        client.lock.acquire_sleep1ms()
+        try:
+            scratch, new_page_indexes = client.reserve_disk_pages(
+                hash_keys=token_hash_list[cpu_hit_len : cpu_hit_len + loadable_len],
+                overlap=overlap,
+                disk_offload_enable=self.args.enable_disk_cache,
+            )
+            if not new_page_indexes:
+                client.release_disk_scratch(pages=scratch)
+                return all_pages, 0
+        finally:
+            client.lock.release()
+
+        loaded = self.disk_cache_worker.load_pages(
+            hashs=token_hash_list[load_start_pos : cpu_hit_len + len(new_page_indexes)],
+            page_indexes=scratch + new_page_indexes,
+            start_pos=0,
         )
-        self.cpu_cache_client.lock.release()
+        client.lock.acquire_sleep1ms()
+        try:
+            client.release_disk_scratch(pages=scratch)
+            if not loaded:
+                client.recycle_pages(page_list=new_page_indexes)
+                return all_pages, 0
+            client.update_pages_status_to_ready(page_list=new_page_indexes, deref=False, disk_offload_enable=False)
+        finally:
+            client.lock.release()
 
-        # 收集成功分配的页面,直接append到all_pages
-        new_page_indexes = []
-        for page_index in allocated_pages:
-            if page_index == -1:
-                break
-            all_pages.append(page_index)
-            new_page_indexes.append(page_index)
-
-        if not new_page_indexes:
-            return all_pages, 0
-
-        # 计算需要从disk加载的范围,必须按block边界对齐
-        block_size = self.disk_cache_worker.service._n
-        start_block = cpu_hit_len // block_size
-        load_start_pos = start_block * block_size
-
-        hashs = token_hash_list[: cpu_hit_len + len(new_page_indexes)]
-        if not self.disk_cache_worker.load_pages(hashs=hashs, page_indexes=all_pages, start_pos=load_start_pos):
-            self.cpu_cache_client.lock.acquire_sleep1ms()
-            self.cpu_cache_client.recycle_pages(new_page_indexes)
-            self.cpu_cache_client.lock.release()
-            return all_pages[:cpu_hit_len], 0
-
-        self.cpu_cache_client.lock.acquire_sleep1ms()
-        self.cpu_cache_client.update_pages_status_to_ready(
-            page_list=all_pages,
-            deref=False,
-            disk_offload_enable=False,
-        )
-        self.cpu_cache_client.lock.release()
+        all_pages.extend(new_page_indexes)
         return all_pages, len(new_page_indexes)
 
     def _handle_group_req_multi_cache_match(self, group_req_indexes: GroupReqIndexes, start_time: float):
