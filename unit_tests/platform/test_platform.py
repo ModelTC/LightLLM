@@ -855,6 +855,162 @@ def test_set_env_start_args_does_not_probe_cuda(monkeypatch: pytest.MonkeyPatch)
     assert os.environ["LIGHTLLM_START_ARGS"] == '{"model_dir": "/tmp/fake"}'
 
 
+def test_ascend_runtime_lazy_imports_torch_npu_only_on_npu_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.platform.backends.ascend import graph as ascend_graph_mod
+    from lightllm.platform.backends.ascend import runtime as ascend_runtime_mod
+
+    imported: list[str] = []
+    fake_npu = SimpleNamespace(
+        device_count=lambda: 8,
+        NPUGraph=lambda: "fake_npu_graph",
+    )
+
+    def _fake_import(name: str):
+        imported.append(name)
+        monkeypatch.setattr(target=torch, name="npu", value=fake_npu, raising=False)
+        return SimpleNamespace()
+
+    monkeypatch.delattr(target=torch, name="npu", raising=False)
+    monkeypatch.setattr(target=ascend_runtime_mod.importlib, name="import_module", value=_fake_import)
+
+    # 构造与纯元数据读取不得触发 torch_npu 导入
+    runtime = ascend_runtime_mod.AscendRuntime()
+    graph = ascend_graph_mod.AscendGraph()
+    assert runtime.device_type == "npu"
+    assert runtime.dist_backend == "hccl"
+    assert runtime.visible_devices_env == "ASCEND_RT_VISIBLE_DEVICES"
+    assert runtime.is_on_device(torch.zeros(1)) is False
+    assert imported == []
+
+    # target_device 需先懒加载 torch_npu 注册 PrivateUse1 "npu" 后端
+    monkeypatch.setattr(
+        target=HardwareBackendRuntime,
+        name="target_device",
+        value=lambda self, device_id=None: f"npu:{device_id}",
+    )
+    assert runtime.target_device(device_id=0) == "npu:0"
+    assert imported == ["torch_npu"]
+
+    # 已注册 torch.npu 后，后续 runtime / graph 调用直接复用，不再重复导入
+    assert runtime.device_count() == 8
+    assert graph.create_graph() == "fake_npu_graph"
+    assert imported == ["torch_npu"]
+
+
+def test_device_name_predicates_return_false_when_runtime_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils import device_utils
+
+    class _UnavailableRuntime(_FakeRuntime):
+        def get_device_name(self, device_id=None) -> str:
+            raise AssertionError("unavailable runtime must not query device name")
+
+    monkeypatch.setattr(target=platform_pkg, name="get_runtime", value=lambda: _UnavailableRuntime(available=False))
+    for fn in (device_utils.is_tesla, device_utils.is_hopper, device_utils.is_4090):
+        fn.cache_clear()
+    try:
+        assert device_utils.is_tesla() is False
+        assert device_utils.is_hopper() is False
+        assert device_utils.is_4090() is False
+    finally:
+        for fn in (device_utils.is_tesla, device_utils.is_hopper, device_utils.is_4090):
+            fn.cache_clear()
+
+
+def test_get_pdl_launch_kwargs_disabled_on_non_nvidia(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils import custom_kernel_utis, device_utils
+
+    monkeypatch.setattr(target=device_utils, name="is_nvidia", value=lambda: False)
+    monkeypatch.setattr(
+        target=torch.cuda,
+        name="get_device_capability",
+        value=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not query CUDA capability")),
+    )
+    custom_kernel_utis.get_pdl_launch_kwargs.cache_clear()
+    try:
+        assert custom_kernel_utis.get_pdl_launch_kwargs(device=torch.device("cpu")) == {"USE_PDL": False}
+    finally:
+        custom_kernel_utis.get_pdl_launch_kwargs.cache_clear()
+
+
+def test_pinned_h2d_copier_skips_native_cuda_batch_on_non_cuda_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.common import cuda_wrapper
+
+    fake_stream = SimpleNamespace(cuda_stream=0, device=torch.device("cpu"))
+
+    class _MusaStreamRuntime(_FakeRuntime):
+        def current_stream(self, device_id=None):
+            return fake_stream
+
+        def create_stream(self, **kwargs):
+            raise AssertionError("non-CUDA runtime should not create CUDA native upload stream")
+
+    monkeypatch.setattr(target=cuda_wrapper, name="get_runtime", value=lambda: _MusaStreamRuntime(device_type="musa"))
+    monkeypatch.setattr(target=cuda_wrapper.PinnedH2DBatchCopier, name="_native_batch_available", value=True)
+    monkeypatch.setattr(target=cuda_wrapper.PinnedH2DBatchCopier, name="_upload_streams", value={})
+
+    dst = torch.zeros(4, dtype=torch.int32)
+    src = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+    cuda_wrapper.PinnedH2DBatchCopier.copy_async(dst_gpu_tensors=[dst], src_pinned_tensors=[src])
+    assert torch.equal(dst, src)
+    assert cuda_wrapper.PinnedH2DBatchCopier._upload_streams == {}
+
+
+def test_p2p_fix_wraps_native_non_cuda_reducer_and_remaps_storage_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    from multiprocessing.reduction import ForkingPickler
+    from lightllm.server.router.model_infer.mode_backend.pd import p2p_fix
+
+    rebuilt_calls: list[tuple] = []
+
+    def _fake_rebuild_npu_tensor(
+        tensor_cls,
+        tensor_size,
+        tensor_stride,
+        tensor_offset,
+        storage_cls,
+        dtype,
+        storage_device,
+        storage_handle,
+    ):
+        rebuilt_calls.append((tensor_cls, storage_device, storage_handle))
+        return "rebuilt_npu_tensor"
+
+    def _fake_native_npu_reduce(tensor: torch.Tensor):
+        if tensor.numel() == 0:
+            return (lambda x: x, (tensor.shape,))
+        return (
+            _fake_rebuild_npu_tensor,
+            (type(tensor), tensor.size(), tensor.stride(), 0, object, tensor.dtype, 3, b"npu_handle"),
+        )
+
+    class _ReceiverRuntime(_FakeRuntime):
+        def current_device(self) -> int:
+            return 1
+
+    orig_reducers = dict(ForkingPickler._extra_reducers)
+    try:
+        ForkingPickler.register(torch.Tensor, _fake_native_npu_reduce)
+        p2p_fix.install_p2p_tensor_reducer()
+        # 重复安装必须幂等，不得二次包裹
+        first_wrapped = ForkingPickler._extra_reducers[torch.Tensor]
+        p2p_fix.install_p2p_tensor_reducer()
+        assert ForkingPickler._extra_reducers[torch.Tensor] is first_wrapped
+
+        # 含 storage_device 的原生后端重建函数在接收端重定向到当前活动设备
+        monkeypatch.setattr(target=platform_pkg, name="get_runtime", value=lambda: _ReceiverRuntime(device_type="npu"))
+        rebuild_fn, rebuild_args = first_wrapped(torch.zeros(4))
+        assert rebuild_fn is p2p_fix.p2p_fix_rebuild_tensor
+        assert rebuild_fn(*rebuild_args) == "rebuilt_npu_tensor"
+        assert rebuilt_calls == [(torch.Tensor, 1, b"npu_handle")]
+
+        # 不含 storage_device 的普通重建函数原样透传
+        passthrough_fn, passthrough_args = first_wrapped(torch.empty(0))
+        assert passthrough_fn is not p2p_fix.p2p_fix_rebuild_tensor
+        assert passthrough_fn(*passthrough_args) == torch.Size([0])
+    finally:
+        ForkingPickler._extra_reducers.clear()
+        ForkingPickler._extra_reducers.update(orig_reducers)
+
+
 class _FakeRuntime(HardwareBackendRuntime):
     def __init__(
         self,

@@ -18,14 +18,20 @@ logger = init_logger(__name__)
 def is_tesla():
     from lightllm.platform import get_runtime
 
-    return "Tesla" in get_runtime().get_device_name(device_id=0)
+    runtime: HardwareBackendRuntime = get_runtime()
+    if not runtime.is_available():
+        return False
+    return "Tesla" in runtime.get_device_name(device_id=0)
 
 
 @lru_cache(maxsize=None)
 def is_hopper():
     from lightllm.platform import get_runtime
 
-    device_name: str = get_runtime().get_device_name(device_id=0)
+    runtime: HardwareBackendRuntime = get_runtime()
+    if not runtime.is_available():
+        return False
+    device_name: str = runtime.get_device_name(device_id=0)
     return "H100" in device_name or "H200" in device_name or "H800" in device_name or "Hopper" in device_name
 
 
@@ -33,7 +39,10 @@ def is_hopper():
 def is_4090():
     from lightllm.platform import get_runtime
 
-    device_name: str = get_runtime().get_device_name(device_id=0)
+    runtime: HardwareBackendRuntime = get_runtime()
+    if not runtime.is_available():
+        return False
+    device_name: str = runtime.get_device_name(device_id=0)
     return "4090" in device_name or "RTX 4090" in device_name
 
 

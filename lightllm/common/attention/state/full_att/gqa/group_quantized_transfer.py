@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.platform import get_device, is_on_device
+
 from ...types import StateTransferLayout
 from ...utils import merge_contiguous_tail_dims, view_max_copy_dtype
 
@@ -36,14 +38,14 @@ def transfer_group_quantized_pages(
     num_warps 控制每个 program 的 warp 数，num_stages 控制循环级流水深度。
     """
     assert grid_num > 0, "grid_num must be positive"
-    assert k_storage.is_cuda, "page transfers require CUDA State storage"
+    assert is_on_device(k_storage), "page transfers require CUDA State storage"
     assert page_buffers.ndim >= 2, "page buffers must include a leading page dimension"
     assert isinstance(page_indices, list), "page indices must be a list"
     if page_buffers.device.type == "cpu":
         assert page_buffers.is_pinned(), "CPU pages must be pinned or registered"
     page_tokens = layout.tokens_per_page
     assert page_tokens is not None and page_tokens > 0, "KV transfers require a positive token capacity"
-    assert token_indices.is_cuda, "token indices must reside on CUDA"
+    assert is_on_device(token_indices), "token indices must reside on CUDA"
     token_count = token_indices.numel()
     assert len(page_indices) == triton.cdiv(x=token_count, y=page_tokens), "KV token and page counts differ"
     if write and page_readies is not None:
@@ -58,8 +60,9 @@ def transfer_group_quantized_pages(
     # 跨 GPU 的 KV 由传输进程通过现有 IPC peer 映射导入当前设备，kernel 沿当前流访问。
     # page_ids[j] 是第 j 个逻辑页对应的外部物理页 ID，允许不连续、不递增。
     # CPU/PD、单页/多页统一通过 pinned 索引异步提交到 GPU，临时显存只与页数有关。
+    device: torch.device = get_device()
     page_ids = torch.tensor(data=page_indices, dtype=torch.int64, pin_memory=True).to(
-        device=torch.cuda.current_device(),
+        device=device,
         non_blocking=True,
     )
 
@@ -68,7 +71,7 @@ def transfer_group_quantized_pages(
     page_readies_tensor = None
     if write and page_readies is not None:
         page_readies_tensor = torch.tensor(data=page_readies, dtype=torch.bool, pin_memory=True).to(
-            device=torch.cuda.current_device(),
+            device=device,
             non_blocking=True,
         )
 

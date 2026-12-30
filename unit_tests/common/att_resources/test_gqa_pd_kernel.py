@@ -194,12 +194,12 @@ def test_gqa_pd_head_slice_and_replica_reads(pd_args: EasyDict) -> None:
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two CUDA devices required")
-def test_gqa_pd_direct_copy_through_peer_ipc(pd_args: EasyDict, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gqa_pd_direct_copy_through_peer_ipc(pd_args: EasyDict) -> None:
     """使用生产的 IPC peer 映射，从传输 GPU 直接读写另一块 GPU 上的 K/V。"""
     from multiprocessing.reduction import ForkingPickler
     import torch.multiprocessing as mp
 
-    from lightllm.server.router.model_infer.mode_backend.pd.p2p_fix import reduce_tensor
+    from lightllm.server.router.model_infer.mode_backend.pd.p2p_fix import install_p2p_tensor_reducer
 
     if not torch.cuda.can_device_access_peer(0, 1):
         pytest.skip("CUDA peer access required")
@@ -228,7 +228,7 @@ def test_gqa_pd_direct_copy_through_peer_ipc(pd_args: EasyDict, monkeypatch: pyt
         byte_end=max(region.byte_end for region in regions),
         regions=regions,
     )
-    monkeypatch.setattr(mp.reductions.reduce_tensor, "__code__", reduce_tensor.__code__)
+    install_p2p_tensor_reducer()
     payload = bytes(ForkingPickler.dumps(state))
     context = mp.get_context("spawn")
     parent, child = context.Pipe()

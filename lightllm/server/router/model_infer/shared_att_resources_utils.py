@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 from multiprocessing.reduction import ForkingPickler
 
-import torch.multiprocessing as mp
 from filelock import FileLock
 
 from lightllm.utils.device_utils import kv_trans_use_p2p
@@ -30,9 +29,9 @@ def publish_att_resources(
     if reader_count == 0:
         return
     if kv_trans_use_p2p():
-        from .mode_backend.pd.p2p_fix import reduce_tensor
+        from .mode_backend.pd.p2p_fix import install_p2p_tensor_reducer
 
-        mp.reductions.reduce_tensor.__code__ = reduce_tensor.__code__
+        install_p2p_tensor_reducer()
     count = reader_count
     if kind == "pd":
         ipc_resources = resources.get_pd_operator().create_ipc_copy()

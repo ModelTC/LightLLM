@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from lightllm.common.attention.state.bounded_att import GDNState, KDAState
-from lightllm.server.router.model_infer.mode_backend.pd.p2p_fix import reduce_tensor
+from lightllm.server.router.model_infer.mode_backend.pd.p2p_fix import install_p2p_tensor_reducer
 from unit_tests.common.test_linear_state import make_state
 
 
@@ -93,7 +93,7 @@ def test_pd_export_copy_keeps_worker_pools_and_runtime_identity(cls, mode):
 @pytest.mark.parametrize("mode", ["native", "replay"])
 @pytest.mark.parametrize("fail_serialization", [False, True])
 def test_shared_attention_state_roundtrip_preserves_worker_resources(
-    runtime_start_args, monkeypatch, pd_receiver, cls, mode, fail_serialization
+    runtime_start_args, pd_receiver, cls, mode, fail_serialization
 ):
     state, resources, _ = make_state(cls=cls, mode=mode)
     state.initialize_page_pools(big_page_capacity=2, small_page_capacity=2)
@@ -126,7 +126,7 @@ def test_shared_attention_state_roundtrip_preserves_worker_resources(
         for tensor in (pool.conv_state, pool.ssm_state):
             tensor.fill_(3)
             snapshots.append((tensor, tensor.data_ptr(), tensor.clone()))
-    monkeypatch.setitem(ForkingPickler._extra_reducers, torch.Tensor, reduce_tensor)
+    install_p2p_tensor_reducer()
     exported = resources.get_pd_operator().create_ipc_copy()
     if fail_serialization:
         with pytest.raises(RuntimeError, match="injected serialization failure"):

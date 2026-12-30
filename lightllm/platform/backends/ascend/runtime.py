@@ -35,64 +35,82 @@ class AscendRuntime(HardwareBackendRuntime):
     # --- 设备探测与上下文管理 ---
     def is_available(self) -> bool:
         try:
-            importlib.import_module("torch_npu")
-        except ImportError:
+            npu = self._npu()
+        except (ImportError, AttributeError):
             return False
-        return hasattr(torch, "npu") and bool(torch.npu.is_available())
+        return bool(npu.is_available())
 
     def device_count(self) -> int:
-        return torch.npu.device_count()
+        return self._npu().device_count()
 
     def current_device(self) -> int:
-        return torch.npu.current_device()
+        return self._npu().current_device()
 
     def set_device(self, device: DeviceLike) -> None:
-        torch.npu.set_device(self._parse(device))
+        self._npu().set_device(self._parse(device))
 
     def device_context(self, device: DeviceLike) -> ContextManager[None]:
-        return torch.npu.device(self._parse(device))
+        return self._npu().device(self._parse(device))
+
+    def target_device(self, device_id: Optional[int] = None) -> torch.device:
+        # 构造 torch.device("npu", ...) 前需确保 torch_npu 已注册 PrivateUse1 "npu" 后端。
+        self._npu()
+        return super().target_device(device_id=device_id)
 
     def get_device_name(self, device_id: Optional[int] = None) -> str:
-        return torch.npu.get_device_name(device_id)
+        return self._npu().get_device_name(device_id)
 
     def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
-        return torch.npu.get_device_properties(self._parse(device))
+        return self._npu().get_device_properties(self._parse(device))
 
     # --- 显存与锁页主机内存 ---
     def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
-        return torch.npu.mem_get_info(self._parse(device))
+        return self._npu().mem_get_info(self._parse(device))
 
     def memory_allocated(self, device: Optional[DeviceLike] = None) -> int:
-        return int(torch.npu.memory_allocated(self._parse(device)))
+        return int(self._npu().memory_allocated(self._parse(device)))
 
     def memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
-        return int(torch.npu.memory_reserved(self._parse(device)))
+        return int(self._npu().memory_reserved(self._parse(device)))
 
     def max_memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
-        return int(torch.npu.max_memory_reserved(self._parse(device)))
+        return int(self._npu().max_memory_reserved(self._parse(device)))
 
     def reset_peak_memory_stats(self, device: Optional[DeviceLike] = None) -> None:
-        torch.npu.reset_peak_memory_stats(self._parse(device))
+        self._npu().reset_peak_memory_stats(self._parse(device))
 
     def empty_cache(self) -> None:
-        torch.npu.empty_cache()
+        self._npu().empty_cache()
 
     # --- 流、事件与同步 ---
     def create_stream(self, **kwargs: Any) -> DeviceStream:
-        return torch.npu.Stream(**kwargs)
+        return self._npu().Stream(**kwargs)
 
     def stream(self, stream: Optional[DeviceStream]) -> ContextManager[None]:
-        return torch.npu.stream(stream)
+        return self._npu().stream(stream)
 
     def current_stream(self, device_id: Optional[int] = None) -> DeviceStream:
-        return torch.npu.current_stream(device_id)
+        return self._npu().current_stream(device_id)
 
     def create_event(self, **kwargs: Any) -> DeviceEvent:
-        return torch.npu.Event(**kwargs)
+        return self._npu().Event(**kwargs)
 
     def synchronize(self, device: Optional[DeviceLike] = None) -> None:
-        torch.npu.synchronize(self._parse(device))
+        self._npu().synchronize(self._parse(device))
 
     # --- 随机数状态 ---
     def manual_seed_all(self, seed: int) -> None:
-        torch.npu.manual_seed_all(seed)
+        self._npu().manual_seed_all(seed)
+
+    # --- 内部辅助方法 ---
+    @staticmethod
+    def _npu() -> Any:
+        """按需懒加载 ``torch_npu`` 并返回 ``torch.npu`` 模块。
+
+        设计初衷：仅在真正访问 NPU 设备/显存/流/图接口时触发一次导入，避免仅构造运行时或读取
+        ``device_type`` / ``dist_backend`` / ``visible_devices_env`` 等纯元数据时提前加载
+        ``torch_npu`` 与 CANN 动态库，也避免早于 ``ASCEND_RT_VISIBLE_DEVICES`` 设置时机导入。
+        """
+        if not hasattr(torch, "npu"):
+            importlib.import_module("torch_npu")
+        return torch.npu

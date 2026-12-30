@@ -62,7 +62,12 @@ class PinnedH2DBatchCopier:
             return
         runtime: HardwareBackendRuntime = get_runtime()
         stream: DeviceStream = runtime.current_stream()
-        if cls._native_batch_available and hasattr(stream, "cuda_stream") and stream.cuda_stream == 0:
+        if (
+            cls._native_batch_available
+            and runtime.device_type == "cuda"
+            and hasattr(stream, "cuda_stream")
+            and stream.cuda_stream == 0
+        ):
             # 原生 API 不接受 legacy 默认流；上传流先等待当前流，提交后再交回依赖。
             upload_stream: DeviceStream = cls._get_upload_stream(stream.device)
             upload_stream.wait_stream(stream)
@@ -96,7 +101,7 @@ class PinnedH2DBatchCopier:
         cls, dst_gpu_tensors: List[torch.Tensor], src_pinned_tensors: List[torch.Tensor], stream: DeviceStream
     ) -> bool:
         """尝试原生批量提交；接口准备或提交失败时禁用该路径，让调用方回退到 copy_。"""
-        if not hasattr(stream, "cuda_stream"):
+        if get_runtime().device_type != "cuda" or not hasattr(stream, "cuda_stream"):
             cls._native_batch_available = False
             return False
         try:
