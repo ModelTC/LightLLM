@@ -315,4 +315,92 @@ class AscendBackend(HardwareBackend): ...
 - **Trade-offs.** Accept modest boilerplate duplication across non-CUDA hardware backends (`runtime.py`, `graph.py`, capability probing) in exchange for clean hardware isolation and independent evolution, while avoiding pointless full duplication for hardware that is genuinely CUDA-drop-in compatible.
 - **Exceptions.** Only hardware backends that are **fully CUDA-compatible** may inherit from the `cuda` backend classes for minor adjustments; all other backends must remain strictly decoupled from `cuda` and from one another.
 
-<!-- Add further cases using the format “### S-11. …” -->
+### S-11. Prefer separate concrete classes selected at the creation boundary over shared intermediate bases and type-string `if/else`
+
+- **Signals.** Look for any of the following when adding a new implementation variant under an existing abstraction (such as a new storage encoding, data layout or strategy variant for a state or module).
+  - Turning an existing concrete class into a hollow subclass and extracting a shared intermediate base class solely to reuse boilerplate while mixing variant differences inside that parent.
+  - Adding a type/format string field (such as `kv_format`, `layout_type` or `variant`) to configs, states or objects and branching with `if format == ... else ...` across layout calculations, validation, factories and downstream callers.
+  - Translating external arguments into an internal format string and threading it down the call stack instead of instantiating distinct concrete classes once at the boundary.
+- **Problem.** Combining variants with different internal structures or evolution paths via a shared intermediate base and string `if/else` branches intrudes on stable legacy code (violating `S-04`) and turns a one-time creation decision into scattered branches across the codebase, forcing every new variant to edit the shared parent and every branch site.
+- **Recommendation.** Generalize the principle behind `S-05` and `S-10` from backends to states, configs and other multi-variant abstractions.
+  1. **Use parallel standalone classes.** Give variants with distinct layouts or encoding rules separate `*Config` / `*State` (or concrete) classes inheriting directly from the top-level category base (such as `FullAttentionState` or `BoundedAttentionState`), without an intermediate base class and with minimal or zero edits to existing implementations.
+  2. **Make the choice once at the creation boundary.** Select and instantiate the concrete class at the factory/config entry point, dispatch factories by `isinstance(config, ...)`, and let downstream code rely on concrete types and shared interfaces rather than passing intermediate format strings for `if/else`.
+  3. **Reuse shared logic through stateless pure functions.** Extract truly common transfer, helper or view logic into stateless functions or pure data structures instead of coupling state classes through inheritance.
+
+```python
+# Avoid extracting a shared intermediate base and branching on a format string across the call stack.
+@dataclass(frozen=True)
+class PackedCacheConfig:
+    format: str = "format_a"
+
+    @property
+    def entry_bytes(self) -> int:
+        if self.format == "format_b":
+            return ...
+        return ...
+
+
+class FormatAState(PackedCacheConfigBaseState):
+    pass
+
+
+class FormatBState(PackedCacheConfigBaseState):
+    pass
+
+
+# Prefer parallel standalone classes inheriting directly from the top-level base, dispatched by type at creation.
+class FormatAState(CategoryBaseState): ...
+class FormatBState(CategoryBaseState): ...
+
+
+def create_state(config: FormatAConfig | FormatBConfig, ...) -> FormatAState | FormatBState:
+    if isinstance(config, FormatAConfig):
+        return FormatAState(config=config, ...)
+    if isinstance(config, FormatBConfig):
+        return FormatBState(config=config, ...)
+    raise TypeError(f"unsupported config: {type(config).__name__}")
+```
+
+- **Trade-offs.** **Allow modest boilerplate duplication across parallel standalone classes** in exchange for zero intrusion on existing variants, no format-string `if/else` sprawl, and self-contained files that can evolve independently.
+- **Exceptions.** When variants differ only in scalar hyperparameters (such as window size, group size or ratio) without changing internal layout or core behavior, keep them as fields on the same class instead of splitting classes.
+
+### S-12. Avoid special-casing model-specific magic values in shared modules; derive behavior from orthogonal config attributes
+
+- **Signals.** Look for any of the following in shared backends, state managers, schedulers or cross-model modules.
+  - Using a specific numeric value of one parameter as a proxy for a separate, orthogonal capability or policy (e.g., `if config.compress_ratio == 128:` to mean “full compressed history without TopK”, or `head_dim == 512` / `num_heads == 64` to detect a particular model branch).
+  - Hardcoding one current model's concrete numbers (such as `// 128`, `+ 128`, or `in (0, 4, 128)`) inside capacity checks, buffer budgets, metadata builders or tiling formulas instead of deriving them from config fields like `window_size`, `compress_ratio` and `index_topk`.
+  - Reaching from a generic backend into model-specific fields named after magic values (such as `infer_state.dsv4_c128_indices`), baking one model's coincidental configuration into shared code.
+- **Problem.** Such special cases rely on an accidental correlation in a single model and implicitly couple orthogonal dimensions. As soon as a new model changes the window size, introduces a different compression ratio (such as C1/C2/C64), or toggles TopK at the same ratio, hardcoded checks break or silently take the wrong path.
+- **Recommendation**
+  1. **Model orthogonal capabilities explicitly.** Represent independent knobs as first-class config fields or derived semantic properties (such as `window_size`, `compress_ratio`, `index_topk`, `has_compressed_cache` and `use_shared_compressed_indices`). Let each model populate the config at construction time, and have shared layers branch only on semantic attributes rather than magic numbers.
+  2. **Parameterize budgets and formulas by config variables.** Compute capacity checks, index widths and tile limits from `window_size`, `compress_ratio`, `index_topk`, etc., so new parameter combinations work without code changes.
+  3. **Keep model-specific lookup behind an abstract interface.** When underlying metadata construction differs by model, have the shared layer call an abstract method (such as `infer_state.get_shared_lengths(config.compress_ratio)`) instead of indexing model- and ratio-specific attributes directly.
+
+```python
+# Avoid special-casing a magic value (128) in a shared backend to infer both TopK policy and buffer budgets.
+if att_config.compress_ratio == 128:
+    entries = max(1, build_info.max_seq_len // 128)
+    if align64(entries) + 128 > staged_capacity:
+        raise NotImplementedError(...)
+    shared = infer_state.dsv4_swa_lengths + infer_state.dsv4_c128_lengths
+
+
+# Prefer driving shared logic and budgets from orthogonal config fields and semantic properties.
+if att_config.has_compressed_cache:
+    entries = max(1, build_info.max_seq_len // att_config.compress_ratio)
+    if att_config.index_topk is not None:
+        entries = min(entries, att_config.index_topk)
+    if align64(entries) + att_config.window_size > staged_capacity:
+        raise NotImplementedError(...)
+
+shared = (
+    infer_state.get_shared_lengths(att_config.compress_ratio)
+    if att_config.use_shared_compressed_indices
+    else None
+)
+```
+
+- **Trade-offs.** Adding a few explicit orthogonal fields or read-only properties on configs eliminates magic-number coupling in shared modules and keeps them naturally extensible across new models and parameter combinations.
+- **Exceptions.** Genuine hardware or fused-kernel constraints (such as TensorCore tile alignment or a fixed head dimension required by a specific kernel) should still be validated and rejected explicitly at admission time (`__post_init__` or `check_att_config_supported`), without using those constants as proxies for unrelated policies.
+
+<!-- Add further cases using the format “### S-13. …” -->

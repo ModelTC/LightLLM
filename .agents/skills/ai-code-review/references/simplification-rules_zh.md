@@ -315,4 +315,92 @@ class AscendBackend(HardwareBackend): ...
 - **允许的权衡**：接受不同非 CUDA 兼容硬件之间保留适度的模板代码重复（如 `runtime.py`、`graph.py` 与能力探测框架），换取清晰的硬件边界与独立演进能力；同时对真正完全兼容 CUDA 的硬件免去整套 CUDA 封装的机械复制。
 - **例外情况**：仅**完全兼容 CUDA 的硬件**允许继承 `cuda` 后端类做小幅修改，其他任何硬件后端均禁止继承 `cuda` 或相互继承。
 
-<!-- 在此按 “### S-11：...” 格式继续添加简化规则 -->
+### S-11：多变体场景优先用独立类在创建边界定型，避免抽公共中间类与透传类型字符串做 `if/else`
+
+- **识别信号**：为一个既有抽象新增不同实现变体（例如同一 State/模块下新增新的存储编码、数据布局或策略变体）时，出现以下任一模式：
+  - 为了复用样板代码，把原有具体类改成空壳子类并向上抽出一层公共中间类，把多个变体的差异塞进同一父类里；
+  - 在 Config、State 或模块对象中新增类型/格式字符串字段（如 `kv_format`、`layout_type`、`variant`），并在布局计算、校验、工厂与下游调用链里反复写 `if format == ... else ...`；
+  - 在创建边界把外部参数转译成一套内部格式字符串后层层透传，而不是直接实例化不同的具体类。
+- **常见过度设计 / 问题**：用“公共中间类 + 类型字符串 `if/else`”强行合并内部结构或演进节奏不同的变体，既会侵入原本稳定的老实现、放大回归面（违背 `S-04`），又会把本可在创建期一次性确定的类型差异泄漏为全链路的分支判断，导致后续每加一种变体都要回头修改父类和所有 `if/else` 分支。
+- **推荐处置方案**（与 `S-05`、`S-10` 思想一脉相承，从 Backend 推广至 State、Config 等多变体模块）：
+  1. **平行拆分为独立具体类**：内部结构或编码规则不同的变体，各自独立成 `*Config` / `*State`（或具体实现类）并直接继承顶层类别基类（如 `FullAttentionState`、`BoundedAttentionState`），不抽公共中间父类，尽量保持老实现零改动；
+  2. **选择只发生在创建边界**：在工厂或配置构建入口一次性根据参数决定实例化哪个具体类，工厂按 `isinstance(config, ...)` 分发；后续链路依靠对象类型与统一契约运行，不透传中间格式字符串做 `if/else`；
+  3. **共性靠无状态纯函数复用**：可复用的底层搬运、校验或视图逻辑抽为无状态函数/纯数据结构显式调用，而不是通过继承层次强行合并状态类。
+
+```python
+# 避免：抽公共中间类并靠类型字符串在父类与调用链中反复 if/else
+@dataclass(frozen=True)
+class PackedCacheConfig:
+    format: str = "format_a"
+
+    @property
+    def entry_bytes(self) -> int:
+        if self.format == "format_b":
+            return ...
+        return ...
+
+
+class FormatAState(PackedCacheConfigBaseState):
+    pass
+
+
+class FormatBState(PackedCacheConfigBaseState):
+    pass
+
+
+# 推荐：各变体独立成类并直接继承顶层基类，在创建边界按类型分发，消除中间字符串 if/else
+class FormatAState(CategoryBaseState): ...
+class FormatBState(CategoryBaseState): ...
+
+
+def create_state(config: FormatAConfig | FormatBConfig, ...) -> FormatAState | FormatBState:
+    if isinstance(config, FormatAConfig):
+        return FormatAState(config=config, ...)
+    if isinstance(config, FormatBConfig):
+        return FormatBState(config=config, ...)
+    raise TypeError(f"unsupported config: {type(config).__name__}")
+```
+
+- **允许的权衡**：**容忍平行独立类之间保留适度的样板代码重复**，优先换取老路径零侵入、消除全链路 `if/else` 污染，以及各变体单文件自包含、可独立演进。
+- **例外情况**：变体间仅改变标量超参（如窗口长度、分组大小、压缩比）而不改变内部结构、存储布局或核心逻辑时，保留为同一类的配置字段，无需拆类。
+
+### S-12：通用模块禁止用特定模型的魔数/巧合值特判行为，须由正交的语义配置属性推导
+
+- **识别信号**：在通用后端、状态管理、调度器或跨模型复用的模块中，出现以下任一模式：
+  - 用某个参数的特定魔数反推另一项原本正交的能力或策略（例如写 `if config.compress_ratio == 128:` 表示“全量读取、不走 TopK”，或用 `head_dim == 512`、`num_heads == 64` 暗指某种特定模型分支）；
+  - 在容量校验、缓冲预算、步级元数据或分块计算中硬编码某款当前模型的具体数值（如写死 `// 128`、`+ 128`、`in (0, 4, 128)`），而不是由 `window_size`、`compress_ratio`、`index_topk` 等配置变量推导；
+  - 通用后端直接按带魔数后缀的模型私有字段分支（如直接读取 `infer_state.dsv4_c128_indices`），把特定模型的配置巧合写死进公共层。
+- **常见过度设计 / 问题**：这类特判依赖的是“当前某款模型刚好满足该数值组合”的偶然巧合，把两个本来正交的维度隐式耦合在一起。一旦新模型调整了窗口大小、换了压缩倍率（如 C1/C2/C64），或在同一压缩倍率下改变是否启用 TopK，所有魔数特判都会失效或静默走错路径，扩展性极差。
+- **推荐处置方案**：
+  1. **正交能力显式建模**：将独立的策略/能力作为 Config 的一等字段或派生语义属性表达（例如将 `index_topk`、`window_size`、`compress_ratio` 分开定义，并提供 `has_compressed_cache`、`use_shared_compressed_indices` 等语义属性），由各模型在构造 Config 时显式声明，通用层只读语义属性而非判断魔数；
+  2. **预算与逻辑由配置变量参数化**：容量检查、索引宽度与分块公式统一基于 `window_size`、`compress_ratio`、`index_topk` 等配置变量计算，不把某款模型的具体值写死在条件或算式里；
+  3. **模型特化收口到模型侧接口**：若底层元数据构造确实因模型而异，通用层只调用抽象接口方法（如 `infer_state.get_shared_lengths(config.compress_ratio)`），把模型侧的差异留在模型实现内部。
+
+```python
+# 避免：在通用后端用特定模型的魔数 128 特判策略和预算，把“是否 TopK”与“压缩倍率 == 128”隐式绑死
+if att_config.compress_ratio == 128:
+    entries = max(1, build_info.max_seq_len // 128)
+    if align64(entries) + 128 > staged_capacity:
+        raise NotImplementedError(...)
+    shared = infer_state.dsv4_swa_lengths + infer_state.dsv4_c128_lengths
+
+
+# 推荐：用正交的语义配置字段（window_size / compress_ratio / index_topk）与派生属性驱动通用逻辑
+if att_config.has_compressed_cache:
+    entries = max(1, build_info.max_seq_len // att_config.compress_ratio)
+    if att_config.index_topk is not None:
+        entries = min(entries, att_config.index_topk)
+    if align64(entries) + att_config.window_size > staged_capacity:
+        raise NotImplementedError(...)
+
+shared = (
+    infer_state.get_shared_lengths(att_config.compress_ratio)
+    if att_config.use_shared_compressed_indices
+    else None
+)
+```
+
+- **允许的权衡**：在 Config 上增加少量语义清晰的正交字段或只读属性，换取通用模块彻底摆脱具体模型魔数、天然适配任意参数组合与新模型演进。
+- **例外情况**：底层硬件指令或固定融合算子本身存在物理/编译期硬约束时（如 MMA/TensorCore 瓦片对齐、特定融合 kernel 仅支持固定 head dim），可在该算子的准入校验（`__post_init__` 或 `check_att_config_supported`）中明确拦截并报错，但不应把该数值当成其他正交策略的判断条件。
+
+<!-- 在此按 “### S-13：...” 格式继续添加简化规则 -->
