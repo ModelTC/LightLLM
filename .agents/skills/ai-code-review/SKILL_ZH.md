@@ -91,6 +91,11 @@ description: >-
 
 - **改动自身潜在 Bug**：逻辑错误、边界条件缺失、空值/异常处理不当、并发竞态/死锁/锁归属错误、资源或引用计数泄漏、dtype/shape/索引溢出及数值异常等。
 - **对周边模块的负面影响**：是否破坏了调用方或被调用方的接口与语义契约、共享状态/配置/元数据副作用、跨模块假设变化，以及未同步适配的相关分支或路径。
+- **新增 Attention Backend 专项核查**（涉及 `lightllm/common/attention/backend/` 时必查）：
+  1. **ROCm 与设备能力隔离**：使用 `torch.cuda.get_device_capability()` 判断 NVIDIA 架构（如 SM90 Hopper）时，必须同步检查 `torch.version.hip is None` 与 `torch.cuda.is_available()`；
+  2. **第三方算子新参数签名探针**：依赖新版 `sgl_kernel` / `flash_mla` / `flashinfer` 特定参数（如 FA3 `only_qv`）时，须在 `check_runtime_available` 显式校验签名并抛 `NotImplementedError`，避免旧镜像运行期才崩溃；
+  3. **有界 scratch/staging 预算静态校验**：带固定大小临时区的后端须在 `check_att_config_supported` 中结合 `build_info.max_seq_len` 静态核验最宽单行不超预算，不得留到超长请求运行期触发 `assert` 崩溃；
+  4. **`forward(..., out=out)` 原地写入契约**：确认结果真实原地写入调用方传入的 `out`（包含切片或非连续视图），不能只返回新张量而忽略 `out`。
 
 #### 级别划分
 

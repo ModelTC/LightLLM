@@ -224,4 +224,92 @@ def _call(self, method: str, *args):
 - **Trade-offs.** Terminating the current process on an intra-node RPyC failure trades local self-healing for a simple call path free of hidden corrupted state.
 - **Exceptions.** (1) Cross-node RPCs or untrusted external network boundaries; (2) Normal business return values or capacity-protection signals (such as `("busy", (503, msg))` / `ServerBusyError` when `/dev/shm` is full, cache misses or expired write leases), which are still handled per their business contract.
 
-<!-- Add further cases using the format “### S-08. …” -->
+### S-08. Split attention states by encoding scheme and inherit directly from the category base class
+
+- **Signals.** Look for any of the following when adding a new KV encoding or quantization scheme (such as NVFP4 or a new FP8 variant) under `lightllm/common/attention/state/`.
+  - Turning an existing concrete state into a hollow subclass and extracting a shared intermediate base class (such as `PackedSlidingWindowState` or `PackedSlidingWindowConfig`) to host multiple encodings.
+  - Adding a `kv_format: str` field to an existing `*Config` or `*State` and branching with `if self.kv_format == ... else ...` across byte-layout properties, alignment, `__post_init__` and `get_state_type`.
+  - Dispatching in `create_*_state` on a string attribute (such as `config.kv_format`) instead of the config class itself, or querying `att_state_manager.get_state` by the newly extracted intermediate state base.
+- **Problem.** Different KV encodings have distinct quantization groups, scale layouts, alignment rules and evolution paths. Injecting a new encoding into an existing state or forcing a shared intermediate base intrudes on verified legacy paths (violating `S-04`), spreads format `if/else` branches throughout the state layer and hurts single-file readability.
+- **Recommendation.** Mirror `S-05` and follow existing state implementations such as `packed_mla/fp8_e8m0_packed_mla_state.py`, `qsa/fp8_per_head_state.py`, `sliding_window/nvfp4_swa_state.py` and `compressed_att/nvfp4_compressed_att_state.py`.
+  1. **Use standalone classes inheriting directly from the category base.** Give each encoding its own `*Config` and `*State` module inheriting directly from `FullAttentionState` or `BoundedAttentionState`, with no intermediate state base class and minimal or zero edits to existing state files.
+  2. **Dispatch factories by type and query by category base.** Dispatch in `create_*_state` via `isinstance(config, ...)`. In `infer_struct`, call `att_state_manager.get_state(...)` with `state_class=FullAttentionState` or `BoundedAttentionState` plus `state_type_filter`.
+  3. **Share only stateless transfer helpers and pure data views.** Reuse stateless Triton transfer functions (such as `transfer_packed_pages` and `copy_swa_window`) and pure view dataclasses (such as `CompressedAttentionLayerView`), rather than sharing state logic via inheritance.
+
+```python
+# Avoid extracting a shared intermediate base and branching on a kv_format string.
+@dataclass(frozen=True)
+class PackedSlidingWindowConfig:
+    kv_format: str = "fp8_group64_e8m0"
+
+    @property
+    def kv_data_bytes(self) -> int:
+        if self.kv_format == "nvfp4_block16":
+            return (self.kv_dim - self.rope_dim) // 2 + self.rope_dim * 2
+        return self.kv_dim + self.rope_dim
+
+
+class FP8E8M0SlidingWindowState(PackedSlidingWindowState):
+    pass
+
+
+class NVFP4SlidingWindowState(PackedSlidingWindowState):
+    pass
+
+
+# Prefer standalone Config/State classes inheriting directly from BoundedAttentionState with type dispatch.
+class FP8E8M0SlidingWindowState(BoundedAttentionState): ...
+class NVFP4SlidingWindowState(BoundedAttentionState): ...
+
+
+def create_sliding_window_state(
+    config: FP8E8M0SlidingWindowConfig | NVFP4SlidingWindowConfig,
+    request_capacity: int,
+    mtp_step: int = 0,
+    device: str | torch.device = "cuda",
+) -> FP8E8M0SlidingWindowState | NVFP4SlidingWindowState:
+    if isinstance(config, FP8E8M0SlidingWindowConfig):
+        return FP8E8M0SlidingWindowState(
+            config=config, request_capacity=request_capacity, mtp_step=mtp_step, device=device
+        )
+    if isinstance(config, NVFP4SlidingWindowConfig):
+        return NVFP4SlidingWindowState(
+            config=config, request_capacity=request_capacity, mtp_step=mtp_step, device=device
+        )
+    raise TypeError(f"unsupported sliding window config: {type(config).__name__}")
+```
+
+- **Trade-offs.** **Allow modest boilerplate duplication across standalone state files** (such as page-pool setup and CPU/DP/PD transfer wrappers) in exchange for zero intrusion on existing encodings, no format `if/else` sprawl and self-contained files.
+- **Exceptions.** When a variant only changes scalar parameters (such as `window_size`, `compress_ratio` or `group_size`) without changing the encoding layout, keep it as a field on the same Config/State rather than splitting classes.
+
+### S-09. Avoid redundant intermediate format strings and scheme-specific boolean flags
+
+- **Signals.** Look for either of the following when adding a new quantization or encoding path.
+  - Translating CLI arguments (such as `args.llm_kv_type`) into an extra internal string (such as `kv_format = "fp8_group64_e8m0" | "nvfp4_block16"`) via a helper mapper (e.g., `dsv4_kv_format`), storing it in multiple configs and branching with `if kv_format == ...` down the call stack.
+  - Using a boolean named after one concrete scheme (such as `nvfp4 = False` or `NVFP4: tl.constexpr = False`) in layer inference or Triton kernels to switch between encoding paths.
+- **Problem.**
+  1. Intermediate format strings leak a one-time creation decision into every downstream module, adding an unnecessary translation layer and fragile string comparisons.
+  2. A boolean named after one scheme has ambiguous semantics (`nvfp4=False` does not tell the reader whether the path is FP8, BF16 or unquantized—especially misleading on non-quantized paths like an indexer) and breaks signatures as soon as a third scheme is added.
+- **Recommendation**
+  1. **Select concrete classes at the creation boundary.** Validate `args.llm_kv_type` once at config/state/att-config creation time and instantiate concrete classes (such as `NVFP4DSV4AttentionConfig`, `NVFP4CxSWAAttConfig` and `NVFP4SlidingWindowState`), eliminating intermediate `kv_format` strings and mapper helpers.
+  2. **Use an explicit extensible mode parameter at the kernel boundary.** When a fused kernel or op entry needs to select among multiple write quantization modes, pass a self-describing literal/mode parameter (such as `kv_quant_mode: Literal["none", "fp8", "nvfp4"]` or `KV_QUANT_MODE: tl.constexpr = "fp8"`) instead of a scheme-specific boolean flag.
+
+```python
+# Avoid mapping to an intermediate kv_format string and passing a concrete-scheme boolean to kernels.
+nvfp4 = False
+if not is_in_indexer:
+    nvfp4 = compressed.config.kv_format == "nvfp4_block16"
+_compress_norm_rope_pack_kernel[(token_num,)](..., NVFP4=nvfp4)
+
+
+# Prefer distinguishing concrete state classes and passing an explicit, extensible kv_quant_mode.
+kv_quant_mode = "none"
+if not is_in_indexer:
+    kv_quant_mode = "nvfp4" if isinstance(compressed, NVFP4CompressedAttentionState) else "fp8"
+_compress_norm_rope_pack_kernel[(token_num,)](..., KV_QUANT_MODE=kv_quant_mode)
+```
+
+- **Trade-offs.** Performing one explicit dispatch at creation boundaries and fused-kernel entries trades a small branch at the edge for zero intermediate string plumbing and clear, extensible kernel signatures.
+- **Exceptions.** Genuine binary toggles whose `True`/`False` meanings are inherently self-contained (such as `causal: bool`, `has_sinks: bool`, `is_prefill: bool` or `write: bool`) should remain `bool`.
+
+<!-- Add further cases using the format “### S-10. …” -->

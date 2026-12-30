@@ -224,4 +224,92 @@ def _call(self, method: str, *args):
 - **允许的权衡**：一旦同节点 RPyC 调用失败即终止当前进程，换取极简、无隐藏损坏状态的调用链路，不做局部自愈。
 - **例外情况**：① 跨节点或外部不可信网络边界的 RPC；② 正常业务返回值或容量保护信号（如 `/dev/shm` 已满时服务端返回的 `("busy", (503, msg))` / `ServerBusyError`、缓存未命中、写租约 `expired` 等），仍按业务契约处理。
 
-<!-- 在此按 “### S-08：...” 格式继续添加简化规则 -->
+### S-08：Attention State 按编码方案拆分为独立类并直接继承基类，禁止抽公共中间类或靠格式字符串 `if/else`
+
+- **识别信号**：在 `lightllm/common/attention/state/` 下新增 KV 编码/量化方案（如 NVFP4、FP8 变体）时出现以下任一模式：
+  - 将原有具体 State 改写成空壳子类，并向上抽出一层公共中间类（如 `PackedSlidingWindowState` / `PackedSlidingWindowConfig`）承载多种编码；
+  - 在原有 `*Config` / `*State` 中新增 `kv_format: str` 字段，并在字节布局计算、对齐、`__post_init__`、`get_state_type` 等处反复写 `if self.kv_format == ... else ...`；
+  - `create_*_state` 工厂函数依据字符串字段（如 `config.kv_format`）而非配置类本身分发，`infer_struct` 依赖新抽的公共中间 State 类查询状态。
+- **常见过度设计 / 问题**：不同 KV 编码在量化分组、scale 排布、行对齐与演进节奏上差异很大；把新编码塞进既有 State 或强抽公共中间类，既会侵入已验证的老路径、放大回归面（违背 `S-04`），又会在整个 State 层引入大量 `kv_format` 条件分支，降低单文件可读性。
+- **推荐处置方案**：与 `S-05` 对称，对齐 `packed_mla/fp8_e8m0_packed_mla_state.py`、`qsa/fp8_per_head_state.py`、`sliding_window/nvfp4_swa_state.py` 与 `compressed_att/nvfp4_compressed_att_state.py` 的仓库既有结构：
+  1. **每种编码独立成类、直接继承类别基类**：新增编码对应独立的 `*Config` 与 `*State` 文件，直接继承 `FullAttentionState` 或 `BoundedAttentionState`，不抽公共中间 State 基类，尽量保持原有编码 State 文件不动；
+  2. **工厂按类型分发、查询用类别基类**：`create_*_state` 通过 `isinstance(config, ...)` 分发具体 State 类；`infer_struct` 调用 `att_state_manager.get_state(...)` 时传入 `state_class=FullAttentionState` 或 `BoundedAttentionState` 配合 `state_type_filter`；
+  3. **仅复用无状态搬运函数与纯数据结构**：页面/窗口搬运 Triton kernel（如 `transfer_packed_pages`、`copy_swa_window`）与只读层视图（如 `CompressedAttentionLayerView`）可共享，不通过继承链复用状态逻辑。
+
+```python
+# 避免：抽出公共中间类并在 Config/State 内用 kv_format 字符串反复 if/else
+@dataclass(frozen=True)
+class PackedSlidingWindowConfig:
+    kv_format: str = "fp8_group64_e8m0"
+
+    @property
+    def kv_data_bytes(self) -> int:
+        if self.kv_format == "nvfp4_block16":
+            return (self.kv_dim - self.rope_dim) // 2 + self.rope_dim * 2
+        return self.kv_dim + self.rope_dim
+
+
+class FP8E8M0SlidingWindowState(PackedSlidingWindowState):
+    pass
+
+
+class NVFP4SlidingWindowState(PackedSlidingWindowState):
+    pass
+
+
+# 推荐：各自独立 Config/State 直接继承 BoundedAttentionState，工厂按 isinstance 分发
+class FP8E8M0SlidingWindowState(BoundedAttentionState): ...
+class NVFP4SlidingWindowState(BoundedAttentionState): ...
+
+
+def create_sliding_window_state(
+    config: FP8E8M0SlidingWindowConfig | NVFP4SlidingWindowConfig,
+    request_capacity: int,
+    mtp_step: int = 0,
+    device: str | torch.device = "cuda",
+) -> FP8E8M0SlidingWindowState | NVFP4SlidingWindowState:
+    if isinstance(config, FP8E8M0SlidingWindowConfig):
+        return FP8E8M0SlidingWindowState(
+            config=config, request_capacity=request_capacity, mtp_step=mtp_step, device=device
+        )
+    if isinstance(config, NVFP4SlidingWindowConfig):
+        return NVFP4SlidingWindowState(
+            config=config, request_capacity=request_capacity, mtp_step=mtp_step, device=device
+        )
+    raise TypeError(f"unsupported sliding window config: {type(config).__name__}")
+```
+
+- **允许的权衡**：**容忍独立 State 文件之间保留适度的模板代码重复**（如页池初始化、CPU/DP/PD 传输包装方法），优先换取老编码零侵入、无格式 `if/else` 污染与单文件自包含。
+- **例外情况**：仅改变标量超参（如 `window_size`、`compress_ratio`、`group_size`）而不改变编码结构与存储布局时，保留为同一 Config/State 的字段，不拆类。
+
+### S-09：消除冗余中间格式字符串与具体方案布尔开关（边界选类、算子用显式模式参数）
+
+- **识别信号**：新增量化/编码路径时出现以下任一模式：
+  - 将启动参数（如 `args.llm_kv_type`）再映射成一套内部字符串（如 `kv_format = "fp8_group64_e8m0" | "nvfp4_block16"`），通过辅助转换函数（如 `dsv4_kv_format`）塞进多层配置并沿整条调用链反复 `if kv_format == ...`；
+  - 在层推理或 Triton kernel 中以某一种具体方案名作为布尔开关（如 `nvfp4 = False`、`NVFP4: tl.constexpr = False`），靠 `True`/`False` 区分新旧路径。
+- **常见过度设计 / 问题**：
+  1. 冗余的中间格式字符串把一次性的创建期决策泄漏到所有下游模块，既增加额外映射层，又迫使各处做脆弱的字符串比对；
+  2. 以单个方案名命名的布尔开关语义含糊（例如 `nvfp4=False` 无法表达“实际是 FP8 还是不量化/BF16”，在 indexer 等不量化路径上传 `nvfp4=False` 尤为误导），且未来接入第三种量化方案时必须破坏接口签名。
+- **推荐处置方案**：
+  1. **创建边界直接选类**：只在模型配置/State/AttConfig 的创建边界校验一次 `args.llm_kv_type` 并实例化对应的具体类（如 `NVFP4DSV4AttentionConfig`、`NVFP4CxSWAAttConfig`、`NVFP4SlidingWindowState`），删除中间 `kv_format` 字符串及转换函数；
+  2. **算子层改用可扩展的模式参数**：当融合 kernel 或算子入口确实需要区分多种写入量化模式时，使用语义自解释的枚举/字面量模式参数（如 `kv_quant_mode: Literal["none", "fp8", "nvfp4"]`、`KV_QUANT_MODE: tl.constexpr = "fp8"`），替代具体方案布尔标志。
+
+```python
+# 避免：先映射中间字符串 kv_format，再把具体方案名做成布尔开关传给 kernel
+nvfp4 = False
+if not is_in_indexer:
+    nvfp4 = compressed.config.kv_format == "nvfp4_block16"
+_compress_norm_rope_pack_kernel[(token_num,)](..., NVFP4=nvfp4)
+
+
+# 推荐：运行期通过具体 State 类型区分，kernel 使用显式可扩展的 kv_quant_mode
+kv_quant_mode = "none"
+if not is_in_indexer:
+    kv_quant_mode = "nvfp4" if isinstance(compressed, NVFP4CompressedAttentionState) else "fp8"
+_compress_norm_rope_pack_kernel[(token_num,)](..., KV_QUANT_MODE=kv_quant_mode)
+```
+
+- **允许的权衡**：在最外层创建工厂与融合算子入口保留一次显式分发，换取中间链路零字符串透传与算子参数语义清晰可扩展。
+- **例外情况**：二元开关本身描述的就是天然互斥的真/假语义（如 `causal: bool`、`has_sinks: bool`、`is_prefill: bool`、`write: bool`），应继续使用 `bool`，不要强行改成字符串模式。
+
+<!-- 在此按 “### S-10：...” 格式继续添加简化规则 -->
