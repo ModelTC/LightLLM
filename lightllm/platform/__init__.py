@@ -30,34 +30,19 @@ from lightllm.platform.ops import OpDispatcher, platform_op
 from lightllm.utils.envs_utils import get_env_hardware_platform
 
 
-def get_hardware_backend_cls() -> type[HardwareBackend]:
-    """按 ``LIGHTLLM_HARDWARE_PLATFORM`` 解析对应的 ``HardwareBackend`` 子类，不触发设备可用性探测。
-
-    设计初衷：供 ``get_hardware_backend()`` 以及 ``fork`` 多进程启动前需要查询 ``visible_devices_env``
-    或 ``device_count()`` 的工具（如离线算子调优）使用，避免在 ``fork`` 前初始化 CUDA/设备驱动上下文。
-    """
-    platform_name: str = get_env_hardware_platform()
-    return _resolve_backend_cls(platform_name=platform_name)
-
-
 @lru_cache(maxsize=1)
 def get_hardware_backend() -> HardwareBackend:
-    """获取当前进程唯一激活的 ``HardwareBackend`` 实例（启动期初始化一次并缓存）。
+    """获取当前进程唯一激活的 ``HardwareBackend`` 单例实例（按需构造并缓存，不触发设备可用性探测）。
 
     设计初衷：
-    - 使用 ``@lru_cache(maxsize=1)`` 保证进程内单例且避免维护模块级可变全局状态，
-      同时在初始化异常（例如硬件不可用）时不缓存失败结果；
-    - 初始化按两步执行：按 ``LIGHTLLM_HARDWARE_PLATFORM`` 按需导入后端类 -> 构造后端并校验设备可用性。
+    - 使用 ``@lru_cache(maxsize=1)`` 保证进程内单例且避免维护模块级可变全局状态；
+    - 仅按 ``LIGHTLLM_HARDWARE_PLATFORM`` 显式按需导入并构造后端实例，不在获取单例时提前调用
+      ``is_available()``，既兼容纯 CPU / 无卡环境下调用 ``get_runtime().is_available()``，也保证
+      ``fork`` 多进程启动前读取 ``visible_devices_env`` / ``device_count()`` 不污染设备驱动上下文。
     """
-    # 1. 按 LIGHTLLM_HARDWARE_PLATFORM 显式按需导入对应硬件后端类
-    backend_cls: type[HardwareBackend] = get_hardware_backend_cls()
-
-    # 2. 构造后端并校验设备可用性（硬件不可用时快速失败）
-    backend: HardwareBackend = backend_cls()
-    if not backend.runtime.is_available():
-        raise RuntimeError(f"Hardware backend {backend_cls.__name__} is not available.")
-
-    return backend
+    platform_name: str = get_env_hardware_platform()
+    backend_cls: type[HardwareBackend] = _resolve_backend_cls(platform_name=platform_name)
+    return backend_cls()
 
 
 # --- 高频快捷入口：提供快速简洁的 backend / runtime 常用操作封装 ---
@@ -138,7 +123,6 @@ __all__ = [
     "OpDispatcher",
     "get_device",
     "get_hardware_backend",
-    "get_hardware_backend_cls",
     "get_runtime",
     "is_on_device",
     "platform_op",

@@ -137,7 +137,7 @@ description: >-
 评估本次新增或修改的代码对多硬件平台支持（CUDA、Ascend NPU、MUSA 等）的影响，排查单一硬件硬编码与跨平台兼容问题，并在允许时直接完成优化修改。
 
 - **重点排查**：
-  - **公共流程平台抽象**：主推理流程、服务层、调度、通信与公共工具是否统一经 `lightllm.platform`（如 `get_runtime()`、`get_device()`、`is_on_device()`、`to_device()`、`get_hardware_backend()`、`get_hardware_backend_cls()`、`backend.graph`、`backend.capabilities`）及 `LIGHTLLM_HARDWARE_PLATFORM` 调用，避免新增硬编码 `torch.cuda.*`、`.cuda()`、`.is_cuda`、`"nccl"`、`CUDA_VISIBLE_DEVICES` 或裸判 GPU 型号/算力字符串。
+  - **公共流程平台抽象**：主推理流程、服务层、调度、通信与公共工具是否统一经 `lightllm.platform`（如 `get_runtime()`、`get_device()`、`is_on_device()`、`to_device()`、`get_hardware_backend()`、`backend.graph`、`backend.capabilities`）及 `LIGHTLLM_HARDWARE_PLATFORM` 调用，避免新增硬编码 `torch.cuda.*`、`.cuda()`、`.is_cuda`、`"nccl"`、`CUDA_VISIBLE_DEVICES` 或裸判 GPU 型号/算力字符串。
   - **跨平台导入与边界隔离**：公共/跨平台模块顶层是否无条件导入硬件专属库（如 `triton`、`flash_attn`、`sgl_kernel`、`torch_npu` 等）；新增通用算子或 attention 路径是否按需接入 `lightllm/platform/ops/`（`@platform_op`）或平台感知注册表，并在未适配硬件上清晰报错或回退；涉及 `lightllm/platform/backends/` 时遵守 `S-10`。
 - **合理边界**：明确归属单一硬件的底层 kernel、算子或后端实现可直接调用原生硬件 API，不要求强行套抽象或一次补齐所有硬件实现，但须保持边界隔离，不破坏其他平台的导入与默认路径。
 - **产出与执行方式**：

@@ -100,6 +100,8 @@ def _validate_xformers():
     """Validate Xformers Attn with ground truth."""
     try:
         runtime: HardwareBackendRuntime = get_runtime()
+        if not runtime.is_available():
+            return False, f"{runtime.device_type.upper()} not available"
 
         import xformers.ops as xformers_ops
         from xformers.ops import fmha

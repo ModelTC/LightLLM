@@ -94,7 +94,8 @@ def set_random_seed(seed: int) -> None:
 
     torch.manual_seed(seed)
     runtime: HardwareBackendRuntime = get_runtime()
-    runtime.manual_seed_all(seed=seed)
+    if runtime.is_available():
+        runtime.manual_seed_all(seed=seed)
 
 
 def post_empty_cache(func):

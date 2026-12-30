@@ -143,7 +143,7 @@ def test_op_dispatcher_declaration_only_all_fallback_and_zero_hot_path_lookup(mo
 
 def test_get_hardware_backend_end_to_end(monkeypatch):
     init_count = 0
-    available = False
+    is_available_calls = 0
 
     platform_pkg.get_hardware_backend.cache_clear()
     try:
@@ -158,7 +158,12 @@ def test_get_hardware_backend_end_to_end(monkeypatch):
 
         class _FakeAscendRuntime(_FakeRuntime):
             def __init__(self) -> None:
-                super().__init__(available=available, device_type="npu", dist_backend="hccl")
+                super().__init__(available=False, device_type="npu", dist_backend="hccl")
+
+            def is_available(self) -> bool:
+                nonlocal is_available_calls
+                is_available_calls += 1
+                return self._available
 
         class _FakeAscendBackend(HardwareBackend):
             platform_name = "ascend"
@@ -190,21 +195,18 @@ def test_get_hardware_backend_end_to_end(monkeypatch):
         monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "ascend")
         monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
 
-        # 硬件不可用时快速失败且不被 lru_cache 缓存
-        with pytest.raises(RuntimeError, match="is not available"):
-            platform_pkg.get_hardware_backend()
-        assert init_count == 1
-
-        # 硬件可用时成功初始化并缓存单例
-        available = True
+        # 获取单例时不提前触发 is_available()（兼容纯 CPU/无卡查询及 fork 前读取元数据）
         first = platform_pkg.get_hardware_backend()
         second = platform_pkg.get_hardware_backend()
         assert first is second
-        assert init_count == 2
+        assert init_count == 1
+        assert is_available_calls == 0
         assert first.name == "ascend"
         assert first.runtime.device_type == "npu"
         assert first.runtime.dist_backend == "hccl"
         assert first.capabilities.default_pd_trans_mode == "hccl"
+        assert first.runtime.is_available() is False
+        assert is_available_calls == 1
 
         # 验证算子分发：norm 走平台实现，fallback 回退 "all"
         assert e2e_norm(4) == "ascend_norm:4"
@@ -681,29 +683,35 @@ def test_hardware_platform_env_decoupled_from_start_args(monkeypatch: pytest.Mon
 
     monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
     monkeypatch.delenv("LIGHTLLM_HARDWARE_PLATFORM", raising=False)
-    assert get_env_hardware_platform() == "cuda"
-    assert platform_pkg.get_hardware_backend_cls() is CudaBackend
+    platform_pkg.get_hardware_backend.cache_clear()
+    try:
+        assert get_env_hardware_platform() == "cuda"
+        assert isinstance(platform_pkg.get_hardware_backend(), CudaBackend)
 
-    # 独立脚本或外部进程可直接通过环境变量 LIGHTLLM_HARDWARE_PLATFORM 指定硬件平台
-    monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "  ASCEND ")
-    assert get_env_hardware_platform() == "ascend"
-    assert platform_pkg.get_hardware_backend_cls() is AscendBackend
-    assert platform_pkg.get_hardware_backend_cls().runtime_cls().visible_devices_env == "ASCEND_RT_VISIBLE_DEVICES"
+        # 独立脚本或外部进程可直接通过环境变量 LIGHTLLM_HARDWARE_PLATFORM 指定硬件平台
+        monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "  ASCEND ")
+        platform_pkg.get_hardware_backend.cache_clear()
+        assert get_env_hardware_platform() == "ascend"
+        assert isinstance(platform_pkg.get_hardware_backend(), AscendBackend)
+        assert platform_pkg.get_runtime().visible_devices_env == "ASCEND_RT_VISIBLE_DEVICES"
 
-    # CLI 与 StartArgs 保持固定默认值 "cuda"，不反向读取环境变量
-    parser = make_argument_parser()
-    parsed_default = parser.parse_args(["--model_dir", "/tmp/dummy"])
-    assert parsed_default.hardware_platform == "cuda"
-    assert StartArgs().hardware_platform == "cuda"
+        # CLI 与 StartArgs 保持固定默认值 "cuda"，不反向读取环境变量
+        parser = make_argument_parser()
+        parsed_default = parser.parse_args(["--model_dir", "/tmp/dummy"])
+        assert parsed_default.hardware_platform == "cuda"
+        assert StartArgs().hardware_platform == "cuda"
 
-    # 独立函数 set_env_hardware_platform 直接写入 LIGHTLLM_HARDWARE_PLATFORM，不依赖 LIGHTLLM_START_ARGS
-    set_env_hardware_platform(platform_name="  MUSA ")
-    assert get_env_hardware_platform() == "musa"
-    assert platform_pkg.get_hardware_backend_cls() is MusaBackend
-    assert platform_pkg.get_hardware_backend_cls().runtime_cls().visible_devices_env == "MUSA_VISIBLE_DEVICES"
+        # 独立函数 set_env_hardware_platform 直接写入 LIGHTLLM_HARDWARE_PLATFORM，不依赖 LIGHTLLM_START_ARGS
+        set_env_hardware_platform(platform_name="  MUSA ")
+        platform_pkg.get_hardware_backend.cache_clear()
+        assert get_env_hardware_platform() == "musa"
+        assert isinstance(platform_pkg.get_hardware_backend(), MusaBackend)
+        assert platform_pkg.get_runtime().visible_devices_env == "MUSA_VISIBLE_DEVICES"
 
-    with pytest.raises(AssertionError, match="non-empty"):
-        set_env_hardware_platform(platform_name="   ")
+        with pytest.raises(AssertionError, match="non-empty"):
+            set_env_hardware_platform(platform_name="   ")
+    finally:
+        platform_pkg.get_hardware_backend.cache_clear()
 
 
 def test_bucketed_weight_sender_cleanup_without_start_args(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -755,10 +763,16 @@ def test_get_current_device_name_uses_platform_runtime(monkeypatch: pytest.Monke
         def get_device_name(self, device_id=None) -> str:
             return "NVIDIA GeForce RTX 4090"
 
-    monkeypatch.setattr(target=platform_pkg, name="get_runtime", value=lambda: _NamedRuntime())
+    monkeypatch.setattr(target=platform_pkg, name="get_runtime", value=lambda: _NamedRuntime(available=True))
     device_utils.get_current_device_name.cache_clear()
     try:
         assert device_utils.get_current_device_name() == "NVIDIA_GeForce_RTX_4090_D"
+    finally:
+        device_utils.get_current_device_name.cache_clear()
+
+    monkeypatch.setattr(target=platform_pkg, name="get_runtime", value=lambda: _FakeRuntime(available=False))
+    try:
+        assert device_utils.get_current_device_name() is None
     finally:
         device_utils.get_current_device_name.cache_clear()
 
