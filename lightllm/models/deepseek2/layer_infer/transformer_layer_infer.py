@@ -53,7 +53,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.num_kv_heads = network_config["num_key_value_heads"]
 
         qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        self.softmax_scale = qk_head_dim**-0.5 * self.rope.config.softmax_scale_factor
+        self.softmax_scale = qk_head_dim ** -0.5 * self.rope.config.softmax_scale_factor
 
     def init_rope(self):
         rope_config = RopeConfig.from_hf_config(
