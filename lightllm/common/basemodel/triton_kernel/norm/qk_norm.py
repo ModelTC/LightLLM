@@ -2,36 +2,55 @@ import torch
 
 import triton
 import triton.language as tl
-import os
+
+
+def _heads_per_program(x, rows, heads, dim):
+    if x.dtype in (torch.float16, torch.bfloat16) and dim in (64, 128) and heads >= 4 and rows * heads >= 2048:
+        return 8
+    return 1
+
+
+@triton.jit
+def _norm_heads(
+    X,
+    W,
+    row_stride,
+    col_stride,
+    group,
+    eps,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    TILE: tl.constexpr,
+    FP32_MULTIPLY: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    heads = group * TILE + tl.arange(0, TILE)
+    cols = tl.arange(0, DIM)
+    offsets = row * row_stride + (heads[:, None] * DIM + cols[None, :]) * col_stride
+    valid = heads[:, None] < HEADS
+    x = tl.load(X + offsets, mask=valid, other=0.0).to(tl.float32)
+    rstd = 1 / tl.sqrt(tl.sum(x * x, axis=1) / DIM + eps)
+    weight = tl.load(W + cols)
+    normalized = x * rstd[:, None]
+    if FP32_MULTIPLY:
+        weight = weight.to(tl.float32)
+    else:
+        normalized = normalized.to(X.dtype.element_ty)
+    tl.store(X + offsets, normalized * weight[None, :], mask=valid)
 
 
 @triton.jit
 def _rms_norm_fwd_fused(
-    X,  # pointer to the input
-    W,  # pointer to the weights
-    x_stride0,  # how much to increase the pointer when moving by 1 row
-    x_stride1,
-    N,  # number of columns in X
-    eps,  # epsilon to avoid division by zero
-    head_dim: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    X,
+    W,
+    row_stride,
+    col_stride,
+    eps,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    TILE: tl.constexpr,
 ):
-    # Map the program id to the row of X and Y it should compute.
-    row = tl.program_id(0)
-    head_idx = tl.program_id(1)
-
-    X += row * x_stride0
-    # Compute variance
-    cols = (head_idx * head_dim + tl.arange(0, BLOCK_SIZE)) * x_stride1
-    x = tl.load(X + cols).to(tl.float32)
-    var = tl.sum(x * x, axis=0) / head_dim
-    rstd = 1 / tl.sqrt(var + eps)
-    # Normalize and apply linear transformation
-    w = tl.load(W + tl.arange(0, BLOCK_SIZE)).to(tl.float32)
-    x_hat = x * rstd
-    y = x_hat * w
-    # Write output
-    tl.store(X + cols, y.to(X.dtype.element_ty))
+    _norm_heads(X, W, row_stride, col_stride, tl.program_id(1), eps, HEADS, DIM, TILE, True)
 
 
 def qk_rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, eps):
@@ -52,15 +71,17 @@ def qk_rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, eps):
     BLOCK_SIZE = triton.next_power_of_2(head_dim)
     assert BLOCK_SIZE <= head_dim, "head_dim must be the power of 2"
     # enqueue kernel
-    _rms_norm_fwd_fused[(M, N // head_dim)](
+    heads = N // head_dim
+    tile = _heads_per_program(x, M, heads, head_dim)
+    _rms_norm_fwd_fused[(M, triton.cdiv(heads, tile))](
         x_arg,
         weight,
         x_arg.stride(0),
         x_arg.stride(1),
-        N,
         eps,
-        head_dim=head_dim,
-        BLOCK_SIZE=BLOCK_SIZE,
+        heads,
+        head_dim,
+        tile,
         num_warps=4,
     )
     return x
@@ -80,72 +101,22 @@ def _qk_rms_norm_fused_kernel(
     stride_k_col,
     eps,
     # Dimensions
-    num_heads_q: tl.constexpr,  # Q 的头数 (用于判断边界)
+    num_heads_q: tl.constexpr,
+    num_heads_k: tl.constexpr,
     head_dim: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    Q_TILE: tl.constexpr,
+    K_TILE: tl.constexpr,
     FP32_MULTIPLY: tl.constexpr,
 ):
-    # PID 0: 处理第几个 Token (Row)
-    row_idx = tl.program_id(0)
-    # PID 1: 处理第几个 Head (Combo Index)
-    # 范围是 [0, num_heads_q + num_heads_k)
-    combo_head_idx = tl.program_id(1)
-
-    # 公共的 offset (0 ~ head_dim)
-    offs = tl.arange(0, BLOCK_SIZE)
-
-    # === 分支逻辑：判断是处理 Q 还是 K ===
-    if combo_head_idx < num_heads_q:
-        # ------------------ 处理 Q ------------------
-        # 指针计算
-        # Q 的实际 head index 就是 combo_head_idx
-        Q_ptr += row_idx * stride_q_row
-
-        # 定位 Q 数据: Base + Row偏移 + Head偏移 + 列偏移
-        q_ptr_offset = (combo_head_idx * head_dim + offs) * stride_q_col
-
-        # 加载 Q 数据
-        x = tl.load(Q_ptr + q_ptr_offset).to(tl.float32)
-        # RMSNorm 计算
-        var = tl.sum(x * x, axis=0) / head_dim
-        rstd = 1 / tl.sqrt(var + eps)
-        x *= rstd
-
-        # 加载 Q 的权重 (假设所有 Head 共享同一组 dim=head_dim 的权重)
-        w = tl.load(WQ_ptr + offs)
-        if FP32_MULTIPLY:
-            w = w.to(tl.float32)
-        else:
-            x = x.to(Q_ptr.dtype.element_ty)
-        y = (x * w).to(Q_ptr.dtype.element_ty)
-        # 写回 Q
-        tl.store(Q_ptr + q_ptr_offset, y)
-
+    group = tl.program_id(1)
+    # Q and K can have different head counts, pitches and tile sizes.
+    if group < tl.cdiv(num_heads_q, Q_TILE):
+        _norm_heads(Q_ptr, WQ_ptr, stride_q_row, stride_q_col, group, eps, num_heads_q, head_dim, Q_TILE, FP32_MULTIPLY)
     else:
-        # ------------------ 处理 K ------------------
-        # 重新映射 K 的 head index (从 0 开始)
-        k_head_idx = combo_head_idx - num_heads_q
-
-        # 指针计算
-        K_ptr += row_idx * stride_k_row
-        k_ptr_offset = (k_head_idx * head_dim + offs) * stride_k_col
-
-        # 加载 K 数据
-        x = tl.load(K_ptr + k_ptr_offset).to(tl.float32)
-        # RMSNorm 计算
-        var = tl.sum(x * x, axis=0) / head_dim
-        rstd = 1 / tl.sqrt(var + eps)
-        x *= rstd
-
-        # 加载 K 的权重
-        w = tl.load(WK_ptr + offs)
-        if FP32_MULTIPLY:
-            w = w.to(tl.float32)
-        else:
-            x = x.to(K_ptr.dtype.element_ty)
-        y = (x * w).to(K_ptr.dtype.element_ty)
-        # 写回 K
-        tl.store(K_ptr + k_ptr_offset, y)
+        k_group = group - tl.cdiv(num_heads_q, Q_TILE)
+        _norm_heads(
+            K_ptr, WK_ptr, stride_k_row, stride_k_col, k_group, eps, num_heads_k, head_dim, K_TILE, FP32_MULTIPLY
+        )
 
 
 def qk_rmsnorm_fused_forward(
@@ -195,7 +166,9 @@ def qk_rmsnorm_fused_forward(
 
     # 3. 启动 Kernel
     # Grid: (Token数量, Q头数 + K头数)
-    grid = (M, num_heads_q + num_heads_k)
+    q_tile = _heads_per_program(q, M, num_heads_q, head_dim)
+    k_tile = _heads_per_program(k, M, num_heads_k, head_dim)
+    grid = (M, triton.cdiv(num_heads_q, q_tile) + triton.cdiv(num_heads_k, k_tile))
 
     _qk_rms_norm_fused_kernel[grid](
         q_view,
@@ -210,7 +183,9 @@ def qk_rmsnorm_fused_forward(
         head_dim=head_dim,
         eps=eps,
         FP32_MULTIPLY=fp32_multiply,
-        BLOCK_SIZE=BLOCK_SIZE,
+        num_heads_k=num_heads_k,
+        Q_TILE=q_tile,
+        K_TILE=k_tile,
         num_warps=4,
     )
 
