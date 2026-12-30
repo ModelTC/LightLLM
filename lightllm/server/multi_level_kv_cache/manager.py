@@ -111,22 +111,23 @@ class MultiLevelKVCacheManager:
                 disk_offload_enable=self.args.enable_disk_cache,
             )
             if not new_page_indexes:
-                client.release_disk_scratch(pages=scratch)
+                client.recycle_pages(page_list=scratch)
                 return all_pages, 0
         finally:
             client.lock.release()
 
+        destinations = scratch + new_page_indexes
         loaded = self.disk_cache_worker.load_pages(
             hashs=token_hash_list[load_start_pos : cpu_hit_len + len(new_page_indexes)],
-            page_indexes=scratch + new_page_indexes,
+            page_indexes=destinations,
             start_pos=0,
         )
         client.lock.acquire_sleep1ms()
         try:
-            client.release_disk_scratch(pages=scratch)
             if not loaded:
-                client.recycle_pages(page_list=new_page_indexes)
+                client.recycle_pages(page_list=destinations)
                 return all_pages, 0
+            client.recycle_pages(page_list=scratch)
             client.update_pages_status_to_ready(page_list=new_page_indexes, deref=False, disk_offload_enable=False)
         finally:
             client.lock.release()

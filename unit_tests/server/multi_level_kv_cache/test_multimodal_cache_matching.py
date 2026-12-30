@@ -46,6 +46,9 @@ def test_disk_match_preserves_cpu_hits(cpu_cache_factory: Callable, hits: int, c
     def load_pages(hashs: List[int], page_indexes: List[int], start_pos: int) -> bool:
         assert hashs[start_pos:] == hashes[hits // 3 * 3 :]
         destinations.extend(page_indexes[start_pos:])
+        for index in destinations[: hits % 3]:
+            page = client.page_items.linked_items[index]
+            assert page.is_empty() and page.ref_count == 1
         # 模拟读失败前已经写入部分数据的情况。
         client.cpu_kv_cache_tensor[destinations] = 99
         return success
@@ -60,6 +63,7 @@ def test_disk_match_preserves_cpu_hits(cpu_cache_factory: Callable, hits: int, c
     )
     result, count = manager._disk_cache_match(token_hash_list=hashes, all_pages=prefix.copy())
     assert not set(prefix).intersection(destinations)
+    assert all(client.page_items.linked_items[i].ref_count == 0 for i in destinations[: hits % 3])
     assert torch.all(client.cpu_kv_cache_tensor[prefix] == 42)
     assert result[:hits] == prefix
     expected = min(len(hashes) - hits, max(0, capacity - hits - hits % 3))

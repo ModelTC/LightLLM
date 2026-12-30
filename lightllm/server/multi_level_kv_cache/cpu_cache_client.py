@@ -49,7 +49,6 @@ class CpuKvCacheClient(object):
         cur_page = self.page_items.linked_items[page_index]
         cur_page.hash_key = hash_key
         cur_page.status = cur_page.LOADING
-        cur_page.ref_count = 1
         self.page_hash_dict.put(hash_key, page_index)
         return page_index
 
@@ -73,10 +72,6 @@ class CpuKvCacheClient(object):
                 break
             pages.append(index)
         return scratch, pages
-
-    def release_disk_scratch(self, pages: List[int]) -> None:
-        for index in pages:
-            self.page_items.add_item_to_head(index=index)
 
     def allocate_one_page(
         self, page_items: List[_LinkedListItem], hash_key: int, disk_offload_enable: bool
@@ -255,7 +250,7 @@ class CpuKvCacheClient(object):
 
     def recycle_pages(self, page_list: List[int]):
         """
-        当从硬盘cache中读取数据失败时,调用此函数回收页面
+        回收读盘临时页和读取失败的目标页。临时页持有引用，但没有对应的哈希映射。
         """
         page_items = self.page_items.linked_items
         for page_index in page_list:
@@ -272,6 +267,7 @@ class CpuKvCacheClient(object):
                         self.page_hash_dict.remove(cur_page.hash_key)
                         cur_page.hash_key = 0
                         cur_page.status = _CpuPageStatus.EMPTY
+                    if cur_page.is_empty():
                         self.page_items.add_item_to_head(cur_page.self_index)
                     else:
                         self.page_items.add_item_to_tail(cur_page.self_index)
@@ -289,6 +285,7 @@ class CpuKvCacheClient(object):
             cur_page.hash_key = 0
             cur_page.status = cur_page.EMPTY
         cur_page.del_self_from_list()
+        cur_page.ref_count = 1
         return cur_page.self_index
 
     def _create_cpu_status_list(self, init_shm_data: bool):
