@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import torch
@@ -30,13 +31,28 @@ def rms_norm(
     eps: float,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """沿最后一维执行 RMSNorm；``weight`` 为 ``None`` 时执行无权重归一化，``out`` 支持原位写入。"""
+    """沿最后一维执行 RMSNorm（``weight=None`` 时执行无权重归一化）。
+
+    数学定义（FP32 归约）：``y = x / sqrt(mean(x^2) + eps)``，当 ``weight`` 非 ``None`` 时再乘 ``weight``。
+
+    Args:
+        x: 输入张量，形状 ``(..., N)``（支持非连续切片）。
+        weight: 可选缩放权重，非 ``None`` 时形状为 ``(N,)``；为 ``None`` 时执行无权重 RMSNorm。
+        eps: 方差数值稳定项。
+        out: 可选输出缓冲区，形状须与 ``x`` 一致（支持原地 ``out is x``）；
+            非 ``None`` 时写入并返回 ``out``（输出 dtype 取 ``out.dtype``）。
+
+    Returns:
+        与 ``x`` 同形状的归一化结果张量；若传入 ``out`` 则直接返回 ``out``。
+    """
     if weight is not None:
         assert (
             weight.ndim == 1 and weight.shape[0] == x.shape[-1]
         ), f"weight shape {tuple(weight.shape)} must match x.shape[-1]={x.shape[-1]}"
     if out is not None:
         assert out.shape == x.shape, f"out shape {tuple(out.shape)} must match x shape {tuple(x.shape)}"
+    if x.numel() == 0:
+        return torch.empty_like(x) if out is None else out
 
     x_fp32: torch.Tensor = x.to(torch.float32)
     var: torch.Tensor = x_fp32.pow(2).mean(dim=-1, keepdim=True)
@@ -59,7 +75,20 @@ def grouped_gemma_rms_norm(
     branches: int,
     eps: float,
 ) -> torch.Tensor:
-    """将最后一维按 ``branches`` 组切分后分别执行 Gemma 风格 ``(1 + weight)`` RMSNorm。"""
+    """将最后一维按 ``branches`` 组切分后分别执行 Gemma 风格 RMSNorm。
+
+    数学定义（组大小 ``D = N / branches``，FP32 归约）：
+    ``y_b = (x_b / sqrt(mean(x_b^2) + eps)) * (1 + weight_b)``。
+
+    Args:
+        x: 输入张量，形状 ``(..., N)``，末维 ``N`` 须整除 ``branches``。
+        weight: 缩放权重，元素总数须等于 ``N``（支持 1D ``(N,)`` 或 2D ``(branches, D)``）。
+        branches: 分组数量，须为正整数。
+        eps: 方差数值稳定项。
+
+    Returns:
+        与 ``x`` 同形状、同 dtype 的分组归一化结果张量。
+    """
     assert branches > 0, f"branches must be positive, got {branches}"
     assert x.shape[-1] % branches == 0, f"x.shape[-1]={x.shape[-1]} must be divisible by branches={branches}"
     assert weight.numel() == x.shape[-1], f"weight numel {weight.numel()} must match x.shape[-1]={x.shape[-1]}"
@@ -88,10 +117,30 @@ def gated_rms_norm(
     gate_type: str = "silu",
     round_before_gate: bool = False,
 ) -> torch.Tensor:
-    """执行带门控（``silu`` / ``sigmoid``）与可选分组的 RMSNorm。
+    """执行带门控与可选分组的 RMSNorm。
 
-    支持 ``z`` 为与 ``x`` 同元素数的 2D ``[M, N]`` 或 3D ``[tokens, heads, N]``（含非连续切片），
-    并保留 ``norm_before_gate`` 与 ``round_before_gate``（Qwen4 舍入语义）以对齐 Triton 实现。
+    数学定义（按组大小 ``G = group_size or N`` 在 FP32 下计算
+    ``RMSNorm_G(u) = u / sqrt(mean(u^2) + eps)``，门控 ``g = silu(z)`` 或 ``sigmoid(z)``）：
+    - ``norm_before_gate=True``：``y = (RMSNorm_G(x) * weight + bias) * g``；
+    - ``norm_before_gate=False``：``y = RMSNorm_G(x * g) * weight + bias``；
+    - ``round_before_gate=True``：在乘 ``weight`` 前（以及 ``norm_before_gate=True`` 时乘 ``g`` 前）
+      按 ``x.dtype`` 舍入以对齐 Qwen4 Triton 实现。
+
+    Args:
+        x: 输入张量，末维为 ``N``（支持 2D/3D 与非连续切片）。
+        weight: 缩放权重，形状 ``(N,)``。
+        bias: 可选偏置，非 ``None`` 时形状为 ``(N,)``。
+        eps: 方差数值稳定项。
+        z: 门控张量，与 ``x`` 元素总数一致且末维为 ``N``（支持 2D/3D 与非连续切片）。
+        out: 可选输出缓冲区，形状须与 ``x`` 一致（支持原地 ``out is x``）；
+            非 ``None`` 时写入并返回 ``out``（输出 dtype 取 ``out.dtype``）。
+        group_size: 分组归一化大小，须整除 ``N``；为 ``None`` 时按整维 ``N`` 归一化。
+        norm_before_gate: ``True`` 表示先归一化再乘门控，``False`` 表示先乘门控再归一化。
+        gate_type: 门控激活类型，仅支持 ``"silu"`` 或 ``"sigmoid"``。
+        round_before_gate: 是否按 ``x.dtype`` 执行中间舍入（对齐 Qwen4 Triton 语义）。
+
+    Returns:
+        与 ``x`` 同形状的归一化结果张量；若传入 ``out`` 则直接返回 ``out``，空张量直接返回空输出。
     """
     n: int = x.shape[-1]
     effective_group_size: int = n if group_size is None else group_size
@@ -153,13 +202,26 @@ def layer_norm(
     eps: float,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """沿最后一维执行标准 LayerNorm，支持可选 ``out`` 缓冲写入。"""
+    """沿最后一维执行标准 LayerNorm，支持可选 ``out`` 缓冲写入。
+
+    Args:
+        x: 输入张量，形状 ``(..., N)``。
+        weight: 可选缩放权重，非 ``None`` 时形状为 ``(N,)`` 且与 ``x`` dtype 一致。
+        bias: 可选偏置，非 ``None`` 时形状为 ``(N,)`` 且与 ``x`` dtype 一致。
+        eps: 方差数值稳定项。
+        out: 可选输出缓冲区，形状须与 ``x`` 一致（支持原地 ``out is x``）；非 ``None`` 时写入并返回 ``out``。
+
+    Returns:
+        与 ``x`` 同形状的归一化结果张量；若传入 ``out`` 则直接返回 ``out``。
+    """
     if weight is not None:
         assert weight.shape == (x.shape[-1],), f"weight shape {tuple(weight.shape)} must be ({x.shape[-1]},)"
     if bias is not None:
         assert bias.shape == (x.shape[-1],), f"bias shape {tuple(bias.shape)} must be ({x.shape[-1]},)"
     if out is not None:
         assert out.shape == x.shape, f"out shape {tuple(out.shape)} must match x shape {tuple(x.shape)}"
+    if x.numel() == 0:
+        return torch.empty_like(x) if out is None else out
 
     res: torch.Tensor = F.layer_norm(
         input=x,
@@ -180,7 +242,16 @@ def qk_rms_norm(
     weight: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    """按 ``head_dim = weight.shape[0]`` 对 ``x`` 执行原位 RMSNorm 并返回 ``x``。"""
+    """按 ``head_dim = weight.shape[0]`` 对 ``x`` 执行原地逐头 RMSNorm 并返回 ``x``。
+
+    Args:
+        x: 输入张量（原地修改，兼容非连续切片），末维须整除 ``weight.shape[0]``。
+        weight: 逐头共享的 1D 缩放权重，形状 ``(head_dim,)``（FP32 乘权后转回 ``x.dtype``）。
+        eps: 方差数值稳定项。
+
+    Returns:
+        原地更新后的输入张量 ``x`` 本身。
+    """
     return _head_rms_norm_inplace(x=x, weight=weight, eps=eps, fp32_multiply=True)
 
 
@@ -193,16 +264,32 @@ def fused_qk_rms_norm(
     eps: float = 1e-6,
     fp32_multiply: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """对 Q 与 K 同步执行按 ``head_dim`` 切分的原位 RMSNorm（支持 GQA 不同头数）并返回 ``(q, k)``。
+    """对 Q 与 K 同步执行按 ``head_dim`` 切分的原地逐头 RMSNorm（支持 GQA 不同头数）。
+
+    精度与副作用约定：
+    - 校验全部在修改前完成，任一入参不合法时不产生部分原地修改；
+    - ``fp32_multiply=False``：``(x_hat.to(x.dtype) * w).to(x.dtype)``（Llama/Qwen 语义）；
+    - ``fp32_multiply=True``：``(x_hat_fp32 * w_fp32).to(x.dtype)``（Gemma 语义）。
 
     Args:
-        fp32_multiply: 为 ``False`` 时先将归一化结果转回输入精度再乘权重（Llama/Qwen 语义）；
-            为 ``True`` 时在 FP32 下完成乘权后再转回输入精度（Gemma 语义）。
+        q: Query 张量（原地修改），形状 ``(..., H_q * head_dim)``，与 ``k`` 前置 token 总数一致。
+        k: Key 张量（原地修改），形状 ``(..., H_k * head_dim)``，与 ``q`` 前置 token 总数一致。
+        w_q: Query 逐头共享的 1D 权重，形状 ``(head_dim,)``。
+        w_k: Key 逐头共享的 1D 权重，形状 ``(head_dim,)``，长度须与 ``w_q`` 相同。
+        eps: 方差数值稳定项。
+        fp32_multiply: 是否在 FP32 精度下完成乘权后再转回输入 dtype。
+
+    Returns:
+        原地更新后的 ``(q, k)`` 元组。
     """
     assert w_q.ndim == 1 and w_k.ndim == 1, f"w_q/w_k must be 1D, got {tuple(w_q.shape)} and {tuple(w_k.shape)}"
     assert w_q.shape[0] == w_k.shape[0], f"head_dim mismatch: w_q={w_q.shape[0]} vs w_k={w_k.shape[0]}"
-    q_rows: int = q.numel() // q.shape[-1] if q.shape[-1] else 0
-    k_rows: int = k.numel() // k.shape[-1] if k.shape[-1] else 0
+    head_dim: int = w_q.shape[0]
+    assert head_dim > 0, f"head_dim must be positive, got {head_dim}"
+    assert q.shape[-1] % head_dim == 0, f"q.shape[-1]={q.shape[-1]} must be divisible by head_dim={head_dim}"
+    assert k.shape[-1] % head_dim == 0, f"k.shape[-1]={k.shape[-1]} must be divisible by head_dim={head_dim}"
+    q_rows: int = math.prod(q.shape[:-1])
+    k_rows: int = math.prod(k.shape[:-1])
     assert q_rows == k_rows, f"Q and K must have the same number of tokens, got {q_rows} vs {k_rows}"
 
     _head_rms_norm_inplace(x=q, weight=w_q, eps=eps, fp32_multiply=fp32_multiply)
@@ -217,9 +304,10 @@ def _head_rms_norm_inplace(
     eps: float,
     fp32_multiply: bool,
 ) -> torch.Tensor:
-    """按 ``weight.shape[0]`` 作为 ``head_dim`` 对张量执行原位逐头 RMSNorm（兼容非连续切片）。"""
+    """按 ``weight.shape[0]`` 作为 ``head_dim`` 对张量执行原地逐头 RMSNorm（兼容非连续切片）。"""
     assert weight.ndim == 1, f"weight must be 1D, got {tuple(weight.shape)}"
     head_dim: int = weight.shape[0]
+    assert head_dim > 0, f"head_dim must be positive, got {head_dim}"
     assert x.shape[-1] % head_dim == 0, f"x.shape[-1]={x.shape[-1]} must be divisible by head_dim={head_dim}"
 
     if x.numel() == 0:

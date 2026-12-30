@@ -10,6 +10,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Optional
+
+import torch
 
 from lightllm.platform.backend import (
     DeviceCapabilities,
@@ -49,6 +52,45 @@ def get_hardware_backend() -> HardwareBackend:
     return backend
 
 
+# --- 高频快捷入口：提供快速简洁的 backend / runtime 常用操作封装 ---
+def get_runtime() -> HardwareBackendRuntime:
+    """获取当前进程激活硬件的 ``HardwareBackendRuntime``（``get_hardware_backend().runtime`` 快捷入口）。"""
+    return get_hardware_backend().runtime
+
+
+def get_device(device_id: Optional[int] = None) -> torch.device:
+    """返回当前激活平台的 ``torch.device``（替代硬编码 ``device="cuda"``）；``device_id`` 为 ``None`` 时取当前卡。"""
+    return get_hardware_backend().runtime.target_device(device_id=device_id)
+
+
+def is_on_device(tensor: torch.Tensor) -> bool:
+    """判断张量是否位于当前激活硬件平台上（替代全仓高频 ``tensor.is_cuda``）。"""
+    return get_hardware_backend().runtime.is_on_device(tensor=tensor)
+
+
+def to_device(
+    tensor: torch.Tensor,
+    device_id: Optional[int] = None,
+    non_blocking: bool = False,
+) -> torch.Tensor:
+    """将张量搬运至当前激活硬件平台的指定设备（替代全仓高频 ``tensor.cuda(...)``）。
+
+    Args:
+        tensor: 待搬运张量。
+        device_id: 目标卡号；为 ``None`` 时搬运至当前活动设备。
+        non_blocking: 若源张量位于锁页主机内存，是否启用异步拷贝。
+
+    Returns:
+        位于目标设备上的张量。
+    """
+    return get_hardware_backend().runtime.to_device(
+        tensor=tensor,
+        device_id=device_id,
+        non_blocking=non_blocking,
+    )
+
+
+# --- 内部按需加载辅助 ---
 def _resolve_backend_cls(*, platform_name: str) -> type[HardwareBackend]:
     """按平台名显式按需导入对应的 ``HardwareBackend`` 子类（新增硬件后端时在此添加分支）。"""
     if platform_name == "cuda":
@@ -77,6 +119,10 @@ __all__ = [
     "HardwareBackendGraph",
     "HardwareBackendRuntime",
     "OpDispatcher",
+    "get_device",
     "get_hardware_backend",
+    "get_runtime",
+    "is_on_device",
     "platform_op",
+    "to_device",
 ]

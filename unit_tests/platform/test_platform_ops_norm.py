@@ -56,11 +56,13 @@ def test_rms_norm_base_impl_variants():
     assert torch.equal(buf[:, :, :16], expected_slice)
     assert torch.equal(buf[:, :, 16:], tail_before)
 
-    # 4. 空批次安全返回
+    # 4. 空批次安全返回（含显式 out）
     empty_x = torch.empty((0, 16), dtype=torch.bfloat16)
     empty_out = rms_norm(x=empty_x, weight=weight, eps=eps)
     assert empty_out.shape == (0, 16)
     assert empty_out.dtype == torch.bfloat16
+    empty_buf = torch.empty((0, 16), dtype=torch.float32)
+    assert rms_norm(x=empty_x, weight=weight, eps=eps, out=empty_buf) is empty_buf
 
 
 def test_grouped_gemma_rms_norm_base_impl():
@@ -146,6 +148,11 @@ def test_layer_norm_base_impl():
     assert ret is buf
     assert torch.equal(ret, F.layer_norm(x, (32,), weight=weight, bias=None, eps=eps))
 
+    empty_x = torch.empty((0, 32), dtype=torch.bfloat16)
+    empty_buf = torch.empty((0, 32), dtype=torch.bfloat16)
+    assert layer_norm(x=empty_x, weight=weight, bias=bias, eps=eps).shape == (0, 32)
+    assert layer_norm(x=empty_x, weight=weight, bias=bias, eps=eps, out=empty_buf) is empty_buf
+
 
 def test_qk_and_fused_qk_rms_norm_base_impl():
     torch.manual_seed(4)
@@ -187,6 +194,28 @@ def test_qk_and_fused_qk_rms_norm_base_impl():
     assert rq2 is q_lowp and rk2 is k_lowp
     q_normed_lowp = rms_norm(x=q_in.reshape(tokens, q_heads, head_dim), weight=None, eps=eps)
     assert torch.equal(q_lowp, (q_normed_lowp * w_q).to(torch.bfloat16).reshape_as(q_in))
+
+    # 3. 校验失败具备原子性：k 不合法时不得先原地修改 q；head_dim=0 报 AssertionError
+    q_snapshot = q_in.clone()
+    bad_k = torch.randn(tokens, head_dim + 1, dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="must be divisible by head_dim"):
+        fused_qk_rms_norm(q=q_snapshot, k=bad_k, w_q=w_q, w_k=w_k, eps=eps)
+    assert torch.equal(q_snapshot, q_in)
+
+    with pytest.raises(AssertionError, match="same number of tokens"):
+        fused_qk_rms_norm(
+            q=torch.empty((3, 0), dtype=torch.bfloat16),
+            k=torch.empty((0, head_dim), dtype=torch.bfloat16),
+            w_q=w_q,
+            w_k=w_k,
+            eps=eps,
+        )
+
+    empty_w = torch.empty((0,), dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="head_dim must be positive"):
+        qk_rms_norm(x=q_in.clone(), weight=empty_w, eps=eps)
+    with pytest.raises(AssertionError, match="head_dim must be positive"):
+        fused_qk_rms_norm(q=q_in.clone(), k=k_in.clone(), w_q=empty_w, w_k=empty_w, eps=eps)
 
 
 def test_norm_op_can_be_overridden_per_platform(monkeypatch):

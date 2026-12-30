@@ -87,6 +87,11 @@ class HardwareBackendRuntime(ABC):
     def dist_backend(self) -> str:
         """返回该硬件默认的 ``torch.distributed`` 通信后端名（如 ``"nccl"``、``"hccl"``、``"mccl"``）。"""
 
+    @property
+    @abstractmethod
+    def visible_devices_env(self) -> str:
+        """返回控制可见设备的环境变量名（如 ``"CUDA_VISIBLE_DEVICES"``、``"ASCEND_RT_VISIBLE_DEVICES"``）。"""
+
     def dist_init_kwargs(self, target_device: torch.device) -> dict[str, Any]:
         """返回传递给 ``torch.distributed.init_process_group`` 的平台专属附加参数。
 
@@ -112,6 +117,13 @@ class HardwareBackendRuntime(ABC):
 
         设计初衷：将“先切换当前设备、再按平台通信后端建组、并合入平台附加参数”的标准流程收敛到
         基类，减少各硬件后端与调用方的重复模板代码；若某平台需要完全不同的建组逻辑，可直接覆写。
+
+        Args:
+            host: TCPStore 协调节点地址。
+            port: TCPStore 协调端口。
+            rank: 当前进程全局 rank 编号。
+            world_size: 进程组总进程数。
+            device_id: 当前进程需要绑定的本机设备索引。
         """
         target_device: torch.device = self.target_device(device_id=device_id)
         self.set_device(device=target_device)
@@ -142,11 +154,38 @@ class HardwareBackendRuntime(ABC):
     def set_device(self, device: DeviceLike) -> None:
         """将当前线程的默认计算设备切换到指定卡。"""
 
+    @abstractmethod
+    def device_context(self, device: DeviceLike) -> ContextManager[None]:
+        """返回临时切换当前设备的上下文管理器，退出后自动恢复原设备（对应 ``torch.cuda.device``）。"""
+
     def target_device(self, device_id: Optional[int] = None) -> torch.device:
         """构造归属当前平台的 ``torch.device`` 对象；``device_id`` 为 ``None`` 时取当前活动卡号。"""
         if device_id is None:
             device_id = self.current_device()
         return torch.device(self.device_type, device_id)
+
+    def is_on_device(self, tensor: torch.Tensor) -> bool:
+        """判断张量是否位于当前硬件平台上（替代硬编码 ``tensor.is_cuda``）。"""
+        return tensor.device.type == self.device_type
+
+    def to_device(
+        self,
+        tensor: torch.Tensor,
+        device_id: Optional[int] = None,
+        non_blocking: bool = False,
+    ) -> torch.Tensor:
+        """将张量搬运至当前硬件平台的指定设备（替代硬编码 ``tensor.cuda(...)``）。
+
+        Args:
+            tensor: 待搬运张量。
+            device_id: 目标卡号；为 ``None`` 时搬运至当前活动设备。
+            non_blocking: 若源张量位于锁页主机内存，是否启用异步拷贝。
+
+        Returns:
+            位于目标设备上的张量。
+        """
+        target: torch.device = self.target_device(device_id=device_id)
+        return tensor.to(device=target, non_blocking=non_blocking)
 
     @abstractmethod
     def get_device_name(self, device_id: Optional[int] = None) -> str:
@@ -162,6 +201,10 @@ class HardwareBackendRuntime(ABC):
         """返回指定设备的 ``(free_bytes, total_bytes)`` 显存字节数，供 KV cache 容量估算使用。"""
 
     @abstractmethod
+    def memory_allocated(self, device: Optional[DeviceLike] = None) -> int:
+        """返回指定设备（或当前设备）已分配的显存字节数，供容量测算与显存统计使用。"""
+
+    @abstractmethod
     def empty_cache(self) -> None:
         """释放当前平台缓存分配器中未占用的空闲显存块。"""
 
@@ -171,6 +214,13 @@ class HardwareBackendRuntime(ABC):
         设计初衷：供 CPU KV Cache、bounded attention 页池、Engram 主机存储等场景锁定既有主机
         内存以支持异步 DMA / UVA 访问；并非所有硬件均支持原地注册任意主机内存，默认抛
         ``NotImplementedError``，由支持该能力的平台子类覆写。
+
+        Args:
+            address: 主机内存起始虚拟地址（正整数指针值）。
+            size_bytes: 待注册区间长度（单位：字节，正整数）。
+
+        Raises:
+            NotImplementedError: 当前硬件平台尚未实现主机内存原地锁页注册。
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not support register_host_memory.")
 
@@ -179,6 +229,12 @@ class HardwareBackendRuntime(ABC):
 
         设计初衷：与 ``register_host_memory`` 配对使用，用于释放锁页内存或注册失败时回滚；
         默认抛 ``NotImplementedError``，由支持锁页主机内存注册的平台子类覆写。
+
+        Args:
+            address: 调用 ``register_host_memory`` 时传入的起始主机虚拟地址。
+
+        Raises:
+            NotImplementedError: 当前硬件平台尚未实现主机内存注销。
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not support unregister_host_memory.")
 
@@ -188,6 +244,15 @@ class HardwareBackendRuntime(ABC):
         设计初衷：供 CPU KV Cache（如 ``/dev/shm`` 共享内存）等需在设备核函数中按设备指针访问已锁页
         主机内存的场景使用；在非 UVA 或主机/设备地址空间分离的硬件上，设备侧指针可能与主机地址不同。
         默认抛 ``NotImplementedError``，由支持该能力的平台子类覆写。
+
+        Args:
+            address: 已通过 ``register_host_memory`` 注册的主机虚拟地址。
+
+        Returns:
+            设备核函数可直接寻址的整型指针值。
+
+        Raises:
+            NotImplementedError: 当前硬件平台尚未实现主机内存设备侧指针查询。
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not support get_host_device_pointer.")
 
@@ -262,7 +327,16 @@ class HardwareBackendGraph(ABC):
         pool: Optional[object] = None,
         stream: Optional[DeviceStream] = None,
     ) -> ContextManager[None]:
-        """返回进入设备图捕获模式的上下文管理器，可选共享内存池句柄与指定捕获流。"""
+        """返回进入设备图捕获模式的上下文管理器。
+
+        Args:
+            graph_obj: 由 ``create_graph()`` 创建的目标设备图实例。
+            pool: 可选的图内存池句柄（由 ``graph_pool_handle()`` 返回），用于多图共享显存池。
+            stream: 可选的捕获执行流；为 ``None`` 时由底层运行时创建或选用默认捕获流。
+
+        Returns:
+            用于 ``with`` 语句包裹捕获区间的上下文管理器。
+        """
 
     def replay_graph(self, graph_obj: DeviceGraph) -> None:
         """回放已捕获的设备图；默认直接调用 ``graph_obj.replay()``，特殊平台可覆写。"""

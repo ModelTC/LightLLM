@@ -28,6 +28,10 @@ class AscendRuntime(HardwareBackendRuntime):
     def dist_backend(self) -> str:
         return "hccl"
 
+    @property
+    def visible_devices_env(self) -> str:
+        return "ASCEND_RT_VISIBLE_DEVICES"
+
     # --- 设备探测与上下文管理 ---
     def is_available(self) -> bool:
         try:
@@ -45,6 +49,9 @@ class AscendRuntime(HardwareBackendRuntime):
     def set_device(self, device: DeviceLike) -> None:
         torch.npu.set_device(self._parse(device))
 
+    def device_context(self, device: DeviceLike) -> ContextManager[None]:
+        return torch.npu.device(self._parse(device))
+
     def get_device_name(self, device_id: Optional[int] = None) -> str:
         if device_id is None:
             device_id = self.current_device()
@@ -56,6 +63,11 @@ class AscendRuntime(HardwareBackendRuntime):
     # --- 显存与锁页主机内存 ---
     def mem_get_info(self, device: DeviceLike) -> tuple[int, int]:
         return torch.npu.mem_get_info(self._parse(device))
+
+    def memory_allocated(self, device: Optional[DeviceLike] = None) -> int:
+        if device is None:
+            return int(torch.npu.memory_allocated())
+        return int(torch.npu.memory_allocated(self._parse(device)))
 
     def empty_cache(self) -> None:
         torch.npu.empty_cache()

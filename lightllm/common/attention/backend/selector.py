@@ -48,8 +48,11 @@ class BackendSelector:
         """
         # 按配置的精确类型取家族名，读 --att_backend 的 FAMILY.PHASE。没有这项就是 auto。
         # Native 和 Replay 家族名相同，所以命令行键一样，例如都是 gdn.prefill。
-        registered = self._registry.get(type(att_config))
-        assert registered is not None
+        registered: Optional[Family] = self._registry.get(type(att_config))
+        assert registered is not None, (
+            f"No attention backend registered for {type(att_config).__name__} "
+            f"on platform {self.args.hardware_platform!r}"
+        )
         backend_name = self.args.att_backend.get(f"{registered.name}.{phase}", "auto")
         # 显式名字不看 auto 的顺序。mtp_step > 0 且写了 MTP 顺序时用它。元组直接用，函数再看 config。
         # EP MoE 不试 flashinfer。
@@ -254,18 +257,31 @@ class BackendSelector:
 
 
 def validate_backend_overrides(overrides: dict[str, str], *, platform_name: str = "cuda") -> None:
-    """拒绝登记表里没有的 --att_backend 键，以及该 FAMILY.PHASE 不能选的实现名。
+    """拒绝目标平台登记表里没有的 ``--att_backend`` 键，以及该 ``FAMILY.PHASE`` 不能选的实现名。
 
-    命令行解析时调用。每个键都接受 auto，其余名字按登记顺序。
+    由 ``StartArgs.__post_init__`` 在跨参数校验阶段调用；每个键均接受 ``auto``，其余名字按登记顺序。
+
+    Args:
+        overrides: 解析后的 ``{"FAMILY.PHASE": "BACKEND"}`` 覆写映射。
+        platform_name: 目标硬件平台名（对应 ``--hardware_platform``）。
+
+    Raises:
+        ValueError: 存在未知 ``FAMILY.PHASE`` 键、平台未登记任何实现，或指定实现名不在候选列表中。
     """
     choices: dict[str, dict[str, None]] = {}
-    for family in get_platform_registry(platform_name=platform_name).values():
+    registry: dict[type, Family] = get_platform_registry(platform_name=platform_name)
+    for family in registry.values():
         for phase, implementations in family.backend_paths.items():
             names = choices.setdefault(f"{family.name}.{phase}", {"auto": None})
             names.update(dict.fromkeys(implementations))
     offered = {key: tuple(names) for key, names in sorted(choices.items())}
     for key, name in overrides.items():
         if key not in offered:
+            if not offered:
+                raise ValueError(
+                    f"unknown attention backend key {key!r}; "
+                    f"no attention backends are registered for platform {platform_name!r}"
+                )
             raise ValueError(f"unknown attention backend key {key!r}; choose from {', '.join(offered)}")
         if name not in offered[key]:
             raise ValueError(f"invalid attention backend {name!r} for {key}; choose from {', '.join(offered[key])}")

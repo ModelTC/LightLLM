@@ -47,9 +47,19 @@ class OpDispatcher(Generic[_P, _R]):
     ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
         """为当前算子声明注册可执行实现。
 
-        - ``platforms=("cuda", "musa")``：为指定硬件平台注册定制实现；
-        - ``platforms=("all",)``：注册所有平台均可尝试执行的通用回退实现（须单独传入，不与具体平台混写）；
-        - 默认拒绝重复注册且具备多平台原子回滚语义；有意替换已有实现时显式传 ``replace=True``。
+        - 多平台注册具备原子回滚语义：任一平台校验失败时不会部分写入，成功注册后会重置延迟绑定缓存。
+
+        Args:
+            platforms: 目标硬件平台名元组，例如 ``("cuda", "musa")``；注册所有平台通用回退实现时
+                须单独传入 ``("all",)``，不得与具体平台混写。
+            replace: 是否允许覆盖已注册的同平台实现；为 ``False`` 时遇到重复注册会报错。
+
+        Returns:
+            接收实现函数并原样返回的装饰器。
+
+        Raises:
+            ValueError: ``platforms`` 为空、包含重复平台名、将 ``"all"`` 与具体平台混写，或
+                ``replace=False`` 时目标平台已注册实现。
         """
         if not platforms:
             raise ValueError(f"platforms must be non-empty when registering impl for {self.__qualname__!r}.")
@@ -61,7 +71,11 @@ class OpDispatcher(Generic[_P, _R]):
         def decorator(impl_fn: Callable[_P, _R]) -> Callable[_P, _R]:
             staged: dict[str, Callable[_P, _R]] = {}
             for platform in platforms:
-                if platform in staged or (platform in self._overrides and not replace):
+                if platform in staged:
+                    raise ValueError(
+                        f"Duplicate platform {platform!r} in platforms={platforms!r} for {self.__qualname__!r}."
+                    )
+                if platform in self._overrides and not replace:
                     raise ValueError(
                         f"Implementation for {self.__qualname__!r} is already registered for platform {platform!r}; "
                         "pass replace=True to override it."
@@ -117,6 +131,9 @@ def platform_op(
     Args:
         register_as_all: 为 ``False``（默认）时仅作纯契约声明，不可直接运行；为 ``True`` 时同时将
             被装饰的跨平台实现函数注册为 ``"all"`` 通用回退实现。
+
+    Returns:
+        将被装饰函数包装为 ``OpDispatcher`` 的装饰器。
     """
 
     def decorator(decl_fn: Callable[_P, _R]) -> OpDispatcher[_P, _R]:
