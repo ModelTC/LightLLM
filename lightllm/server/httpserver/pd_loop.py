@@ -20,6 +20,7 @@ from lightllm.utils.envs_utils import (
     get_env_start_args,
     get_lightllm_websocket_max_message_size,
     get_pd_decode_token_batch_wait_ms,
+    get_pd_register_token,
 )
 from lightllm.utils.websocket_utils import (
     PD_HEARTBEAT_INTERVAL_SECONDS,
@@ -99,6 +100,7 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
             uri = f"ws://{pd_master_obj.host_ip_port}/pd_register"
             async with websockets.connect(
                 uri,
+                additional_headers={"Authorization": f"Bearer {get_pd_register_token()}"},
                 # Compression runs on the event loop and stalls heartbeats for large prompts.
                 compression=None,
                 max_size=get_lightllm_websocket_max_message_size(),
