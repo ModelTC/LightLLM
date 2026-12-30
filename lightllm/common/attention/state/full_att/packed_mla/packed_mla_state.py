@@ -7,7 +7,7 @@ from math import prod
 
 import torch
 
-from lightllm.platform import get_device, is_on_device
+from lightllm.platform import is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -155,7 +155,8 @@ class PackedMLAFullAttentionState(FullAttentionState):
         self,
         layout_config: PackedMLAAttentionConfig,
         page_size: int = 1,
-        device: str | torch.device | None = None,
+        *,
+        device: str | torch.device,
     ) -> None:
         """按 packed MLA 配置准备 KV 与 indexer 存储。"""
         self.config = layout_config
@@ -167,7 +168,7 @@ class PackedMLAFullAttentionState(FullAttentionState):
             for logical_layer_id in logical_layer_group
         }
         self.page_size = page_size
-        self.device = get_device() if device is None else torch.device(device=device)
+        self.device = torch.device(device=device)
         self.capacity = 0
         self.storage: torch.Tensor | None = None
 

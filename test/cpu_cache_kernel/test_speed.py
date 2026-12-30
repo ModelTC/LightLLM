@@ -58,6 +58,7 @@ def main():
             tp_rank=0,
             tp_world_size=8,
         ),
+        device="cuda",
     )
     full.allocate_storage(tokens)
     resources = AttentionStateManager(request_capacity=1)

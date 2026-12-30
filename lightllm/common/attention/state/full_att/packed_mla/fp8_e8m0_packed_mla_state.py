@@ -9,7 +9,7 @@ from typing import ClassVar
 
 import torch
 
-from lightllm.platform import get_device, is_on_device
+from lightllm.platform import is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 
 from ...utils import deepcopy_result
@@ -67,13 +67,14 @@ class FP8E8M0PackedMLAState(FullAttentionState):
         self,
         layout_config: FP8E8M0PackedMLAConfig,
         page_size: int = 1,
-        device: str | torch.device | None = None,
+        *,
+        device: str | torch.device,
     ) -> None:
         """只准备布局和逻辑层映射，实际存储由管理器确定 token 容量后统一分配。"""
         self.config = layout_config
         self.state_name: str | None = None
         self.page_size = page_size
-        self.device = get_device() if device is None else torch.device(device=device)
+        self.device = torch.device(device=device)
         self.capacity = 0
         self.storage: torch.Tensor | None = None
         self._logical_to_storage_layer = {

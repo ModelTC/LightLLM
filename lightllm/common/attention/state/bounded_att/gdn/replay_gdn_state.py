@@ -14,7 +14,6 @@ import torch
 from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_cursor import advance_cursor
 from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_fold import fold_prefix
 from lightllm.common.attention.backend.kernels.gdn.replayssm.ssm_acceptance import commit_ssm_prefix
-from lightllm.platform import get_device
 from lightllm.utils.log_utils import init_logger
 
 from ...types import AxisMapping, PageKind, StateTransferLayout, TensorField, TransferRegion
@@ -40,7 +39,8 @@ class ReplayGDNState(BoundedAttentionState):
         config: ConvSSMStateConfig,
         request_capacity: int,
         mtp_step: int = 0,
-        device: str | torch.device | None = None,
+        *,
+        device: str | torch.device,
         ssm_state_mode: str = "replay",
         ssm_replay_config: dict | None = None,
         gate_lower_bound: float = -5.0,
@@ -48,7 +48,6 @@ class ReplayGDNState(BoundedAttentionState):
         """创建单槽 canonical SSM，并挂上只属于当前请求的 replay history。"""
         assert ssm_state_mode == "replay", f"ReplayGDNState only implements replay mode, got {ssm_state_mode}"
         assert isinstance(config, ConvSSMStateConfig), "config must be ConvSSMStateConfig"
-        target_device = get_device() if device is None else device
         self.config = config
         self.state_name = None
         self.request_capacity = request_capacity
@@ -66,7 +65,7 @@ class ReplayGDNState(BoundedAttentionState):
                 config.conv_width + mtp_step,
             ),
             dtype=config.conv_dtype,
-            device=target_device,
+            device=device,
         )
         self.ssm_state = torch.zeros(
             (
@@ -77,9 +76,9 @@ class ReplayGDNState(BoundedAttentionState):
                 config.value_dim,
             ),
             dtype=config.ssm_dtype,
-            device=target_device,
+            device=device,
         )
-        self.mtp_state_index = torch.zeros(request_capacity, dtype=torch.int32, device=target_device)
+        self.mtp_state_index = torch.zeros(request_capacity, dtype=torch.int32, device=device)
         self.big_pages_pool = None
         self.small_pages_pool = None
         replay_config = dict(ssm_replay_config or {})

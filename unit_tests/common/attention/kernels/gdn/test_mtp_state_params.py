@@ -24,7 +24,7 @@ def test_dynamic_sequences_stay_within_request_capacity_under_graph(request_capa
         conv_dtype=torch.float32,
         ssm_dtype=torch.float32,
     )
-    manager = GDNState(config, request_capacity + 1, mtp_step=3)
+    manager = GDNState(config, request_capacity + 1, mtp_step=3, device="cuda")
     manager.mtp_state_index.copy_(torch.arange(request_capacity + 1, dtype=torch.int32, device="cuda") % 4)
     sequences = min(request_capacity, token_bucket)
 

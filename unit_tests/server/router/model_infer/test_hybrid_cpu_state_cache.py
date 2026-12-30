@@ -51,7 +51,9 @@ def test_decode_cpu_pages_restore_main_and_draft_kv_without_bounded_snapshots(
     # Exercise the actual KV copy with the fixture's small CPU pages.
     monkeypatch.setattr(common, "get_cpu_cache_min_load_tokens", lambda _: args.cpu_cache_token_page_size)
     monkeypatch.setattr("lightllm.server.core.objs.req.is_hybrid_att_model", lambda _: True)
-    draft = GQAFullAttentionState(dataclasses.replace(full.config, logical_layer_groups=((3,),)), page_size=4)
+    draft = GQAFullAttentionState(
+        dataclasses.replace(full.config, logical_layer_groups=((3,),)), page_size=4, device="cuda"
+    )
     draft.allocate_storage(384)
     resources = build_hybrid_resources(
         config=config,
@@ -215,6 +217,7 @@ def linear_cache(monkeypatch, tmp_path, request):
             dtype=torch.bfloat16,
         ),
         page_size=args.page_size,
+        device="cuda",
     )
     full.allocate_storage(384)
     requests = ReqManager(2, 512)

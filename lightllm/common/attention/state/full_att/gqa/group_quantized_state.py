@@ -7,7 +7,7 @@ from math import prod
 
 import torch
 
-from lightllm.platform import get_device, is_on_device
+from lightllm.platform import is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -91,7 +91,8 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
         self,
         layout_config: GroupQuantizedAttentionConfig,
         page_size: int = 1,
-        device: str | torch.device | None = None,
+        *,
+        device: str | torch.device,
     ) -> None:
         """按分组量化配置准备 KV 与动态 scale 存储。"""
         self.config = layout_config
@@ -103,7 +104,7 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
             for logical_layer_id in logical_layer_group
         }
         self.page_size = page_size
-        self.device = get_device() if device is None else torch.device(device=device)
+        self.device = torch.device(device=device)
         self.capacity = 0
         self.k_storage: torch.Tensor | None = None
         self.v_storage: torch.Tensor | None = None

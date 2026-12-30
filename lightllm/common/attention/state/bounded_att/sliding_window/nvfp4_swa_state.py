@@ -8,8 +8,6 @@ from math import prod
 
 import torch
 
-from lightllm.platform import get_device
-
 from ...types import PageKind, StateTransferLayout, TensorField, TransferRegion
 from ...utils import deepcopy_result
 from ..base_state import BoundedAttentionState
@@ -75,9 +73,9 @@ class NVFP4SlidingWindowState(BoundedAttentionState):
         config: NVFP4SlidingWindowConfig,
         request_capacity: int,
         mtp_step: int = 0,
-        device: str | torch.device | None = None,
+        *,
+        device: str | torch.device,
     ) -> None:
-        target_device = get_device() if device is None else device
         self.config = config
         self.state_name: str | None = None
         self.request_capacity = request_capacity
@@ -95,7 +93,7 @@ class NVFP4SlidingWindowState(BoundedAttentionState):
                 config.get_packed_kv_bytes(token_count=page_tokens) // page_tokens,
             ),
             dtype=torch.uint8,
-            device=target_device,
+            device=device,
         )
         self.big_pages_pool: WindowPagesPool | None = None
         self.small_pages_pool: WindowPagesPool | None = None

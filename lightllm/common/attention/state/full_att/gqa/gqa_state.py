@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from lightllm.platform import get_device, is_on_device
+from lightllm.platform import is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -89,7 +89,8 @@ class GQAFullAttentionState(FullAttentionState):
         self,
         layout_config: GQAAttentionConfig,
         page_size: int = 1,
-        device: str | torch.device | None = None,
+        *,
+        device: str | torch.device,
     ) -> None:
         """只记录布局配置，KV 与 HOLD 页由后续统一容量初始化分配。"""
         self.config = layout_config
@@ -102,7 +103,7 @@ class GQAFullAttentionState(FullAttentionState):
             for logical_layer_id in logical_layer_group
         }
         self.page_size = page_size
-        self.device = get_device() if device is None else torch.device(device=device)
+        self.device = torch.device(device=device)
         self.capacity = 0
         self.k_storage: torch.Tensor | None = None
         self.v_storage: torch.Tensor | None = None

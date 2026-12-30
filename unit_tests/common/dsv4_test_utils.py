@@ -224,6 +224,7 @@ class DeepseekV4MemoryManager:
                     tp_world_size=config.tp_world_size,
                 ),
                 page_size=self.page_size,
+                device="cuda",
             )
             state.allocate_storage(size)
             self.manager.register_state("main", state)

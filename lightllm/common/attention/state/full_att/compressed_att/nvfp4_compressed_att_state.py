@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, List
 
 import torch
 
-from lightllm.platform import get_device, is_on_device
+from lightllm.platform import is_on_device
 from lightllm.utils.envs_utils import get_env_start_args
 
 from ...types import AxisMapping, TransferRegion
@@ -98,7 +98,8 @@ class NVFP4CompressedAttentionState(FullAttentionState):
         self,
         layout_config: NVFP4CompressedAttentionConfig,
         page_size: int = 1,
-        device: str | torch.device | None = None,
+        *,
+        device: str | torch.device,
     ) -> None:
         """只准备压缩 KV 配置和层映射，存储由统一容量分配阶段创建。"""
         self.config = layout_config
@@ -109,7 +110,7 @@ class NVFP4CompressedAttentionState(FullAttentionState):
             for logical_layer_id in logical_layer_group
         }
         self.page_size = page_size
-        self.device = get_device() if device is None else torch.device(device=device)
+        self.device = torch.device(device=device)
         self.capacity = 0
         self.storage: torch.Tensor | None = None
 
