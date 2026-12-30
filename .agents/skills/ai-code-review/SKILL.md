@@ -94,11 +94,6 @@ After assessing the design, examine the changed code and its direct callers and 
 
 - **Defects in the change.** Check logic, boundary cases, null values, exception handling, races, deadlocks, lock ownership, resource or reference-count leaks, dtype and shape mismatches, index overflow and numerical errors.
 - **Regressions in related modules.** Check callers' and callees' interface and semantic contracts, side effects on shared state, configuration and metadata, changed assumptions across modules and related branches or paths that still rely on old behavior.
-- **Checklist for newly added attention backends** (required when touching `lightllm/common/attention/backend/`):
-  1. **ROCm and device-capability guard.** Whenever checking NVIDIA compute capability via `torch.cuda.get_device_capability()` (e.g., SM90 Hopper), also exclude ROCm (`torch.version.hip is None`) and verify `torch.cuda.is_available()`.
-  2. **Third-party kernel signature probe.** When relying on a version-gated keyword argument in `sgl_kernel`, `flash_mla` or `flashinfer` (such as FA3 `only_qv`), verify the signature in `check_runtime_available` and raise `NotImplementedError` rather than crashing at runtime on older images.
-  3. **Static budget check for bounded scratch/staging buffers.** Validate in `check_att_config_supported` against `build_info.max_seq_len` that the widest single row fits in the staging capacity instead of failing a runtime `assert` on long contexts.
-  4. **In-place `forward(..., out=out)` contract.** Verify outputs are written in place into the caller-supplied `out` tensor (including sliced or non-contiguous views) rather than ignoring `out` and returning a newly allocated tensor.
 
 #### Severity
 

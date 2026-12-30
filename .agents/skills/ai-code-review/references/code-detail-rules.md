@@ -88,7 +88,7 @@ def build_batch(req_ids: list[int]) -> Batch:
 - **Scope.** Module-level definitions unless explicitly requested by the user.
 - **Checks**
   - Avoid mutable module state, global dictionaries, lists and singleton caches, along with global configuration constants and aliases for magic numbers.
-  - Pass configuration, thresholds, tile sizes and state explicitly or define them in a class, configuration object or local scope. In particular, place fixed operator/backend layout constants, staging buffer sizes or budget thresholds (such as `rope_dim`, `entry_bytes` or `staged_bytes`) as defaulted fields on the corresponding `*AttConfig` / `*Config` dataclass and validate them in `__post_init__`, avoiding module-level constants while allowing callers to override them explicitly.
+  - Pass configuration, thresholds, tile sizes and state explicitly or define them in a class, configuration object or local scope. In particular, place operator/backend configuration constants (such as dimensions, entry byte size and staging buffer size: `rope_dim`, `entry_bytes`, `staged_bytes`) as defaulted fields on the corresponding `*AttConfig` / `*Config` class and validate them in `__post_init__`, avoiding module-level constants while allowing callers to pass overrides explicitly.
   - Keep local values local. Reuse alone is insufficient reason to introduce an uppercase module constant or hidden mutable state.
   - Obtain explicit user agreement or instructions before adding a necessary module-level variable or constant.
   - **Verification and exemptions.** Scan added or modified module-level assignments (`Assign`/`AnnAssign`) file by file rather than skimming by eye. `logger`, `__all__` and type aliases (such as `TypeAlias`) are exempt.
@@ -99,14 +99,19 @@ def build_batch(req_ids: list[int]) -> Batch:
 ```python
 # Avoid introducing unrequested module-level constants or mutable caches.
 _DEFAULT_BLOCK_SIZE = 128
+NVFP4_ENTRY_BYTES = 384
 NVFP4_STAGED_BYTES = 64 * 1024 * 1024
 _TEMP_CACHE: dict[str, object] = {}
 
 
-# Place defaults on the corresponding Config dataclass or function parameters so callers can override them.
+# Place defaults on the corresponding Config class or function parameters so callers can override them.
 @dataclass(frozen=True)
 class NVFP4CxSWAAttConfig(CxSWAAttConfig):
-    # Bounded staging buffer size in bytes for dequantized KV; callers may override per memory budget.
+    # Trailing RoPE channels kept in BF16.
+    rope_dim: int = 64
+    # Encoded byte size per NVFP4 shared KV entry.
+    entry_bytes: int = 384
+    # Bounded staging buffer size in bytes for dequantized KV.
     staged_bytes: int = 64 * 1024 * 1024
 
 
@@ -584,55 +589,26 @@ with BreakableCudaGraph(mem_pool=self.mempool) as graph:
     graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
 ```
 
-## D-18. Avoid redundant defensive assertions and repeated checks on established invariants
+## D-18. Avoid scheme-specific boolean flags (such as `nvfp4: bool`); use an extensible `quant_mode` parameter
 
 - **Source.** Review-specific rule.
-- **Scope.** Added or modified configuration validation, backend initialization/probes, `forward()`, metadata construction and internal kernel wrapper code.
+- **Scope.** Added or modified model inference code, operator entry points, `@triton.jit` kernel parameters and local variables.
 - **Checks**
-  - **Validate once at the boundary.** Do not repeat `assert` or `if ... raise` checks in `forward()`, `create_att_metadata()`, `check_runtime_available()` or trusted internal kernel wrappers for invariants already enforced by `__post_init__`, `check_att_config_supported`, `__init__` or upstream scheduling contracts (such as device placement, fixed head dimensions, dtype or supported feature ranges).
-  - **Forbid GPU-synchronizing assertions on hot paths.** Never write GPU-tensor assertions such as `assert (tensor ...).all()` or `if (tensor ...).any(): raise ...` inside `forward()`, `create_att_metadata()` or CUDA Graph capture paths; they add hidden GPU-to-CPU syncs and break graph capture.
-  - **Reasonable boundary.** Keep one-time fail-fast checks at public entry points, CLI/config parsing, startup capability/budget checks (`__post_init__`, `check_att_config_supported`, `check_runtime_available`) and cheap CPU-scalar boundary assertions that catch genuine contract violations.
+  - **Use an explicit mode parameter instead of a concrete-scheme boolean.** When a function or Triton kernel selects among multiple quantization or encoding paths (such as FP8, NVFP4 or unquantized), do not introduce a boolean named after one specific scheme (such as `nvfp4 = False` or `NVFP4: tl.constexpr = False`). Use a self-describing, extensible mode parameter instead (such as `kv_quant_mode: Literal["none", "fp8", "nvfp4"]` or `KV_QUANT_MODE: tl.constexpr = "fp8"`).
+  - **Why.** `nvfp4 = False` leaves the alternate behavior ambiguous (whether it means FP8, BF16 or unquantized—especially misleading on non-quantized paths like an indexer) and forces signature changes whenever another quantization scheme is added.
+  - **Reasonable boundary.** Inherently binary flags (such as `causal: bool`, `has_sinks: bool`, `is_prefill: bool` or `write: bool`) should remain `bool`.
 
 ```python
-# Avoid re-checking invariants already guaranteed by __post_init__ / startup checks on every forward.
-def forward(self, infer_state, att_metadata, att_inputs, out, alloc_func=torch.empty):
-    if att_inputs.q.dtype != torch.bfloat16 or att_inputs.q.shape[-1] != 512:
-        raise ValueError("unexpected q shape or dtype")
-    if not att_inputs.q.is_cuda:
-        raise ValueError("q must be on CUDA")
-    assert (att_inputs.swa_lengths >= 0).all()  # triggers GPU->CPU sync and breaks CUDA Graph
-    return packed_sparse_attention(...)
+# Avoid using a concrete scheme name as a boolean variable and kernel flag.
+nvfp4 = False
+if not is_in_indexer:
+    nvfp4 = ...
+_compress_norm_rope_pack_kernel[(token_num,)](..., NVFP4=nvfp4)
 
 
-# Prefer validating static invariants once at config/startup boundaries and keeping forward lean.
-def forward(self, infer_state, att_metadata, att_inputs, out, alloc_func=torch.empty):
-    return packed_sparse_attention(...)
-```
-
-## D-19. Use explicit `if ... else ...` for mutually exclusive `tl.constexpr` branches in Triton kernels
-
-- **Source.** Review-specific rule.
-- **Scope.** Added or modified `@triton.jit` kernels with `tl.constexpr`-guarded branches.
-- **Checks**
-  - **Always pair mutually exclusive constexpr branches with `else:`.** When a `tl.constexpr` condition (such as `KV_QUANT_MODE == "nvfp4"` or `USE_FAST_PATH`) selects between two mutually exclusive paths with different tensor shapes, dtypes or compile-time constants, write a full `if <CONSTEXPR>: ... else: ...` block rather than returning early and leaving the alternate path unindented after the `if`.
-  - **Why.** Triton's AST type/shape checker still walks statements following `if <CONSTEXPR>: ... return` without an `else:`, which triggers `CompilationError` (such as `Cannot make_shape_compatible`) whenever the dead path references branch-specific constants or shapes.
-  - **Reasonable boundary.** Runtime early-exit guards whose following code does not depend on incompatible compile-time shapes (such as `if out_slot < 0: return`) are unaffected.
-
-```python
-# Avoid returning early instead of using else; Triton's AST checker still evaluates the FP8 block below.
-if KV_QUANT_MODE == "nvfp4":
-    store_packed_nvfp4(...)
-    return
-scale_idx = tl.arange(0, SCALE_BYTES)
-scale_bytes = tl.where(scale_idx < n_nope_blocks, scale_exp + 127, 0).to(tl.uint8)
-...
-
-
-# Prefer an explicit if/else block so Triton prunes the inactive constexpr branch cleanly.
-if KV_QUANT_MODE == "nvfp4":
-    store_packed_nvfp4(...)
-else:
-    scale_idx = tl.arange(0, SCALE_BYTES)
-    scale_bytes = tl.where(scale_idx < n_nope_blocks, scale_exp + 127, 0).to(tl.uint8)
-    ...
+# Prefer an explicit, extensible kv_quant_mode / KV_QUANT_MODE parameter.
+kv_quant_mode = "none"
+if not is_in_indexer:
+    kv_quant_mode = "nvfp4" if isinstance(compressed, NVFP4CompressedAttentionState) else "fp8"
+_compress_norm_rope_pack_kernel[(token_num,)](..., KV_QUANT_MODE=kv_quant_mode)
 ```

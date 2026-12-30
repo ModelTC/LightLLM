@@ -88,7 +88,7 @@ def build_batch(req_ids: list[int]) -> Batch:
 - **适用范围**：模块顶层（除非用户明确要求）。
 - **检查要点**：
   - 不要随意在模块顶层定义全局变量（如模块级可变状态、全局字典/列表/缓存单例）或全局常数（如顶层配置常量、魔法数字别名）。
-  - 配置、阈值、分块大小或状态优先通过参数显式传递，或放在类/配置对象/局部作用域内部定义；特别是算子/后端的固定布局参数、临时区大小或预算阈值（如 `rope_dim`、`entry_bytes`、`staged_bytes`），应优先作为对应 `*AttConfig` / `*Config` dataclass 的带默认值字段并在 `__post_init__` 中校验，既避免模块级全局常数，又允许调用方按需外部覆盖。
+  - 配置、阈值、分块大小或状态优先通过参数显式传递，或放在类/配置对象/局部作用域内部定义；特别是算子/后端的配置常量（如维度、单条字节数、临时区大小 `rope_dim` / `entry_bytes` / `staged_bytes`），应优先放在对应 `*AttConfig` / `*Config` 类中作为带默认值字段并在 `__post_init__` 中校验，既避免模块顶层全局常数，也方便外界显式传入覆盖。
   - 不要为了复用顺手把局部值抽成模块顶层的全大写常数，也不要自行引入隐藏的模块级可变全局状态。
   - 如确有必要新增模块级全局变量或全局常数，须先得到用户明确同意或指令。
   - **核查方式与豁免**：审查时须逐文件扫描本次 diff 新增/修改的模块顶层赋值（`Assign`/`AnnAssign`），不要仅靠肉眼跳过；`logger`、`__all__` 及类型别名（如 `TypeAlias`）豁免。
@@ -99,14 +99,19 @@ def build_batch(req_ids: list[int]) -> Batch:
 ```python
 # 避免：模块顶层新增未要求的全局常数或可变缓存
 _DEFAULT_BLOCK_SIZE = 128
+NVFP4_ENTRY_BYTES = 384
 NVFP4_STAGED_BYTES = 64 * 1024 * 1024
 _TEMP_CACHE: dict[str, object] = {}
 
 
-# 推荐：放在对应 Config dataclass 字段或函数参数默认值中，支持外部显式传入
+# 推荐：放在对应 Config 类字段或函数参数默认值中，支持外界传入
 @dataclass(frozen=True)
 class NVFP4CxSWAAttConfig(CxSWAAttConfig):
-    # 反量化选中 KV 使用的有界临时区大小（字节），调用方可按显存预算覆盖。
+    # 末尾保留 BF16 精度的 RoPE 通道数。
+    rope_dim: int = 64
+    # 单条 NVFP4 共享 KV 的编码字节数。
+    entry_bytes: int = 384
+    # 反量化选中 KV 使用的有界临时区大小（字节）。
     staged_bytes: int = 64 * 1024 * 1024
 
 
@@ -584,55 +589,26 @@ with BreakableCudaGraph(mem_pool=self.mempool) as graph:
     graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
 ```
 
-## D-18：避免过度防御性校验（不变量不在热路径与下游重复 `assert` / `if raise`）
+## D-18：禁止用单一具体方案名作布尔变量/开关（如 `nvfp4: bool`），改用可扩展的 `quant_mode` 类参数
 
 - **来源**：Review 自定义规范
-- **适用范围**：本次改动中新增或修改的配置校验、后端初始化/探针、`forward()`、metadata 构建及内部算子封装代码。
+- **适用范围**：本次改动中新增或修改的模型推理代码、算子入口函数及 `@triton.jit` kernel 参数与局部变量命名。
 - **检查要点**：
-  - **单一边界校验**：已在配置 `__post_init__`、`check_att_config_supported`、`__init__` 或上游调度契约中保证的不变量（如设备类型、固定维度、dtype、张量非空或支持范围），不要在 `forward()`、`create_att_metadata()`、`check_runtime_available()` 或受信任的内部 kernel wrapper 中重复 `assert` 或 `if ... raise`。
-  - **禁止热路径 GPU 同步断言**：严禁在 `forward()`、`create_att_metadata()` 或 CUDA Graph 捕获路径中对 GPU 张量写 `assert (tensor ...).all()` / `if (tensor ...).any(): raise ...`，此类检查既多余，又会触发隐式 GPU→CPU 同步或打断图捕获。
-  - **合理边界**：对外公开入口、CLI/配置文件解析、启动期一次性硬件与预算检查（如 `__post_init__`、`check_att_config_supported`、`check_runtime_available`）以及低成本且仅在 CPU 标量处拦截真实契约违背的边界断言应保留。
+  - **用显式模式参数替代具体方案布尔标志**：当函数或 Triton kernel 需要区分多种量化/编码路径（例如 FP8、NVFP4、不量化）时，不要定义以某一种具体方案命名的布尔变量或开关（如 `nvfp4 = False`、`NVFP4: tl.constexpr = False`）；应改为语义自解释且可扩展的模式参数（如 `kv_quant_mode: Literal["none", "fp8", "nvfp4"]`、`KV_QUANT_MODE: tl.constexpr = "fp8"`）。
+  - **原因**：`nvfp4 = False` 无法表达“实际走的是 FP8、BF16 还是不量化”（在 indexer 等不量化路径上传 `nvfp4=False` 更具误导性），且后续新增其他量化格式时必须破坏接口签名。
+  - **合理边界**：本身就是天然二元真/假语义的开关（如 `causal: bool`、`has_sinks: bool`、`is_prefill: bool`、`write: bool`）仍应使用 `bool`。
 
 ```python
-# 避免：__post_init__ 与 check_att_config_supported 已保证不变量，热路径和下游又反复检查
-def forward(self, infer_state, att_metadata, att_inputs, out, alloc_func=torch.empty):
-    if att_inputs.q.dtype != torch.bfloat16 or att_inputs.q.shape[-1] != 512:
-        raise ValueError("unexpected q shape or dtype")
-    if not att_inputs.q.is_cuda:
-        raise ValueError("q must be on CUDA")
-    assert (att_inputs.swa_lengths >= 0).all()  # 触发 GPU->CPU 同步且破坏 CUDA Graph
-    return packed_sparse_attention(...)
+# 避免：用具体方案名 nvfp4 作为布尔变量和 kernel 开关，False 语义模糊且不可扩展
+nvfp4 = False
+if not is_in_indexer:
+    nvfp4 = ...
+_compress_norm_rope_pack_kernel[(token_num,)](..., NVFP4=nvfp4)
 
 
-# 推荐：静态不变量在 Config.__post_init__ / 启动检查一次性校验，热路径只保留直接计算
-def forward(self, infer_state, att_metadata, att_inputs, out, alloc_func=torch.empty):
-    return packed_sparse_attention(...)
-```
-
-## D-19：Triton 算子中 `tl.constexpr` 互斥分支必须使用 `if ... else ...`，禁止用提前 `return` 替代 `else`
-
-- **来源**：Review 自定义规范
-- **适用范围**：本次改动中新增或修改的 `@triton.jit` kernel 内基于 `tl.constexpr` 的条件分支。
-- **检查要点**：
-  - **显式写出 `else:` 分支**：在 Triton kernel 中，若基于 `tl.constexpr`（如 `KV_QUANT_MODE == "nvfp4"`、`USE_FAST_PATH`）切分两条具有不同变量 shape、dtype 或编译期常量约束的互斥路径，必须写成完整的 `if <CONSTEXPR>: ... else: ...`，不要写成 `if <CONSTEXPR>: ... return` 后直接接另一条路径代码。
-  - **原因**：Triton AST 类型/形状推导器对无 `else:` 的后续语句仍会尝试进行编译期求值，当某条分支依赖专属的 `tl.constexpr`（如不同的 `SCALE_BYTES` 或 reshape 维度）时会直接触发 `CompilationError`（如 `Cannot make_shape_compatible`）。
-  - **合理边界**：仅做统一早退守卫且后续代码不依赖另一编译期常量形状的运行时判断（如 `if out_slot < 0: return`）不受本条限制。
-
-```python
-# 避免：用提前 return 替代 else，Triton AST 仍会检查下方 FP8 分支导致 shape/常量冲突
-if KV_QUANT_MODE == "nvfp4":
-    store_packed_nvfp4(...)
-    return
-scale_idx = tl.arange(0, SCALE_BYTES)
-scale_bytes = tl.where(scale_idx < n_nope_blocks, scale_exp + 127, 0).to(tl.uint8)
-...
-
-
-# 推荐：互斥 tl.constexpr 路径始终使用完整的 if / else，确保死分支在编译期干净裁剪
-if KV_QUANT_MODE == "nvfp4":
-    store_packed_nvfp4(...)
-else:
-    scale_idx = tl.arange(0, SCALE_BYTES)
-    scale_bytes = tl.where(scale_idx < n_nope_blocks, scale_exp + 127, 0).to(tl.uint8)
-    ...
+# 推荐：使用显式、可扩展的 kv_quant_mode / KV_QUANT_MODE 表达量化模式
+kv_quant_mode = "none"
+if not is_in_indexer:
+    kv_quant_mode = "nvfp4" if isinstance(compressed, NVFP4CompressedAttentionState) else "fp8"
+_compress_norm_rope_pack_kernel[(token_num,)](..., KV_QUANT_MODE=kv_quant_mode)
 ```
