@@ -91,6 +91,7 @@ def sample(
             b_mask_eos_reqs=b_mask_eos_reqs,
             eos_ids=eos_ids,
             sampling_params_manager=sampling_params_manager,
+            b_mtp_index=b_mtp_index,
         )
 
     if has_invalid_token_ids:
@@ -307,11 +308,15 @@ def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_
     cu_invalid_token_num = [0]
     invalid_token_num_start = 0
 
+    # MTP 验证时同一请求的验证行连续出现，且是前缀 0..k（动态验证也只保留前缀），与 b_mtp_index 一致。
+    # 第 j 行预测已提交输出之后的第 j 个位置，长度惩罚和 min_new_tokens 的 EOS 屏蔽要按该行自己的位置计算。
+    row_offset = 0
     for i, req_obj in enumerate(reqs):
+        row_offset = row_offset + 1 if i > 0 and reqs[i - 1] is req_obj else 0
         sample_param = req_obj.sampling_param
         shm_param = sample_param.shm_param
         exponential_decay_length_penalty = shm_param.exponential_decay_length_penalty.to_tuple()
-        out_token_len = req_obj.get_cur_total_len() - req_obj.shm_req.input_len
+        out_token_len = req_obj.get_cur_total_len() - req_obj.shm_req.input_len + row_offset
         length_penalty_param.append(max(out_token_len - exponential_decay_length_penalty[0], 0))
         mask_eos_reqs.append(out_token_len < shm_param.min_new_tokens - 1)
 

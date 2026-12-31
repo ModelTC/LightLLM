@@ -151,8 +151,15 @@ class ReqSamplingParamsManager:
             0,
         ]
         cum_sum_len = 0
+        # MTP 验证时同一请求的验证行连续出现，且是前缀 0..k，行内序号与 b_mtp_index 一致。
+        row_offset = 0
         for i, req_obj in enumerate(req_objs):
+            row_offset = row_offset + 1 if i > 0 and req_objs[i - 1] is req_obj else 0
             id_to_count = req_obj.out_token_id_count
+            if row_offset > 0 and req_obj.need_out_token_id_statistics:
+                # MTP 验证行 j 的上文还包含 draft 1..j，它们尚未提交，不在计数里。
+                id_to_count = collections.Counter(id_to_count)
+                id_to_count.update(self.req_to_next_token_ids_cpu[req_obj.req_idx, 1 : row_offset + 1].tolist())
             p_token_ids.extend(list(id_to_count.keys()))
             p_token_counts.extend(list(id_to_count.values()))
             cum_sum_len += len(id_to_count)
