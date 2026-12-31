@@ -43,6 +43,14 @@ def _fwd_kernel_token_softmax(
 
 @torch.no_grad()
 def token_softmax_fwd(Logics, B_Start_Loc, B_Seqlen, Prob_Out, max_input_len):
+    if (
+        max_input_len <= 0
+        or Logics.numel() == 0
+        or B_Start_Loc.numel() == 0
+        or B_Seqlen.numel() == 0
+        or Prob_Out.numel() == 0
+    ):
+        return
     BLOCK_SIZE = triton.next_power_of_2(max_input_len)
     batch, head_num = B_Start_Loc.shape[0], Logics.shape[0]
 

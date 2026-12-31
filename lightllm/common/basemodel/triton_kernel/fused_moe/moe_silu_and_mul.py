@@ -95,6 +95,8 @@ def silu_and_mul_quant_fp8(input, group_size, dtype, limit=None, alloc_func=torc
     quant = alloc_func((m, n), device=input.device, dtype=dtype)
     aligned_m = triton.cdiv(m, 4) * 4
     scale = alloc_func((n // group_size, aligned_m), device=input.device, dtype=torch.float32).T[:m, :]
+    if input.numel() == 0:
+        return quant, scale
     if run_config is None:
         run_config = {"GROUPS_PER_CTA": 4, "num_warps": 4}
     groups = m * n // group_size
@@ -147,6 +149,8 @@ def try_silu_and_mul_quant_fp8_float_scale(
     # 直接构造 TMA 对齐的列主序视图，避免中间 transpose。
     scale_buffer = alloc_func((n // group_size, aligned_m), device=device, dtype=torch.float32)
     scale = scale_buffer.as_strided((m, n // group_size), (1, aligned_m))
+    if input.numel() == 0:
+        return quant, scale
     groups = m * n // group_size
     groups_per_cta = 4
     ctas = triton.cdiv(groups, groups_per_cta)
@@ -154,7 +158,7 @@ def try_silu_and_mul_quant_fp8_float_scale(
     num_warps = groups_per_cta if ctas <= 4 * device_props.multi_processor_count else 1
     stride_m = input.stride(0)
     # 行 padding 可能拉大输入跨度；对齐后的输出元素数同时上界化 FP8 数据与 scale 偏移。
-    wide_index = (m - 1) * stride_m + width > 2 ** 31 or aligned_m * n > 2 ** 31
+    wide_index = (m - 1) * stride_m + width > 2**31 or aligned_m * n > 2**31
     _silu_and_mul_quant_fp8_float_scale_kernel[(ctas,)](
         input_ptr=input,
         quant_ptr=quant,
@@ -344,6 +348,8 @@ def silu_and_mul_fwd(
     run_config=None,
     clamp_up_add_one=True,
 ):
+    if input.numel() == 0 or output.numel() == 0:
+        return
     assert input.stride(-1) == 1
     assert output.is_contiguous()
     assert (limit is None and alpha is None) or (limit is not None and alpha is not None)

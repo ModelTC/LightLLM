@@ -100,11 +100,26 @@ def multimodal_emb(
     skip_text_embeddings: bool = False,
 ):
     total_len = prompt_ids.shape[0]
+    if total_len == 0 or out.numel() == 0 or prompt_ids.numel() == 0:
+        return
+    if text_weight_embs.numel() == 0:
+        skip_text_embeddings = True
+    if (
+        embed_cache.numel() == 0
+        or img_token_lens.numel() == 0
+        or img_start_token_ids.numel() == 0
+        or img_start_locs_in_cache.numel() == 0
+    ):
+        num_imgs = 0
+    else:
+        num_imgs = min(len(img_token_lens), len(img_start_token_ids), len(img_start_locs_in_cache))
+    if skip_text_embeddings and num_imgs == 0:
+        return
     BLOCK = triton.next_power_of_2(out.shape[1])
     text_embed_scale = float(text_embed_scale)
     apply_text_embed_scale = text_embed_scale != 1.0
     # print(len(img_token_lens))
-    grid = (total_len, len(img_token_lens) + 1)
+    grid = (total_len, num_imgs + 1)
     num_warps = 1
     _fwd_kernel[grid](
         Prompt_ids=prompt_ids,
@@ -160,8 +175,9 @@ def _mark_multimodal_obj_need_kernel(
 
 @torch.no_grad()
 def mark_multimodal_obj(obj_start_token_ids: torch.Tensor, obj_token_lens: torch.Tensor, input_ids: torch.Tensor):
-    out_mark = torch.empty_like(obj_start_token_ids)
-    out_mark.fill_(0)
+    out_mark = torch.zeros_like(obj_start_token_ids)
+    if obj_start_token_ids.numel() == 0 or obj_token_lens.numel() == 0 or input_ids.numel() == 0:
+        return out_mark
     assert obj_start_token_ids.shape == obj_token_lens.shape
     BLOCK = 512
     grid = (obj_start_token_ids.shape[0],)

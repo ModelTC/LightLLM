@@ -61,6 +61,14 @@ def scatter_token(
         b_req_idx: (batch_size,)
         b_mtp_index: (batch_size,)
     """
+    if (
+        next_token_ids.numel() == 0
+        or req_to_next_token_ids.numel() == 0
+        or b_req_idx.numel() == 0
+        or b_mtp_index.numel() == 0
+        or (b_has_out is not None and b_has_out.numel() == 0)
+    ):
+        return
     assert (
         next_token_ids.shape[0] == b_req_idx.shape[0]
     ), f"batch size not match, {next_token_ids.shape[0]} != {b_req_idx.shape[0]}"
@@ -122,6 +130,8 @@ def gather_token(req_to_next_token_ids: torch.Tensor, b_req_idx: torch.Tensor, b
         output: (batch_size,)
     """
     batch_size = b_req_idx.shape[0]
+    if batch_size == 0 or req_to_next_token_ids.numel() == 0 or b_mtp_index.numel() == 0:
+        return torch.zeros(batch_size, dtype=req_to_next_token_ids.dtype, device="cuda")
     output = torch.empty(batch_size, dtype=req_to_next_token_ids.dtype, device="cuda")
     BLOCK = 256
     grid = (triton.cdiv(batch_size, BLOCK),)
@@ -189,6 +199,15 @@ def gather_token_prefill_decode_mixed(
     Returns:
         input_ids:
     """
+    if (
+        input_ids.numel() == 0
+        or req_to_next_token_ids.numel() == 0
+        or b_req_idx.numel() == 0
+        or b_mtp_index.numel() == 0
+        or b_is_decode_req.numel() == 0
+        or b_prefill_start_loc.numel() == 0
+    ):
+        return input_ids
     batch_size = b_req_idx.shape[0]
     BLOCK = 256
     grid = (triton.cdiv(batch_size, BLOCK),)

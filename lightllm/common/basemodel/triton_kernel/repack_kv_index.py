@@ -47,6 +47,15 @@ def repack_kv_index(
     out_page_indices,  # 一维输出数组，按 batch 顺序紧凑存放各请求的物理页号，原地写入
     page_size=1,  # 每个 KV 页包含的 token 数
 ):
+    if (
+        max_token_len <= 0
+        or req_to_token_indexs.numel() == 0
+        or b_req_idx.numel() == 0
+        or b_token_len.numel() == 0
+        or b_page_start_loc.numel() == 0
+        or out_page_indices.numel() == 0
+    ):
+        return
     batch_size = b_req_idx.shape[0]
     PAGE_BLOCK = 64  # 每个 program 处理的页数
     grid = (
