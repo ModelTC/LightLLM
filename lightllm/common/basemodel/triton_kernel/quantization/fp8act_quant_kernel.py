@@ -14,7 +14,7 @@ except:
     pass
 
 
-# Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/fp8_kernel.py
+# Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/quantization/fp8_kernel.py
 @triton.jit
 def _per_token_group_quant_fp8(
     y_ptr,
