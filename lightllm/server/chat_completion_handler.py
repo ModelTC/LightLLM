@@ -64,7 +64,20 @@ class ChatCompletionExecutionContext:
 
 
 async def collect_chat_completion_response(ctx: ChatCompletionExecutionContext) -> Response:
-    """按 sub_req_id 分流消费非流式结果，再汇总为完整 ChatCompletionResponse（解析异常返回 400）。"""
+    """消费整条推理流并组装非流式 `/v1/chat/completions` 响应（解析异常时返回 HTTP 400）。
+
+    Args:
+        ctx: 当前请求的只读执行上下文，提供请求参数、解析器配置、logprobs 工厂与底层 token 流。
+
+    Returns:
+        成功时返回完整的 `ChatCompletionResponse`；若任意选中 choice 的思维链或工具调用解析失败，
+        立即短路返回 HTTP 400 `JSONResponse`。
+
+    - 按 `sub_req_id` 分流至独立的 `_SingleChoiceNonStreamCollector`，并按首次到达顺序截取前 `request.n` 条。
+    - 用量统计口径：`prompt_tokens` / `cached_tokens` 取首个选中 choice，`completion_tokens` 与
+      `reasoning_tokens` 对全部选中 choice 求和。
+    - 内部 `FINISHED_ABORTED` 会在记录前映射为 OpenAI 兼容的 `FINISHED_STOP`。
+    """
     collectors: dict[int, _SingleChoiceNonStreamCollector] = {}
     group_request_id: Any = None
 
@@ -87,12 +100,15 @@ async def collect_chat_completion_response(ctx: ChatCompletionExecutionContext) 
         sum(collector.reasoning_tokens for collector in selected) if ctx.reasoning_parser_name else None
     )
 
-    choices: list[ChatCompletionResponseChoice] = []
-    for choice_index, collector in enumerate(selected):
-        built_choice = collector.build_choice(choice_index=choice_index)
-        if isinstance(built_choice, Response):
-            return built_choice
-        choices.append(built_choice)
+    try:
+        choices: list[ChatCompletionResponseChoice] = [
+            collector.build_choice(choice_index=choice_index) for choice_index, collector in enumerate(selected)
+        ]
+    except _ChoiceParseError:
+        return create_error_response(
+            HTTPStatus.BAD_REQUEST,
+            "Failed to parse fc related info to json format!",
+        )
 
     usage = _build_usage_info(
         prompt_tokens=prompt_tokens,
@@ -120,7 +136,14 @@ class ChatCompletionStreamPipeline:
         self._cached_tokens: int = 0
 
     async def stream_events(self) -> AsyncGenerator[ChatStreamEvent, None]:
-        """消费底层 token 流并按序产出协议无关的强类型语义事件流。"""
+        """消费底层 token 流并按序产出协议无关的强类型语义事件流。
+
+        Yields:
+            每个 choice 内部严格遵循以下生命周期顺序的 `ChatStreamEvent`，全流结束后追加 1 条 `UsageEvent`：
+            - 示例（单 choice 含思考与工具调用）：
+              `RoleOpenedEvent(0)` -> `ReasoningDeltaEvent(0, "分析")` -> `ToolCallDeltaEvent(0, name="ping", ...)`
+              -> `ChoiceFinishedEvent(0, finish_reason="tool_calls")` -> `UsageEvent(usage=...)`。
+        """
         async for sub_req_id, request_output, metadata, finish_status in self._ctx.results_generator:
             events = self._process_token(
                 sub_req_id=sub_req_id,
@@ -134,7 +157,16 @@ class ChatCompletionStreamPipeline:
         yield self._build_usage_event()
 
     async def stream_sse(self, sink: Optional[OpenAISseSink] = None) -> AsyncGenerator[Union[str, bytes], None]:
-        """在单一 async for 内驱动同步分流并通过协议 Sink 直接产出 OpenAI SSE 帧。"""
+        """在单一 `async for` 内驱动同步分流并通过协议 Sink 直接产出 OpenAI SSE 帧。
+
+        Args:
+            sink: 可选的 SSE 编码器；为 `None` 时自动创建默认 `OpenAISseSink`。
+
+        Yields:
+            逐条编码后的 `data: {...}\\n\\n` 字符串帧，以及流末尾的 `UsageEvent` 帧与 `b"data: [DONE]\\n\\n"`。
+
+        - 所有中间 Stage 均为同步调用，避免多层 `async for` 调度开销；当某 token 未产生可见输出时不会产出空帧。
+        """
         active_sink = sink or OpenAISseSink(
             created_time=self._ctx.created_time,
             model=self._ctx.request.model,
@@ -160,7 +192,24 @@ class ChatCompletionStreamPipeline:
         metadata: dict[str, Any],
         finish_status: FinishStatus,
     ) -> list[ChatStreamEvent]:
-        """完成请求级计数与首 token 错误检查，再按 sub_req_id 分流至对应的单 Choice 处理器。"""
+        """完成请求级计数与首 token 错误检查，再按 `sub_req_id` 分流至对应的单 Choice 处理器。
+
+        Args:
+            sub_req_id: 底层推理引擎分配的子请求 ID（用于区分 `n > 1` 时的不同 choice）。
+            request_output: 当前步解码出的增量文本。
+            metadata: 引擎附带的逐 token 元数据（包含 `prompt_tokens`、可选 `prompt_cache_len` / `id` / `logprob`）。
+            finish_status: 当前步原始结束状态。
+
+        Returns:
+            该 token 在对应 choice 上触发的 0 到多条语义事件。
+
+        Raises:
+            GenerationError: 首 token（`completion_tokens == 1`）即返回 `FINISHED_ERROR` 时抛出，
+                使外层在发送 HTTP 200 响应头前有机会返回真实错误码。
+
+        - 必须在 `_convert_openai_finish_status` 改写状态之前记录 `aborted`，供下游 `ToolCallStreamStage`
+          区分正常 `stop` 与被中止的 `abort`（禁止在中止时补全未闭合工具调用）。
+        """
         aborted = finish_status.status == FinishStatus.FINISHED_ABORTED
         finish_status = _convert_openai_finish_status(finish_status=finish_status, sub_req_id=sub_req_id)
         self._prompt_tokens = metadata["prompt_tokens"]
@@ -246,7 +295,28 @@ class SingleChoiceStreamProcessor:
         finish_status: FinishStatus,
         aborted: bool,
     ) -> list[ChatStreamEvent]:
-        """同步驱动当前 choice 的单个 token 依次经过首包声明、ReasoningStage、ToolCallStage 与终态收尾。"""
+        """同步驱动单个 choice 的单步 token 经过首包、思维链、工具调用与终态收尾。
+
+        Args:
+            text: 当前步解码出的文本增量。
+            metadata: 引擎附带的逐 token 元数据（供 `logprob_buffer` 与 `ReasoningStreamStage` 读取）。
+            finish_status: 已经过 OpenAI 兼容转换后的结束状态（`FINISHED_ABORTED` 已映射为 `FINISHED_STOP`）。
+            aborted: 原始状态是否为 `FINISHED_ABORTED`，用于门控未闭合工具调用的流尾恢复。
+
+        Returns:
+            本步按发送顺序排列的语义事件列表（缓冲中未产出内容时返回 `[]`）。
+
+        - 单步执行链路：
+          1. 若开启 `logprobs`，先 `record` 当前 token。
+          2. 首次到达时产出 1 条 `RoleOpenedEvent`。
+          3. 若启用思维链，由 `ReasoningStreamStage.process` 切出 `ReasoningDeltaEvent` 并将剩余正文继续下传。
+          4. 若启用工具调用，交给 `ToolCallStreamStage.process`；否则走纯正文路径，并在末 token 非空时将正文与
+             `finish_reason` 合并为单条 `ContentDeltaEvent` 直接返回（避免末尾再多发一条空 delta 帧）。
+          5. 终态时依次执行 `ReasoningStreamStage.flush`、`"stop"` -> `"tool_calls"` 映射、残余 `logprobs`
+             刷出，并追加 `ChoiceFinishedEvent`。
+        - 示例（无工具流末 token `"!"`, `FINISHED_STOP`）：
+          直接返回 `[ContentDeltaEvent(choice_index=0, text="!", finish_reason="stop")]`。
+        """
         delta = text
         if self._logprob_buffer is not None:
             self._logprob_buffer.record(text=delta, metadata=metadata, finish_status=finish_status)
@@ -353,14 +423,31 @@ class ReasoningStreamStage:
         metadata: dict[str, Any],
         logprob_buffer: Optional[ChatLogprobBuffer],
     ) -> tuple[list[ChatStreamEvent], str]:
-        """切分单步思维链增量，返回产出的事件列表与继续流向下游的正文 delta。"""
+        """切分单步思维链增量，返回产出的思维链事件与继续流向下游的非思维链正文。
+
+        Args:
+            text: 当前步到达的原始解码文本。
+            metadata: 当前步 token 元数据；含 `"id"` 时用于按 token ID 统计 `reasoning_tokens` 并透传给解析器。
+            logprob_buffer: 当前 choice 专属的 logprobs 缓冲；非 `None` 且分离输出思维链时从中取出思维链 logprobs。
+
+        Returns:
+            二元组 `(events, downstream_text)`：
+            - `events`: 本步产出的 `ReasoningDeltaEvent` 列表（0 或 1 条）。
+            - `downstream_text`: 剥离思维链与 `<think>`/`</think>` 标记后继续交给下游 Stage 的正文（可能为 `""` 或 `None`）。
+
+        - 典型输入输出示例：
+          - 思考中：`text="先分析"` (`separate_reasoning=True`) -> `([ReasoningDeltaEvent("先分析")], None)`
+          - 跨结束标签：`text="完毕</think>答案"` (`separate_reasoning=True`) -> `([ReasoningDeltaEvent("完毕")], "答案")`
+          - 已出思考区：`text="<tool_call>..."` -> `([], "<tool_call>...")`
+          - 不拆思维链：`text="完毕</think>答案"` (`separate_reasoning=False`) -> `([], "完毕答案")`
+        """
         token_id = metadata.get("id")
         parsed_token_id = int(token_id) if token_id is not None else None
         if parsed_token_id is not None:
             self._parser.update_reasoning_token_count(parsed_token_id, text)
-        reasoning_text, next_delta = self._parser.parse_stream_chunk(text, token_id=parsed_token_id)
+        reasoning_text, normal_text = self._parser.parse_stream_chunk(text, token_id=parsed_token_id)
         if not reasoning_text:
-            return [], next_delta
+            return [], normal_text
 
         if self._separate_reasoning:
             choice_logprobs = logprob_buffer.reasoning_logprobs() if logprob_buffer is not None else None
@@ -369,11 +456,22 @@ class ReasoningStreamStage:
                 text=reasoning_text,
                 logprobs=choice_logprobs,
             )
-            return [event], next_delta
-        return [], reasoning_text + (next_delta or "")
+            return [event], normal_text
+        return [], reasoning_text + (normal_text or "")
 
     def flush(self, logprob_buffer: Optional[ChatLogprobBuffer]) -> list[ChatStreamEvent]:
-        """在当前 choice 结束时刷出尚未释放的缓冲思维链与残余正文。"""
+        """在当前 choice 结束时刷出解析器中尚未释放的缓冲思维链与残余正文。
+
+        Args:
+            logprob_buffer: 当前 choice 专属的 logprobs 缓冲；用于为刷出事件附带对应通道的 logprobs。
+
+        Returns:
+            残余的 `ReasoningDeltaEvent` / `ContentDeltaEvent` 列表；无残留时返回 `[]`。
+
+        - 典型触发场景：`stream_reasoning=False` 且模型在输出 `</think>` 前即因 `max_tokens`（`FINISHED_LENGTH`）
+          截断时，此处会刷出已缓存的思考文本——`separate_reasoning=True` 发 `ReasoningDeltaEvent`，
+          `separate_reasoning=False` 按 vLLM 兼容语义转为 `ContentDeltaEvent` 发出。
+        """
         events: list[ChatStreamEvent] = []
         flush_reasoning, flush_text = self._parser.flush()
         if flush_reasoning:
@@ -439,7 +537,23 @@ class ToolCallStreamStage:
         aborted: bool,
         logprob_buffer: Optional[ChatLogprobBuffer],
     ) -> list[ChatStreamEvent]:
-        """执行增量解析与流尾 flush，严格按 normal_text → tool_calls → trailing_text 顺序产出事件。"""
+        """执行增量工具解析与流尾 flush，严格按 `normal_text -> tool_calls -> trailing_text` 顺序产出事件。
+
+        Args:
+            text: 上游传入的非思维链正文增量（可能为空串）。
+            finish_reason: 当前步转换后的结束原因（未结束时为 `None`；结束时如 `"stop"` / `"length"`）。
+            aborted: 当前步原始状态是否为 `FINISHED_ABORTED`；仅当 `finish_reason == "stop" and not aborted` 时
+                才向 `parser.flush(allow_unclosed=True)` 放行未闭合工具调用恢复（防止截断/中止伪造 `"{}"`）。
+            logprob_buffer: 当前 choice 专属的 logprobs 缓冲；用于为 `normal_text` 与 `trailing_text` 附带正文 logprobs。
+
+        Returns:
+            本步按严格保序组装的 `ContentDeltaEvent` / `ToolCallDeltaEvent` 列表；解析器仍在缓冲时返回 `[]`。
+
+        - 空白过滤规则：一旦本 choice 已发出过工具调用（`_emitted_tool_calls=True`），工具前后的纯空白片段
+          （`not s.strip()`）会被抑制，避免向客户端发送无意义的空白 `content` 帧；未发出工具调用时保留空白。
+        - 保序示例（DeepSeek V4.1 末 chunk 收到 `"</｜DSML｜ invoke></｜DSML｜ calls><"`, `finish_reason="stop"`）：
+          先产出工具参数 `ToolCallDeltaEvent`，再通过 `flush()` 产出尾部正文 `ContentDeltaEvent("<")`，避免 `"<"` 乱序。
+        """
         normal_text, calls = self._parser.parse_stream_chunk(text)
         trailing_text = ""
         if finish_reason is not None:
@@ -480,6 +594,25 @@ class ToolCallStreamStage:
         call_item: ToolCallItem,
         finish_reason: Optional[str],
     ) -> list[ToolCallDeltaEvent]:
+        """将单个 `ToolCallItem` 转为 1 到多条 `ToolCallDeltaEvent`，处理尾差补齐、ID 复用与参数拆分。
+
+        Args:
+            call_item: 解析器单步或 `flush()` 产出的工具调用增量项。
+            finish_reason: 当前步结束原因；为 `"stop"` 且底层解析器记录了 `prev_tool_call_arr` /
+                `streamed_args_for_tool` 时，按完整 JSON 与已发送前缀的差值补齐末尾残留参数。
+
+        Returns:
+            按发送顺序排列的 `ToolCallDeltaEvent` 列表。
+
+        - 三种典型转换示例：
+          1. 仅工具头（`name="ping", parameters=""`）->
+             `[ToolCallDeltaEvent(is_head=True, tool_call_id="call_...", name="ping", arguments="")]`
+          2. 工具头 + 完整参数同包到达（`name="lookup", parameters='{"city": "上海"}'`）->
+             先发 1 条 `is_head=True, arguments=""`，再按 `_split_tool_argument_delta` 拆成 3 条 `is_head=False`
+             增量（`"{"`, `'"city": "上海"'`, `"}"`）
+          3. 续传参数片段（`name=None, parameters='"上海"}'`）->
+             `[ToolCallDeltaEvent(is_head=False, tool_call_id=None, name=None, arguments='"上海"}')]`
+        """
         if finish_reason == "stop":
             det = self._parser.detector
             ti = call_item.tool_index
@@ -561,7 +694,28 @@ class OpenAISseSink:
         self._chat_completion_id: str = chat_completion_id or f"chatcmpl-{uuid.uuid4().hex}"
 
     def encode(self, event: ChatStreamEvent) -> str:
-        """将单条语义事件编码为一条 `data: {...}\\n\\n` SSE 字符串。"""
+        """将单条强类型语义事件编码为一条 `data: {...}\\n\\n` SSE 帧字符串。
+
+        Args:
+            event: 管线产出的 6 种 `ChatStreamEvent` 之一。
+
+        Returns:
+            可直接写入 HTTP 流的 OpenAI SSE 数据帧字符串。
+
+        Raises:
+            TypeError: 传入未注册的事件类型时抛出。
+
+        - 各事件编码对照示例：
+          - `RoleOpenedEvent(0)` -> `delta={"role":"assistant","content":""}`，
+            补 `choice_nulls=("logprobs","finish_reason")` 与 `response_nulls=("prompt_token_ids",)`
+          - `ReasoningDeltaEvent(0, "思考")` -> `delta={"reasoning":"思考"}`
+          - `ContentDeltaEvent(0, "你好", finish_reason=None)` -> `delta={"content":"你好"}`；
+            若带 `finish_reason`，自动切换为终态 `_FINAL_CHOICE_NULLS`
+          - `ToolCallDeltaEvent(..., is_head=True)` -> 携带 `id`、`type="function"`、`function.name`；
+            `is_head=False` 时省略 `id`/`type`/`name`，仅发送 `index` 与 `function.arguments`
+          - `ChoiceFinishedEvent(0, "stop")` -> `delta={}`, `finish_reason="stop"`
+          - `UsageEvent(usage)` -> `choices=[]`, `usage={...}`
+        """
         if isinstance(event, RoleOpenedEvent):
             return self._format_choice_frame(
                 choice_index=event.choice_index,
@@ -745,6 +899,10 @@ ChatStreamEvent = Union[
 # --- 单 Choice 非流式聚合器与底层辅助函数 ---
 
 
+class _ChoiceParseError(Exception):
+    """单个 choice 非流式解析失败时抛出的内部异常，由响应入口统一转为 HTTP 400。"""
+
+
 @dataclass
 class _SingleChoiceNonStreamCollector:
     """单个 sub_req_id 专属的非流式聚合器，负责记录逐 token 输出并构造最终 Choice。"""
@@ -801,8 +959,23 @@ class _SingleChoiceNonStreamCollector:
             self.prompt_tokens = metadata["prompt_tokens"]
             self.cached_tokens = metadata.get("prompt_cache_len", 0)
 
-    def build_choice(self, choice_index: int) -> Union[ChatCompletionResponseChoice, Response]:
-        """解析思维链、工具调用与 logprobs 并构造 ChatCompletionResponseChoice（解析失败返回 400）。"""
+    def build_choice(self, choice_index: int) -> ChatCompletionResponseChoice:
+        """解析完整输出中的思维链、工具调用与 logprobs，组装单条 `ChatCompletionResponseChoice`。
+
+        Args:
+            choice_index: 该 choice 在响应 `choices` 数组中的 0-based 下标。
+
+        Returns:
+            组装完成的 `ChatCompletionResponseChoice`。
+
+        Raises:
+            _ChoiceParseError: 思维链或工具调用非流式解析抛出异常时记录错误日志并抛出，
+                由 `collect_chat_completion_response` 统一转为 HTTP 400。
+
+        - 组装顺序：拼接 `output_parts` -> 思维链非流式切分（`separate_reasoning=False` 时合并回 `text`）
+          -> 命中 `TOOLS_TAG_LIST` 且 `tool_choice != "none"` 时解析 `tool_calls` 并生成各协议 `tool_call_id`
+          -> 有工具调用且 `finish_reason == "stop"` 时改写为 `"tool_calls"` -> 附带 `logprob_buffer.message_logprobs()`。
+        """
         finish_reason = self.finish_reason
         text = "".join(self.output_parts)
 
@@ -812,10 +985,7 @@ class _SingleChoiceNonStreamCollector:
                 reasoning_text, text = self.reasoning_parser.parse_non_stream(text)
             except Exception as e:
                 logger.error(f"Reasoning parsing error: {e}")
-                return create_error_response(
-                    HTTPStatus.BAD_REQUEST,
-                    "Failed to parse fc related info to json format!",
-                )
+                raise _ChoiceParseError() from e
             if not self.ctx.request.separate_reasoning:
                 text = (reasoning_text or "") + (text or "")
                 reasoning_text = None
@@ -842,10 +1012,7 @@ class _SingleChoiceNonStreamCollector:
                     )
             except Exception as e:
                 logger.error(f"Exception: {e}")
-                return create_error_response(
-                    HTTPStatus.BAD_REQUEST,
-                    "Failed to parse fc related info to json format!",
-                )
+                raise _ChoiceParseError() from e
 
         if tool_calls and finish_reason == "stop":
             finish_reason = "tool_calls"
@@ -894,7 +1061,22 @@ def _serialize_sse_chunk(
     response_nulls: tuple[str, ...] = (),
     logprobs: Optional[Any] = None,
 ) -> str:
-    """Serialize a streaming chunk, explicitly including specified null fields."""
+    """将流式响应块序列化为 OpenAI/vLLM 兼容的 SSE JSON，并定向补齐 null 字段与 logprobs。
+
+    Args:
+        chunk: 待序列化的单帧流式响应对象。
+        choice_nulls: 需在每个 choice 字典中显式补为 `None`（JSON `null`）的字段名元组；
+            首包、普通增量包与终态包会传入不同集合（如 `("logprobs", "token_ids", "finish_reason")`）。
+        response_nulls: 需在顶层响应字典中显式补为 `None` 的字段名元组（如首包的 `("prompt_token_ids",)`）。
+        logprobs: 当前帧附带的 `logprobs` 原始字典；非 `None` 时直接覆盖 `choices[0]["logprobs"]`，
+            避免重复构造 Pydantic 模型。
+
+    Returns:
+        经 `ujson.dumps(..., ensure_ascii=False)` 编码后的单行 JSON 字符串（不含 `data: ` 前缀与尾部换行）。
+
+    - 先通过 `model_dump(exclude_none=True)` 剔除 `delta` 中未设置的冗余键，再按协议补回指定 `null` 字段。
+    - 传入非 `None` 的 `logprobs` 时，调用方需保证 `chunk.choices` 至少包含一个元素。
+    """
     d = chunk.model_dump(exclude_none=True)
     if choice_nulls and d.get("choices"):
         for choice in d["choices"]:
@@ -908,7 +1090,22 @@ def _serialize_sse_chunk(
 
 
 def _split_tool_argument_delta(arguments: Optional[str]) -> list[str]:
-    """Split a complete JSON argument string into OpenAI-style deltas."""
+    """将整段工具参数 JSON 字符串拆分为 OpenAI 风格的流式参数增量片段。
+
+    Args:
+        arguments: 单次解析产出的完整工具参数字符串，可为空串或 `None`。
+
+    Returns:
+        按发送顺序排列的参数分片列表，拼接后与原 `arguments` 完全一致。
+
+    - 用于工具头与完整参数在同一 chunk 产出的场景，拆分后依次发送首括号、中间体与尾括号，
+      使下游观察到“工具头(`arguments=""`) -> 分片参数”的增量流形态。
+    - 拆分规则示例：
+      - `None` / `""` -> `[]`
+      - 长度 `<= 2`（如 `"{}"`）-> `["{}"]`
+      - 外层由 `{...}` 或 `[...]` 包裹且长度 `> 2`（如 `'{"city": "上海"}'`）-> `["{", '"city": "上海"', "}"]`
+      - 其他格式 -> 原样返回 `[arguments]`
+    """
     if not arguments:
         return []
     if len(arguments) <= 2:

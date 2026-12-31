@@ -34,7 +34,16 @@ from .multimodal_params import MultimodalParams
 
 
 async def completions_impl(request: CompletionRequest, raw_request: Request) -> Response:
-    """`/v1/completions` 主入口：校验参数、规范化单条/批量 prompt 并分发至流式或非流式执行。"""
+    """`/v1/completions` 主入口：校验参数、规范化单条/批量 prompt 并分发至流式或非流式执行。
+
+    Args:
+        request: OpenAI Legacy Completion 请求对象，支持 `str`、`list[str]`、`list[int]` 与 `list[list[int]]` 四种 prompt 形态。
+        raw_request: FastAPI 原始请求对象，用于断连检测透传。
+
+    Returns:
+        非流式时返回 `CompletionResponse`；流式时返回包装了 `safe_sse_stream_wrapper` 的 `CustomStreamingResponse`；
+        若传入不支持的 `logit_bias`、`suffix`、空 prompt 列表或批量流式请求，返回 HTTP 400 `JSONResponse`。
+    """
     from .api_http import g_objs
 
     if request.logit_bias is not None:
@@ -392,6 +401,23 @@ def _build_completion_response(
 def _build_logprobs_data(
     result: dict[str, Any], request: CompletionRequest, tokenizer: Any
 ) -> Optional[dict[str, Any]]:
+    """将单条非流式 completion 聚合结果组装为 OpenAI `CompletionLogprobs` 字段字典。
+
+    Args:
+        result: `_collect_generation_results` 产出的单条结果字典（含 `token_infos`、`prompt_logprobs`、
+            `prompt_token_ids` 与 `prompt_text`）。
+        request: 当前 Completion 请求对象（读取 `logprobs` 与 `echo` 开关）。
+        tokenizer: 当前服务分词器，用于在 `echo=True` 时将 prompt token ID 解码或回退重分词。
+
+    Returns:
+        未开启 `request.logprobs` 时返回 `None`；否则返回包含 `tokens`、`token_logprobs`、`top_logprobs`
+        与字符级 `text_offset` 的字典。
+
+    - `echo=True` 时的三级回退顺序：
+      1. 存在 `prompt_logprobs` 且有 `prompt_token_ids`：将 prompt token 及其 logprob 拼在生成 token 之前。
+      2. 无 `prompt_logprobs` 但有 `prompt_token_ids`：解码 prompt token 并以 `None` 填充其 logprob。
+      3. 两者均无：用 `tokenizer.encode(prompt_text, add_special_tokens=False)` 重分词后以 `None` 填充。
+    """
     if request.logprobs is None:
         return None
 

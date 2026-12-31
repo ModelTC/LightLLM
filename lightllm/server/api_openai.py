@@ -256,7 +256,23 @@ def _build_chat_sampling_params(
     tokenizer: Any,
     start_args: Any,
 ) -> Union[SamplingParams, Response]:
-    """根据请求参数、结构化输出与 thinking_token_budget 规则构造 SamplingParams，参数非法时返回 400。"""
+    """根据请求参数、结构化输出与 `thinking_token_budget` 规则构造 `SamplingParams`。
+
+    Args:
+        request: OpenAI Chat Completion 请求对象。
+        tokenizer: 当前服务加载的分词器，用于 `SamplingParams.init` 与提取思维链结束 token ID。
+        start_args: 服务启动参数对象（读取 `reasoning_parser`、`disable_thinking_budget`）。
+
+    Returns:
+        校验通过时返回初始化完成的 `SamplingParams`；若 `thinking_token_budget` 与当前服务配置冲突，
+        直接返回 HTTP 400 `JSONResponse`。
+
+    - 关键映射规则：
+      - `max_completion_tokens` 优先于已弃用的 `max_tokens`。
+      - `reasoning_parser == "gemma4"` 时自动设置 `skip_special_tokens=False`，避免丢弃 `<|channel>` 边界标记。
+      - 配置 `stop` 且启用 `reasoning_parser` 时，自动注入 `_initial_reasoning_state` 与 `stop_str_match_mode`。
+      - 配置 `response_format`（`json_schema` / `json_object`）或 `thinking_token_budget >= 0` 时，自动填充 `guided_reasoning_end`。
+    """
     sampling_params_dict: Dict[str, Any] = {
         "do_sample": request.do_sample,
         "presence_penalty": request.presence_penalty,
@@ -339,7 +355,22 @@ def _build_chat_logprob_buffer_factory(
     force_thinking: bool,
     tool_call_parser: str,
 ) -> Optional[Callable[[], ChatLogprobBuffer]]:
-    """按需预检分隔符并返回按 choice 创建独立 ChatLogprobBuffer 的工厂函数。"""
+    """按需预检分隔符并返回按 choice 创建独立 `ChatLogprobBuffer` 的工厂函数。
+
+    Args:
+        request: 当前 Chat Completion 请求对象（仅在 `request.logprobs` 为真时启用）。
+        tokenizer: 当前服务分词器，用于校验思维链与工具调用分隔符是否能稳定编码。
+        reasoning_parser_name: 服务启用的思维链解析器名称（未启用时为 `None`）。
+        force_thinking: 当前请求是否默认处于思考起始状态。
+        tool_call_parser: 服务启用的工具调用解析器名称。
+
+    Returns:
+        未开启 `request.logprobs` 时返回 `None`；否则返回无参工厂函数，每次调用构造一个全新 `ChatLogprobBuffer`。
+
+    Raises:
+        ValueError: 分隔符编码不稳定或当前解析器（如 `mistral`）不支持 `logprobs` 时，
+            在 `generate()` 调用前即刻抛出，确保流式与非流式接口均返回 HTTP 400。
+    """
     if not request.logprobs:
         return None
 
