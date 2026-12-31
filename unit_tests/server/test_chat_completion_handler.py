@@ -466,3 +466,165 @@ def test_non_stream_reasoning_tool_calls_and_parse_error_400(monkeypatch: pytest
     resp_err = asyncio.run(collect_chat_completion_response(ctx=ctx_err))
     assert isinstance(resp_err, JSONResponse)
     assert resp_err.status_code == 400
+
+
+def test_tool_call_stream_stage_throttled_keepalive_and_safety_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr("lightllm.server.chat_completion_handler.time.monotonic", lambda: now[0])
+
+    with pytest.raises(AssertionError):
+        ToolCallStreamStage(choice_index=0, tools=TOOLS, tool_call_parser="deepseekv41", keepalive_interval_seconds=0.0)
+
+    stage = ToolCallStreamStage(
+        choice_index=0,
+        tools=TOOLS,
+        tool_call_parser="deepseekv41",
+    )
+    sink = OpenAISseSink(created_time=600, model="v41", chat_completion_id="chatcmpl-keepalive")
+
+    # 1. 工具名尚未解析完成前，即使超过保活间隔也绝不发无头空包
+    now[0] = 10.0
+    assert (
+        stage.process(
+            text=f'<{DSML}calls><{DSML}invoke name="loo', finish_reason=None, aborted=False, logprob_buffer=None
+        )
+        == []
+    )
+
+    # 2. 工具头发出后刷新基准时间
+    now[0] = 10.0
+    head_events = stage.process(text='kup">', finish_reason=None, aborted=False, logprob_buffer=None)
+    assert len(head_events) == 1
+    assert isinstance(head_events[0], ToolCallDeltaEvent)
+    assert head_events[0].is_head is True
+    assert head_events[0].tool_index == 0
+    assert head_events[0].name == "lookup"
+
+    # 3. 默认 2.0s 间隔内（1.9s）保持静默，不发多余空包
+    now[0] = 11.9
+    assert (
+        stage.process(
+            text=f'<{DSML}parameter name="city" string="true">上',
+            finish_reason=None,
+            aborted=False,
+            logprob_buffer=None,
+        )
+        == []
+    )
+
+    # 4. 达到 2.0s 触发一次 arguments="" 保活包，且 SSE 序列化保留空串 arguments
+    now[0] = 12.0
+    ka1 = stage.process(text="海", finish_reason=None, aborted=False, logprob_buffer=None)
+    assert len(ka1) == 1
+    assert isinstance(ka1[0], ToolCallDeltaEvent)
+    assert ka1[0].is_head is False
+    assert ka1[0].tool_index == 0
+    assert ka1[0].tool_call_id is None
+    assert ka1[0].name is None
+    assert ka1[0].arguments == ""
+    ka_payload = json.loads(sink.encode(event=ka1[0]).removeprefix("data: ").strip())
+    assert ka_payload["choices"][0]["delta"]["tool_calls"] == [{"index": 0, "function": {"arguments": ""}}]
+
+    # 5. 13.9s（距上次保活 1.9s）不重复发；14.0s 触发第二次保活
+    now[0] = 13.9
+    assert stage.process(text="", finish_reason=None, aborted=False, logprob_buffer=None) == []
+    now[0] = 14.0
+    ka2 = stage.process(text="", finish_reason=None, aborted=False, logprob_buffer=None)
+    assert len(ka2) == 1 and isinstance(ka2[0], ToolCallDeltaEvent) and ka2[0].arguments == ""
+
+    # 6. 调用闭合吐出完整参数；闭合后即使超过 2s 也不再对已闭合 tool_index=0 发保活
+    now[0] = 15.0
+    done0 = stage.process(
+        text=f"</{DSML}parameter></{DSML}invoke>",
+        finish_reason=None,
+        aborted=False,
+        logprob_buffer=None,
+    )
+    assert len(done0) == 1 and isinstance(done0[0], ToolCallDeltaEvent)
+    assert json.loads(done0[0].arguments) == {"city": "上海"}
+
+    now[0] = 20.0
+    assert stage.process(text=" ", finish_reason=None, aborted=False, logprob_buffer=None) == []
+
+    # 7. 第二个工具调用开启后，保活包准确携带 tool_index=1
+    now[0] = 21.0
+    head1 = stage.process(text=f'<{DSML}invoke name="lookup">', finish_reason=None, aborted=False, logprob_buffer=None)
+    assert len(head1) == 1 and isinstance(head1[0], ToolCallDeltaEvent) and head1[0].tool_index == 1
+    now[0] = 23.0
+    ka_tool1 = stage.process(text="", finish_reason=None, aborted=False, logprob_buffer=None)
+    assert len(ka_tool1) == 1 and isinstance(ka_tool1[0], ToolCallDeltaEvent)
+    assert ka_tool1[0].tool_index == 1 and ka_tool1[0].arguments == ""
+
+    # 8. 流结束步（finish_reason="stop"）不额外注入保活包，正常走 flush 补齐 "{}"
+    now[0] = 30.0
+    end_events = stage.process(text="", finish_reason="stop", aborted=False, logprob_buffer=None)
+    assert len(end_events) == 1 and isinstance(end_events[0], ToolCallDeltaEvent)
+    assert end_events[0].tool_index == 1 and end_events[0].arguments == "{}"
+
+
+@pytest.mark.parametrize(
+    "parser_name,head_chunk,stall_chunk",
+    [
+        (
+            "deepseekv4",
+            '<｜DSML｜tool_calls><｜DSML｜invoke name="lookup">',
+            '<｜DSML｜parameter name="city" string="true">long',
+        ),
+        ("qwen25", '<tool_call>\n{"name": "lookup", "arguments": {', '"city": "'),
+        ("llama3", '<|python_tag|>{"name": "lookup", "parameters": {', '"city": "'),
+        (
+            "kimi_k2",
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0<|tool_call_argument_begin|>{",
+            "",
+        ),
+    ],
+)
+def test_tool_call_stream_stage_keepalive_works_across_parsers(
+    monkeypatch: pytest.MonkeyPatch,
+    parser_name: str,
+    head_chunk: str,
+    stall_chunk: str,
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr("lightllm.server.chat_completion_handler.time.monotonic", lambda: now[0])
+    stage = ToolCallStreamStage(
+        choice_index=0,
+        tools=TOOLS,
+        tool_call_parser=parser_name,
+    )
+    head_events = stage.process(text=head_chunk, finish_reason=None, aborted=False, logprob_buffer=None)
+    assert any(isinstance(e, ToolCallDeltaEvent) and e.is_head for e in head_events)
+    if parser_name == "kimi_k2":
+        # kimi_k2 在发出工具头后下一次迭代会吐出已缓冲的 "{"，先消费掉再模拟静默保活
+        brace_events = stage.process(text="", finish_reason=None, aborted=False, logprob_buffer=None)
+        assert len(brace_events) == 1 and isinstance(brace_events[0], ToolCallDeltaEvent)
+        assert brace_events[0].arguments == "{"
+
+    now[0] = 2.0
+    ka_events = stage.process(text=stall_chunk, finish_reason=None, aborted=False, logprob_buffer=None)
+    assert len(ka_events) == 1
+    assert isinstance(ka_events[0], ToolCallDeltaEvent)
+    assert ka_events[0].is_head is False
+    assert ka_events[0].tool_index == 0
+    assert ka_events[0].arguments == ""
+
+
+def test_tool_call_stream_stage_does_not_double_emit_for_qwen3_and_glm47(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr("lightllm.server.chat_completion_handler.time.monotonic", lambda: now[0])
+    for parser_name, head_chunk, body_chunk in [
+        ("qwen3_coder", "<tool_call>\n<function=lookup>\n<parameter=city>\n", "abc"),
+        ("glm47", "<tool_call>lookup<arg_key>city</arg_key><arg_value>", "abc"),
+    ]:
+        stage = ToolCallStreamStage(
+            choice_index=0,
+            tools=TOOLS,
+            tool_call_parser=parser_name,
+        )
+        head_events = stage.process(text=head_chunk, finish_reason=None, aborted=False, logprob_buffer=None)
+        assert len(head_events) == 1 and isinstance(head_events[0], ToolCallDeltaEvent) and head_events[0].is_head
+        now[0] = 10.0
+        body_events = stage.process(text=body_chunk, finish_reason=None, aborted=False, logprob_buffer=None)
+        assert (
+            len(body_events) == 1 and isinstance(body_events[0], ToolCallDeltaEvent) and body_events[0].arguments == ""
+        )

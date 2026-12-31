@@ -383,6 +383,13 @@ class BaseFormatDetector(ABC):
             logger.error(f"Error in parse_streaming_increment: {e}")
             return StreamingParseResult()
 
+    @property
+    def active_streaming_tool_index(self) -> Optional[int]:
+        """当前已发出工具头且尚未闭合的工具调用下标；无活跃未闭调用时返回 None。"""
+        if self.current_tool_name_sent and self.current_tool_id >= 0:
+            return self.current_tool_id
+        return None
+
     def flush(self, tools: List[Tool], allow_unclosed: bool = True) -> StreamingParseResult:
         """流结束时刷出解析器残留状态，默认无操作。"""
         return StreamingParseResult()
@@ -1282,6 +1289,12 @@ class Glm47Detector(BaseFormatDetector):
         self._streaming_tool_name_checked = False
         # Extract arg_key/arg_value pairs
         self.func_arg_regex = re.compile(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.DOTALL)
+
+    @property
+    def active_streaming_tool_index(self) -> Optional[int]:
+        if self._streaming_tool_name is not None and self.current_tool_id >= 0:
+            return self.current_tool_id
+        return None
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a GLM-4.7 format tool call."""
@@ -2251,6 +2264,11 @@ class FunctionCallParser:
             final_normal_text = sp_result.normal_text
 
         return final_normal_text, final_calls
+
+    @property
+    def active_streaming_tool_index(self) -> Optional[int]:
+        """委托底层 detector 返回当前活跃未闭合的工具调用下标，无活跃调用时返回 None。"""
+        return self.detector.active_streaming_tool_index
 
     def flush(self, allow_unclosed: bool = True) -> Tuple[str, list[ToolCallItem]]:
         """流结束时刷出底层 detector 的剩余文本与待补全工具调用。"""

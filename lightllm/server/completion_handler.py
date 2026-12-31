@@ -1,3 +1,5 @@
+"""OpenAI `/v1/completions` 请求执行层：支持单条与批量 prompt 的流式/非流式推理、echo 与 logprobs 组装。"""
+
 from __future__ import annotations
 
 import asyncio

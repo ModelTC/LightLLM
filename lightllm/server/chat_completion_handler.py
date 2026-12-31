@@ -1,7 +1,20 @@
+"""OpenAI `/v1/chat/completions` 响应执行层：提供非流式聚合与流式同步 Stage 管道。
+
+整体数据流：
+- 非流式路径：`collect_chat_completion_response` 按 `sub_req_id` 分流至独立的
+  `_SingleChoiceNonStreamCollector`，收集完成后组装 `ChatCompletionResponse`（解析失败统一返回 HTTP 400）。
+- 流式路径：`ChatCompletionStreamPipeline` 在单一 `async for` 内按 `sub_req_id` 同步分流至
+  `SingleChoiceStreamProcessor`（零跨 choice 字典），单步依次流经：
+  `LogprobBuffer` -> `RoleOpenedEvent` -> `ReasoningStreamStage` -> `ToolCallStreamStage`（含流尾
+  `flush` 与 2s 静默保活）-> `ChoiceFinishedEvent` -> 末尾 `UsageEvent`，最终由 `OpenAISseSink`
+  编码为 OpenAI SSE 帧。
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from http import HTTPStatus
+import time
 from typing import Any, AsyncGenerator, Callable, ClassVar, Literal, Optional, Sequence, Union
 import uuid
 
@@ -507,7 +520,7 @@ class ReasoningStreamStage:
 
 
 class ToolCallStreamStage:
-    """单个 choice 的流式工具调用解析 Stage，独占 FunctionCallParser、ID 缓存、流尾 flush 与参数分片。"""
+    """单个 choice 的流式工具调用解析 Stage，独占 FunctionCallParser、ID 缓存、流尾 flush、参数分片与静默保活。"""
 
     def __init__(
         self,
@@ -515,7 +528,9 @@ class ToolCallStreamStage:
         tools: list[Tool],
         tool_call_parser: str,
         messages: Optional[Sequence[Any]] = None,
+        keepalive_interval_seconds: float = 2.0,
     ) -> None:
+        assert keepalive_interval_seconds > 0, "keepalive_interval_seconds must be positive"
         self._choice_index: int = choice_index
         self._parser: FunctionCallParser = FunctionCallParser(
             tools=tools,
@@ -524,6 +539,10 @@ class ToolCallStreamStage:
         )
         self._tool_call_ids: dict[Optional[int], str] = {}
         self._emitted_tool_calls: bool = False
+        # 活跃未闭工具调用在缓冲期间的最大静默时长（单位：秒，> 0），超时后补发空 arguments="" 保活包
+        self._keepalive_interval_seconds: float = keepalive_interval_seconds
+        # 上一次向当前 choice 产出事件（含真实增量与保活包）的单调时钟时间戳（单位：秒）
+        self._last_emit_time: float = time.monotonic()
 
     @property
     def has_emitted_tool_calls(self) -> bool:
@@ -547,10 +566,13 @@ class ToolCallStreamStage:
             logprob_buffer: 当前 choice 专属的 logprobs 缓冲；用于为 `normal_text` 与 `trailing_text` 附带正文 logprobs。
 
         Returns:
-            本步按严格保序组装的 `ContentDeltaEvent` / `ToolCallDeltaEvent` 列表；解析器仍在缓冲时返回 `[]`。
+            本步按严格保序组装的 `ContentDeltaEvent` / `ToolCallDeltaEvent` 列表；解析器仍在缓冲且未达保活间隔时返回 `[]`。
 
         - 空白过滤规则：一旦本 choice 已发出过工具调用（`_emitted_tool_calls=True`），工具前后的纯空白片段
           （`not s.strip()`）会被抑制，避免向客户端发送无意义的空白 `content` 帧；未发出工具调用时保留空白。
+        - 统一静默保活（覆盖全部工具解析器）：在流未结束且本步无事件产出时，若当前存在已发头且未闭合的活跃工具调用
+          （`active_streaming_tool_index` 命中 `_tool_call_ids`）且距上次发包已达 `keepalive_interval_seconds`
+          （默认 2 秒），兜底发一条 `arguments=""` 的 `ToolCallDeltaEvent` 防止长参数缓冲期间 HTTP 连接超时断联。
         - 保序示例（DeepSeek V4.1 末 chunk 收到 `"</｜DSML｜ invoke></｜DSML｜ calls><"`, `finish_reason="stop"`）：
           先产出工具参数 `ToolCallDeltaEvent`，再通过 `flush()` 产出尾部正文 `ContentDeltaEvent("<")`，避免 `"<"` 乱序。
         """
@@ -587,6 +609,30 @@ class ToolCallStreamStage:
                     logprobs=choice_logprobs,
                 )
             )
+
+        if events:
+            self._last_emit_time = time.monotonic()
+        elif finish_reason is None:
+            # 整块缓冲型或局部阻塞型工具解析器在攒长参数期间会持续无输出；
+            # 仅对“已发工具头且尚未闭合”的活跃调用按间隔发空串 arguments=""，防止客户端/网关超时断联。
+            now = time.monotonic()
+            active_tool_index = self._parser.active_streaming_tool_index
+            if (
+                active_tool_index is not None
+                and active_tool_index in self._tool_call_ids
+                and now - self._last_emit_time >= self._keepalive_interval_seconds
+            ):
+                self._last_emit_time = now
+                events.append(
+                    ToolCallDeltaEvent(
+                        choice_index=self._choice_index,
+                        tool_index=active_tool_index,
+                        tool_call_id=None,
+                        name=None,
+                        arguments="",
+                        is_head=False,
+                    )
+                )
         return events
 
     def _build_tool_call_events(

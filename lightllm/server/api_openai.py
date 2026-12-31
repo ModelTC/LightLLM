@@ -17,7 +17,6 @@ from .chat_completion_handler import (
 )
 from .chat_logprob_buffer import ChatLogprobBuffer
 from .completion_handler import completions_impl  # noqa: F401  # re-exported for api_http and tests
-from .function_call_parser import FunctionCallParser
 from .build_prompt import build_prompt, init_tokenizer
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
@@ -96,23 +95,6 @@ def _get_guided_reasoning_end(request: ChatCompletionRequest, tokenizer) -> List
     detector = ReasoningParser.DetectorMap[parser_name.lower()]()
     token_ids = tokenizer.encode(detector.grammar_start_token, add_special_tokens=False)
     return [int(x) for x in token_ids]
-
-
-def _process_tools_stream(index: int, delta: str, parser_dict: Dict, request: ChatCompletionRequest):
-    from .api_http import g_objs
-
-    if index not in parser_dict:
-        # 为 tool_call_parser 提供默认值
-        tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"
-        parser_dict[index] = FunctionCallParser(
-            tools=request.tools,
-            tool_call_parser=tool_parser,
-        )
-    parser = parser_dict[index]
-
-    # parse_increment => returns (normal_text, calls)
-    normal_text, calls = parser.parse_stream_chunk(delta)
-    return normal_text, calls
 
 
 def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams:
