@@ -541,7 +541,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
             tool_calls = None
             tool_choice = request.tool_choice
             tools = request.tools
-            if tool_choice != "none" and any([i in text for i in TOOLS_TAG_LIST]):
+            if tools and tool_choice != "none" and any(tag in text for tag in TOOLS_TAG_LIST):
                 try:
                     # 为 tool_call_parser 提供默认值
                     tool_parser = getattr(g_objs.args, "tool_call_parser", None) or "llama3"

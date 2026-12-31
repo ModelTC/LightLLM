@@ -159,3 +159,40 @@ def test_max_choices_with_replayed_tool_call(chat_service):
     assert response.json()["model"] == "test"
     assert [choice["index"] for choice in response.json()["choices"]] == list(range(8))
     assert encoder.call_args.args[0][1]["tool_calls"][0]["function"]["name"] == "f"
+
+
+@pytest.mark.parametrize("with_tools", [True, False])
+def test_non_streaming_kimi_tool_call(chat_service: tuple[TestClient, Mock, Mock], with_tools: bool):
+    client, _, generate = chat_service
+    api_http.g_objs.args.tool_call_parser = "kimi_k2"
+    text = (
+        "Looking up.<|tool_calls_section_begin|><|tool_call_begin|>functions.search:0"
+        '<|tool_call_argument_begin|>{"query":"abc"}<|tool_call_end|><|tool_calls_section_end|>'
+    )
+
+    async def kimi_output():
+        yield 0, text, {"id": 1, "prompt_tokens": 1}, FinishStatus(init_state=FinishStatus.FINISHED_STOP)
+
+    generate.return_value = kimi_output()
+    response = client.post(
+        url="/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "Find abc"}],
+            "tools": [{"type": "function", "function": {"name": "search"}}] if with_tools else None,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    assert response.status_code == 200, response.text
+    choice = response.json()["choices"][0]
+    if not with_tools:
+        assert choice["finish_reason"] == "stop"
+        assert choice["message"]["content"] == text
+        assert choice["message"]["tool_calls"] is None
+        return
+
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] == "Looking up."
+    (call,) = choice["message"]["tool_calls"]
+    assert call["id"] == "functions.search:0"
+    assert call["function"]["name"] == "search"
+    assert json.loads(call["function"]["arguments"]) == {"query": "abc"}
