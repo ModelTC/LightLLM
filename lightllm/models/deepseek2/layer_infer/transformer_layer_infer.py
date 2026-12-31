@@ -8,7 +8,6 @@ from lightllm.common.attention.backend.backends.mla import (
     MLAPrefillAttInputs,
     NVFP4MLAAttConfig,
     NVFP4MLAPrefillAttInputs,
-    mla_prefill_uses_absorbed_query,
 )
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.models.deepseek2.triton_kernel.sample_kv import sample_kv
@@ -65,7 +64,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
         self.rope = get_rope(rope_config, dtype=envs_utils.get_llm_data_type())
 
     def attention_config(self, model) -> LayerAttentionConfig:
-        if mla_prefill_uses_absorbed_query(llm_kv_type=model.args.llm_kv_type):
+        if model.args.llm_kv_type == "nvfp4kv":
             config = NVFP4MLAAttConfig(
                 kv_lora_rank=self.kv_lora_rank,
                 num_heads=self.tp_q_head_num_,
@@ -90,7 +89,7 @@ class Deepseek2TransformerLayerInfer(LlamaTransformerLayerInfer):
     def _bind_func(self):
         super()._bind_func()
         self._bind_ffn()
-        self._use_absorbed_prefill = mla_prefill_uses_absorbed_query(llm_kv_type=get_env_start_args().llm_kv_type)
+        self._use_absorbed_prefill = get_env_start_args().llm_kv_type == "nvfp4kv"
         return
 
     def _bind_ffn(self):

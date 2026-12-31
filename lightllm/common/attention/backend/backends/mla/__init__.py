@@ -5,15 +5,6 @@ import torch
 from .. import require_positive
 
 
-def mla_prefill_uses_absorbed_query(llm_kv_type: str) -> bool:
-    """判断稠密 MLA 的 prefill 是否在 latent 空间直接计算吸收后的 query。
-
-    NVFP4 稠密 MLA 在 prefill 与 decode 均将 query 吸收到 latent 空间，
-    避免展开历史量化 KV，因此也不需要常驻 ``cc_kv_b_proj_`` 展开权重。
-    """
-    return llm_kv_type == "nvfp4kv"
-
-
 @dataclass(frozen=True)
 class MLAPrefillAttConfig:
     """MLA prefill 的静态配置。query 和 key 先展开，不走吸收后的低秩形式。
@@ -81,16 +72,6 @@ class MLADecodeAttConfig:
 
 
 @dataclass(frozen=True)
-class NVFP4MLAAttConfig(MLADecodeAttConfig):
-    """NVFP4 稠密 MLA 的静态配置。prefill 与 decode 均使用吸收后的 query 读 block16 NVFP4 缓存。"""
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.kv_lora_rank % 32 or self.qk_rope_head_dim % 16 or self.dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError("NVFP4 MLA requires aligned latent and RoPE dimensions and FP16 or BF16 computation")
-
-
-@dataclass(frozen=True)
 class MLADecodeAttInputs:
     """吸收后的 query 行，拆成 latent 和旋转两部分。cache 归调用方所有，包含每个请求的当前 token。"""
 
@@ -105,8 +86,37 @@ class MLADecodeAttInputs:
 
 
 @dataclass(frozen=True)
-class NVFP4MLAPrefillAttInputs(MLADecodeAttInputs):
-    """NVFP4 稠密 MLA prefill 输入，附带本步未量化的当前块 KV 供直接计算。"""
+class NVFP4MLAAttConfig:
+    """NVFP4 稠密 MLA 的独立静态配置，prefill 与 decode 均使用吸收后的 query 读 block16 NVFP4 缓存。"""
 
+    # 本 rank 的 query 头数。
+    num_heads: int
+    # 吸收后 query 和 cache 行里的 latent 通道数，须为 32 的倍数。
+    kv_lora_rank: int
+    # 吸收后 query 和 cache 行里的旋转通道数，须为 16 的倍数。
+    qk_rope_head_dim: int
+    # softmax 的缩放系数。
+    softmax_scale: float
+    # 这一路 attention 的计算 dtype，仅支持 FP16 / BF16。
+    dtype: torch.dtype
+    # 为真时启用因果掩码；prefill 支持非因果块掩码，decode 仅支持因果模式。
+    causal: bool = True
+
+    def __post_init__(self) -> None:
+        require_positive(self, "num_heads", "kv_lora_rank", "qk_rope_head_dim")
+        if self.kv_lora_rank % 32 or self.qk_rope_head_dim % 16 or self.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("NVFP4 MLA requires aligned latent and RoPE dimensions and FP16 or BF16 computation")
+
+
+@dataclass(frozen=True)
+class NVFP4MLAPrefillAttInputs:
+    """NVFP4 稠密 MLA prefill 独立输入：吸收后的 query、打包历史缓存及本步未量化的当前块 KV。"""
+
+    # latent query，形状 [rows, num_heads, kv_lora_rank]。
+    q_nope: torch.Tensor
+    # 旋转 query，形状 [rows, num_heads, qk_rope_head_dim]。
+    q_rope: torch.Tensor
+    # 历史打包缓存，形状 [physical_slots, 1, packed_row_bytes]，dtype=uint8。
+    kv_cache: torch.Tensor
     # 本步按查询顺序排列的原精度 latent 与 RoPE，形状 [rows, 1, kv_lora_rank + qk_rope_head_dim]，供预填充直接读取。
     current_kv: torch.Tensor

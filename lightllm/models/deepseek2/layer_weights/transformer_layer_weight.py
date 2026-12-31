@@ -1,6 +1,5 @@
 import torch
 
-from lightllm.common.attention.backend.backends.mla import mla_prefill_uses_absorbed_query
 from lightllm.common.basemodel import TransformerLayerWeight
 from lightllm.common.basemodel.layer_weights.meta_weights import (
     COLMMWeight,
@@ -154,7 +153,7 @@ class Deepseek2TransformerLayerWeight(TransformerLayerWeight):
             quant_method=None,
         )
         # NVFP4 预填充和解码均使用拆分的 K/V 投影，无需额外常驻展开权重。
-        if not mla_prefill_uses_absorbed_query(llm_kv_type=get_env_start_args().llm_kv_type):
+        if get_env_start_args().llm_kv_type != "nvfp4kv":
             self.cc_kv_b_proj_ = ROWMMWeight(
                 in_dim=self.kv_lora_rank,
                 out_dims=[self.kv_b_out_dim],

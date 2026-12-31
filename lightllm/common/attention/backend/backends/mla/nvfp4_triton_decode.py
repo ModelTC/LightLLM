@@ -11,7 +11,6 @@ import torch
 from lightllm.common.attention.backend.backend import AttentionBuildInfo, DecodeAttentionBackend
 from lightllm.common.types import GraphMode
 from . import MLADecodeAttInputs, NVFP4MLAAttConfig
-from .utils import require_nvfp4_mla_device
 
 if TYPE_CHECKING:
     from lightllm.common.attention.backend.kernels.mla.nvfp4 import NVFP4MLAPlan
@@ -39,7 +38,6 @@ class NVFP4MLADecodeBackend(DecodeAttentionBackend[NVFP4MLAAttConfig, NVFP4MLADe
         att_config: NVFP4MLAAttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
-        require_nvfp4_mla_device()
         super().__init__(
             role=role,
             microbatch_index=microbatch_index,
@@ -101,3 +99,18 @@ class NVFP4MLADecodeBackend(DecodeAttentionBackend[NVFP4MLAAttConfig, NVFP4MLADe
     ) -> None:
         if not att_config.causal:
             raise NotImplementedError("NVFP4 MLA decode requires causal attention")
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(
+        cls,
+        role: str,
+        att_config: NVFP4MLAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        if (
+            torch.version.hip is not None
+            or not torch.cuda.is_available()
+            or torch.cuda.get_device_capability() < (8, 9)
+        ):
+            raise NotImplementedError("NVFP4 MLA requires an NVIDIA GPU with compute capability 8.9 or newer")

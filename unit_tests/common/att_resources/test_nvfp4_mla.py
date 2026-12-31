@@ -624,22 +624,44 @@ def test_nvfp4_mla_prefill_breaks_prefill_cuda_graph_and_replays_new_metadata(mo
 
 
 @requires_nvfp4_cuda
-def test_nvfp4_mla_decode_requires_graph_capacity_and_selector_registration():
-    """验证非 Eager 图模式缺少 graph_max_kv_seq_len 时显式报错，且 CUDA 平台登记表能正确选中 NVFP4 MLA 后端。"""
-    from lightllm.common.attention.backend.backends.mla import NVFP4MLAAttConfig
+def test_nvfp4_mla_decode_requires_graph_capacity_and_selector_registration(monkeypatch: pytest.MonkeyPatch):
+    """验证类型独立性、check_runtime_available 硬件检查、非 Eager 图容量断言及 CUDA 平台选择器登记。"""
+    from lightllm.common.attention.backend import selector as selector_module
+    from lightllm.common.attention.backend.backends.mla import (
+        MLADecodeAttConfig,
+        MLADecodeAttInputs,
+        NVFP4MLAAttConfig,
+        NVFP4MLAPrefillAttInputs,
+    )
     from lightllm.common.attention.backend.backends.mla.nvfp4_triton_decode import NVFP4MLADecodeBackend
     from lightllm.common.attention.backend.backends.mla.nvfp4_triton_prefill import NVFP4MLAPrefillBackend
     from lightllm.common.attention.backend.selector import BackendSelector
     from lightllm.common.types import GraphMode
     from unit_tests.common.attention.build_info import build_info
 
+    assert not issubclass(NVFP4MLAAttConfig, MLADecodeAttConfig)
+    assert not issubclass(NVFP4MLAPrefillAttInputs, MLADecodeAttInputs)
+
     att_config = NVFP4MLAAttConfig(
         num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, softmax_scale=0.0625, dtype=torch.bfloat16
     )
+    info = build_info(page_size=4)
+    NVFP4MLAPrefillBackend.check_runtime_available(role="main", att_config=att_config, build_info=info)
+    NVFP4MLADecodeBackend.check_runtime_available(role="main", att_config=att_config, build_info=info)
+
     args = SimpleNamespace(att_backend={}, hardware_platform="cuda", mtp_step=0, enable_ep_moe=False)
-    selector = BackendSelector(args=args, build_info=build_info(page_size=4), role="main")
+    selector = BackendSelector(args=args, build_info=info, role="main")
     assert type(selector.select(att_config=att_config, phase="prefill", microbatch_index=0)) is NVFP4MLAPrefillBackend
     assert type(selector.select(att_config=att_config, phase="decode", microbatch_index=0)) is NVFP4MLADecodeBackend
+
+    with monkeypatch.context() as mp:
+        mp.setattr(target=torch.cuda, name="get_device_capability", value=lambda *a, **kw: (8, 0))
+        for backend_cls in (NVFP4MLAPrefillBackend, NVFP4MLADecodeBackend):
+            with pytest.raises(NotImplementedError, match="compute capability 8.9"):
+                backend_cls.check_runtime_available(role="main", att_config=att_config, build_info=info)
+        mp.setattr(target=selector_module, name="runtime_is_available", value=lambda **kw: False)
+        with pytest.raises(ValueError, match="runtime check failed"):
+            selector.select(att_config=att_config, phase="prefill", microbatch_index=0)
 
     no_cap_backend = NVFP4MLADecodeBackend(
         role="main",

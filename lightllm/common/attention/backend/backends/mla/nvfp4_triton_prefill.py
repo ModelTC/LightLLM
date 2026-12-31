@@ -10,7 +10,6 @@ import torch
 
 from lightllm.common.attention.backend.backend import AttentionBuildInfo, PrefillAttentionBackend
 from . import NVFP4MLAAttConfig, NVFP4MLAPrefillAttInputs
-from .utils import require_nvfp4_mla_device
 
 if TYPE_CHECKING:
     from lightllm.common.attention.backend.kernels.mla.nvfp4 import NVFP4MLAPlan
@@ -39,22 +38,6 @@ class NVFP4MLAPrefillBackend(
     PrefillAttentionBackend[NVFP4MLAAttConfig, NVFP4MLAPrefillMetadata, NVFP4MLAPrefillAttInputs]
 ):
     """直接继承 PrefillAttentionBackend 的 Triton NVFP4 稠密 MLA prefill 实现。"""
-
-    # --- 构造函数 ---
-    def __init__(
-        self,
-        role: str,
-        microbatch_index: int,
-        att_config: NVFP4MLAAttConfig,
-        build_info: AttentionBuildInfo,
-    ) -> None:
-        require_nvfp4_mla_device()
-        super().__init__(
-            role=role,
-            microbatch_index=microbatch_index,
-            att_config=att_config,
-            build_info=build_info,
-        )
 
     # --- 每步 ---
     def create_att_metadata(self, infer_state: InferStateInfo) -> NVFP4MLAPrefillMetadata:
@@ -108,3 +91,18 @@ class NVFP4MLAPrefillBackend(
             out=out,
             alloc_func=alloc_func,
         )
+
+    # --- 机器检查 ---
+    @classmethod
+    def check_runtime_available(
+        cls,
+        role: str,
+        att_config: NVFP4MLAAttConfig,
+        build_info: AttentionBuildInfo,
+    ) -> None:
+        if (
+            torch.version.hip is not None
+            or not torch.cuda.is_available()
+            or torch.cuda.get_device_capability() < (8, 9)
+        ):
+            raise NotImplementedError("NVFP4 MLA requires an NVIDIA GPU with compute capability 8.9 or newer")
