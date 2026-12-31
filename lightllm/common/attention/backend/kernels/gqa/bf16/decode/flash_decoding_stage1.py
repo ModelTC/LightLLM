@@ -61,7 +61,7 @@ def _fwd_kernel_flash_decode_stage1(
 
     offs_n = cur_batch_start_index + tl.arange(0, BLOCK_N)
 
-    q = tl.load(Q + off_q)
+    q = tl.load(Q + off_q).to(tl.float32)
 
     sum_exp = 0.0
     max_logic = -float("inf")
@@ -76,7 +76,7 @@ def _fwd_kernel_flash_decode_stage1(
         )
         k_loc = k_loc.to(tl.int64)
         off_k = k_loc[:, None] * stride_kbs + cur_kv_head * stride_kh + offs_d[None, :]
-        k = tl.load(K + off_k, mask=offs_n_new[:, None] < cur_batch_end_index, other=0.0)
+        k = tl.load(K + off_k, mask=offs_n_new[:, None] < cur_batch_end_index, other=0.0).to(tl.float32)
         att_value = tl.sum(q[None, :] * k, 1)
         att_value *= sm_scale
         att_value = tl.where(offs_n_new < cur_batch_end_index, att_value, float("-inf"))
