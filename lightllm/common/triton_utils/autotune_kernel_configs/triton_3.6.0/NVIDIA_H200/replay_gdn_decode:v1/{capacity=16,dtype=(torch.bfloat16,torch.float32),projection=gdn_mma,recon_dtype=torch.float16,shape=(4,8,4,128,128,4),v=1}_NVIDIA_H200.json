@@ -1,0 +1,8 @@
+{
+  "(32, 8)": {
+    "BV": 32,
+    "SPLIT_PREFIX_MAX_BATCH": 8,
+    "num_stages": 2,
+    "num_warps": 4
+  }
+}

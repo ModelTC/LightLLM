@@ -16,6 +16,59 @@ from types import SimpleNamespace
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
+@pytest.mark.parametrize("batch, window, heads", [(1, 8, 32), (8, 4, 8), (8, 8, 8)])
+def test_split_gdn_window_preserves_single_warp_history(batch: int, window: int, heads: int) -> None:
+    import triton
+
+    from lightllm.common.attention.backend.kernels.gdn.replayssm.replay_gdn import replay
+
+    if torch.cuda.get_device_name() != "NVIDIA H200" or triton.__version__ != "3.6.0":
+        pytest.skip("The split-window kernel is tuned for Triton 3.6.0 on H200")
+
+    torch.manual_seed(145)
+    initial = torch.randn(2, batch + 1, heads, 128, 128, device="cuda") * 0.02
+    state = ReplaySSMExecutor(initial, 16, window, num_key_heads=heads // 2, compute_mode="precompute")
+    tensors = (initial, state.keys, state.deltas, state.gates, state.raw_keys, state.raw_values, state.betas)
+    for tensor in tensors[1:]:
+        tensor.normal_(0, 0.25)
+    state.gates.copy_(-state.gates.abs())
+    state.betas.sigmoid_()
+    saved = [tensor.clone() for tensor in tensors]
+    fast = {"BV": 32, "num_warps": 4, "num_stages": 2, "SPLIT_PREFIX_MAX_BATCH": batch}
+    tokens = window * batch
+    # Exercise a nonzero layer, a full window, a partial window, padding and HOLD.
+    limit = state.capacity - window
+    for cursor, width, hold in [
+        (0, window, False),
+        (limit, window, False),
+        (limit + 1, window, False),
+        (16, window, False),
+        (15, 3, False),
+        (16, window, True),
+    ]:
+        reqs = torch.arange(batch, device="cuda", dtype=torch.int32)
+        if hold:
+            reqs[-1] = state.hold_req_id
+        cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * window
+        cu[-1] = tokens - window + width
+        q = torch.randn(tokens, heads // 2, 128, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(tokens, heads, 128, device="cuda", dtype=q.dtype)
+        a = torch.randn(tokens, heads, device="cuda", dtype=q.dtype)
+        bias = torch.randn(heads, device="cuda")
+        args = (q, torch.randn_like(q), v, a, torch.randn_like(a), torch.randn_like(bias), bias, reqs, cu)
+        state.cursors.fill_(cursor)
+        results = []
+        for config in (None, fast):
+            for tensor, snapshot in zip(tensors, saved):
+                tensor.copy_(snapshot)
+            # Bypass nearest-key autotune lookup so the reference always uses one warp.
+            out = replay.fn(state, 1, *args, out=torch.zeros_like(v), run_config=config)
+            results.append((out, *(tensor.clone() for tensor in tensors)))
+            assert (state.cursors == cursor).all()
+            assert not state.tile_sync_mark.any()
+        torch.testing.assert_close(*results, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("kda", [False, True], ids=["gdn", "kda"])
 def test_decode_compilation_uses_shape_buckets(monkeypatch, kda):
     from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_cursor import _advance_cursor

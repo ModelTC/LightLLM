@@ -44,9 +44,10 @@ def test_streamed_checkpoint_preserves_gdn_and_indexer_projections(config, weigh
     torch.testing.assert_close(keys, projected[:, -keys.shape[-1] :], atol=0, rtol=0)
 
 
-def test_hyper_connection_keeps_decode_and_prefill_batch_invariant():
+@pytest.mark.parametrize("hidden, rank", [(2560, 320), (2048, 256)])
+def test_hyper_connection_keeps_decode_and_prefill_batch_invariant(hidden, rank):
     torch.manual_seed(701)
-    hidden, branches, rank = 2560, 4, 320
+    branches = 4
     width = branches * hidden
 
     def rand(*shape):
@@ -57,6 +58,8 @@ def test_hyper_connection_keeps_decode_and_prefill_batch_invariant():
     mixed, gates = project_and_mix(residual, down, up, branches, inject)
     single = project_and_mix(residual[:1], down, up, branches, inject)
     torch.testing.assert_close((mixed[:1], gates[:1]), single, atol=0, rtol=0)
+    window = project_and_mix(residual[:8], down, up, branches, inject)
+    torch.testing.assert_close((mixed[:8], gates[:8]), window, atol=0, rtol=0)
 
     low = F.silu(F.linear(residual.double(), down.double()).bfloat16() / branches)
     weights = F.linear(low.double(), up.double()).bfloat16().sigmoid()

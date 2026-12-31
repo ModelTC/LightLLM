@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """ReplaySSM decode kernels.
 
-`_decode_replay` is the entry. When the accepted prefix does not fit, it folds
-that prefix into the SSM and then replays the new tokens from the rounded
-state. GDN can replay a precomputed window. KDA advances history token by token
-and can precompute the checkpoint projections.
+`_decode_replay` replays new tokens from the rounded SSM state. If the accepted
+prefix no longer fits in the history, it is folded into the state here or in
+a separate kernel for small GDN windows. GDN can replay a precomputed window.
+KDA advances history token by token and can precompute checkpoint projections.
 """
 
 import torch
@@ -104,10 +104,11 @@ def _decode_replay(
     BQK: tl.constexpr,
     BR: tl.constexpr,
     NV: tl.constexpr,
+    SPLIT_PREFIX: tl.constexpr = False,
 ):
     """执行一个请求窗口的 replay decode，并写入 history。
 
-    前缀放不下本步 token 时，先在本 kernel 里把已有前缀从原始 k/v 折进 checkpoint，
+    前缀放不下本步 token 时，先把已有前缀从原始 k/v 折进 checkpoint，
     舍入成 SSM 的 dtype，再从这份状态重放本步。cursor 本 kernel 不修改，留给最后一层返回后更新。
     """
     # grid 是 (V tile, value head, launch 行)。同一 V tile 上相邻 program 对应连续的 value head。
@@ -130,8 +131,10 @@ def _decode_replay(
     key_slot = req * KH + hv // (HV // KH)
     sp = State + slot * K * V + kk[:, None] * V + vv[None, :]
     state = tl.load(sp, (kk[:, None] < K) & (vv[None, :] < V), 0).to(tl.float32)
-    # 放不下时先折回，再在同一 kernel 里重放新 token。各层只读 cursor。
-    if n + (end - start) > L:
+    if SPLIT_PREFIX:
+        # 前置 kernel 已把溢出行折回。所有层仍读取同一个未推进的 cursor。
+        n = tl.where(n + (end - start) > L, 0, n)
+    elif n + (end - start) > L:
         state = _apply_accepted_prefix(state, RawKeys, RawValues, Gates, Betas, key_slot, slot, kk, vv, n, K, V, L, KDA)
         state = state.to(State.dtype.element_ty).to(tl.float32)
         tl.store(sp, state, (kk[:, None] < K) & (vv[None, :] < V))
@@ -203,6 +206,7 @@ def _decode_replay(
             BV,
             BW,
             BR,
+            SPLIT_PREFIX,
             end,
             h,
             hv,
@@ -363,6 +367,21 @@ def _project_qk(
 
 
 @triton.jit
+def _small_window_query_gates(gates, jj, tt, BW: tl.constexpr):
+    # 匹配 BV=32 单 warp 的 FP32 归约顺序。各 lane 顺序累加连续 4 项，
+    # 再以 4、2、1 为步距合并 8 个部分和。Q 和 K 共用每个 token 的前缀。
+    masked = tl.where(jj[None, :] <= 16 + tl.arange(0, 8)[:, None], gates[None, :], 0)
+    even, odd = tl.split(masked.reshape(8, 8, 2, 2))
+    x0, x2 = tl.split(even)
+    x1, x3 = tl.split(odd)
+    partial = x0 + x1 + x2 + x3
+    first, second = tl.split(tl.trans(partial.reshape(8, 2, 4), 0, 2, 1))
+    left, right = tl.split(tl.trans((first + second).reshape(8, 2, 2), 0, 2, 1))
+    a, b = tl.split(left + right)
+    return tl.gather(a + b, tt % BW, axis=0)
+
+
+@triton.jit
 def _gdn_precomputed_window(
     StepK,
     StepV,
@@ -389,6 +408,7 @@ def _gdn_precomputed_window(
     BV: tl.constexpr,
     BW: tl.constexpr,
     BR: tl.constexpr,
+    SPLIT_PREFIX: tl.constexpr,
     end,
     h,
     hv,
@@ -441,7 +461,11 @@ def _gdn_precomputed_window(
     gates = tl.load(Gates + slot * L + safe_jj, old, 0).to(tl.float32)
     gates += tl.where(fresh, fresh_gates, 0.0)
     prefix = tl.cumsum(gates, axis=0)
-    query_gates = tl.sum(tl.where(jj[None, :] <= L + (tt % BW)[:, None], gates[None, :], 0), 1)
+    if SPLIT_PREFIX:
+        tl.static_assert(L == 16 and (BW == 4 or BW == 8) and BR == 32)
+        query_gates = _small_window_query_gates(gates, jj, tt, BW)
+    else:
+        query_gates = tl.sum(tl.where(jj[None, :] <= L + (tt % BW)[:, None], gates[None, :], 0), 1)
     coefficients = tl.dot(
         qk.to(projection_dtype), tl.trans(all_keys).to(projection_dtype), input_precision=projection_precision
     )

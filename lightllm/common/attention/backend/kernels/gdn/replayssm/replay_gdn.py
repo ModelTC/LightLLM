@@ -16,6 +16,7 @@ from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_decode im
     check_replay_sync_mark,
 )
 from lightllm.common.triton_utils.autotuner import AutotuneKernelType, autotune
+from .replayssm_fold import fold_prefix
 
 
 def get_configs() -> list[dict[str, int]]:
@@ -140,6 +141,18 @@ def replay(
 
     assert not state.kda, "GDN replay step does not use the KDA gate"
     _check_replay_inputs(q, k, v, reqs, cu_seqlens)
+    # 缓存按最近的 token 数、请求数匹配。分开的折回和投影只用于已测的小批量完整窗口。
+    split_prefix = run_config is not None and run_config.get("SPLIT_PREFIX_MAX_BATCH", 0) > 0
+    if split_prefix and not (
+        state.compute_mode == "precompute"
+        and state.capacity == 16
+        and state.verify_width in (4, 8)
+        and q.shape[0] == state.verify_width * reqs.numel()
+        and 1 <= reqs.numel() <= run_config["SPLIT_PREFIX_MAX_BATCH"]
+        and run_config["BV"] == 32
+    ):
+        split_prefix = False
+        run_config = None
     if run_config is None:
         run_config = {"BV": 32, "num_warps": 1, "num_stages": 3}
     hv, kd, vd = state.ssm_state.shape[-3:]
@@ -160,6 +173,15 @@ def replay(
         value_heads=hv,
         key_heads=state.num_key_heads,
     )
+    if split_prefix:
+        # 折回沿用单 warp 的归约顺序，投影可以用更多 warp 分摊寄存器。
+        fold_prefix(
+            state=state,
+            reqs=reqs,
+            run_config={"BV": bv, "num_warps": 1, "num_stages": 3},
+            linear_layer_idx=linear_layer_idx,
+            cu_seqlens=cu_seqlens,
+        )
     _decode_replay[(triton.cdiv(vd, bv), hv, reqs.numel())](
         Q=q,
         StepK=k,
@@ -201,6 +223,7 @@ def replay(
         BQK=max(16, 2 * padded_verify_width),
         BR=triton.next_power_of_2(max(16, state.capacity + padded_verify_width)),
         NV=triton.cdiv(vd, bv),
+        SPLIT_PREFIX=split_prefix,
         num_warps=run_config["num_warps"],
         num_stages=run_config["num_stages"],
     )

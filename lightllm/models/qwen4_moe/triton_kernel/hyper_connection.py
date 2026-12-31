@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.utils.device_utils import is_hopper
+
 
 @triton.jit
 def _injection_gate(
@@ -372,19 +374,28 @@ def _up_project_and_mix(normalized, low_rank, up_weight, branches):
     hidden_size = normalized.shape[1] // branches
     mixed = normalized.new_empty((num_tokens, hidden_size))
     block_m = _select_block_m(num_tokens)
-    _project_up_and_mix_kernel[(triton.cdiv(num_tokens, block_m), triton.cdiv(hidden_size, 32))](
-        low_rank,
-        up_weight,
-        normalized,
-        mixed,
-        num_tokens,
-        hidden_size,
-        low_rank_dim,
-        branches,
-        triton.next_power_of_2(branches),
-        block_m,
-        32,
-        64,
+    # Use 128 independent tiles instead of 64 for a single decode window on Hopper.
+    block_hidden = 32
+    if (
+        num_tokens <= 8
+        and (branches, hidden_size, low_rank_dim) == (4, 2048, 256)
+        and normalized.dtype == torch.bfloat16
+        and is_hopper()
+    ):
+        block_hidden = 16
+    _project_up_and_mix_kernel[(triton.cdiv(num_tokens, block_m), triton.cdiv(hidden_size, block_hidden))](
+        low_rank_ptr=low_rank,
+        up_weight_ptr=up_weight,
+        normalized_ptr=normalized,
+        mixed_ptr=mixed,
+        num_tokens=num_tokens,
+        HIDDEN_SIZE=hidden_size,
+        LOW_RANK_DIM=low_rank_dim,
+        NUM_STREAMS=branches,
+        BLOCK_STREAMS=triton.next_power_of_2(branches),
+        BLOCK_M=block_m,
+        BLOCK_HIDDEN=block_hidden,
+        BLOCK_K=64,
         num_warps=8 if block_m == 128 else 4,
         enable_fp_fusion=False,
     )

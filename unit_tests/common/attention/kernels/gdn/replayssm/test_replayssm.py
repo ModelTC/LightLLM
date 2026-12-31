@@ -889,6 +889,8 @@ def test_fold_scheduling_preserves_recurrence(bucket, live, folding, width, sepa
     torch.manual_seed(72)
     initial = torch.randn(1, live + 1, 1, 32, 32, device="cuda") * 0.01
     backend = ReplaySSMExecutor(initial.clone(), 8, 4, torch.float32, kda=kda)
+    # 此处故意把少量请求补到很大的图。同步标记按 launch 行分配，包括重复的 HOLD。
+    backend.tile_sync_mark = backend.tile_sync_mark.new_zeros((bucket, backend.num_key_heads))
     reqs = torch.cat(
         (
             torch.arange(live, device="cuda", dtype=torch.int32),
