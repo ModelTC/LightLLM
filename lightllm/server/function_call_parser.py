@@ -18,10 +18,11 @@ import os
 import orjson
 import logging
 import re
+import uuid
 from abc import ABC, abstractmethod
 from json import JSONDecodeError, JSONDecoder
 from json.decoder import WHITESPACE
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 
 import partial_json_parser
 from partial_json_parser.core.exceptions import MalformedJSON
@@ -115,7 +116,9 @@ def _is_complete_json(input_str: str) -> bool:
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
 
-    def __init__(self):
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        # 基类默认忽略对话历史，避免长期持有请求消息引用；需要历史上下文的子类（如 KimiK2Detector）在 __init__ 中按需消费
+        _ = messages
         # Streaming state management
         # Buffer for accumulating incomplete patterns that arrive across multiple streaming chunks
         self._buffer = ""
@@ -384,6 +387,10 @@ class BaseFormatDetector(ABC):
         """流结束时刷出解析器残留状态，默认无操作。"""
         return StreamingParseResult()
 
+    def generate_tool_call_id(self, call_item: ToolCallItem) -> str:
+        """为单条工具调用生成唯一 tool_call_id，默认使用随机 call_<24位hex>。"""
+        return f"call_{uuid.uuid4().hex[:24]}"
+
 
 class Qwen25Detector(BaseFormatDetector):
     """
@@ -402,11 +409,11 @@ class Qwen25Detector(BaseFormatDetector):
     Reference: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct?chat_template=default
     """
 
-    def __init__(self):
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
         """
         Initializes the detector with necessary state variables.
         """
-        super().__init__()
+        super().__init__(messages=messages)
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
         self.tool_call_separator = "\n"
@@ -490,11 +497,11 @@ class MistralDetector(BaseFormatDetector):
     Reference: https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3?chat_template=default
     """
 
-    def __init__(self):
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
         """
         Initializes the detector with necessary state variables.
         """
-        super().__init__()
+        super().__init__(messages=messages)
         self.bot_token = "[TOOL_CALLS] ["
         self.eot_token = "]"
         self.tool_call_regex = re.compile(r"\[{.*}\]", re.DOTALL)
@@ -589,8 +596,8 @@ class Llama32Detector(BaseFormatDetector):
     ```
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<|python_tag|>"
         # NOTE: technically Llama3.2 doesn't support well with parallel tool calls
         # They need specific prompt engineering to support parallel tool calls
@@ -655,8 +662,8 @@ class KimiK2Detector(BaseFormatDetector):
     Reference: https://huggingface.co/moonshotai/Kimi-K2-Instruct/blob/main/docs/tool_call_guidance.md
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
 
         self.bot_token: str = "<|tool_calls_section_begin|>"
         self.eot_token: str = "<|tool_calls_section_end|>"
@@ -673,9 +680,26 @@ class KimiK2Detector(BaseFormatDetector):
         )
 
         self._last_arguments = ""
+        # 统计历史 assistant 消息中的 tool_calls 总数，作为 Kimi-K2 本轮全局编号偏移量
+        self._history_tool_calls_cnt: int = 0
+        for msg in messages or ():
+            if getattr(msg, "role", None) == "assistant":
+                tool_calls = getattr(msg, "tool_calls", None)
+                if tool_calls is not None:
+                    self._history_tool_calls_cnt += len(list(tool_calls))
 
         # Robust parser for ids like "functions.search:0" or fallback "search:0"
         self.tool_call_id_regex = re.compile(r"^(?:functions\.)?(?P<name>[\w\.]+):(?P<index>\d+)$")
+
+    def generate_tool_call_id(self, call_item: ToolCallItem) -> str:
+        """按 Kimi-K2 协议生成全局唯一 tool_call_id：functions.<name>:<全局idx>。"""
+        tool_call_id = f"functions.{call_item.name}:{self._history_tool_calls_cnt + call_item.tool_index}"
+        logger.debug(
+            "Process tool call idx, parser: kimi_k2, tool_call_id: %s, history_cnt: %d",
+            tool_call_id,
+            self._history_tool_calls_cnt,
+        )
+        return tool_call_id
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a KimiK2 format tool call."""
@@ -867,8 +891,8 @@ class DeepSeekV31Detector(BaseFormatDetector):
     Reference: https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V3.1
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<｜tool▁calls▁begin｜>"
         self.eot_token = "<｜tool▁calls▁end｜>"
         self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
@@ -1048,8 +1072,8 @@ class DeepSeekV3Detector(BaseFormatDetector):
     Reference: https://huggingface.co/deepseek-ai/DeepSeek-V3-0324?chat_template=default
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<｜tool▁calls▁begin｜>"
         self.eot_token = "<｜tool▁calls▁end｜>"
         self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
@@ -1236,8 +1260,8 @@ class Glm47Detector(BaseFormatDetector):
     Reference: https://github.com/vllm-project/vllm/blob/main/vllm/tool_parsers/glm4_moe_tool_parser.py
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
         self.tool_call_separator = "\n"
@@ -1439,8 +1463,8 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
     dsml_token = "｜DSML｜"
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = f"<{self.dsml_token}function_calls>"
         self.eot_token = f"</{self.dsml_token}function_calls>"
         self.invoke_start_prefix = f"<{self.dsml_token}invoke"
@@ -1711,8 +1735,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
     Reference: https://docs.vllm.ai/projects/recipes/en/latest/Qwen/Qwen3-Coder-480B-A35B.html
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
         self.tool_call_separator = "\n"
@@ -1996,8 +2020,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
 class DeepSeekV4Detector(DeepSeekV32Detector):
     """DeepSeek-V4 uses the V3.2 DSML payload with a tool_calls wrapper."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = f"<{self.dsml_token}tool_calls>"
         self.eot_token = f"</{self.dsml_token}tool_calls>"
 
@@ -2007,8 +2031,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
 
     dsml_token = "｜DSML｜ "
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = f"<{self.dsml_token}calls>"
         self.eot_token = f"</{self.dsml_token}calls>"
         self.current_tool_id = 0
@@ -2153,12 +2177,17 @@ class FunctionCallParser:
         "qwen3_coder": Qwen3CoderDetector,
     }
 
-    def __init__(self, tools: List[Tool], tool_call_parser: str):
+    def __init__(
+        self,
+        tools: List[Tool],
+        tool_call_parser: str,
+        messages: Optional[Sequence[Any]] = None,
+    ) -> None:
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class is None:
             raise ValueError(f"Unsupported tool_call_parser: {tool_call_parser}")
 
-        self.detector = detector_class()
+        self.detector = detector_class(messages=messages)
         self.tools = tools
 
     def has_tool_call(self, text: str) -> bool:
@@ -2229,6 +2258,10 @@ class FunctionCallParser:
             return "", []
         sp_result: StreamingParseResult = self.detector.flush(tools=self.tools, allow_unclosed=allow_unclosed)
         return sp_result.normal_text, list(sp_result.calls)
+
+    def generate_tool_call_id(self, call_item: ToolCallItem) -> str:
+        """委托底层 detector 按对应模型协议生成唯一 tool_call_id。"""
+        return self.detector.generate_tool_call_id(call_item=call_item)
 
 
 # --- Qwen3-Coder 参数里 null 文本是否保留 ---

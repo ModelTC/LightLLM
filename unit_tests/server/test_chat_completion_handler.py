@@ -1,0 +1,468 @@
+import asyncio
+import json
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi.responses import JSONResponse
+
+from lightllm.server import api_http
+from lightllm.server.api_models import ChatCompletionRequest, Tool
+from lightllm.server.chat_completion_handler import (
+    ChatCompletionExecutionContext,
+    ChatCompletionStreamPipeline,
+    ChatStreamEvent,
+    ChoiceFinishedEvent,
+    ContentDeltaEvent,
+    OpenAISseSink,
+    ReasoningDeltaEvent,
+    ReasoningStreamStage,
+    RoleOpenedEvent,
+    ToolCallDeltaEvent,
+    ToolCallStreamStage,
+    UsageEvent,
+    collect_chat_completion_response,
+)
+from lightllm.server.core.objs import FinishStatus
+from lightllm.server.function_call_parser import FunctionCallParser, ToolCallItem
+from lightllm.utils.error_utils import GenerationError
+
+DSML = "｜DSML｜ "
+TOOLS = [
+    Tool.model_validate(
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    )
+]
+
+
+async def _yield_items(items: list[tuple[int, str, dict[str, Any], int]]):
+    for sub_req_id, text, metadata, status in items:
+        yield sub_req_id, text, metadata, FinishStatus(status)
+
+
+async def _collect_sse_frames(
+    pipeline: ChatCompletionStreamPipeline,
+    sink: OpenAISseSink | None = None,
+) -> list[str | bytes]:
+    frames: list[str | bytes] = []
+    async for frame in pipeline.stream_sse(sink=sink):
+        frames.append(frame)
+    return frames
+
+
+async def _collect_events(pipeline: ChatCompletionStreamPipeline) -> list[ChatStreamEvent]:
+    events: list[ChatStreamEvent] = []
+    async for event in pipeline.stream_events():
+        events.append(event)
+    return events
+
+
+def _parse_sse_payloads(frames: list[str | bytes]) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+    for frame in frames:
+        text = frame.decode("utf-8") if isinstance(frame, bytes) else frame
+        for line in text.splitlines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                payloads.append(json.loads(line[6:]))
+    return payloads
+
+
+def test_stream_pipeline_null_fields_and_plain_content_final_merge() -> None:
+    request = ChatCompletionRequest(model="demo", messages=[{"role": "user", "content": "hi"}], stream=True)
+    items = [
+        (0, "Hello", {"prompt_tokens": 5, "prompt_cache_len": 2}, FinishStatus.NO_FINISH),
+        (0, " world", {"prompt_tokens": 5, "prompt_cache_len": 2}, FinishStatus.FINISHED_STOP),
+    ]
+    ctx = ChatCompletionExecutionContext(
+        request=request,
+        created_time=123456,
+        reasoning_parser_name=None,
+        force_thinking=False,
+        tool_call_parser="llama3",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items(items),
+    )
+
+    frames = asyncio.run(_collect_sse_frames(ChatCompletionStreamPipeline(ctx=ctx)))
+    assert frames[-1] == b"data: [DONE]\n\n"
+
+    payloads = _parse_sse_payloads(frames)
+    # 1) role-only 首包  2) 中间 content  3) 合并终态 content  4) usage
+    assert len(payloads) == 4
+
+    first = payloads[0]
+    assert first["prompt_token_ids"] is None
+    assert first["choices"][0]["delta"] == {"role": "assistant", "content": ""}
+    assert first["choices"][0]["logprobs"] is None
+    assert first["choices"][0]["finish_reason"] is None
+    assert "token_ids" not in first["choices"][0]
+
+    middle = payloads[1]
+    assert middle["choices"][0]["delta"] == {"content": "Hello"}
+    assert middle["choices"][0]["token_ids"] is None
+    assert middle["choices"][0]["finish_reason"] is None
+
+    final_choice = payloads[2]["choices"][0]
+    assert final_choice["delta"] == {"content": " world"}
+    assert final_choice["finish_reason"] == "stop"
+    assert final_choice["stop_reason"] is None
+    assert final_choice["token_ids"] is None
+
+    usage_payload = payloads[3]
+    assert usage_payload["choices"] == []
+    assert usage_payload["usage"] == {
+        "prompt_tokens": 5,
+        "completion_tokens": 2,
+        "total_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 2, "audio_tokens": 0},
+    }
+
+
+def test_stream_events_and_stream_sse_are_byte_identical(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("lightllm.server.reasoning_parser.get_token_id", lambda token: 128822)
+    request = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        stream_reasoning=True,
+        separate_reasoning=True,
+        tools=TOOLS,
+        tool_choice="auto",
+    )
+    items = [
+        (0, "plan", {"id": 10, "prompt_tokens": 8, "prompt_cache_len": 3}, FinishStatus.NO_FINISH),
+        (0, "</think>", {"id": 128822, "prompt_tokens": 8, "prompt_cache_len": 3}, FinishStatus.NO_FINISH),
+        (
+            0,
+            f'pre <{DSML}calls><{DSML}invoke name="lookup">'
+            f'<{DSML}parameter name="city" string="true">杭州</{DSML}parameter>'
+            f"</{DSML}invoke></{DSML}calls>post <",
+            {"id": 11, "prompt_tokens": 8, "prompt_cache_len": 3},
+            FinishStatus.FINISHED_STOP,
+        ),
+    ]
+
+    ctx_events = ChatCompletionExecutionContext(
+        request=request,
+        created_time=999,
+        reasoning_parser_name="deepseek-r1",
+        force_thinking=True,
+        tool_call_parser="deepseekv41",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items(items),
+    )
+    events = asyncio.run(_collect_events(ChatCompletionStreamPipeline(ctx=ctx_events)))
+    assert isinstance(events[0], RoleOpenedEvent)
+    assert any(isinstance(e, ReasoningDeltaEvent) and e.text == "plan" for e in events)
+    content_texts = [e.text for e in events if isinstance(e, ContentDeltaEvent)]
+    assert content_texts == ["pre post ", "<"]
+    tool_events = [e for e in events if isinstance(e, ToolCallDeltaEvent)]
+    assert tool_events[0].is_head is True
+    assert tool_events[0].name == "lookup"
+    assert tool_events[0].arguments == ""
+    assert "".join(e.arguments or "" for e in tool_events[1:]) == '{"city": "杭州"}'
+    assert isinstance(events[-2], ChoiceFinishedEvent)
+    assert events[-2].finish_reason == "tool_calls"
+    assert isinstance(events[-1], UsageEvent)
+
+    # 验证 stream_events + OpenAISseSink.encode 与 stream_sse 完全逐字节一致（固定 tool_call_id 忽略随机 uuid）
+    fixed_sink_1 = OpenAISseSink(created_time=999, model="v41", chat_completion_id="chatcmpl-fixed")
+    encoded_from_events: list[str | bytes] = [fixed_sink_1.encode(event=e) for e in events]
+    encoded_from_events.append(fixed_sink_1.done_frame())
+
+    ctx_sse = ChatCompletionExecutionContext(
+        request=request,
+        created_time=999,
+        reasoning_parser_name="deepseek-r1",
+        force_thinking=True,
+        tool_call_parser="deepseekv41",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items(items),
+    )
+    fixed_sink_2 = OpenAISseSink(created_time=999, model="v41", chat_completion_id="chatcmpl-fixed")
+    frames_from_sse = asyncio.run(_collect_sse_frames(ChatCompletionStreamPipeline(ctx=ctx_sse), sink=fixed_sink_2))
+
+    # 统一 tool_call_id 后断言逐帧完全一致
+    assert len(encoded_from_events) == len(frames_from_sse)
+    assert encoded_from_events[-1] == frames_from_sse[-1] == b"data: [DONE]\n\n"
+    for f1, f2 in zip(encoded_from_events[:-1], frames_from_sse[:-1]):
+        p1 = json.loads(f1[6:])
+        p2 = json.loads(f2[6:])
+        for p in (p1, p2):
+            for c in p.get("choices", []):
+                for tc in c.get("delta", {}).get("tool_calls") or []:
+                    if "id" in tc:
+                        tc["id"] = "call_norm"
+        assert p1 == p2
+
+
+def test_stages_and_sink_work_synchronously_in_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "lightllm.server.reasoning_parser.get_token_id",
+        lambda token: {"</think>": 128822, "｜DSML｜": 128825}.get(token),
+    )
+    reasoning_stage = ReasoningStreamStage(
+        choice_index=0,
+        parser_name="deepseek-v4",
+        stream_reasoning=True,
+        force_thinking=True,
+        separate_reasoning=True,
+    )
+    r_events, delta = reasoning_stage.process(
+        text="thought</th",
+        metadata={"id": 10},
+        logprob_buffer=None,
+    )
+    assert r_events == [ReasoningDeltaEvent(choice_index=0, text="thought", logprobs=None)]
+    assert delta == ""
+    flushed = reasoning_stage.flush(logprob_buffer=None)
+    assert flushed == [ReasoningDeltaEvent(choice_index=0, text="</th", logprobs=None)]
+    assert reasoning_stage.reasoning_tokens == 1
+
+    tool_stage = ToolCallStreamStage(choice_index=0, tools=TOOLS, tool_call_parser="deepseekv41")
+    t_events = tool_stage.process(
+        text="answer <",
+        finish_reason="stop",
+        aborted=False,
+        logprob_buffer=None,
+    )
+    assert t_events == [
+        ContentDeltaEvent(choice_index=0, text="answer ", logprobs=None),
+        ContentDeltaEvent(choice_index=0, text="<", logprobs=None),
+    ]
+    assert tool_stage.has_emitted_tool_calls is False
+
+    sink = OpenAISseSink(created_time=1, model="demo", chat_completion_id="chatcmpl-1")
+    with pytest.raises(TypeError, match="Unsupported chat stream event"):
+        sink.encode(event="bad_event")  # type: ignore[arg-type]
+
+
+def test_stream_pipeline_first_token_error_raises_before_first_chunk() -> None:
+    request = ChatCompletionRequest(model="demo", messages=[{"role": "user", "content": "hi"}], stream=True)
+    items = [(0, "", {"prompt_tokens": 3}, FinishStatus.FINISHED_ERROR)]
+    ctx = ChatCompletionExecutionContext(
+        request=request,
+        created_time=100,
+        reasoning_parser_name=None,
+        force_thinking=False,
+        tool_call_parser="llama3",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items(items),
+    )
+
+    emitted: list[str | bytes] = []
+
+    async def _run() -> None:
+        async for frame in ChatCompletionStreamPipeline(ctx=ctx).stream_sse():
+            emitted.append(frame)
+
+    with pytest.raises(GenerationError, match="Generation failed before producing output"):
+        asyncio.run(_run())
+    assert emitted == []
+
+
+def test_multi_choice_non_stream_and_stream_accumulation() -> None:
+    items = [
+        (0, "A1", {"prompt_tokens": 4, "prompt_cache_len": 1}, FinishStatus.NO_FINISH),
+        (1, "B1", {"prompt_tokens": 4, "prompt_cache_len": 1}, FinishStatus.NO_FINISH),
+        (0, "A2", {"prompt_tokens": 4, "prompt_cache_len": 1}, FinishStatus.FINISHED_STOP),
+        (1, "B2", {"prompt_tokens": 4, "prompt_cache_len": 1}, FinishStatus.FINISHED_LENGTH),
+    ]
+
+    req_ns = ChatCompletionRequest(model="demo", messages=[{"role": "user", "content": "hi"}], n=2, stream=False)
+    ctx_ns = ChatCompletionExecutionContext(
+        request=req_ns,
+        created_time=200,
+        reasoning_parser_name=None,
+        force_thinking=False,
+        tool_call_parser="llama3",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items(items),
+    )
+    resp_ns = asyncio.run(collect_chat_completion_response(ctx=ctx_ns))
+    assert len(resp_ns.choices) == 2
+    assert resp_ns.choices[0].index == 0
+    assert resp_ns.choices[0].message.content == "A1A2"
+    assert resp_ns.choices[0].finish_reason == "stop"
+    assert resp_ns.choices[1].index == 1
+    assert resp_ns.choices[1].message.content == "B1B2"
+    assert resp_ns.choices[1].finish_reason == "length"
+    assert resp_ns.usage.completion_tokens == 4
+    assert resp_ns.usage.prompt_tokens_details.cached_tokens == 1
+
+    req_s = ChatCompletionRequest(model="demo", messages=[{"role": "user", "content": "hi"}], n=2, stream=True)
+    ctx_s = ChatCompletionExecutionContext(
+        request=req_s,
+        created_time=200,
+        reasoning_parser_name=None,
+        force_thinking=False,
+        tool_call_parser="llama3",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items(items),
+    )
+    payloads = _parse_sse_payloads(asyncio.run(_collect_sse_frames(ChatCompletionStreamPipeline(ctx=ctx_s))))
+    by_choice: dict[int, list[dict[str, Any]]] = {0: [], 1: []}
+    for payload in payloads:
+        for choice in payload["choices"]:
+            by_choice[choice["index"]].append(choice)
+
+    assert by_choice[0][0]["delta"] == {"role": "assistant", "content": ""}
+    assert "".join(c["delta"].get("content", "") for c in by_choice[0]) == "A1A2"
+    assert by_choice[0][-1]["finish_reason"] == "stop"
+
+    assert by_choice[1][0]["delta"] == {"role": "assistant", "content": ""}
+    assert "".join(c["delta"].get("content", "") for c in by_choice[1]) == "B1B2"
+    assert by_choice[1][-1]["finish_reason"] == "length"
+
+
+def test_stream_pipeline_tool_head_split_and_kimi_k2_id() -> None:
+    request = ChatCompletionRequest(
+        model="kimi",
+        messages=[
+            {"role": "user", "content": "prev"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "functions.lookup:0",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }
+                ],
+            },
+        ],
+        stream=True,
+        tools=TOOLS,
+        tool_choice="auto",
+    )
+    single_call = (
+        f'<{DSML}calls><{DSML}invoke name="lookup">'
+        f'<{DSML}parameter name="city" string="true">上海</{DSML}parameter>'
+        f"</{DSML}invoke></{DSML}calls>"
+    )
+    items = [(0, single_call, {"prompt_tokens": 6}, FinishStatus.FINISHED_STOP)]
+    ctx = ChatCompletionExecutionContext(
+        request=request,
+        created_time=300,
+        reasoning_parser_name=None,
+        force_thinking=False,
+        tool_call_parser="deepseekv41",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items(items),
+    )
+
+    payloads = _parse_sse_payloads(asyncio.run(_collect_sse_frames(ChatCompletionStreamPipeline(ctx=ctx))))
+    tool_deltas = [tc for p in payloads for c in p["choices"] for tc in (c["delta"].get("tool_calls") or [])]
+    assert len(tool_deltas) == 4
+    assert tool_deltas[0]["function"] == {"name": "lookup", "arguments": ""}
+    assert tool_deltas[0]["type"] == "function"
+    assert "".join(tc["function"]["arguments"] for tc in tool_deltas[1:]) == '{"city": "上海"}'
+    assert payloads[-2]["choices"][0]["finish_reason"] == "tool_calls"
+
+    for parser_name in FunctionCallParser.ToolCallParserEnum:
+        parser = FunctionCallParser(tools=TOOLS, tool_call_parser=parser_name, messages=request.messages)
+        call_id = parser.generate_tool_call_id(call_item=ToolCallItem(tool_index=0, name="lookup", parameters="{}"))
+        if parser_name == "kimi_k2":
+            assert call_id == "functions.lookup:1"
+        else:
+            assert call_id.startswith("call_")
+            assert len(call_id) == len("call_") + 24
+
+
+@pytest.mark.parametrize("separate_reasoning", [True, False])
+def test_stream_pipeline_reasoning_flush_on_length_truncation(
+    monkeypatch: pytest.MonkeyPatch, separate_reasoning: bool
+) -> None:
+    monkeypatch.setattr("lightllm.server.reasoning_parser.get_token_id", lambda token: 128822)
+    request = ChatCompletionRequest(
+        model="r1",
+        messages=[{"role": "user", "content": "think"}],
+        stream=True,
+        stream_reasoning=False,
+        separate_reasoning=separate_reasoning,
+    )
+    items = [
+        (0, "step 1", {"id": 10, "prompt_tokens": 5}, FinishStatus.NO_FINISH),
+        (0, " step 2", {"id": 11, "prompt_tokens": 5}, FinishStatus.FINISHED_LENGTH),
+    ]
+    ctx = ChatCompletionExecutionContext(
+        request=request,
+        created_time=400,
+        reasoning_parser_name="deepseek-r1",
+        force_thinking=True,
+        tool_call_parser="llama3",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items(items),
+    )
+
+    payloads = _parse_sse_payloads(asyncio.run(_collect_sse_frames(ChatCompletionStreamPipeline(ctx=ctx))))
+    choices = [c for p in payloads for c in p["choices"]]
+    reasoning_text = "".join(c["delta"].get("reasoning") or "" for c in choices)
+    content_text = "".join(c["delta"].get("content") or "" for c in choices)
+
+    if separate_reasoning:
+        assert reasoning_text == "step 1 step 2"
+        assert content_text == ""
+    else:
+        assert reasoning_text == ""
+        assert content_text == "step 1 step 2"
+
+    assert choices[-1]["finish_reason"] == "length"
+    assert payloads[-1]["usage"]["completion_tokens_details"] == {"reasoning_tokens": 2}
+
+
+def test_non_stream_reasoning_tool_calls_and_parse_error_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = (
+        f'<{DSML}calls><{DSML}invoke name="lookup">'
+        f'<{DSML}parameter name="city" string="true">北京</{DSML}parameter>'
+        f"</{DSML}invoke></{DSML}calls>"
+    )
+    request = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        tools=TOOLS,
+        tool_choice="auto",
+    )
+    ctx_ok = ChatCompletionExecutionContext(
+        request=request,
+        created_time=500,
+        reasoning_parser_name=None,
+        force_thinking=False,
+        tool_call_parser="deepseekv41",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items([(0, text, {"prompt_tokens": 7}, FinishStatus.FINISHED_STOP)]),
+    )
+    resp_ok = asyncio.run(collect_chat_completion_response(ctx=ctx_ok))
+    assert resp_ok.choices[0].finish_reason == "tool_calls"
+    assert len(resp_ok.choices[0].message.tool_calls) == 1
+    assert resp_ok.choices[0].message.tool_calls[0].function.name == "lookup"
+    assert json.loads(resp_ok.choices[0].message.tool_calls[0].function.arguments) == {"city": "北京"}
+
+    def _boom(self, full_text: str):
+        raise RuntimeError("broken parser")
+
+    monkeypatch.setattr("lightllm.server.chat_completion_handler.FunctionCallParser.parse_non_stream", _boom)
+    monkeypatch.setattr(api_http.g_objs, "metric_client", SimpleNamespace(counter_inc=lambda *_: None))
+    ctx_err = ChatCompletionExecutionContext(
+        request=request,
+        created_time=500,
+        reasoning_parser_name=None,
+        force_thinking=False,
+        tool_call_parser="deepseekv41",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items([(0, text, {"prompt_tokens": 7}, FinishStatus.FINISHED_STOP)]),
+    )
+    resp_err = asyncio.run(collect_chat_completion_response(ctx=ctx_err))
+    assert isinstance(resp_err, JSONResponse)
+    assert resp_err.status_code == 400
