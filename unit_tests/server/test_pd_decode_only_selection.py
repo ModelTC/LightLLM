@@ -177,6 +177,7 @@ def test_custom_selector_fallback_serializes_with_initial_selection():
         )
         selector = CustomSelector(p_node, d_node, first_entered, release_first, second_reached)
         pd_manager = PDManager.__new__(PDManager)
+        pd_manager.prefill_nodes = [p_node]
         pd_manager.decode_nodes = [d_node]
         pd_manager.selector = selector
         manager.pd_manager = pd_manager

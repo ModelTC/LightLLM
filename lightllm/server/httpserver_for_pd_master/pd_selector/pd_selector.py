@@ -144,6 +144,10 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
         assert isinstance(prompt, str), "prompt must be a string for cache-aware selection"
         await self.pd_node_stats.update_dispatched_info(p_nodes=self.prefill_nodes)
         p_node, selection_extra_info = await self.policy.select_worker(self.prefill_nodes, request_text=prompt)
+        if not self.prefill_nodes:
+            raise ServerBusyError("No available prefill nodes", status_code=503)
+        if not self.decode_nodes:
+            raise ServerBusyError("No available decode nodes", status_code=503)
         # 前缀查询期间 P 节点可能已经重连；即使 connection_key 相同，旧对象持有的 WebSocket 也已失效。
         # 必须按对象身份确认选中节点仍是当前连接，让上层通过 ServerBusyError 重新选点。
         if not any(node is p_node for node in self.prefill_nodes):
