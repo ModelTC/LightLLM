@@ -50,6 +50,7 @@ def test_content_array_function_output_is_preserved():
     request = _responses_to_chat_request(
         {
             "input": [
+                {"type": "function_call", "id": "call_1", "name": "get_weather", "arguments": "{}"},
                 {
                     "type": "function_call_output",
                     "call_id": "call_1",
@@ -57,21 +58,42 @@ def test_content_array_function_output_is_preserved():
                         {"type": "input_text", "text": "sunny"},
                         {"type": "input_image", "image_url": "https://example.com/weather.png"},
                     ],
-                }
+                },
             ]
         }
     )
 
-    assert request["messages"] == [
-        {
-            "role": "tool",
-            "tool_call_id": "call_1",
-            "content": [
-                {"type": "text", "text": "sunny"},
-                {"type": "image_url", "image_url": {"url": "https://example.com/weather.png"}},
-            ],
-        }
+    assistant, tool = request["messages"]
+    assert assistant["tool_calls"][0]["id"] == "call_1"
+    assert tool == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": [
+            {"type": "text", "text": "sunny"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/weather.png"}},
+        ],
+    }
+
+
+@pytest.mark.parametrize("call_type", ["function_call", "custom_tool_call"])
+@pytest.mark.parametrize("output_fields", [{}, {"call_id": "unknown"}, {"call_id": []}])
+def test_tool_output_requires_a_matching_call_id(call_type: str, output_fields: dict) -> None:
+    items = [
+        {"type": call_type, "call_id": "call_1", "name": "get_weather"},
+        {"type": f"{call_type}_output", "output": "sunny", **output_fields},
     ]
+    with pytest.raises(ValueError, match="call_id"):
+        _responses_to_chat_request(body={"input": items})
+
+
+@pytest.mark.parametrize("call_type", ["function_call", "custom_tool_call"])
+def test_tool_output_cannot_reference_a_later_call(call_type: str) -> None:
+    items = [
+        {"type": f"{call_type}_output", "call_id": "call_1", "output": "sunny"},
+        {"type": call_type, "call_id": "call_1", "name": "get_weather"},
+    ]
+    with pytest.raises(ValueError, match="call_id"):
+        _responses_to_chat_request(body={"input": items})
 
 
 def test_replayed_function_call_preserves_content_after_validation():
