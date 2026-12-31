@@ -1,6 +1,7 @@
 import torch
 from typing import Dict, Tuple
 from .base_weight import BaseWeightTpl
+from lightllm.platform import get_device
 
 
 class TpAttSinkWeight(BaseWeightTpl):
@@ -19,7 +20,7 @@ class TpAttSinkWeight(BaseWeightTpl):
         self._create_weight()
 
     def _create_weight(self):
-        self.weight = torch.empty((self.padded_q_head_num,), dtype=self.data_type_, device=self.device_id_)
+        self.weight = torch.empty((self.padded_q_head_num,), dtype=self.data_type_, device=get_device(self.device_id_))
         self.weight.load_ok = False
 
     def load_hf_weights(self, weights: Dict[str, torch.Tensor]):

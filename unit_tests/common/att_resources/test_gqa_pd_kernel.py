@@ -228,8 +228,13 @@ def test_gqa_pd_direct_copy_through_peer_ipc(pd_args: EasyDict) -> None:
         byte_end=max(region.byte_end for region in regions),
         regions=regions,
     )
-    install_p2p_tensor_reducer()
-    payload = bytes(ForkingPickler.dumps(state))
+    orig_reducers = dict(ForkingPickler._extra_reducers)
+    try:
+        install_p2p_tensor_reducer()
+        payload = bytes(ForkingPickler.dumps(state))
+    finally:
+        ForkingPickler._extra_reducers.clear()
+        ForkingPickler._extra_reducers.update(orig_reducers)
     context = mp.get_context("spawn")
     parent, child = context.Pipe()
     process = context.Process(target=_peer_pd_worker, args=(child, payload, layout))

@@ -7,7 +7,15 @@ from typing import List
 import torch
 
 from lightllm.common.attention.state.types import PageKind
-from lightllm.platform import DeviceLike, HardwareBackendRuntime, get_device, get_runtime, is_on_device
+from lightllm.platform import (
+    DeviceLike,
+    HardwareBackend,
+    HardwareBackendRuntime,
+    get_device,
+    get_hardware_backend,
+    get_runtime,
+    is_on_device,
+)
 
 from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
@@ -280,6 +288,7 @@ class AttentionStateManager:
         full_states = self.get_full_attention_states()
         assert full_states, "the shared token index domain requires a full-attention State"
         resolved_device: torch.device = get_device(device)
+        assert resolved_device.type != "meta", "allocate_storage does not support meta device"
         for state in full_states:
             # 管理器统一设置实际页规格和设备；State 的分配接口只接收 token 容量。
             state.page_size = page_size
@@ -296,14 +305,17 @@ class AttentionStateManager:
             self.bounded_att_small_page_allocator = (
                 StatePageAllocator(small_page_capacity) if small_page_capacity else None
             )
-            pin_memory: bool = (
-                resolved_device.type not in ("cpu", "meta") and resolved_device.type == get_runtime().device_type
-            )
+            backend: HardwareBackend = get_hardware_backend()
+            pin_memory: bool = resolved_device.type == backend.runtime.device_type
             for state in bounded_states:
                 # 无快照区域的 State 在合法缓存边界无需历史，不为它分配大小页 Tensor。
                 # 共享槽位 allocator 仍供其他 State 和缓存流程使用，不随单个 State 重复创建。
                 if not state.get_cpu_transfer_regions():
                     continue
+                if pin_memory:
+                    assert (
+                        backend.capabilities.supports_host_memory_register
+                    ), f"{backend.platform_name} backend does not support host memory registration."
                 state.initialize_page_pools(
                     big_page_capacity=big_page_capacity,
                     small_page_capacity=small_page_capacity,

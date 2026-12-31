@@ -9,6 +9,7 @@ from .infer_struct import QwenInferStateInfo
 from lightllm.models.llama.model import LlamaTpPartModel
 from lightllm.common.build_utils import repair_config
 from lightllm.common.rope import resolve_rope_params
+from lightllm.platform import get_device
 from lightllm.utils.dist_utils import get_current_device_id
 
 
@@ -49,4 +50,4 @@ class QWenTpPartModel(LlamaTpPartModel):
         seq_length = config["seq_length"]
         lengths = torch.arange(1, config["max_seq_length"] + 1, dtype=torch.float64)
         logn = (lengths.log() / math.log(seq_length)).clamp_min(1.0)
-        self.logn_tensor = logn.to(device=get_current_device_id(), dtype=torch.float32)
+        self.logn_tensor = logn.to(device=get_device(get_current_device_id()), dtype=torch.float32)

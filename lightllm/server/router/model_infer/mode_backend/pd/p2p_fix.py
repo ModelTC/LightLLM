@@ -48,7 +48,8 @@ def install_p2p_tensor_reducer() -> None:
 
     def _build_wrapped_reducer(origin_reducer: Callable) -> Callable:
         def _p2p_reducer(tensor: torch.Tensor) -> tuple[Any, ...]:
-            return _wrap_with_p2p_rebuild(origin_reducer(tensor))
+            reduced = origin_reducer(tensor)
+            return _wrap_with_p2p_rebuild(reduced)
 
         setattr(_p2p_reducer, wrapped_attr, True)
         return _p2p_reducer

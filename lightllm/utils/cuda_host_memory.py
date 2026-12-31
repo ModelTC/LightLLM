@@ -5,7 +5,7 @@ from weakref import finalize
 
 import torch
 
-from lightllm.platform import HardwareBackendRuntime, get_runtime
+from lightllm.platform import HardwareBackend, HardwareBackendRuntime, get_hardware_backend, get_runtime
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -15,12 +15,20 @@ HOST_REGISTER_CHUNK_BYTES = 128 * 1024 * 1024
 
 def register_host_memory(address: int, size_bytes: int) -> None:
     """在当前进程中注册指定的主机内存地址范围。"""
-    get_runtime().register_host_memory(address=address, size_bytes=size_bytes)
+    backend: HardwareBackend = get_hardware_backend()
+    assert (
+        backend.capabilities.supports_host_memory_register
+    ), f"{backend.platform_name} backend does not support host memory registration."
+    backend.runtime.register_host_memory(address=address, size_bytes=size_bytes)
 
 
 def unregister_host_memory(address: int) -> None:
     """使用注册时的起始地址注销对应的主机内存区域。"""
-    get_runtime().unregister_host_memory(address=address)
+    backend: HardwareBackend = get_hardware_backend()
+    assert (
+        backend.capabilities.supports_host_memory_register
+    ), f"{backend.platform_name} backend does not support host memory registration."
+    backend.runtime.unregister_host_memory(address=address)
 
 
 # TODO(cudaHostRegister-fragmentation): 当前调用方（engram/storage.py、bounded_att/utils.py）

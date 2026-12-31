@@ -126,17 +126,22 @@ def test_shared_attention_state_roundtrip_preserves_worker_resources(
         for tensor in (pool.conv_state, pool.ssm_state):
             tensor.fill_(3)
             snapshots.append((tensor, tensor.data_ptr(), tensor.clone()))
-    install_p2p_tensor_reducer()
-    exported = resources.get_pd_operator().create_ipc_copy()
-    if fail_serialization:
-        with pytest.raises(RuntimeError, match="injected serialization failure"):
-            ForkingPickler.dumps((_SerializationFailure(), exported))
-    else:
-        sender, receiver = pd_receiver
-        sender.send((ForkingPickler.dumps(exported).tobytes(), state.state_name, mode, expected))
-        assert sender.poll(30), f"PD receiver did not respond; exit code: {receiver.exitcode}"
-        error = sender.recv()
-        assert error is None, error
+    orig_reducers = dict(ForkingPickler._extra_reducers)
+    try:
+        install_p2p_tensor_reducer()
+        exported = resources.get_pd_operator().create_ipc_copy()
+        if fail_serialization:
+            with pytest.raises(RuntimeError, match="injected serialization failure"):
+                ForkingPickler.dumps((_SerializationFailure(), exported))
+        else:
+            sender, receiver = pd_receiver
+            sender.send((ForkingPickler.dumps(exported).tobytes(), state.state_name, mode, expected))
+            assert sender.poll(30), f"PD receiver did not respond; exit code: {receiver.exitcode}"
+            error = sender.recv()
+            assert error is None, error
+    finally:
+        ForkingPickler._extra_reducers.clear()
+        ForkingPickler._extra_reducers.update(orig_reducers)
     assert all(vars(state)[name] is value for name, value in before.items())
     torch.testing.assert_close(state.conv_state[:, 1], source_conv, rtol=0, atol=0)
     torch.testing.assert_close(state.ssm_state[:, source_slot], source_ssm, rtol=0, atol=0)

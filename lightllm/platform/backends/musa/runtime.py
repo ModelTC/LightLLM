@@ -28,7 +28,13 @@ class MusaRuntime(CudaRuntime):
         # torchada 默认保留 torch.cuda.is_available() 的原始结果。
         return hasattr(torch, "musa") and bool(torch.musa.is_available())
 
-    # --- 锁页主机内存 ---
+    # --- 锁页主机内存与 IPC 回收 ---
+    def ipc_collect(self) -> None:
+        if hasattr(torch, "musa") and hasattr(torch.musa, "ipc_collect"):
+            torch.musa.ipc_collect()
+            return
+        torch.cuda.ipc_collect()
+
     def register_host_memory(self, address: int, size_bytes: int) -> None:
         assert address > 0, f"address must be positive, got {address}"
         assert size_bytes > 0, f"size_bytes must be positive, got {size_bytes}"
@@ -48,20 +54,41 @@ class MusaRuntime(CudaRuntime):
     def get_host_device_pointer(self, address: int) -> int:
         """torch.musa.musart() 未暴露地址查询接口，直接调用 MUSA 运行库。"""
         assert address > 0, f"address must be positive, got {address}"
-        # 仅安装运行库的环境可能没有 libmusart.so 开发包软链接。
-        for name in (ctypes.util.find_library("musart") or "libmusart.so", "libmusart.so.2", "libmusart.so.1"):
-            try:
-                get_device_ptr = ctypes.CDLL(name).musaHostGetDevicePointer
-                break
-            except (OSError, AttributeError):
-                continue
-        else:
-            raise RuntimeError("Failed to locate libmusart providing musaHostGetDevicePointer.")
+        lib: ctypes.CDLL = self._load_musart_lib()
+        get_device_ptr = lib.musaHostGetDevicePointer
         get_device_ptr.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
         get_device_ptr.restype = ctypes.c_int
 
         device_ptr = ctypes.c_void_p()
-        err = get_device_ptr(ctypes.byref(device_ptr), ctypes.c_void_p(address), 0)
+        err: int = get_device_ptr(ctypes.byref(device_ptr), ctypes.c_void_p(address), 0)
         if err != 0 or not device_ptr.value:
             raise RuntimeError(f"musaHostGetDevicePointer failed for host address {address:#x}, error {err}")
-        return device_ptr.value
+        return int(device_ptr.value)
+
+    # --- 内部辅助方法 ---
+    @staticmethod
+    def _load_musart_lib() -> ctypes.CDLL:
+        """优先复用进程已加载符号，其次按常见 SONAME 回退加载 ``libmusart``。"""
+        process_lib = ctypes.CDLL(None)
+        if hasattr(process_lib, "musaHostGetDevicePointer"):
+            return process_lib
+
+        # 仅安装运行库的环境可能没有 libmusart.so 开发包软链接。
+        candidates = (
+            ctypes.util.find_library("musart"),
+            "libmusart.so",
+            "libmusart.so.4",
+            "libmusart.so.3",
+            "libmusart.so.2",
+            "libmusart.so.1",
+        )
+        for lib_name in candidates:
+            if not lib_name:
+                continue
+            try:
+                lib = ctypes.CDLL(lib_name)
+            except OSError:
+                continue
+            if hasattr(lib, "musaHostGetDevicePointer"):
+                return lib
+        raise RuntimeError("Failed to locate libmusart providing musaHostGetDevicePointer.")

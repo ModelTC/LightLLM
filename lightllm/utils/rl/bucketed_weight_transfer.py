@@ -173,6 +173,7 @@ class BucketedWeightSender:
                 dtype=torch.uint8,
                 device=get_runtime().target_device(),
             )
+            self.buffer = buffer
             handle = reduce_tensor(buffer)
             self.socket.send_pyobj(handle)
         else:
@@ -181,14 +182,14 @@ class BucketedWeightSender:
             # Create unique name for shared memory
             shm_name = f"verl_weights_{uuid.uuid4().hex}"
             shm = create_shared_memory(self.bucket_size, shm_name)
+            self.shm = shm
             buffer = torch.frombuffer(shm.buf, dtype=torch.uint8)
+            self.buffer = buffer
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
             self.socket.send_pyobj(comm_metadata)
 
         self.socket.recv()
-        self.buffer = buffer
-        self.shm = shm
 
     def _cleanup(self):
         """clean up"""
@@ -204,8 +205,7 @@ class BucketedWeightSender:
             self.shm = None
         gc.collect()
         runtime: HardwareBackendRuntime = get_runtime()
-        if runtime.device_type == "cuda":
-            torch.cuda.ipc_collect()
+        runtime.ipc_collect()
         runtime.empty_cache()
 
 
@@ -286,13 +286,14 @@ class BucketedWeightReceiver:
             handle = comm_metadata
             buffer = rebuild_cuda_ipc_tensor(handle, self.device.index)
             assert buffer.dtype == torch.uint8
+            self.buffer = buffer
         else:
             shm_name = comm_metadata["name"]
             shm_size = comm_metadata["size"]
             buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
+            self.shm = shm
+            self.buffer = buffer
         self.socket.send(b"")
-        self.buffer = buffer
-        self.shm = shm
 
     def _cleanup(self):
         """clean up"""
@@ -310,6 +311,5 @@ class BucketedWeightReceiver:
             del self.shm
             self.shm = None
         gc.collect()
-        if runtime.device_type == "cuda":
-            torch.cuda.ipc_collect()
+        runtime.ipc_collect()
         runtime.empty_cache()

@@ -228,7 +228,7 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
         processed_grids = {}
 
         for shape, stacked_images in grouped_images.items():
-            stacked_images = to_device(tensor=stacked_images, non_blocking=True)
+            stacked_images = stacked_images.to(device=target_device, non_blocking=True)
 
             resized_height, resized_width = stacked_images.shape[-2:]
 

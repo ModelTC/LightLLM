@@ -31,6 +31,7 @@ class MusaBackend(CudaBackend):
                 supports_nvfp4=False,
                 supports_tma=False,
                 supports_graph=False,
+                supports_host_memory_register=False,
                 default_pd_trans_mode="nccl",
             )
         return DeviceCapabilities(
@@ -39,5 +40,6 @@ class MusaBackend(CudaBackend):
             supports_nvfp4=False,
             supports_tma=False,
             supports_graph=True,
+            supports_host_memory_register=True,
             default_pd_trans_mode="nccl",
         )

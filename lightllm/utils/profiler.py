@@ -111,11 +111,14 @@ class ProcessProfiler:
             use_gzip=True,
         )
 
+        activities = [torch.profiler.ProfilerActivity.CPU]
+        if runtime.device_type in ("cuda", "musa"):
+            activities.append(torch.profiler.ProfilerActivity.CUDA)
+        elif hasattr(torch.profiler.ProfilerActivity, "PrivateUse1"):
+            activities.append(torch.profiler.ProfilerActivity.PrivateUse1)
+
         p = torch.profiler.profile(
-            activities=[
-                torch.profiler.ProfilerActivity.CPU,
-                torch.profiler.ProfilerActivity.CUDA,
-            ],
+            activities=activities,
             schedule=None,
             with_stack=self.torch_profiler_with_stack,
             record_shapes=True,
@@ -128,6 +131,8 @@ class ProcessProfiler:
 
     def _nvtx_start(self) -> None:
         runtime: HardwareBackendRuntime = get_runtime()
+        if runtime.device_type != "cuda":
+            raise NotImplementedError(f"NVTX profiling is only supported on CUDA, got {runtime.device_type!r}.")
         runtime.synchronize()
         self._local.nvtx_range_id = torch.cuda.nvtx.range_start(self._nvtx_toplevel_mark)
         runtime.synchronize()

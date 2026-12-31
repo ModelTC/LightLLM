@@ -32,6 +32,7 @@ class CudaBackend(HardwareBackend):
                 supports_nvfp4=False,
                 supports_tma=False,
                 supports_graph=False,
+                supports_host_memory_register=False,
                 default_pd_trans_mode="nccl",
             )
         major, minor = torch.cuda.get_device_capability()
@@ -45,5 +46,6 @@ class CudaBackend(HardwareBackend):
             supports_nvfp4=is_nvidia and major >= 10,
             supports_tma=is_nvidia and (major, minor) >= (9, 0) and not is_rtx_5090,
             supports_graph=True,
+            supports_host_memory_register=True,
             default_pd_trans_mode="nccl",
         )

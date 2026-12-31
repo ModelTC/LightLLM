@@ -270,6 +270,7 @@ def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
     assert ada_caps.supports_fp8 is True
     assert ada_caps.supports_tma is False
     assert ada_caps.supports_nvfp4 is False
+    assert ada_caps.supports_host_memory_register is True
 
     # 3. Hopper SM 9.0 -> FP8 True, TMA True, NVFP4 False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
@@ -301,6 +302,7 @@ def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
     assert musa_caps.supports_bf16 is True
     assert musa_caps.supports_fp8 is False
     assert musa_caps.supports_graph is True
+    assert musa_caps.supports_host_memory_register is True
 
     # 7. _parse 校验
     runtime = _FakeRuntime()
@@ -409,6 +411,19 @@ def test_host_memory_registration_default_and_cuda_runtime(monkeypatch):
     with pytest.raises(NotImplementedError, match="get_host_device_pointer"):
         ascend_runtime.get_host_device_pointer(address=4096)
 
+    # 1b. 不支持 supports_host_memory_register 时，cuda_host_memory / kv_cache_utils / engram 入口直接断言失败
+    from lightllm.utils import cuda_host_memory
+
+    monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "ascend")
+    platform_pkg.get_hardware_backend.cache_clear()
+    try:
+        with pytest.raises(AssertionError, match="does not support host memory registration"):
+            cuda_host_memory.register_host_memory(address=4096, size_bytes=4096)
+        with pytest.raises(AssertionError, match="does not support host memory registration"):
+            cuda_host_memory.unregister_host_memory(address=4096)
+    finally:
+        platform_pkg.get_hardware_backend.cache_clear()
+
     # 2. CudaRuntime 参数校验与 cudart 调用
     calls: list[tuple[str, tuple[int, ...]]] = []
 
@@ -469,18 +484,36 @@ def test_musa_host_mapping_and_rollback(monkeypatch: pytest.MonkeyPatch, error: 
     monkeypatch.setattr(target=torch, name="musa", value=SimpleNamespace(musart=lambda: musart), raising=False)
     runtime = MusaRuntime()
     monkeypatch.setattr(target=runtime, name="set_device", value=Mock())
+    musa_backend = SimpleNamespace(
+        platform_name="musa",
+        runtime=runtime,
+        capabilities=DeviceCapabilities(
+            supports_bf16=True,
+            supports_fp8=False,
+            supports_nvfp4=False,
+            supports_tma=False,
+            supports_graph=True,
+            supports_host_memory_register=True,
+        ),
+    )
     monkeypatch.setattr(target=kv_cache_utils, name="get_current_device_id", value=lambda: 0)
-    monkeypatch.setattr(target=kv_cache_utils, name="get_runtime", value=lambda: runtime)
-    monkeypatch.setattr(target=cuda_host_memory, name="get_runtime", value=lambda: runtime)
+    monkeypatch.setattr(target=kv_cache_utils, name="get_hardware_backend", value=lambda: musa_backend)
+    monkeypatch.setattr(target=cuda_host_memory, name="get_hardware_backend", value=lambda: musa_backend)
 
     def get_pointer(out: object, host: ctypes.c_void_p, flags: int) -> int:
         assert host.value == address and flags == 0
         ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = device_ptr
         return error
 
-    # 模拟只有版本化运行库且未写入系统动态库缓存的部署。
+    # 模拟进程符号未导出且只有版本化运行库（无系统 ldconfig / 开发软链接）的部署。
     find_library = Mock(return_value=None)
-    load_library = Mock(side_effect=[OSError("no libmusart.so"), SimpleNamespace(musaHostGetDevicePointer=get_pointer)])
+    load_library = Mock(
+        side_effect=[
+            SimpleNamespace(),
+            OSError("no libmusart.so"),
+            SimpleNamespace(musaHostGetDevicePointer=get_pointer),
+        ]
+    )
     monkeypatch.setattr(target=ctypes.util, name="find_library", value=find_library)
     monkeypatch.setattr(target=ctypes, name="CDLL", value=load_library)
 
@@ -496,7 +529,7 @@ def test_musa_host_mapping_and_rollback(monkeypatch: pytest.MonkeyPatch, error: 
     musart.musaHostRegister.assert_called_once_with(address, 8192, 3)
     musart.musaHostUnregister.assert_called_once_with(address)
     find_library.assert_called_once_with("musart")
-    assert [call.args[0] for call in load_library.call_args_list] == ["libmusart.so", "libmusart.so.2"]
+    assert [call.args[0] for call in load_library.call_args_list] == [None, "libmusart.so", "libmusart.so.4"]
 
 
 def test_runtime_device_helpers_and_package_shortcuts(monkeypatch):
@@ -803,18 +836,20 @@ def test_bucketed_weight_sender_cleanup_without_start_args(monkeypatch: pytest.M
     from lightllm.utils.rl.bucketed_weight_transfer import BucketedWeightSender
 
     monkeypatch.delenv("LIGHTLLM_START_ARGS", raising=False)
-    monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "ascend")
     platform_pkg.get_hardware_backend.cache_clear()
 
     calls: list[str] = []
 
-    class _TrackedRuntime(_FakeRuntime):
+    class _AscendTrackedRuntime(_FakeRuntime):
+        def __init__(self) -> None:
+            super().__init__(device_type="npu", dist_backend="hccl")
+
         def empty_cache(self) -> None:
             calls.append("empty_cache")
 
-    class _TrackedBackend(HardwareBackend):
+    class _AscendTrackedBackend(HardwareBackend):
         platform_name = "ascend"
-        runtime_cls = _TrackedRuntime
+        runtime_cls = _AscendTrackedRuntime
         graph_cls = _FakeGraph
 
         def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
@@ -826,17 +861,57 @@ def test_bucketed_weight_sender_cleanup_without_start_args(monkeypatch: pytest.M
                 supports_graph=False,
             )
 
+    class _MusaTrackedRuntime(MusaRuntime):
+        def empty_cache(self) -> None:
+            calls.append("empty_cache")
+
+    class _MusaTrackedBackend(HardwareBackend):
+        platform_name = "musa"
+        runtime_cls = _MusaTrackedRuntime
+        graph_cls = _FakeGraph
+
+        def _detect_capabilities(self, runtime: HardwareBackendRuntime) -> DeviceCapabilities:
+            return DeviceCapabilities(
+                supports_bf16=True,
+                supports_fp8=False,
+                supports_nvfp4=False,
+                supports_tma=False,
+                supports_graph=True,
+            )
+
+    monkeypatch.setattr(target=torch.cuda, name="ipc_collect", value=lambda: calls.append("cuda_ipc_collect"))
     monkeypatch.setattr(
-        target=platform_pkg,
-        name="_resolve_backend_cls",
-        value=lambda *, platform_name: _TrackedBackend,
+        target=torch,
+        name="musa",
+        value=SimpleNamespace(ipc_collect=lambda: calls.append("musa_ipc_collect")),
+        raising=False,
     )
-    monkeypatch.setattr(target=torch.cuda, name="ipc_collect", value=lambda: calls.append("ipc_collect"))
 
     try:
+        # Ascend 默认空实现 ipc_collect，仅执行 empty_cache
+        monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "ascend")
+        monkeypatch.setattr(
+            target=platform_pkg,
+            name="_resolve_backend_cls",
+            value=lambda *, platform_name: _AscendTrackedBackend,
+        )
+        platform_pkg.get_hardware_backend.cache_clear()
         sender = BucketedWeightSender(zmq_handle="ipc:///tmp/unused-test-rl.sock", use_shm=True)
         sender._cleanup()
-        assert calls == ["ipc_collect", "empty_cache"]
+        assert calls == ["empty_cache"]
+
+        # MUSA 释放后必须调用 ipc_collect 回收共享显存块
+        calls.clear()
+        monkeypatch.setenv("LIGHTLLM_HARDWARE_PLATFORM", "musa")
+        monkeypatch.setattr(
+            target=platform_pkg,
+            name="_resolve_backend_cls",
+            value=lambda *, platform_name: _MusaTrackedBackend,
+        )
+        platform_pkg.get_hardware_backend.cache_clear()
+        sender_musa = BucketedWeightSender(zmq_handle="ipc:///tmp/unused-test-rl.sock", use_shm=False)
+        sender_musa._cleanup()
+        assert calls == ["musa_ipc_collect", "empty_cache"]
     finally:
         platform_pkg.get_hardware_backend.cache_clear()
 
@@ -1045,6 +1120,96 @@ def test_p2p_fix_wraps_native_non_cuda_reducer_and_remaps_storage_device(monkeyp
     finally:
         ForkingPickler._extra_reducers.clear()
         ForkingPickler._extra_reducers.update(orig_reducers)
+
+
+def test_cache_tensor_manager_hit_skips_get_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    import lightllm.common.basemodel.layer_infer.cache_tensor_manager as cache_mgr_mod
+
+    get_device_calls: list[object] = []
+
+    def _recording_get_device(device=None):
+        get_device_calls.append(device)
+        return torch.device("cpu")
+
+    monkeypatch.setattr(target=cache_mgr_mod, name="get_device", value=_recording_get_device)
+    mgr = cache_mgr_mod.CacheTensorManager()
+    monkeypatch.setattr(target=cache_mgr_mod, name="g_cache_manager", value=mgr)
+    mgr.cache_env_in()
+    try:
+        t1 = mgr.alloc_tensor(shape=(4, 8), data_type=torch.float32)
+        assert get_device_calls == [None]
+        del t1
+        # 缓存命中路径不得再次触发 get_device()
+        t2 = mgr.alloc_tensor(shape=(4, 8), data_type=torch.float32)
+        assert get_device_calls == [None]
+        assert t2.shape == (4, 8)
+    finally:
+        mgr.cache_env_out()
+
+
+def test_lm_head_weight_overrides_musa_forward_and_platform_op_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.common.basemodel.layer_weights.meta_weights import platform_op
+    from lightllm.common.basemodel.layer_weights.meta_weights.embedding_weight import LMHeadWeight
+    from lightllm.utils.rl import torch_cuda_ipc
+
+    # 1. LMHeadWeight 必须定义独立 _musa_forward，不得继承 EmbeddingWeight._musa_forward
+    assert "_musa_forward" in LMHeadWeight.__dict__
+
+    # 2. PlatformAwareOp 直接通过 get_hardware_backend().platform_name 路由（支持 ascend / musa 等多后端）
+    class _DummyOp(platform_op.PlatformAwareOp):
+        def _native_forward(self):
+            return "native"
+
+        def _cuda_forward(self):
+            return "cuda"
+
+        def _ascend_forward(self):
+            return "ascend"
+
+    monkeypatch.setattr(
+        target=platform_op,
+        name="get_env_start_args",
+        value=lambda: SimpleNamespace(enable_torch_fallback=False, enable_triton_fallback=False),
+    )
+    monkeypatch.setattr(
+        target=platform_op,
+        name="get_hardware_backend",
+        value=lambda: SimpleNamespace(platform_name="ascend"),
+    )
+    op = _DummyOp()
+    assert op.platform_name == "ascend"
+    assert op._forward() == "ascend"
+
+    # 3. 缺少 .uuid 的设备属性（如 Ascend NPU）安全回退为 "<device_type>-<index>"
+    fake_runtime = SimpleNamespace(device_type="npu", get_device_properties=lambda device: SimpleNamespace(name="NPU"))
+    monkeypatch.setattr(target=torch_cuda_ipc, name="get_runtime", value=lambda: fake_runtime)
+    assert torch_cuda_ipc.cuda_device_to_uuid(device=2) == "npu-2"
+
+
+def test_bucketed_weight_sender_cleans_shm_on_handshake_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils.rl import bucketed_weight_transfer as bwt
+
+    fake_shm = SimpleNamespace(buf=bytearray(16), close=Mock(), unlink=Mock())
+    monkeypatch.setattr(target=bwt, name="create_shared_memory", value=lambda size, name: fake_shm)
+    monkeypatch.setattr(
+        target=bwt,
+        name="get_runtime",
+        value=lambda: _FakeRuntime(device_type="npu"),
+    )
+
+    sender = bwt.BucketedWeightSender(zmq_handle="ipc:///tmp/unused-test-rl.sock", bucket_size_mb=1, use_shm=True)
+    sender.socket = SimpleNamespace(
+        send_pyobj=Mock(side_effect=RuntimeError("zmq handshake failed")),
+        recv=Mock(),
+        close=Mock(),
+    )
+    with pytest.raises(RuntimeError, match="zmq handshake failed"):
+        try:
+            sender._init_buffer()
+        finally:
+            sender._cleanup()
+    fake_shm.close.assert_called_once()
+    fake_shm.unlink.assert_called_once()
 
 
 class _FakeRuntime(HardwareBackendRuntime):

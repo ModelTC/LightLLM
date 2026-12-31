@@ -140,7 +140,7 @@ class HardwareBackendRuntime(ABC):
     # --- 设备探测与上下文管理 ---
     @abstractmethod
     def is_available(self) -> bool:
-        """探测当前进程中该硬件驱动与运行时是否可用，由 ``get_hardware_backend`` 启动期强校验。"""
+        """按需探测当前进程中该硬件驱动与运行时是否可用。"""
 
     @abstractmethod
     def device_count(self) -> int:
@@ -219,6 +219,10 @@ class HardwareBackendRuntime(ABC):
     @abstractmethod
     def empty_cache(self) -> None:
         """释放当前平台缓存分配器中未占用的空闲显存块。"""
+
+    def ipc_collect(self) -> None:
+        """回收已关闭的跨进程设备 IPC 共享显存块；不支持跨进程显存回收的平台默认空操作。"""
+        return None
 
     def register_host_memory(self, address: int, size_bytes: int) -> None:
         """将已分配的 CPU 主机内存区间 ``[address, address + size_bytes)`` 注册为设备锁页内存。
@@ -383,6 +387,8 @@ class DeviceCapabilities:
     supports_tma: bool
     # 当前硬件是否支持设备图捕获与回放（如 CUDAGraph / NPUGraph），由推理后端消费
     supports_graph: bool
+    # 当前硬件是否支持将已有主机内存原地注册为设备锁页内存（如 cudaHostRegister / musaHostRegister）
+    supports_host_memory_register: bool = False
     # 该平台默认的 PD 分离 KV 传输模式（例如 "nccl" / "nixl" / "hccl"），由 PD 启动配置消费
     default_pd_trans_mode: str = "nccl"
 

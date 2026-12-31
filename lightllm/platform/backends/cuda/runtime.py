@@ -68,6 +68,9 @@ class CudaRuntime(HardwareBackendRuntime):
     def empty_cache(self) -> None:
         torch.cuda.empty_cache()
 
+    def ipc_collect(self) -> None:
+        torch.cuda.ipc_collect()
+
     def register_host_memory(self, address: int, size_bytes: int) -> None:
         assert address > 0, f"address must be positive, got {address}"
         assert size_bytes > 0, f"size_bytes must be positive, got {size_bytes}"

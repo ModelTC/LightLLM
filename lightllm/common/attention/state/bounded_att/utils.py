@@ -7,7 +7,7 @@ from math import prod
 
 import torch
 
-from lightllm.platform import get_runtime
+from lightllm.platform import HardwareBackend, get_hardware_backend, get_runtime
 from lightllm.utils.cuda_host_memory import register_cpu_tensor_storage
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
@@ -41,6 +41,11 @@ def create_page_pool_tensor(
     pin_memory = pin_memory and device.type == "cpu"
     shared = device.type == "cpu" and get_env_start_args().enable_dp_prompt_cache_fetch
     nbytes = prod(size) * dtype.itemsize
+    if pin_memory and nbytes > 0:
+        backend: HardwareBackend = get_hardware_backend()
+        assert (
+            backend.capabilities.supports_host_memory_register
+        ), f"{backend.platform_name} backend does not support host memory registration."
 
     # 私有锁页池使用独立的匿名映射，与共享页池一样分段注册。
     # TODO(cudaHostRegister-fragmentation): 临时启用 chunked=True 规避权重加载后的内存碎片失败；
@@ -96,6 +101,10 @@ def register_page_pool_tensor(tensor: torch.Tensor) -> None:
     """
     if tensor.device.type != "cpu" or tensor.numel() == 0 or tensor.is_pinned():
         return
+    backend: HardwareBackend = get_hardware_backend()
+    assert (
+        backend.capabilities.supports_host_memory_register
+    ), f"{backend.platform_name} backend does not support host memory registration."
     assert tensor.is_shared(), "page pool registration requires shared CPU storage"
     # TODO(cudaHostRegister-fragmentation): 解决权重加载碎片问题后恢复整块注册（见 cuda_host_memory.py）。
     register_cpu_tensor_storage(tensor, chunked=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from types import ModuleType
 from typing import Any, ContextManager, Optional
 
 import torch
@@ -104,7 +105,7 @@ class AscendRuntime(HardwareBackendRuntime):
 
     # --- 内部辅助方法 ---
     @staticmethod
-    def _npu() -> Any:
+    def _npu() -> ModuleType:
         """按需懒加载 ``torch_npu`` 并返回 ``torch.npu`` 模块。
 
         设计初衷：仅在真正访问 NPU 设备/显存/流/图接口时触发一次导入，避免仅构造运行时或读取

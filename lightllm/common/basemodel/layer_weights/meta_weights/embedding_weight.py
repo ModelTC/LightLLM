@@ -4,6 +4,7 @@ from typing import Dict, Optional
 from .base_weight import BaseWeightTpl
 from .platform_op import PlatformAwareOp
 from lightllm.common.basemodel.triton_kernel.embedding import embedding as embedding_kernel
+from lightllm.platform import get_device
 from lightllm.utils.dist_utils import get_dp_world_size, get_current_rank_in_dp
 
 
@@ -29,7 +30,9 @@ class EmbeddingWeight(BaseWeightTpl, PlatformAwareOp):
 
     def _create_weight(self):
         tp_vocab_size = self.tp_vocab_end_id - self.tp_vocab_start_id
-        self.weight: torch.Tensor = torch.empty(tp_vocab_size, self.dim, dtype=self.data_type_, device=self.device_id_)
+        self.weight: torch.Tensor = torch.empty(
+            tp_vocab_size, self.dim, dtype=self.data_type_, device=get_device(self.device_id_)
+        )
         self.weight.load_ok = False
 
     def load_hf_weights(self, weights: Dict[str, torch.Tensor]):
@@ -149,6 +152,12 @@ class LMHeadWeight(EmbeddingWeight):
         torch.mm(self.weight, input, out=out)
         return out
 
+    def _musa_forward(
+        self, input: torch.Tensor, out: Optional[torch.Tensor] = None, alloc_func=torch.empty
+    ) -> torch.Tensor:
+        # 覆写父类 EmbeddingWeight._musa_forward，避免 MUSA 路由误走 embedding 查表核函数。
+        return self._cuda_forward(input=input, out=out, alloc_func=alloc_func)
+
     def __call__(self, input: torch.Tensor, out: Optional[torch.Tensor] = None, alloc_func=torch.empty) -> torch.Tensor:
         return self._forward(input=input, out=out, alloc_func=alloc_func)
 
@@ -166,7 +175,7 @@ class NoTpPosEmbeddingWeight(BaseWeightTpl, PlatformAwareOp):
 
     def _create_weight(self):
         self.weight: torch.Tensor = torch.empty(
-            self.max_position_embeddings, self.dim, dtype=self.data_type_, device=self.device_id_
+            self.max_position_embeddings, self.dim, dtype=self.data_type_, device=get_device(self.device_id_)
         )
         self.weight.load_ok = False
 

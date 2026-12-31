@@ -86,8 +86,12 @@ def get_current_device_id() -> int:
 
 
 def cuda_device_to_uuid(device: int) -> str:
-    properties = get_runtime().get_device_properties(device=device)
-    return str(properties.uuid)
+    runtime = get_runtime()
+    properties = runtime.get_device_properties(device=device)
+    device_uuid = getattr(properties, "uuid", None)
+    if device_uuid is None:
+        return f"{runtime.device_type}-{device}"
+    return str(device_uuid)
 
 
 def cuda_device_from_maybe_uuid(device_maybe_uuid: Union[int, str]) -> int:

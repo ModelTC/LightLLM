@@ -172,8 +172,13 @@ def test_dp_copy_through_production_peer_ipc() -> None:
             tensor.view(torch.uint8).random_(0, 256)
     source_ids = torch.tensor([3, 99, 1, 99, 3], dtype=torch.int32, device="cuda:1")[::2]
     torch.cuda.synchronize(device=1)
-    install_p2p_tensor_reducer()
-    payload = bytes(ForkingPickler.dumps((states, source_ids)))
+    orig_reducers = dict(ForkingPickler._extra_reducers)
+    try:
+        install_p2p_tensor_reducer()
+        payload = bytes(ForkingPickler.dumps((states, source_ids)))
+    finally:
+        ForkingPickler._extra_reducers.clear()
+        ForkingPickler._extra_reducers.update(orig_reducers)
     context = mp.get_context("spawn")
     parent, child = context.Pipe()
     process = context.Process(target=_ipc_copy_worker, args=(child, payload))

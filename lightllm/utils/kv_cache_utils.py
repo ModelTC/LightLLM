@@ -7,7 +7,7 @@ import threading
 import concurrent.futures
 import numpy as np
 from functools import lru_cache
-from lightllm.platform import HardwareBackendRuntime, get_runtime
+from lightllm.platform import HardwareBackend, HardwareBackendRuntime, get_hardware_backend
 from lightllm.utils.cuda_host_memory import HOST_REGISTER_CHUNK_BYTES, register_host_memory, unregister_host_memory
 from lightllm.utils.envs_utils import (
     get_env_start_args,
@@ -174,6 +174,10 @@ def create_shm_kv_cache_ptr(key: int, size: int) -> int:
 @lru_cache(maxsize=None)
 def register_shm_ptr_to_pin(shm_ptr: int, size: int) -> int:
     """Synchronously cudaHostRegister the given [shm_ptr, shm_ptr+size)."""
+    backend: HardwareBackend = get_hardware_backend()
+    assert (
+        backend.capabilities.supports_host_memory_register
+    ), f"{backend.platform_name} backend does not support host memory registration."
     tasks: list[tuple[int, int]] = []
     offset = 0
     while offset < size:
@@ -181,7 +185,7 @@ def register_shm_ptr_to_pin(shm_ptr: int, size: int) -> int:
         tasks.append((offset, seg_len))
         offset += seg_len
 
-    runtime: HardwareBackendRuntime = get_runtime()
+    runtime: HardwareBackendRuntime = backend.runtime
     device_id = get_current_device_id()
     runtime.set_device(device=device_id)
     desc = f"pid {os.getpid()} Registering pinned host memory"

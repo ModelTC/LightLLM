@@ -90,14 +90,13 @@ if torch.__version__ >= "2.1.0" and (not _disable_gpu_tensor_cache):
             data_type: torch.dtype,
             device: Optional[DeviceLike] = None,
         ) -> torch.Tensor:
-            device = get_device(device)
             # shape 类型转换
             if isinstance(shape, list):
                 shape = torch.Size(shape)
 
             # cache manager 没有被正常使用时
             if not self.cache_env_ok:
-                return torch.empty(shape, dtype=data_type, device=device, requires_grad=False)
+                return torch.empty(shape, dtype=data_type, device=get_device(device), requires_grad=False)
 
             # 回收可能消亡的 tensor
             for ptr in self.changed_ptr:
@@ -126,7 +125,7 @@ if torch.__version__ >= "2.1.0" and (not _disable_gpu_tensor_cache):
                 ans.storage_weak_ptr = buf_node.storage_weak_ptr
                 return ans
 
-            buf_tensor = torch.empty((size,), dtype=data_type, device=device, requires_grad=False)
+            buf_tensor = torch.empty((size,), dtype=data_type, device=get_device(device), requires_grad=False)
             # 用于调试显存占用的重要日志
             # self.managed_total_tensor_bytes +=  buf_tensor.element_size() * buf_tensor.numel()
             # logger.info(f"gpu cache managed_total_tensor_bytes: {self.managed_total_tensor_bytes}")

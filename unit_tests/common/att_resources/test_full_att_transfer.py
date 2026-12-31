@@ -205,8 +205,13 @@ def test_all_full_att_schemes_transfer_through_peer_ipc(
         states.append(state)
         expected_buffers.append(expected)
     torch.cuda.synchronize(device=1)
-    install_p2p_tensor_reducer()
-    payload = bytes(ForkingPickler.dumps(states))
+    orig_reducers = dict(ForkingPickler._extra_reducers)
+    try:
+        install_p2p_tensor_reducer()
+        payload = bytes(ForkingPickler.dumps(states))
+    finally:
+        ForkingPickler._extra_reducers.clear()
+        ForkingPickler._extra_reducers.update(orig_reducers)
     context = mp.get_context("spawn")
     parent, child = context.Pipe()
     process = context.Process(target=_peer_transfer_worker, args=(child, payload, layouts))
