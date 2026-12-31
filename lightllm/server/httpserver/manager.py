@@ -674,6 +674,24 @@ class HttpServerManager(HttpRlManagerHelper, object):
         )
         return
 
+    @staticmethod
+    def validate_prompt_char_limit(prompt: str, max_req_total_len: int) -> None:
+        """在分词前按字符上限快速拦截超长文本请求。
+
+        Args:
+            prompt: 原始输入文本字符串。
+            max_req_total_len: 服务允许的单请求最大 token 总长度。
+
+        Raises:
+            InvalidRequestError: 当字符数超过 ``max_req_total_len * 8`` 时抛出。
+        """
+        max_prompt_chars = max_req_total_len * 8
+        if len(prompt) > max_prompt_chars:
+            raise InvalidRequestError(
+                f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
+                "the request is rejected before tokenization."
+            )
+
     async def _encode(
         self,
         prompt: Union[str, np.ndarray],
@@ -691,14 +709,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         # 阶段 1：统一获取一维 int64 文本 token 数组
         if isinstance(prompt, str):
-            # 预先校验字符长度，单 token 平均字符数通常小于 8
-            # TODO: 根据词表自动估算平均每 token 字符数
-            max_prompt_chars = self.max_req_total_len * 8
-            if len(prompt) > max_prompt_chars:
-                raise InvalidRequestError(
-                    f"prompt text length {len(prompt)} exceeds the character limit {max_prompt_chars}, "
-                    f"the request is rejected before tokenization."
-                )
+            HttpServerManager.validate_prompt_char_limit(prompt, self.max_req_total_len)
             prompt_ids = await asyncio.to_thread(
                 encode_to_numpy,
                 tokenizer=self.tokenizer,
@@ -721,12 +732,19 @@ class HttpServerManager(HttpRlManagerHelper, object):
                 multimodal_params=multimodal_params,
             )
 
-        if isinstance(prompt, str) and self.args.detail_log:
-            logger.debug(
-                f"req_id: {sampling_params.group_request_id} prompt: {prompt}\n"
-                f"samplingparmas: {sampling_params.to_dict()}\n"
-                f"token_ids: {prompt_ids}"
-            )
+        if (isinstance(prompt, str) or self.pd_mode.is_P()) and self.args.detail_log:
+            if isinstance(prompt, str):
+                logger.debug(
+                    f"req_id: {sampling_params.group_request_id} prompt: {prompt}\n"
+                    f"samplingparmas: {sampling_params.to_dict()}\n"
+                    f"token_ids: {prompt_ids}"
+                )
+            else:
+                logger.debug(
+                    f"req_id: {sampling_params.group_request_id} pretokenized_prompt_tokens: {len(prompt_ids)}\n"
+                    f"samplingparmas: {sampling_params.to_dict()}\n"
+                    f"token_ids: {prompt_ids}"
+                )
         return prompt_ids
 
     def get_real_supported_max_req_total_len(self):

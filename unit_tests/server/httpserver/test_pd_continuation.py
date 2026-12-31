@@ -55,6 +55,7 @@ def test_master_counts_prompt_tokens_and_prefill_preserves_output_ids(multimodal
     manager.enable_multimodal = multimodal
     manager.pd_mode = NodeRole.P
     manager.vocab_size = 4
+    manager.args = SimpleNamespace(detail_log=False)
     manager._alloc_multimodal_resources = AsyncMock()
     # P expands media placeholders in the supplied IDs without text tokenization.
     manager.tokenizer = SimpleNamespace(
@@ -96,7 +97,7 @@ def test_multimodal_continuation_expands_images_without_retokenizing(tokenizer_c
     params.init(None)
     master = object.__new__(HttpServerManagerForPDMaster)
     master.tokenizer = tokenizer
-    master.args = SimpleNamespace(max_image_token_count=16)
+    master.args = SimpleNamespace(max_image_token_count=16, detail_log=False)
     token_count = master.tokens("prompt", resources, params)
     prompt_ids = [10, 11] * image_count + [1]
 
