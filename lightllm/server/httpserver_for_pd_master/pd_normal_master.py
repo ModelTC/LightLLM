@@ -14,8 +14,8 @@ from fastapi import Request
 from lightllm.server.core.objs import FinishStatus, SamplingParams
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.server.pd_io_struct import ObjType, PDDecodeNodeInfo, PDUpKVStatus, PD_Client_Obj
-from lightllm.utils.error_utils import ClientDisconnected, RequestStopped, ServerBusyError
-from lightllm.utils.websocket_utils import websocket_message_exceeds_limit
+from lightllm.utils.envs_utils import get_lightllm_websocket_max_message_size
+from lightllm.utils.error_utils import ClientDisconnected, InvalidRequestError, RequestStopped, ServerBusyError
 
 if TYPE_CHECKING:
     from lightllm.server.httpserver_for_pd_master.manager import HttpServerManagerForPDMaster, ReqStatus
@@ -51,15 +51,20 @@ class HttpPdNormalManagerHelper:
 
         old_max_new_tokens = sampling_params.max_new_tokens
         sampling_params.max_new_tokens = 1
-        prefill_payload = None
-        if prefill_prompt_ids is not None:
-            candidate = pickle.dumps((ObjType.REQ, (prefill_prompt_ids, sampling_params, multimodal_params)))
-            if not websocket_message_exceeds_limit(payload=candidate):
-                prefill_payload = candidate
-        if prefill_payload is None:
-            prefill_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
+        prefill_payload: Optional[bytes] = HttpPdNormalManagerHelper._serialize_prefill_payload(
+            p_node=p_node,
+            p_websocket=p_websocket,
+            prompt=prompt,
+            prefill_prompt_ids=prefill_prompt_ids,
+            sampling_params=sampling_params,
+            multimodal_params=multimodal_params,
+            group_request_id=group_request_id,
+        )
+        # 序列化决策结束后立即断开数组引用，避免长上下文在流式解码期间滞留协程栈帧。
+        prefill_prompt_ids = None
         self._reject_oversized_control_message(payload=prefill_payload, group_request_id=group_request_id)
         await p_websocket.send_bytes(prefill_payload)
+        prefill_payload = None
 
         try:
             try:
@@ -215,3 +220,57 @@ class HttpPdNormalManagerHelper:
                     new_tokens.insert(0, new_tokens.pop(index))
                     await req_status.put_tokens_to_front(new_tokens)
                     return prompt_cache_len
+
+    @staticmethod
+    def _serialize_prefill_payload(
+        p_node: PD_Client_Obj,
+        p_websocket: object,
+        prompt: Union[str, List[int]],
+        prefill_prompt_ids: Optional[np.ndarray],
+        sampling_params: SamplingParams,
+        multimodal_params: MultimodalParams,
+        group_request_id: int,
+    ) -> bytes:
+        """构造发往 Prefill 的首段 ``ObjType.REQ`` 载荷，按所选连接限额回退原文或拒绝超限请求。
+
+        Args:
+            p_node: 目标 Prefill 节点注册对象。
+            p_websocket: 本次 ``pick_websocket`` 选中的存活连接对象，优先从其 ``state`` 读取对端上限。
+            prompt: 原始请求文本或回退输入。
+            prefill_prompt_ids: PD Master 预分词得到的一维 ``np.int64`` 数组，或 ``None``。
+            sampling_params: 当前分段采样参数（``max_new_tokens`` 已临时设为 1）。
+            multimodal_params: 当前请求多模态参数。
+            group_request_id: 当前分段请求 ID，用于构造超限报错信息。
+
+        Returns:
+            bytes: 可直接经 WebSocket 发送的 ``pickle`` 序列化载荷。
+
+        Raises:
+            InvalidRequestError: 当回退后的原文载荷仍超出所选连接的有效单条消息上限时抛出。
+        """
+        local_ws_limit = get_lightllm_websocket_max_message_size()
+        ws_state = getattr(p_websocket, "state", None)
+        if ws_state is not None and hasattr(ws_state, "pd_websocket_max_message_size"):
+            peer_ws_limit = ws_state.pd_websocket_max_message_size
+        else:
+            raw_peer_limit = (
+                p_node.start_args.get("websocket_max_message_size") if isinstance(p_node.start_args, dict) else None
+            )
+            peer_ws_limit = raw_peer_limit if type(raw_peer_limit) is int and raw_peer_limit > 0 else None
+        effective_ws_limit = min(local_ws_limit, peer_ws_limit) if peer_ws_limit is not None else local_ws_limit
+
+        if prefill_prompt_ids is not None:
+            # 先按裸数组字节数廉价粗筛，避免明显超限时做无谓的 pickle 序列化。
+            if prefill_prompt_ids.nbytes < effective_ws_limit:
+                candidate = pickle.dumps((ObjType.REQ, (prefill_prompt_ids, sampling_params, multimodal_params)))
+                if len(candidate) <= effective_ws_limit:
+                    return candidate
+                del candidate
+
+        raw_payload = pickle.dumps((ObjType.REQ, (prompt, sampling_params, multimodal_params)))
+        if len(raw_payload) > effective_ws_limit:
+            raise InvalidRequestError(
+                f"group_request_id {group_request_id} PD control message is {len(raw_payload)} bytes, "
+                f"above the websocket limit of {effective_ws_limit} bytes"
+            )
+        return raw_payload

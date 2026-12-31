@@ -11,10 +11,9 @@ import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from contextvars import copy_context
-from functools import partial
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-from typing import Any, Callable, Union, List, Tuple, Dict, Optional
+from typing import Callable, TypeVar, Union, List, Tuple, Dict, Optional
 from lightllm.server.core.objs import FinishStatus
 from ..pd_io_struct import PD_Client_Obj, PDUpKVStatus, ObjType
 from lightllm.server.core.objs import SamplingParams, StartArgs
@@ -47,6 +46,7 @@ from .pd_pf_master import HttpPdPrefillFirstManagerHelper
 from .pd_selector import PDSelectionExtraInfo, create_selector
 
 logger = init_logger(__name__)
+_T = TypeVar("_T")
 
 
 class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirstManagerHelper, object):
@@ -149,19 +149,22 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def _async_count_tokens(
         self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
     ) -> int:
-        return await self._run_tokenizer(
-            partial(
-                self.tokens,
-                prompt=prompt,
-                multimodal_params=multimodal_params,
-                sampling_params=sampling_params,
-            )
-        )
-
-    async def _run_tokenizer(self, func: Callable[[], Any]) -> Any:
         pool = getattr(self, "_tokenizer_pool", None)
         if pool is None:
             # 每个 PD Master worker 独立限制分词并行度，避免长输入占满事件循环的默认线程池。
+            pool = ThreadPoolExecutor(
+                max_workers=get_pd_master_tokenizer_threads(),
+                thread_name_prefix="pd-tokenizer",
+            )
+            self._tokenizer_pool = pool
+        return await asyncio.get_running_loop().run_in_executor(
+            pool, copy_context().run, self.tokens, prompt, multimodal_params, sampling_params
+        )
+
+    async def _run_tokenizer(self, func: Callable[[], _T]) -> _T:
+        pool = getattr(self, "_tokenizer_pool", None)
+        if pool is None:
+            # 与 _async_count_tokens 共用同一个专用分词线程池，避免长输入占满默认线程池。
             pool = ThreadPoolExecutor(
                 max_workers=get_pd_master_tokenizer_threads(),
                 thread_name_prefix="pd-tokenizer",
@@ -247,6 +250,22 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
     async def _prepare_prompt(
         self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
     ) -> tuple[int, Optional[np.ndarray]]:
+        """在 PD Master 侧统计输入 token 数，并在满足复用条件时返回首段预分词数组。
+
+        Args:
+            prompt: 原始输入文本字符串。
+            multimodal_params: 当前请求的多模态参数。
+            sampling_params: 当前请求的采样参数。
+
+        Returns:
+            tuple[int, Optional[np.ndarray]]: ``(input_token_num, prefill_prompt_ids)``；
+            不符合复用条件或未通过长度/定界符检查时第二项为 ``None``，回退原文路径。
+
+        Note:
+            - 当前仅对声明 ``can_reuse_pd_text_ids`` 的分词器（GLM5-Next）在普通 PD 纯文本首段开启。
+            - 编码与 ``can_reuse_pd_text_ids`` 扫描均在 ``pd-tokenizer`` 线程池内完成，避免阻塞事件循环。
+            - 复用前提是同一部署内 PD Master 与 Prefill 使用同构模型权重与分词器配置。
+        """
         if (
             not hasattr(self.tokenizer, "can_reuse_pd_text_ids")
             or self.args.pd_prefill_first
@@ -262,18 +281,19 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                 None,
             )
         HttpServerManager.validate_prompt_char_limit(prompt, self.max_req_total_len)
-        token_ids = await self._run_tokenizer(
-            partial(
-                encode_to_numpy,
+
+        def _encode_reusable_prompt() -> tuple[int, Optional[np.ndarray]]:
+            token_ids = encode_to_numpy(
                 tokenizer=self.tokenizer,
                 prompt=prompt,
                 add_special_tokens=sampling_params.add_special_tokens,
             )
-        )
-        count = len(token_ids)
-        if not 0 < count < self.max_req_total_len or not self.tokenizer.can_reuse_pd_text_ids(token_ids):
-            return count, None
-        return count, token_ids
+            count = len(token_ids)
+            if not 0 < count < self.max_req_total_len or not self.tokenizer.can_reuse_pd_text_ids(token_ids):
+                return count, None
+            return count, token_ids
+
+        return await self._run_tokenizer(_encode_reusable_prompt)
 
     async def _generate_choices(
         self,
@@ -313,28 +333,19 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             choice_sampling_params = SamplingParams.from_buffer_copy(origin_sampling_params)
             choice_sampling_params.n = 1
             choice_sampling_params.best_of = 1
-            if prompt_ids is not None:
-                gen = self._generate_one(
-                    prompt,
-                    choice_sampling_params,
-                    multimodal_params,
-                    request,
-                    start_time,
-                    origin_group_request_id + choice_index,
-                    input_token_num,
-                    prefill_prompt_ids=prompt_ids,
-                )
-            else:
-                gen = self._generate_one(
-                    prompt,
-                    choice_sampling_params,
-                    multimodal_params,
-                    request,
-                    start_time,
-                    origin_group_request_id + choice_index,
-                    input_token_num,
-                )
+            gen = self._generate_one(
+                prompt=prompt,
+                origin_sampling_params=choice_sampling_params,
+                multimodal_params=multimodal_params,
+                request=request,
+                start_time=start_time,
+                origin_request_id=origin_group_request_id + choice_index,
+                input_token_num=input_token_num,
+                prefill_prompt_ids=prompt_ids,
+            )
             generators.append(gen)
+        # 所有 choice 生成器已各自持有首段数组引用，外层立即释放避免流式期间驻留。
+        prompt_ids = None
 
         request_finished_successfully = True
         async with aclosing(self._merge_choice_generators(generators)) as generator:
@@ -364,30 +375,22 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
         while True:
             try:
-                if prefill_prompt_ids is not None:
-                    generator = self._generate_one_attempt(
-                        prompt,
-                        origin_sampling_params,
-                        multimodal_params,
-                        request,
-                        start_time,
-                        origin_request_id,
-                        input_token_num,
-                        prefill_prompt_ids=prefill_prompt_ids,
-                    )
-                else:
-                    generator = self._generate_one_attempt(
-                        prompt,
-                        origin_sampling_params,
-                        multimodal_params,
-                        request,
-                        start_time,
-                        origin_request_id,
-                        input_token_num,
-                    )
+                generator = self._generate_one_attempt(
+                    prompt=prompt,
+                    origin_sampling_params=origin_sampling_params,
+                    multimodal_params=multimodal_params,
+                    request=request,
+                    start_time=start_time,
+                    origin_request_id=origin_request_id,
+                    input_token_num=input_token_num,
+                    prefill_prompt_ids=prefill_prompt_ids,
+                )
                 async with aclosing(generator):
                     async for result in generator:
-                        has_yielded_result = True
+                        if not has_yielded_result:
+                            has_yielded_result = True
+                            # 已有首 token 输出后不再允许从头重试，立即释放首段预分词数组引用。
+                            prefill_prompt_ids = None
                         yield result
                 return
             except ServerBusyError:
@@ -525,29 +528,19 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     sampling_params.constraint_out_params.pd_previous_output_len = max(
                         0, block_token_num - input_token_num
                     )
-                if segment_index == 0 and prefill_prompt_ids is not None:
-                    results_generator = self._wait_to_token_package(
-                        p_node,
-                        d_node,
-                        start_time,
-                        block_prompt,
-                        sampling_params,
-                        multimodal_params,
-                        request,
-                        origin_request_id,
-                        prefill_prompt_ids=prefill_prompt_ids,
-                    )
-                else:
-                    results_generator = self._wait_to_token_package(
-                        p_node,
-                        d_node,
-                        start_time,
-                        block_prompt,
-                        sampling_params,
-                        multimodal_params,
-                        request,
-                        origin_request_id,
-                    )
+                results_generator = self._wait_to_token_package(
+                    p_node=p_node,
+                    d_node=d_node,
+                    start_time=start_time,
+                    prompt=block_prompt,
+                    sampling_params=sampling_params,
+                    multimodal_params=multimodal_params,
+                    request=request,
+                    origin_request_id=origin_request_id,
+                    prefill_prompt_ids=prefill_prompt_ids if segment_index == 0 else None,
+                )
+                # 仅首段复用预分词数组；移交后立即断开本层引用，续跑分段始终走原文路径。
+                prefill_prompt_ids = None
                 raw_finish_status = FinishStatus()
                 async for sub_req_id, request_output, metadata, raw_finish_status in results_generator:
                     # 应用侧匹配到 stop 后，stop_request 会移除该子请求 ID。
@@ -741,7 +734,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     request=request,
                     origin_request_id=origin_request_id,
                 )
-            elif prefill_prompt_ids is not None:
+            else:
                 token_stream = self.fetch_pd_stream(
                     p_node=p_node,
                     d_node=d_node,
@@ -752,16 +745,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
                     origin_request_id=origin_request_id,
                     prefill_prompt_ids=prefill_prompt_ids,
                 )
-            else:
-                token_stream = self.fetch_pd_stream(
-                    p_node=p_node,
-                    d_node=d_node,
-                    prompt=prompt,
-                    sampling_params=sampling_params,
-                    multimodal_params=multimodal_params,
-                    request=request,
-                    origin_request_id=origin_request_id,
-                )
+            prefill_prompt_ids = None
             async for sub_req_id, out_str, metadata, finish_status in token_stream:
                 if await request.is_disconnected():
                     raise ClientDisconnected(
@@ -1114,12 +1098,23 @@ class PDManager:
                 assert False, f"mode must in ['prefill', 'decode'], but get {node.mode}"
             self.selector.update_nodes(self.prefill_nodes, self.decode_nodes)
 
+        self._bind_connection_ws_limit(start_args=pd_client.start_args, websocket=websocket)
         node.sub_connections[connection_id] = websocket
         logger.info(
             f"mode: {node.mode} url: {node.client_ip_port} dp_index: {node.dp_index} "
             f"connection_id: {connection_id} registed"
         )
         return node
+
+    @staticmethod
+    def _bind_connection_ws_limit(start_args: object, websocket: object) -> None:
+        ws_state = getattr(websocket, "state", None)
+        if ws_state is None:
+            return
+        peer_ws_limit = start_args.get("websocket_max_message_size") if isinstance(start_args, dict) else None
+        ws_state.pd_websocket_max_message_size = (
+            peer_ws_limit if type(peer_ws_limit) is int and peer_ws_limit > 0 else None
+        )
 
     def remove_pd(self, pd_client, websocket=None):
         # 只摘掉这条 websocket。相同 connection_id 已经换上新连接时，不要把新的删掉。

@@ -108,15 +108,26 @@ def _collect(
     prompt="hello",
 ):
     segment_iter = iter(segments)
+    origin_max_new_tokens = sampling_params.max_new_tokens
 
-    async def fake_wait(p_node, d_node, start_time, prompt_ids, sp, multimodal_params, request, origin_request_id):
+    async def fake_wait(
+        p_node,
+        d_node,
+        start_time,
+        prompt,
+        sampling_params,
+        multimodal_params,
+        request,
+        origin_request_id,
+        prefill_prompt_ids=None,
+    ):
         assert origin_request_id in mgr.active_req_ids
         mgr.segment_inputs.append(
-            pickle.loads(pickle.dumps((prompt_ids, sp.constraint_out_params.pd_previous_output_len)))
+            pickle.loads(pickle.dumps((prompt, sampling_params.constraint_out_params.pd_previous_output_len)))
         )
-        sub_req_id = sp.group_request_id
+        sub_req_id = sampling_params.group_request_id
         token_count, final_status = next(segment_iter)
-        hit = sampling_params.max_new_tokens * 10
+        hit = origin_max_new_tokens * 10
         for token_index in range(1, token_count + 1):
             finish_status = FinishStatus()
             if token_index == token_count:
@@ -175,7 +186,18 @@ def test_pd_token_id_stop_matches_across_capacity_segments(monkeypatch, mode, hi
         params.init(None, stop_sequences=[stop_ids], stop_str_match_mode=mode, max_new_tokens=6)
         segments = []
 
-        async def raw_segment(p_node, d_node, start_time, prompt, sp, multimodal, request, origin_request_id):
+        async def raw_segment(
+            p_node,
+            d_node,
+            start_time,
+            prompt,
+            sampling_params,
+            multimodal_params,
+            request,
+            origin_request_id,
+            prefill_prompt_ids=None,
+        ):
+            sp = sampling_params
             index = len(segments)
             segments.append(sp.group_request_id)
             req = InferReq.__new__(InferReq)
@@ -301,7 +323,18 @@ def test_budget_counts_initial_prompt_once_across_choices_and_busy_retries(monke
     params.init(None, n=choice_count, best_of=choice_count, thinking_token_budget=3, guided_reasoning_end=[5])
     attempts = {}
 
-    async def attempt(prompt, sampling_params, multimodal, request, start_time, req_id, input_token_num):
+    async def attempt(
+        prompt,
+        origin_sampling_params,
+        multimodal_params,
+        request,
+        start_time,
+        origin_request_id,
+        input_token_num,
+        prefill_prompt_ids=None,
+    ):
+        sampling_params = origin_sampling_params
+        req_id = origin_request_id
         assert prompt == "prompt"
         assert input_token_num == 2
         assert sampling_params.constraint_out_params.thinking_token_budget == 3
@@ -409,9 +442,19 @@ def test_error_result_records_hit_rate_without_inserting_prompt_cache(monkeypatc
     sampling_params.best_of = 1
     sampling_params.max_new_tokens = 1
 
-    async def failed_wait(_p_node, _d_node, _start_time, _prompt_ids, sp, *_args):
+    async def failed_wait(
+        p_node,
+        d_node,
+        start_time,
+        prompt,
+        sampling_params,
+        multimodal_params,
+        request,
+        origin_request_id,
+        prefill_prompt_ids=None,
+    ):
         yield (
-            sp.group_request_id,
+            sampling_params.group_request_id,
             "",
             {
                 "id": None,
@@ -457,7 +500,18 @@ def test_pd_raw_stop_does_not_use_configured_reasoning_parser(monkeypatch):
         _initial_reasoning_state=1,
     )
 
-    async def fake_wait(p_node, d_node, start_time, prompt, sp, multimodal_params, request, origin_request_id):
+    async def fake_wait(
+        p_node,
+        d_node,
+        start_time,
+        prompt,
+        sampling_params,
+        multimodal_params,
+        request,
+        origin_request_id,
+        prefill_prompt_ids=None,
+    ):
+        sp = sampling_params
         assert sp.stop_str_match_mode.get_mode() == (StopStrMatchMode.ALL_TEXT)
         metadata = {"prompt_tokens": 10, "prompt_cache_len": 0, "count_output_tokens": 1, "id": 10}
         yield sp.group_request_id, "reasonENDextra", metadata, FinishStatus(FinishStatus.FINISHED_LENGTH)
@@ -499,7 +553,18 @@ def test_pd_continuation_uses_local_reasoning_state(monkeypatch, in_reasoning):
     )
     segment_modes = []
 
-    async def fake_wait(p_node, d_node, start_time, prompt, sp, multimodal_params, request, origin_request_id):
+    async def fake_wait(
+        p_node,
+        d_node,
+        start_time,
+        prompt,
+        sampling_params,
+        multimodal_params,
+        request,
+        origin_request_id,
+        prefill_prompt_ids=None,
+    ):
+        sp = sampling_params
         segment_modes.append(sp._initial_reasoning_state)
         assert sp.stop_str_match_mode.get_mode() == StopStrMatchMode.CONTENT_ONLY
         metadata = {"prompt_tokens": 10, "prompt_cache_len": 0, "count_output_tokens": 1}
@@ -608,7 +673,18 @@ def test_pd_stop_prefix_survives_capacity_split(monkeypatch, include, parser, co
     )
     segments = []
 
-    async def fake_wait(p_node, d_node, start_time, prompt, sp, multimodal_params, request, origin_request_id):
+    async def fake_wait(
+        p_node,
+        d_node,
+        start_time,
+        prompt,
+        sampling_params,
+        multimodal_params,
+        request,
+        origin_request_id,
+        prefill_prompt_ids=None,
+    ):
+        sp = sampling_params
         segments.append(prompt)
         metadata = {"prompt_tokens": 10, "prompt_cache_len": 0, "count_output_tokens": 1}
         if len(segments) == 1:
@@ -698,7 +774,18 @@ def test_application_stop_discards_late_pd_output_and_closes_segment(monkeypatch
 
         manager.stop_request = stop_and_notify
 
-        async def raw_segment(p_node, d_node, start_time, prompt, sp, multimodal_params, request, origin_request_id):
+        async def raw_segment(
+            p_node,
+            d_node,
+            start_time,
+            prompt,
+            sampling_params,
+            multimodal_params,
+            request,
+            origin_request_id,
+            prefill_prompt_ids=None,
+        ):
+            sp = sampling_params
             segments.append(prompt)
             metadata = {"prompt_tokens": 10, "prompt_cache_len": 0, "count_output_tokens": 1, "id": 10}
             try:
@@ -746,7 +833,16 @@ def test_pd_segment_summary_is_recorded_on_exit(monkeypatch, caplog, exit_mode, 
     request = SimpleNamespace(headers={"X-Request-Id": "summary-test"}, is_disconnected=lambda: asyncio.sleep(0, False))
     caplog.set_level("INFO", logger="lightllm.server.httpserver_for_pd_master.manager")
 
-    async def raw_stream(p_node, d_node, prompt, sampling_params, multimodal_params, request, origin_request_id):
+    async def raw_stream(
+        p_node,
+        d_node,
+        prompt,
+        sampling_params,
+        multimodal_params,
+        request,
+        origin_request_id,
+        prefill_prompt_ids=None,
+    ):
         if exit_mode == "empty":
             return
         metadata = {
@@ -808,7 +904,16 @@ def test_pd_stopped_choice_records_segment_summary(monkeypatch, caplog, late_sta
     request = SimpleNamespace(headers={}, is_disconnected=lambda: asyncio.sleep(0, False))
     caplog.set_level("INFO", logger="lightllm.server.httpserver_for_pd_master.manager")
 
-    async def raw_stream(p_node, d_node, prompt, sampling_params, multimodal_params, request, origin_request_id):
+    async def raw_stream(
+        p_node,
+        d_node,
+        prompt,
+        sampling_params,
+        multimodal_params,
+        request,
+        origin_request_id,
+        prefill_prompt_ids=None,
+    ):
         metadata = {"id": 1, "prompt_tokens": 10, "prompt_cache_len": 3}
         yield sampling_params.group_request_id, "first", dict(metadata), FinishStatus()
         yield sampling_params.group_request_id, "late", dict(metadata), FinishStatus(late_status)
@@ -853,7 +958,18 @@ def test_application_pd_stop_leaves_sibling_choice_running(monkeypatch):
 
         manager.remove_req = remove_req
 
-        async def raw_segment(p_node, d_node, start_time, prompt, sp, multimodal_params, request, origin_request_id):
+        async def raw_segment(
+            p_node,
+            d_node,
+            start_time,
+            prompt,
+            sampling_params,
+            multimodal_params,
+            request,
+            origin_request_id,
+            prefill_prompt_ids=None,
+        ):
+            sp = sampling_params
             index = len(segments)
             segments.append(sp.group_request_id)
             metadata = {"prompt_tokens": 10, "prompt_cache_len": 0, "count_output_tokens": 1, "id": 10}

@@ -114,6 +114,8 @@ async def _pd_handle_task(manager: HttpServerManager, pd_master_obj: PD_Master_O
 
                 args_dict = vars(manager.args).copy()
                 args_dict["host"] = manager.host_ip
+                # 上报本节点 WebSocket 单条消息上限，供 Master 在异构配置下按较小值决定是否直传 int64 prompt_ids。
+                args_dict["websocket_max_message_size"] = get_lightllm_websocket_max_message_size()
                 # 发送注册信息
                 regist_json = {
                     "node_id": manager.args.pd_node_id,
