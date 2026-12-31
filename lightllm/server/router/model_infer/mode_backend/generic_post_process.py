@@ -1,6 +1,6 @@
 import torch
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from lightllm.common.basemodel.triton_kernel.post_process.apply_penalty import apply_penalty
 from lightllm.common.basemodel.triton_kernel.post_process.apply_penalty_gpu_cache import apply_penalty_gpu_cache
 from lightllm.common.basemodel.triton_kernel.post_process.apply_invalid_token import apply_invalid_token_ids
@@ -125,13 +125,12 @@ def sample(
     # Apply hard constraints after all penalties. In particular, the EOS length
     # penalty must not turn a masked -inf into NaN or re-enable a forbidden EOS.
     if has_output_constraints:
-        # 在当前采样流上异步传输掩码，后续 kernel 按流顺序读取 GPU 数据。
-        apply_constraint_mask(
+        # 仅拷贝存在语法约束的活跃请求位图行，避免整张 (max_req+1, width, words) 表 H2D。
+        _apply_active_constraint_mask(
             logits=logits,
+            reqs=reqs,
             b_req_idx=b_req_idx,
-            req_to_bitmask=sampling_params_manager.req_to_bitmask.cuda(non_blocking=True),
-            req_to_bitmask_enabled=sampling_params_manager.req_to_bitmask_enabled.cuda(non_blocking=True),
-            vocab_size=sampling_params_manager.vocab_size,
+            sampling_params_manager=sampling_params_manager,
             b_mtp_index=b_mtp_index,
         )
     if is_all_greedy:
@@ -404,3 +403,89 @@ def _prepare_output_constraint_mask(request_group, sampling_params_manager) -> b
     # Clear slots reused by ordinary or partial requests as well.
     sampling_params_manager.req_to_bitmask_enabled[req_obj.req_idx] = enabled
     return enabled
+
+
+def _apply_active_constraint_mask(
+    logits: torch.Tensor,
+    reqs: List[InferReq],
+    b_req_idx: torch.Tensor,
+    sampling_params_manager: Any,
+    b_mtp_index: Optional[torch.Tensor],
+) -> None:
+    """仅将存在语法约束的活跃请求位图行异步拷贝至 GPU，其余情况回退整表拷贝。"""
+    req_to_bitmask = sampling_params_manager.req_to_bitmask
+    req_to_bitmask_enabled = sampling_params_manager.req_to_bitmask_enabled
+    if (
+        not isinstance(req_to_bitmask, torch.Tensor)
+        or not isinstance(req_to_bitmask_enabled, torch.Tensor)
+        or req_to_bitmask.is_cuda
+        or req_to_bitmask_enabled.is_cuda
+    ):
+        apply_constraint_mask(
+            logits=logits,
+            b_req_idx=b_req_idx,
+            req_to_bitmask=req_to_bitmask.cuda(non_blocking=True),
+            req_to_bitmask_enabled=req_to_bitmask_enabled.cuda(non_blocking=True),
+            vocab_size=sampling_params_manager.vocab_size,
+            b_mtp_index=b_mtp_index,
+        )
+        return
+    enabled_np = req_to_bitmask_enabled.numpy()
+    slot_map = {}
+    active_req_ids: List[int] = []
+    for req in reqs:
+        req_idx = req.req_idx
+        if req_idx not in slot_map and enabled_np[req_idx]:
+            slot_map[req_idx] = len(active_req_ids)
+            active_req_ids.append(req_idx)
+
+    num_active = len(active_req_ids)
+    if num_active == 0:
+        if logits.shape[1] > sampling_params_manager.vocab_size:
+            logits[:, sampling_params_manager.vocab_size :] = float("-inf")
+        return
+
+    # 活跃受限槽位占比达到一半及以上时直接整表拷贝，避免额外 CPU 打包开销。
+    if num_active * 2 >= req_to_bitmask.shape[0]:
+        apply_constraint_mask(
+            logits=logits,
+            b_req_idx=b_req_idx,
+            req_to_bitmask=req_to_bitmask.cuda(non_blocking=True),
+            req_to_bitmask_enabled=req_to_bitmask_enabled.cuda(non_blocking=True),
+            vocab_size=sampling_params_manager.vocab_size,
+            b_mtp_index=b_mtp_index,
+        )
+        return
+
+    if num_active == 1:
+        row0 = active_req_ids[0]
+        compact_bitmask_gpu = req_to_bitmask[row0 : row0 + 1].cuda(non_blocking=True)
+    else:
+        width, words = req_to_bitmask.shape[1], req_to_bitmask.shape[2]
+        compact_cpu = g_pin_mem_manager.alloc_pin_tensor(
+            key="xgrammar_compact_bitmask",
+            size=num_active * width * words,
+            dtype=req_to_bitmask.dtype,
+        ).view(num_active, width, words)
+        for slot, req_idx in enumerate(active_req_ids):
+            compact_cpu[slot].copy_(req_to_bitmask[req_idx])
+        compact_bitmask_gpu = compact_cpu.cuda(non_blocking=True)
+
+    compact_req_idx = g_pin_mem_manager.gen_from_list(
+        key="xgrammar_compact_req_idx",
+        data=[slot_map.get(req.req_idx, num_active) for req in reqs],
+        dtype=torch.int32,
+    ).cuda(non_blocking=True)
+    compact_enabled = g_pin_mem_manager.gen_from_list(
+        key="xgrammar_compact_enabled",
+        data=[True] * num_active + [False],
+        dtype=torch.bool,
+    ).cuda(non_blocking=True)
+    apply_constraint_mask(
+        logits=logits,
+        b_req_idx=compact_req_idx,
+        req_to_bitmask=compact_bitmask_gpu,
+        req_to_bitmask_enabled=compact_enabled,
+        vocab_size=sampling_params_manager.vocab_size,
+        b_mtp_index=b_mtp_index,
+    )
