@@ -43,7 +43,7 @@ class DiskCacheWorker:
         self._pages_all_idle = False
 
         assert disk_cache_storage_size > 0
-        storage_size = int(disk_cache_storage_size * (1024 ** 3))
+        storage_size = int(disk_cache_storage_size * (1024**3))
         # 为了发挥afs性能，2TiB以内使用8个shard；容量超过2TiB后，每增加1TiB增加4个shard。
         num_shard = max(8, math.ceil(disk_cache_storage_size / 1024) * 4)
         num_worker = 24
@@ -96,21 +96,39 @@ class DiskCacheWorker:
             time.sleep(0.001)
         return True
 
+    def _deref_pages_locked(self, page_list: List[int]) -> None:
+        if not page_list:
+            return
+        self.cpu_cache_client.lock.acquire_sleep1ms()
+        try:
+            self.cpu_cache_client.deref_pages(page_list=page_list)
+        finally:
+            self.cpu_cache_client.lock.release()
+
     def run(self) -> None:
         while True:
             time.sleep(0.1)
-            payload_groups = self._gather_offload_payloads()
+            try:
+                payload_groups = self._gather_offload_payloads()
+            except Exception:
+                logger.exception("disk cache worker failed to gather offload payloads")
+                continue
             if not payload_groups:
                 continue
             for payloads in payload_groups:
                 if not payloads:
                     continue
-                self._persist_pages_to_disk(payloads)
+                try:
+                    self._persist_pages_to_disk(payloads)
+                except Exception:
+                    logger.exception("disk cache worker failed to persist offload pages")
 
     def _gather_offload_payloads(self) -> List[List[_PagePayload]]:
         self.cpu_cache_client.lock.acquire_sleep1ms()
-        grouped_indexes = self.cpu_cache_client.get_pages_to_offloading()
-        self.cpu_cache_client.lock.release()
+        try:
+            grouped_indexes = self.cpu_cache_client.get_pages_to_offloading()
+        finally:
+            self.cpu_cache_client.lock.release()
 
         payload_groups: List[List[_PagePayload]] = []
         if not grouped_indexes:
@@ -135,41 +153,51 @@ class DiskCacheWorker:
         if not page_indexes:
             return
 
-        kv_indexer = torch.tensor(page_indexes, dtype=torch.int32, device="cpu")
-        query_result = self.service.query(hashs)
-        if not all(query_result):
-            # 限制写入并发量，给读取操作留资源
-            throttle_deadline = time.monotonic() + TASK_WAIT_TIMEOUT_S
-            while (
-                self.service.active_threads("r") and self.service.active_threads("w") >= self.max_concurrent_write_tasks
-            ):
-                if time.monotonic() >= throttle_deadline:
-                    logger.error(
-                        f"disk cache write throttle wait timeout after {TASK_WAIT_TIMEOUT_S:.1f}s, "
-                        "proceeding to submit"
-                    )
-                    break
-                time.sleep(0.001)
+        remaining_indexes: List[int] = list(page_indexes)
+        task = None
+        task_done = False
+        try:
+            kv_indexer = torch.tensor(page_indexes, dtype=torch.int32, device="cpu")
+            query_result = self.service.query(hashs)
+            if not all(query_result):
+                # 限制写入并发量，给读取操作留资源
+                throttle_deadline = time.monotonic() + TASK_WAIT_TIMEOUT_S
+                while (
+                    self.service.active_threads("r")
+                    and self.service.active_threads("w") >= self.max_concurrent_write_tasks
+                ):
+                    if time.monotonic() >= throttle_deadline:
+                        logger.error(
+                            f"disk cache write throttle wait timeout after {TASK_WAIT_TIMEOUT_S:.1f}s, "
+                            "proceeding to submit"
+                        )
+                        break
+                    time.sleep(0.001)
 
-            task = self.service.create(hash_128s=hashs, kv_page_indexer=kv_indexer, mode="w")
-            # 立即释放已经在disk cache中的页面
-            if task.page_already_list:
-                self.cpu_cache_client.lock.acquire_sleep1ms()
-                self.cpu_cache_client.deref_pages(page_list=task.page_already_list)
-                self.cpu_cache_client.lock.release()
+                task = self.service.create(hash_128s=hashs, kv_page_indexer=kv_indexer, mode="w")
+                # 立即释放已经在disk cache中的页面
+                if task.page_already_list:
+                    already_set = set(task.page_already_list)
+                    already_pages = [p for p in remaining_indexes if p in already_set]
+                    if already_pages:
+                        self._deref_pages_locked(already_pages)
+                        remaining_indexes = [p for p in remaining_indexes if p not in already_set]
 
-            self._wait_task(task, "data_safe")
+                self._wait_task(task, "data_safe")
+                task_done = True
 
-            # 释放剩余需要写入的页面
-            remining_indexes = list(set(page_indexes) - set(task.page_already_list))
-            if remining_indexes:
-                self.cpu_cache_client.lock.acquire_sleep1ms()
-                self.cpu_cache_client.deref_pages(page_list=remining_indexes)
-                self.cpu_cache_client.lock.release()
-        else:
-            self.cpu_cache_client.lock.acquire_sleep1ms()
-            self.cpu_cache_client.deref_pages(page_list=page_indexes)
-            self.cpu_cache_client.lock.release()
+            if remaining_indexes:
+                self._deref_pages_locked(remaining_indexes)
+                remaining_indexes = []
+        finally:
+            if task is not None and not task_done:
+                try:
+                    self.service.abort(task)
+                except Exception as e:
+                    logger.error(f"disk cache abort task failed during cleanup: {e}")
+            if remaining_indexes:
+                self._deref_pages_locked(remaining_indexes)
+                remaining_indexes = []
 
     def query_loadable_pages(self, hashs: List[int], start_pos: int) -> int:
         """
