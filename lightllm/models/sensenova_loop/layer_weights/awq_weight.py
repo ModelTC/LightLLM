@@ -43,7 +43,7 @@ class LoopINT4EmbeddingWeight(EmbeddingWeight):
                 raise ValueError(f"Invalid packed embedding tensor shape: {name}")
             source = source[self.tp_vocab_start_id : self.tp_vocab_end_id]
             if packed_zeros:
-                source = source.to(self.device_id_)
+                source = source.to(device=target.device)
                 shifts = torch.arange(8, device=source.device) * 4
                 source = ((source.unsqueeze(-1) >> shifts) & 0xF).flatten(1)[:, : target.shape[1]]
             target.copy_(source)

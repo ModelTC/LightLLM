@@ -43,9 +43,6 @@ class InternVLVisionModel:
         self.model.eval().to(device=get_device())
         self.load_image_func = get_load_image_func(weight_dir)
 
-    def cuda(self):
-        return self
-
     def encode(self, images: List[ImageItem]):
         img_tensors = []
         valid_ids = []

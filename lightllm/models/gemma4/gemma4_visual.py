@@ -71,13 +71,11 @@ class Gemma4VisionModel:
         if missing or unexpected:
             raise RuntimeError(f"Gemma-4 embed_vision weight mismatch: missing={missing}, unexpected={unexpected}")
 
-        return self
+        target_device: torch.device = get_device()
+        self.device = target_device
+        self.vision_tower = self.vision_tower.to(device=target_device)
+        self.embed_vision = self.embed_vision.to(device=target_device)
 
-    def cuda(self):
-        device: torch.device = get_device()
-        self.device = device
-        self.vision_tower = self.vision_tower.to(device=device)
-        self.embed_vision = self.embed_vision.to(device=device)
         return self
 
     def forward(self, pixel_values, image_position_ids):

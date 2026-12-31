@@ -166,25 +166,21 @@ class BucketedWeightSender:
 
     def _init_buffer(self):
         """build communication buffer"""
-        buffer, shm = None, None
         if not self.use_shm:
-            buffer = torch.empty(
+            self.buffer = torch.empty(
                 self.bucket_size,
                 dtype=torch.uint8,
                 device=get_runtime().target_device(),
             )
-            self.buffer = buffer
-            handle = reduce_tensor(buffer)
+            handle = reduce_tensor(self.buffer)
             self.socket.send_pyobj(handle)
         else:
             import uuid
 
             # Create unique name for shared memory
             shm_name = f"verl_weights_{uuid.uuid4().hex}"
-            shm = create_shared_memory(self.bucket_size, shm_name)
-            self.shm = shm
-            buffer = torch.frombuffer(shm.buf, dtype=torch.uint8)
-            self.buffer = buffer
+            self.shm = create_shared_memory(self.bucket_size, shm_name)
+            self.buffer = torch.frombuffer(self.shm.buf, dtype=torch.uint8)
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
             self.socket.send_pyobj(comm_metadata)
@@ -281,18 +277,14 @@ class BucketedWeightReceiver:
     def _init_buffer(self):
         """Receive and rebuild communication buffer from sender."""
         comm_metadata = self.socket.recv_pyobj()
-        buffer, shm = None, None
         if not self.use_shm:
             handle = comm_metadata
-            buffer = rebuild_cuda_ipc_tensor(handle, self.device.index)
-            assert buffer.dtype == torch.uint8
-            self.buffer = buffer
+            self.buffer = rebuild_cuda_ipc_tensor(handle, self.device.index)
+            assert self.buffer.dtype == torch.uint8
         else:
             shm_name = comm_metadata["name"]
             shm_size = comm_metadata["size"]
-            buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
-            self.shm = shm
-            self.buffer = buffer
+            self.buffer, self.shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
         self.socket.send(b"")
 
     def _cleanup(self):

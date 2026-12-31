@@ -861,3 +861,5 @@ DeepSeek 冗余专家参数
     指定当前服务运行的硬件平台后端，可选值为 ``cuda``、``musa``、``ascend``，默认为 ``cuda``。服务启动最前端入口 ``launch_server`` 会调用 ``set_env_hardware_platform`` 将该参数写入环境变量 ``LIGHTLLM_HARDWARE_PLATFORM`` 供当前进程及子进程继承。
 
     * ``LIGHTLLM_HARDWARE_PLATFORM``: 独立的硬件平台环境变量（默认 ``cuda``，大小写不敏感，重启生效）。``lightllm.platform`` 后端解析与算子分发直接读取该环境变量而不再依赖 ``LIGHTLLM_START_ARGS``；服务启动流程由 ``--hardware_platform`` 写入，离线算子调优脚本、单文件测试和外部 RL 进程则可直接设置该环境变量指定目标平台。
+
+    * ``LIGHTLLM_NCCL_SO_PATH``: 显式指定集合通信动态库路径（默认未设置，启动或首次加载通信库前生效；空白字符串视为未设置）。在 ``PyNcclCommunicator`` / PD NCCL 传输加载 ``libnccl.so.2`` / ``librccl.so.1``（CUDA/ROCm）或 ``libmccl.so``（MUSA）时，优先级高于默认自动发现、低于显式 ``so_file`` 参数。

@@ -36,10 +36,15 @@ class Gemma3VisionModel:
         self.avg_pool = nn.AvgPool2d(kernel_size=self.kernel_size, stride=self.kernel_size)
 
         self.vision_tower.requires_grad_(False)
-        self.device = torch.device("cpu")
 
         assert "model.mm_projector.linear" in self.projector_weights
         assert "model.mm_projector.norm" in self.projector_weights
+
+        target_device: torch.device = get_device()
+        self.device = target_device
+        self.vision_tower = self.vision_tower.to(device=target_device)
+        for k, v in self.projector_weights.items():
+            self.projector_weights[k] = v.to(device=target_device)
 
     def load_hf_model(self, config, weight_dir):
         from transformers import AutoConfig, AutoProcessor, Gemma3ForConditionalGeneration
@@ -70,14 +75,6 @@ class Gemma3VisionModel:
                         self.projector_weights[
                             k.replace("multi_modal_projector.mm_soft_emb_norm.weight", "model.mm_projector.norm")
                         ] = d.get_tensor(k).to(torch.bfloat16)
-
-    def cuda(self):
-        device: torch.device = get_device()
-        self.device = device
-        self.vision_tower = self.vision_tower.to(device=device)
-        for k, v in self.projector_weights.items():
-            self.projector_weights[k] = v.to(device=device)
-        return self
 
     def gemma3_rms_norm(self, input, weight, eps: float = 1e-6):
         def _norm(x):

@@ -175,8 +175,5 @@ class VisionTransformer:
             valid_id += cur_num
         return all_img_embeds.view(-1, all_img_embeds.shape[-1]), uuids, valid_ids
 
-    def cuda(self):
-        return self
-
     def load_model(self, weight_dir):
         pass

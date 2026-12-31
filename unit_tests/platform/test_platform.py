@@ -1275,6 +1275,117 @@ def test_bucketed_weight_sender_cleans_shm_on_handshake_failure(monkeypatch: pyt
     fake_shm.unlink.assert_called_once()
 
 
+def test_bucketed_weight_shm_cleanup_preserves_error_without_buffer_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uuid
+
+    from lightllm.utils.rl import bucketed_weight_transfer as bwt
+
+    monkeypatch.setattr(target=bwt, name="get_runtime", value=lambda: _FakeRuntime(device_type="npu"))
+
+    # 1. Sender 使用真实 SharedMemory：send_pyobj 失败时 _cleanup 不应触发 BufferError
+    sender = bwt.BucketedWeightSender(zmq_handle="ipc:///tmp/unused-test-rl.sock", bucket_size_mb=1, use_shm=True)
+    sender.bucket_size = 64
+    sender.socket = SimpleNamespace(
+        send_pyobj=Mock(side_effect=RuntimeError("sender zmq disconnect")),
+        recv=Mock(),
+        close=Mock(),
+    )
+    with pytest.raises(RuntimeError, match="sender zmq disconnect"):
+        try:
+            sender._init_buffer()
+        finally:
+            sender._cleanup()
+    assert sender.buffer is None
+    assert sender.shm is None
+
+    # 2. Receiver 使用真实 SharedMemory：send 确认失败时 _cleanup 不应触发 BufferError
+    shm_name = f"test_bw_recv_{uuid.uuid4().hex}"
+    owner_shm = bwt.create_shared_memory(size=64, name=shm_name)
+    try:
+        receiver = bwt.BucketedWeightReceiver(
+            zmq_handle="ipc:///tmp/unused-test-rl.sock",
+            device=torch.device("cpu"),
+            use_shm=True,
+        )
+        receiver.socket = SimpleNamespace(
+            recv_pyobj=Mock(return_value={"name": shm_name, "size": 64}),
+            send=Mock(side_effect=RuntimeError("receiver zmq disconnect")),
+            close=Mock(),
+        )
+        with pytest.raises(RuntimeError, match="receiver zmq disconnect"):
+            try:
+                receiver._init_buffer()
+            finally:
+                receiver._cleanup()
+        assert receiver.buffer is None
+        assert receiver.shm is None
+    finally:
+        owner_shm.close()
+        owner_shm.unlink()
+
+
+def test_process_profiler_nvtx_fails_fast_on_non_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.utils import profiler as profiler_mod
+
+    for device_type in ("musa", "npu"):
+        monkeypatch.setattr(
+            target=profiler_mod, name="get_runtime", value=lambda dt=device_type: _FakeRuntime(device_type=dt)
+        )
+        with pytest.raises(NotImplementedError, match=f"got '{device_type}'"):
+            profiler_mod.ProcessProfiler(mode="nvtx", name="test", use_multi_thread=True)
+
+
+def test_loop_int4_embedding_packed_zeros_uses_target_device() -> None:
+    from lightllm.models.sensenova_loop.layer_weights.awq_weight import LoopINT4EmbeddingWeight
+
+    embedding = LoopINT4EmbeddingWeight.__new__(LoopINT4EmbeddingWeight)
+    embedding.weight_name = "model.embed_tokens.weight"
+    embedding.vocab_size = 4
+    embedding.tp_vocab_start_id = 0
+    embedding.tp_vocab_end_id = 4
+    embedding.device_id_ = 999  # 若仍误用裸 int .to(device_id_) 将在 CUDA 路径报错
+    embedding.qzeros = torch.empty((4, 2), dtype=torch.uint8, device="cpu")
+    embedding.loaded = set()
+
+    packed_zeros = torch.tensor([[0x21], [0x43], [0x65], [0x87]], dtype=torch.int32)
+    embedding.load_hf_weights({"model.embed_tokens.qzeros": packed_zeros})
+    assert "qzeros" in embedding.loaded
+    assert embedding.qzeros.device.type == "cpu"
+    assert embedding.qzeros.tolist() == [[1, 2], [3, 4], [5, 6], [7, 8]]
+
+
+def test_downstream_triton_wrappers_use_assert_on_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lightllm.common.attention.backend.kernels.gdn.replayssm.replayssm_cursor import advance_cursor
+    from lightllm.common.attention.backend.kernels.gdn.replayssm.ssm_acceptance import commit_ssm_prefix
+    from lightllm.common.basemodel.triton_kernel.kv_move import copy_kv_buffer_to_kv_buffer
+
+    fake_backend = SimpleNamespace(runtime=_FakeRuntime(device_type="musa"))
+    monkeypatch.setattr(target=platform_pkg, name="get_hardware_backend", value=lambda: fake_backend)
+
+    cpu_i32 = torch.zeros((2,), dtype=torch.int32)
+    with pytest.raises(AssertionError, match="reqs must be on musa, got cpu"):
+        commit_ssm_prefix(cpu_i32, cpu_i32, cpu_i32, cpu_i32, cpu_i32)
+
+    with pytest.raises(AssertionError, match="reqs must be on musa, got cpu"):
+        advance_cursor(SimpleNamespace(), cpu_i32, torch.zeros((3,), dtype=torch.int32))
+
+    with pytest.raises(AssertionError, match="src_mem_index must be on musa, got cpu"):
+        copy_kv_buffer_to_kv_buffer(cpu_i32, cpu_i32, torch.zeros((1, 2, 4)))
+
+
+def test_non_module_multimodal_models_omit_cuda_and_hollow_to() -> None:
+    from lightllm.models.gemma3.gemma3_visual import Gemma3VisionModel
+    from lightllm.models.gemma4.gemma4_visual import Gemma4VisionModel
+    from lightllm.models.internvl.internvl_visual import InternVLVisionModel
+    from lightllm.models.vit.model import VisionTransformer
+    from lightllm.models.whisper.whisper_audio import WhisperAudioModel
+
+    for cls in (Gemma3VisionModel, Gemma4VisionModel, InternVLVisionModel, VisionTransformer, WhisperAudioModel):
+        assert not issubclass(cls, torch.nn.Module)
+        assert not hasattr(cls, "cuda")
+        assert not hasattr(cls, "to")
+
+
 class _FakeRuntime(HardwareBackendRuntime):
     def __init__(
         self,

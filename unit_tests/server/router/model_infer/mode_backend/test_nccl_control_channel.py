@@ -182,10 +182,11 @@ def test_concurrent_control_channels_retry_port_before_publishing_metadata(monke
 def test_find_mccl_library_priority_and_platform_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from lightllm.distributed import pymccl_wrapper, pynccl
 
-    # 1. MCCL 选库优先级：显式路径 > LIGHTLLM_NCCL_SO_PATH > 自动发现
+    # 1. NCCL/MCCL 选库优先级：显式路径 > LIGHTLLM_NCCL_SO_PATH > 自动发现
     monkeypatch.setenv("LIGHTLLM_NCCL_SO_PATH", "/env/libmccl.so")
     assert pymccl_wrapper.find_mccl_library(so_file="/explicit/libmccl.so") == "/explicit/libmccl.so"
     assert pymccl_wrapper.find_mccl_library() == "/env/libmccl.so"
+    assert pynccl_wrapper.find_nccl_library() == "/env/libmccl.so"
 
     monkeypatch.delenv("LIGHTLLM_NCCL_SO_PATH", raising=False)
     monkeypatch.setattr(target=pymccl_wrapper.ctypes.util, name="find_library", value=lambda name: "/musa/libmccl.so.2")

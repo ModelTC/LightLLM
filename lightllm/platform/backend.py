@@ -106,7 +106,6 @@ class HardwareBackendRuntime(ABC):
 
     def init_process_group(
         self,
-        *,
         host: str,
         port: int,
         rank: int,

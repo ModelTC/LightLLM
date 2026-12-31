@@ -53,8 +53,6 @@ class AudioModelRpcServer(rpyc.Service):
             self.model.load_model(weight_dir, model_cfg)
             if isinstance(self.model, torch.nn.Module):
                 self.model = self.model.to(get_device())
-            else:
-                self.model = self.model.cuda()
             self.model.check_long_audio_infer()
 
             self.cache_client = rpyc.connect("localhost", self.cache_port, config={"allow_pickle": True})

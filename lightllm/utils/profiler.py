@@ -52,6 +52,9 @@ class ProcessProfiler:
             self._trace_dir = os.getenv("LIGHTLLM_TRACE_DIR", "./trace")
             os.makedirs(self._trace_dir, exist_ok=True)
         elif self.mode == "nvtx":
+            runtime: HardwareBackendRuntime = get_runtime()
+            if runtime.device_type != "cuda":
+                raise NotImplementedError(f"NVTX profiling is only supported on CUDA, got {runtime.device_type!r}.")
             self._nvtx_toplevel_mark = "LIGHTLLM_PROFILE"
         else:
             raise ValueError("invalid profiler mode")

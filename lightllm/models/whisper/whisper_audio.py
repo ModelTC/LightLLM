@@ -91,22 +91,19 @@ class WhisperAudioModel:
         else:
             self.data_type = torch.float16
 
-    def cuda(self):
-        device: torch.device = get_device()
-        self.audio = self.audio.to(device=device)
-        for k, v in self.projector_weights.items():
-            self.projector_weights[k] = v.to(device=device)
-        self.device = device
-        return self
-
     def load_model(self, weight_dir, config):
         self.audio_processor = WhisperProcessor.from_pretrained(weight_dir)
         from lightllm.models.whisper.modeling_whisper import WhisperEncoder, WhisperConfig
 
         self.audio = WhisperEncoder(WhisperConfig(**config["audio_config"])).to(self.data_type)
-        self.device = torch.device("cpu")
         self.projector_weights = {}
         self.load_weight(weight_dir)
+
+        target_device: torch.device = get_device()
+        self.device = target_device
+        self.audio = self.audio.to(device=target_device)
+        for k, v in self.projector_weights.items():
+            self.projector_weights[k] = v.to(device=target_device)
 
     def load_weight(self, weight_dir):
         weight_path = os.path.join(weight_dir, "model.safetensors.index.json")

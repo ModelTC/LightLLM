@@ -76,3 +76,13 @@ def test_tensor_to_no_ref_tensor_releases_origin_storage_and_works_in_cuda_graph
         del out
     graph.replay()
     assert torch.allclose(out_view, inp * 2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("unindexed_device", ["cuda", torch.device("cuda")])
+def test_ptr_to_tensor_accepts_unindexed_accelerator_device(unindexed_device: str | torch.device) -> None:
+    base = torch.arange(16, dtype=torch.uint8, device="cuda:0")
+    raw = ptr_to_tensor(device_ptr=base.data_ptr(), nbytes=base.numel(), device=unindexed_device)
+    assert raw.device == base.device
+    assert raw.data_ptr() == base.data_ptr()
+    assert torch.equal(raw, base)

@@ -22,8 +22,8 @@ def ptr_to_tensor(device_ptr: int, nbytes: int, device: Optional[DeviceLike] = N
         形状为 ``(nbytes,)``、``dtype=torch.uint8`` 且不持有原内存所有权的张量。
     """
     resolved_device: torch.device = get_device(device=device)
-    storage: torch.UntypedStorage = torch._C._construct_storage_from_data_pointer(device_ptr, resolved_device, nbytes)
     out: torch.Tensor = torch.empty(0, dtype=torch.uint8, device=resolved_device)
+    storage: torch.UntypedStorage = torch._C._construct_storage_from_data_pointer(device_ptr, out.device, nbytes)
     return out.set_(source=storage)
 
 

@@ -116,6 +116,7 @@ def test_dp_backend_builds_dedicated_global_nccl_group(monkeypatch):
 
     monkeypatch.setattr(lightspec_planner_impl, "get_global_world_size", lambda: 4)
     monkeypatch.setattr(lightspec_planner_impl.dist, "new_group", new_group)
+    monkeypatch.setattr(lightspec_planner_impl.get_runtime(), "target_device", lambda device=None: torch.device("cpu"))
     monkeypatch.setattr(lightspec_planner_impl.torch, "zeros", zeros_without_cuda)
     monkeypatch.setattr(lightspec_planner_impl.torch.cuda, "Stream", lambda: created_stream)
 
@@ -185,6 +186,7 @@ def test_dp_backend_overlap_decode_reuses_common_lightspec_group(monkeypatch):
 
     monkeypatch.setattr(lightspec_planner_impl, "get_global_world_size", lambda: 2)
     monkeypatch.setattr(lightspec_planner_impl.dist, "new_group", lambda **kwargs: created_group)
+    monkeypatch.setattr(lightspec_planner_impl.get_runtime(), "target_device", lambda device=None: torch.device("cpu"))
     monkeypatch.setattr(
         lightspec_planner_impl.torch,
         "zeros",

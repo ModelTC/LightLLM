@@ -130,8 +130,6 @@ class VisualModelRpcServer(rpyc.Service):
             self.model.load_model(weight_dir)
             if isinstance(self.model, torch.nn.Module):
                 self.model = self.model.to(get_device())
-            else:
-                self.model = self.model.cuda()
             self._hold_vision_peak_vram()
             if not self.is_visual_only_mode:
                 self.cache_client = rpyc.connect("localhost", self.cache_port, config={"allow_pickle": True})
