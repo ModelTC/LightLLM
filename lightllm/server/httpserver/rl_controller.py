@@ -212,8 +212,12 @@ class HttpRlController:
             return True, ""
 
         await self._generation_gate.abort_pending_requests((request_id,))
-        await self.manager.abort(request_id)
-        return await self._wait_for_abort_released(request_ids=(request_id,))
+        aborted = await self.manager.abort(request_id)
+        # A request can pass the gate before it appears in the running map.
+        return await self._wait_for_abort_released(
+            request_ids=(request_id,),
+            abort_when_running_request_ids=() if aborted else (request_id,),
+        )
 
     async def pause_generation(self):
         """Pause future generations and drain only the requests already present."""
