@@ -1,3 +1,4 @@
+import inspect
 import torch.distributed as dist
 import os
 import torch
@@ -349,19 +350,46 @@ def init_custom_process_group(
 
     # NOTE: The pg_options parameter was renamed into backend_options in PyTorch 2.6.0
     # https://github.com/pytorch/pytorch/commit/a0c7029a75628cd5fa8df83c0de0ea98ee7fd844
-    # We need to determine the appropriate parameter name based on PyTorch version
-    pg_options_param_name = "backend_options" if str(torch.__version__) >= "2.6" else "pg_options"
-    pg, _ = _new_process_group_helper(
-        world_size,
-        rank,
-        [],
-        backend,
-        store,
-        group_name=group_name,
-        **{pg_options_param_name: pg_options},
-        timeout=timeout,
-        device_id=device_id,
-    )
+    # Omit the optional argument when pg_options is None; otherwise match the actual helper signature.
+    if pg_options is None:
+        pg, _ = _new_process_group_helper(
+            world_size,
+            rank,
+            [],
+            backend,
+            store,
+            group_name=group_name,
+            timeout=timeout,
+            device_id=device_id,
+        )
+    else:
+        helper_params = inspect.signature(_new_process_group_helper).parameters
+        if "backend_options" in helper_params:
+            pg, _ = _new_process_group_helper(
+                world_size,
+                rank,
+                [],
+                backend,
+                store,
+                group_name=group_name,
+                backend_options=pg_options,
+                timeout=timeout,
+                device_id=device_id,
+            )
+        elif "pg_options" in helper_params:
+            pg, _ = _new_process_group_helper(
+                world_size,
+                rank,
+                [],
+                backend,
+                store,
+                group_name=group_name,
+                pg_options=pg_options,
+                timeout=timeout,
+                device_id=device_id,
+            )
+        else:
+            raise TypeError("_new_process_group_helper accepts neither 'backend_options' nor 'pg_options'.")
 
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
 

@@ -1,6 +1,6 @@
 import os
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 import uuid
 from easydict import EasyDict
 from functools import lru_cache
@@ -57,6 +57,16 @@ def get_env_hardware_platform() -> str:
     """
     platform_name: str = os.getenv("LIGHTLLM_HARDWARE_PLATFORM", "cuda").strip().lower()
     return platform_name or "cuda"
+
+
+def get_env_nccl_so_path() -> Optional[str]:
+    """读取外部显式指定的集合通信动态库路径（环境变量 ``LIGHTLLM_NCCL_SO_PATH``，默认 ``None``）。
+
+    作用：在默认自动发现前优先加载指定路径的通信库（如 ``libmccl.so`` / ``libnccl.so.2``）。
+    约束：空白字符串视为未设置并返回 ``None``；每次调用直接读取当前进程环境变量，便于启动前覆盖。
+    """
+    so_path: str = os.getenv("LIGHTLLM_NCCL_SO_PATH", "").strip()
+    return so_path or None
 
 
 @lru_cache(maxsize=None)

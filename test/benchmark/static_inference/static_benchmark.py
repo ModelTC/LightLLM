@@ -5,6 +5,7 @@ chunked prefill, decode, and MTP decode cases.
 """
 
 import argparse
+import contextlib
 import copy
 import math
 import os
@@ -15,7 +16,7 @@ import traceback
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Iterator, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -34,7 +35,13 @@ from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from lightllm.utils.config_utils import auto_set_fused_shared_experts, get_dtype, get_vocab_size
 from lightllm.utils.dist_utils import init_distributed_env
-from lightllm.utils.envs_utils import set_env_hardware_platform, set_env_start_args
+from lightllm.utils.envs_utils import (
+    get_unique_server_name,
+    set_env_hardware_platform,
+    set_env_start_args,
+    set_unique_server_name,
+)
+from lightllm.utils.service_shm_cleanup import ServiceShmCleanup
 
 
 DEFAULT_BATCH_SIZES = [2, 8, 16, 32, 64, 128]
@@ -1500,74 +1507,109 @@ def run_benchmark(args: SimpleNamespace, cases: Sequence[BenchmarkCase]) -> List
     if args.node_rank < 0 or args.node_rank >= args.nnodes:
         raise ValueError(f"--node_rank must be in [0, {args.nnodes}), got {args.node_rank}")
 
-    ctx = mp.get_context("spawn")
-    ans_queue = ctx.Queue()
-    workers = []
-    node_world_size = args.tp // args.nnodes
-    rank_start = args.node_rank * node_world_size
-    rank_end = rank_start + node_world_size
-    case_dicts = [asdict(case) for case in cases]
-    args_dict = vars(args)
+    with _benchmark_service_name_scope(args):
+        ctx = mp.get_context("spawn")
+        ans_queue = ctx.Queue()
+        workers = []
+        node_world_size = args.tp // args.nnodes
+        rank_start = args.node_rank * node_world_size
+        rank_end = rank_start + node_world_size
+        case_dicts = [asdict(case) for case in cases]
+        args_dict = vars(args)
 
-    for rank_id in range(rank_start, rank_end):
-        proc = ctx.Process(target=run_worker, args=(args_dict, case_dicts, rank_id, ans_queue))
-        proc.start()
-        workers.append(proc)
-
-    messages = []
-    while len(messages) < len(workers):
+        messages = []
         try:
-            messages.append(ans_queue.get(timeout=5))
-            continue
-        except queue.Empty:
-            if all(not proc.is_alive() for proc in workers):
-                break
+            for rank_id in range(rank_start, rank_end):
+                proc = ctx.Process(target=run_worker, args=(args_dict, case_dicts, rank_id, ans_queue))
+                proc.start()
+                workers.append(proc)
 
-    for proc in workers:
-        proc.join()
+            while len(messages) < len(workers):
+                try:
+                    messages.append(ans_queue.get(timeout=5))
+                    continue
+                except queue.Empty:
+                    if all(not proc.is_alive() for proc in workers):
+                        break
 
-    failed = [message for message in messages if not message.get("ok")]
-    reported_ranks = {int(message["rank"]) for message in messages if "rank" in message}
-    failed.extend(
-        {
-            "ok": False,
-            "rank": rank_start + index,
-            "traceback": f"worker exited with code {proc.exitcode}",
-        }
-        for index, proc in enumerate(workers)
-        if proc.exitcode not in (0, None)
-    )
-    failed.extend(
-        {
-            "ok": False,
-            "rank": rank_start + index,
-            "traceback": "worker did not report a result",
-        }
-        for index, proc in enumerate(workers)
-        if rank_start + index not in reported_ranks and proc.exitcode in (0, None)
-    )
-    if failed:
-        for item in failed:
-            print(
-                f"rank {item.get('rank')} failed:\n{item.get('traceback')}",
-                file=sys.stderr,
-            )
-        raise RuntimeError(f"{len(failed)} worker(s) failed")
+            for proc in workers:
+                proc.join()
+        finally:
+            for proc in workers:
+                if proc.is_alive():
+                    proc.terminate()
+            for proc in workers:
+                proc.join(timeout=10)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
 
-    if args.node_rank != 0:
-        return []
+        failed = [message for message in messages if not message.get("ok")]
+        reported_ranks = {int(message["rank"]) for message in messages if "rank" in message}
+        failed.extend(
+            {
+                "ok": False,
+                "rank": rank_start + index,
+                "traceback": f"worker exited with code {proc.exitcode}",
+            }
+            for index, proc in enumerate(workers)
+            if proc.exitcode not in (0, None)
+        )
+        failed.extend(
+            {
+                "ok": False,
+                "rank": rank_start + index,
+                "traceback": "worker did not report a result",
+            }
+            for index, proc in enumerate(workers)
+            if rank_start + index not in reported_ranks and proc.exitcode in (0, None)
+        )
+        if failed:
+            for item in failed:
+                print(
+                    f"rank {item.get('rank')} failed:\n{item.get('traceback')}",
+                    file=sys.stderr,
+                )
+            raise RuntimeError(f"{len(failed)} worker(s) failed")
 
-    all_rank_messages = next(
-        (message["all_rank_messages"] for message in messages if "all_rank_messages" in message),
-        None,
-    )
-    if all_rank_messages is None:
-        raise RuntimeError("global rank 0 did not report aggregated rank results")
+        if args.node_rank != 0:
+            return []
 
-    results = aggregate_rank_results(args, all_rank_messages)
-    result_objs = [BenchmarkResult(**result) for result in results]
-    print_results_table(result_objs)
-    return results
+        all_rank_messages = next(
+            (message["all_rank_messages"] for message in messages if "all_rank_messages" in message),
+            None,
+        )
+        if all_rank_messages is None:
+            raise RuntimeError("global rank 0 did not report aggregated rank results")
+
+        results = aggregate_rank_results(args, all_rank_messages)
+        result_objs = [BenchmarkResult(**result) for result in results]
+        print_results_table(result_objs)
+        return results
+
+
+@contextlib.contextmanager
+def _benchmark_service_name_scope(args: SimpleNamespace) -> Iterator[str]:
+    """确保离线 benchmark worker 继承有效共享内存服务标识，退出后仅回收本次自建资源。"""
+    prev_value: Optional[str] = os.environ.get("LIGHTLLM_UNIQUE_SERVICE_NAME_ID")
+    if prev_value:
+        yield prev_value
+        return
+
+    set_unique_server_name(args)
+    get_unique_server_name.cache_clear()
+    owned_service_name: str = os.environ["LIGHTLLM_UNIQUE_SERVICE_NAME_ID"]
+    try:
+        yield owned_service_name
+    finally:
+        try:
+            ServiceShmCleanup(owned_service_name).cleanup_service_resources()
+        finally:
+            if prev_value is not None:
+                os.environ["LIGHTLLM_UNIQUE_SERVICE_NAME_ID"] = prev_value
+            else:
+                os.environ.pop("LIGHTLLM_UNIQUE_SERVICE_NAME_ID", None)
+            get_unique_server_name.cache_clear()
 
 
 def add_static_benchmark_args(parser: argparse.ArgumentParser):

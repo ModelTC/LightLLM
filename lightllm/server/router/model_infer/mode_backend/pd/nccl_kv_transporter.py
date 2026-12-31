@@ -12,8 +12,7 @@ from torch import Tensor
 from rpyc.utils.classic import obtain
 from rpyc.utils.server import ThreadedServer
 
-from lightllm.distributed.pynccl import PyNcclCommunicator, StatelessP2PProcessGroup
-from lightllm.distributed.pynccl_wrapper import NCCLLibrary
+from lightllm.distributed.pynccl import PyNcclCommunicator, StatelessP2PProcessGroup, get_collective_library_cls
 from lightllm.platform import DeviceEvent, DeviceStream, HardwareBackendRuntime, get_runtime
 from lightllm.server.pd_io_struct import PDChunckedTransTask, PDAgentMetadata
 from lightllm.utils.envs_utils import get_env_start_args
@@ -65,8 +64,9 @@ class NcclKVTransporter:
         assert set(self.pd_page_kind_payload_bytes) <= {"kv", "att_state"} and self.pd_page_kind_payload_bytes
         assert all(0 < size <= page_bytes for size in self.pd_page_kind_payload_bytes.values())
 
-        # 启动时加载并缓存 NCCL，缺库或缺符号时直接中止初始化，避免首个传输任务才报错。
-        NCCLLibrary()
+        # 启动时加载并缓存通信库，缺库或缺符号时直接中止初始化，避免首个传输任务才报错。
+        collective_lib_cls = get_collective_library_cls()
+        collective_lib_cls()
         self.host_ip = host_ip or get_hostname_ip()
         assert self.host_ip is not None, "can not get host ip for NcclKVTransporter"
 
