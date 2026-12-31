@@ -503,7 +503,10 @@ class InferSamplingParams:
         vocab_size: int,
     ) -> None:
         self.shm_param = shm_req.sample_params
-        self.disable_prompt_cache = self.shm_param.disable_prompt_cache
+        # 需要 prompt logprobs 的请求不复用 GPU 前缀缓存（radix / hybrid，DP fetch 也按匹配长度跟随）：
+        # 命中的位置不会重新计算，而 top-k 捕获槽位只由自身 prompt_logprobs>0 的请求写入，
+        # 复用后会读到未写入或其他请求的数据。CPU cache 加载侧已有同样的跳过逻辑。
+        self.disable_prompt_cache = self.shm_param.disable_prompt_cache or self.shm_param.prompt_logprobs >= 0
         if self.shm_param.top_k == -1:
             self.shm_param.top_k = vocab_size
 
