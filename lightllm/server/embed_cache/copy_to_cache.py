@@ -2,7 +2,6 @@ import torch
 
 import triton
 import triton.language as tl
-from typing import Optional
 
 
 @triton.jit
@@ -15,6 +14,7 @@ def _offload_embed_tensor_to_cache(
     cpu_stride0,
     cpu_stride1,
     cpu_stride2,
+    cache_token_num,
     start_index_in_cache,
     source_layer_num: tl.constexpr,
     cache_layer_num: tl.constexpr,
@@ -23,6 +23,15 @@ def _offload_embed_tensor_to_cache(
 ):
     token_index = tl.program_id(0).to(tl.int64)
     dest_index = (start_index_in_cache + token_index).to(tl.int64)
+    if (dest_index < 0) or (dest_index >= cache_token_num):
+        return
+
+    g_s0 = tl.cast(gpu_stride0, tl.int64)
+    g_s1 = tl.cast(gpu_stride1, tl.int64)
+    g_s2 = tl.cast(gpu_stride2, tl.int64)
+    c_s0 = tl.cast(cpu_stride0, tl.int64)
+    c_s1 = tl.cast(cpu_stride1, tl.int64)
+    c_s2 = tl.cast(cpu_stride2, tl.int64)
 
     # Qwen3-VL/Omni 的 embed cache 为 [token, layer, H]，layer=4：
     # cache[:, 0, :] 为主 embedding，cache[:, 1:4, :] 为 vision deepstack。
@@ -34,15 +43,15 @@ def _offload_embed_tensor_to_cache(
     for layer_index in range(cache_layer_num):
         layer_mask = layer_index < source_layer_num
         for block_index in range(tl.cdiv(hidden_size, BLOCK)):
-            off = block_index * BLOCK + tl.arange(0, BLOCK)
+            off = (block_index * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
             mask = off < hidden_size
             gpu_data = tl.load(
-                embed_tensor_ptr + token_index * gpu_stride0 + layer_index * gpu_stride1 + off * gpu_stride2,
+                embed_tensor_ptr + token_index * g_s0 + layer_index * g_s1 + off * g_s2,
                 mask=mask & layer_mask,
                 other=0.0,
             )
             tl.store(
-                cache_tensor_ptr + dest_index * cpu_stride0 + layer_index * cpu_stride1 + off * cpu_stride2,
+                cache_tensor_ptr + dest_index * c_s0 + layer_index * c_s1 + off * c_s2,
                 gpu_data,
                 mask=mask,
             )
@@ -56,10 +65,33 @@ def offload_embed_tensor_to_cache(
     cache_tensor: torch.Tensor,
     start_index_in_cache: int,
 ):
-    if len(embed_tensor.shape) == 2:
-        embed_tensor = embed_tensor.reshape(embed_tensor.shape[0], 1, embed_tensor.shape[1])
+    assert embed_tensor.ndim in (
+        2,
+        3,
+    ), f"embed_tensor must be 2D or 3D, got {embed_tensor.shape}"
+    assert cache_tensor.ndim in (
+        2,
+        3,
+    ), f"cache_tensor must be 2D or 3D, got {cache_tensor.shape}"
+    if embed_tensor.ndim == 2:
+        embed_tensor = embed_tensor.unsqueeze(1)
+    if cache_tensor.ndim == 2:
+        cache_tensor = cache_tensor.unsqueeze(1)
 
     token_num = embed_tensor.shape[0]
+    assert 0 <= start_index_in_cache and start_index_in_cache + token_num <= cache_tensor.shape[0], (
+        f"start_index_in_cache ({start_index_in_cache}) + token_num ({token_num}) "
+        f"out of range for cache rows ({cache_tensor.shape[0]})"
+    )
+    assert (
+        embed_tensor.shape[2] == cache_tensor.shape[2]
+    ), f"embed hidden_size ({embed_tensor.shape[2]}) != cache hidden_size ({cache_tensor.shape[2]})"
+    assert (
+        embed_tensor.shape[1] <= cache_tensor.shape[1]
+    ), f"embed layers ({embed_tensor.shape[1]}) > cache layers ({cache_tensor.shape[1]})"
+    if embed_tensor.numel() == 0 or cache_tensor.numel() == 0:
+        return
+
     grid = (token_num,)
 
     _offload_embed_tensor_to_cache[grid](
@@ -71,6 +103,7 @@ def offload_embed_tensor_to_cache(
         cpu_stride0=cache_tensor.stride(0),
         cpu_stride1=cache_tensor.stride(1),
         cpu_stride2=cache_tensor.stride(2),
+        cache_token_num=cache_tensor.shape[0],
         start_index_in_cache=start_index_in_cache,
         # 音频 source=1、vision+deepstack cache=4；kernel 将多出的层写 0。
         source_layer_num=embed_tensor.shape[1],
