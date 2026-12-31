@@ -49,6 +49,7 @@ def rms_norm(
     """Rms norm."""
 
     assert hidden_states.is_contiguous(), "hidden_states must be contiguous"
+    assert weight.is_contiguous(), "weight must be contiguous"
 
     origin_shape = hidden_states.shape
     hidden_dim = weight.shape[0]
