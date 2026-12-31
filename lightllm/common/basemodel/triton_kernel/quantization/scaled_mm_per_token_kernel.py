@@ -42,6 +42,8 @@ def _scaled_mm_per_token(
     stride_bn,
     stride_cm,
     stride_cn,
+    stride_ascale,
+    stride_bscale,
     USE_TMA: tl.constexpr,
     B_IS_TRANS: tl.constexpr,
     B_SCALE_IS_TENSOR: tl.constexpr,
@@ -76,12 +78,12 @@ def _scaled_mm_per_token(
         a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
         b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    Ascale_ptrs = Ascale + offs_am
+    Ascale_ptrs = Ascale + offs_am.to(tl.int64) * stride_ascale
     a_s = tl.load(Ascale_ptrs)
     if B_SCALE_IS_TENSOR:
         b_s = tl.load(Bscale)
     else:
-        b_s = tl.load(Bscale + offs_bn)
+        b_s = tl.load(Bscale + offs_bn.to(tl.int64) * stride_bscale)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_DTYPE)
 
@@ -191,10 +193,24 @@ def scaled_mm_per_token(
         torch.Tensor: out.
     """
     assert A.is_contiguous()
+    assert A.dim() == 2 and B.dim() == 2 and out.dim() == 2
     B_is_trans = not B.is_contiguous() and B.stride(0) == 1
 
     M, K = A.shape
-    _, N = B.shape
+    K_b, N = B.shape
+    assert K_b == K, f"Incompatible K dimension: A={A.shape}, B={B.shape}"
+    assert out.shape == (M, N), f"out shape {out.shape} must match {(M, N)}"
+    assert Ascale.numel() == M, f"Ascale numel {Ascale.numel()} must equal M={M}"
+    assert Bscale.numel() in (1, N), f"Bscale numel {Bscale.numel()} must be 1 or N={N}"
+
+    if M == 0 or N == 0:
+        return out
+    if K == 0:
+        out.zero_()
+        return out
+
+    Ascale_1d = Ascale.reshape(-1)
+    Bscale_1d = Bscale.reshape(-1)
     if not run_config:
         run_config = {
             "BLOCK_M": 64,
@@ -257,8 +273,8 @@ def scaled_mm_per_token(
         B_desc=B_desc,
         out=out,
         out_desc=out_desc,
-        Ascale=Ascale,
-        Bscale=Bscale,
+        Ascale=Ascale_1d,
+        Bscale=Bscale_1d,
         M=M,
         N=N,
         K=K,
@@ -268,6 +284,8 @@ def scaled_mm_per_token(
         stride_bn=B.stride(1),
         stride_cm=out.stride(0),
         stride_cn=out.stride(1),
+        stride_ascale=Ascale_1d.stride(0),
+        stride_bscale=Bscale_1d.stride(0),
         USE_TMA=support_tma,
         B_IS_TRANS=B_is_trans,
         B_SCALE_IS_TENSOR=B_SCALE_IS_TENSOR,
@@ -296,11 +314,11 @@ if __name__ == "__main__":
     # 测试多个不同的 M 值
     M_list = [1, 2, 4, 8, 16, 32, 48]
 
-    print(f"{'='*80}")
+    print(f"{'=' * 80}")
     print(f"Starting Autotune for Scaled MM (N={N}, K={K})")
     print(f"M values to test: {M_list}")
     print(f"Total configs per M: {len(get_test_configs())}")
-    print(f"{'='*80}\n")
+    print(f"{'=' * 80}\n")
 
     # 准备权重矩阵 B（所有测试共享）
     B = torch.randn((N, K), dtype=output_dtype).cuda().to(torch.float8_e4m3fn).transpose(0, 1)  # [K, N]
@@ -376,9 +394,9 @@ if __name__ == "__main__":
     from sgl_kernel import fp8_scaled_mm
 
     for M in M_list:
-        print(f"\n{'='*80}")
+        print(f"\n{'=' * 80}")
         print(f"Benchmarking M={M}")
-        print(f"{'='*80}")
+        print(f"{'=' * 80}")
 
         A = test_data[M]["A"]
         Ascale = test_data[M]["Ascale"]
@@ -414,8 +432,8 @@ if __name__ == "__main__":
         ms_ours = triton.testing.do_bench_cudagraph(fn_ours, rep=100)
 
         print(f"[M={M}] BF16:       {ms_bf16:.3f} ms")
-        print(f"[M={M}] SGL FP8:    {ms_sgl:.3f} ms ({ms_bf16/ms_sgl:.2f}x)")
-        print(f"[M={M}] Our FP8:    {ms_ours:.3f} ms ({ms_bf16/ms_ours:.2f}x)")
+        print(f"[M={M}] SGL FP8:    {ms_sgl:.3f} ms ({ms_bf16 / ms_sgl:.2f}x)")
+        print(f"[M={M}] Our FP8:    {ms_ours:.3f} ms ({ms_bf16 / ms_ours:.2f}x)")
 
         results.append(
             {
@@ -428,17 +446,17 @@ if __name__ == "__main__":
         )
 
     # 打印汇总结果
-    print(f"\n{'='*80}")
+    print(f"\n{'=' * 80}")
     print("SUMMARY - Performance Comparison")
-    print(f"{'='*80}")
+    print(f"{'=' * 80}")
     print(f"{'M':<8} {'BF16(ms)':<12} {'SGL(ms)':<12} {'Our(ms)':<12} {'vs BF16':<10} {'vs SGL':<10}")
-    print(f"{'-'*80}")
+    print(f"{'-' * 80}")
     for r in results:
-        vs_bf16 = f"{r['bf16_ms']/r['ours_ms']:.2f}x"
-        vs_sgl = f"{r['sgl_ms']/r['ours_ms']:.2f}x"
+        vs_bf16 = f"{r['bf16_ms'] / r['ours_ms']:.2f}x"
+        vs_sgl = f"{r['sgl_ms'] / r['ours_ms']:.2f}x"
         emoji = "🎉" if r["ours_ms"] < r["sgl_ms"] else ""
         print(
             f"{r['M']:<8} {r['bf16_ms']:<12.3f} {r['sgl_ms']:<12.3f}"
             f"{r['ours_ms']:<12.3f} {vs_bf16:<10} {vs_sgl:<10} {emoji}"
         )
-    print(f"{'='*80}")
+    print(f"{'=' * 80}")
