@@ -43,6 +43,17 @@ class ChunkedPrefillQueue(BaseQueue):
         else:
             return False
 
+    @staticmethod
+    def _estimate_peak_token_num(cache_len_list):
+        if not cache_len_list:
+            return 0
+        cache_len_list.sort(key=lambda x: -x[1])
+        left_out_len_array = np.array([e[1] for e in cache_len_list])
+        has_run_len_array = np.array([e[0] for e in cache_len_list])
+        cum_run_len_array = np.cumsum(has_run_len_array)
+        size_array = np.arange(1, len(cache_len_list) + 1, 1)
+        return int((left_out_len_array * size_array + cum_run_len_array).max())
+
     # @calculate_time(show=True, min_cost_ms=10)
     def generate_new_batch(self, current_batch: Batch):
         # 即使调度容量已满，也要先清理 abort 请求，避免继续占用共享请求槽位。
@@ -58,22 +69,54 @@ class ChunkedPrefillQueue(BaseQueue):
         is_busy = self.is_busy()
 
         self._init_cache_list(current_batch, is_busy)
-        can_run_list = []
-        consumed_req_count = 0
-
         waiting_queue = self.waiting_req_list
+        can_admit_count = min(len(waiting_queue), self.running_max_req_size - exist_req_num)
+        initial_cache_len_list = self.cache_len_list
+        first_candidate = waiting_queue[0].get_tuple_tokens(is_busy, self.router.router_statics.ema_req_out_len)
+        first_cache = initial_cache_len_list + [first_candidate]
+        need_max_token_num = self._estimate_peak_token_num(first_cache)
+        if need_max_token_num >= self.max_total_tokens:
+            consumed_req_count = 0
+            self.cache_len_list = first_cache
+        else:
+            candidate_tuples = [first_candidate] + [
+                req.get_tuple_tokens(is_busy, self.router.router_statics.ema_req_out_len)
+                for req in waiting_queue[1:can_admit_count]
+            ]
 
-        for req in waiting_queue:
-            ok_insert = self._can_add_new_req(req, is_busy)
-            if ok_insert:
-                consumed_req_count += 1
-                can_run_list.append(req)
+            # Adding a request cannot lower any existing row's peak requirement:
+            # earlier rows only gain its has-run length, while later rows also gain
+            # one output-length unit. The feasible waiting-queue prefix is therefore
+            # monotonic and can be found without recomputing every intermediate prefix.
+            all_candidates = initial_cache_len_list + candidate_tuples
+            need_max_token_num = self._estimate_peak_token_num(all_candidates)
+            if need_max_token_num < self.max_total_tokens:
+                consumed_req_count = can_admit_count
+                self.cache_len_list = all_candidates
             else:
-                break
+                low = 1
+                high = can_admit_count - 1
+                while low < high:
+                    mid = (low + high + 1) // 2
+                    candidate_cache = initial_cache_len_list + candidate_tuples[:mid]
+                    if self._estimate_peak_token_num(candidate_cache) < self.max_total_tokens:
+                        low = mid
+                    else:
+                        high = mid - 1
+                consumed_req_count = low
+                self.cache_len_list = initial_cache_len_list + candidate_tuples[:consumed_req_count]
+                need_max_token_num = self._estimate_peak_token_num(self.cache_len_list)
+
+        can_run_list = waiting_queue[:consumed_req_count]
         new_batch = None
-        if len(can_run_list) != 0:
+        if can_run_list:
+            self.router.shared_token_load.set_estimated_peak_token_count(need_max_token_num, self.dp_index)
+            self.router.shared_token_load.set_dynamic_max_load(
+                need_max_token_num / self.max_total_tokens,
+                self.dp_index,
+            )
             new_batch = Batch(uuid.uuid4().int, can_run_list, dp_size_in_node=self.dp_size_in_node)
-        self.waiting_req_list = self.waiting_req_list[consumed_req_count:]
+        self.waiting_req_list = waiting_queue[consumed_req_count:]
         return new_batch
 
     def _calcu_batch_token_load_batch_not_none(self, current_batch: Batch):
