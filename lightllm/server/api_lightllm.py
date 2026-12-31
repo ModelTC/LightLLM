@@ -124,8 +124,10 @@ async def lightllm_generate_stream(request: Request, httpserver_manager: HttpSer
     request_dict = await request.json()
     prompt = request_dict.pop("inputs")
     sample_params_dict = request_dict["parameters"]
-    _ = sample_params_dict.pop("return_details", False)
-    _ = sample_params_dict.pop("return_routed_experts", None)
+    return_details = sample_params_dict.pop("return_details", False)
+    return_routed_experts = sample_params_dict.pop(
+        "return_routed_experts", httpserver_manager.args.enable_return_routed_experts
+    )
     sampling_params = SamplingParams()
     sampling_params.init(tokenizer=httpserver_manager.tokenizer, **sample_params_dict)
     if sampling_params.best_of != 1:
@@ -145,9 +147,11 @@ async def lightllm_generate_stream(request: Request, httpserver_manager: HttpSer
     async def stream_results() -> AsyncGenerator[bytes, None]:
         # input_usage 只会在第一个metadata中出现，所以需要保存下来
         input_usage = None
+        generated_tokens = 0
         async for _, request_output, metadata, finish_status in results_generator:
             if input_usage is None:
                 input_usage = metadata.get("input_usage", None)
+            generated_tokens += 1
 
             ret = {
                 "token": {
@@ -168,6 +172,15 @@ async def lightllm_generate_stream(request: Request, httpserver_manager: HttpSer
             if "prompt_logprobs" in metadata:
                 ret["prompt_logprobs"] = metadata["prompt_logprobs"]
                 ret["prompt_token_ids"] = metadata.get("prompt_token_ids")
+            if ret["finished"]:
+                if return_details:
+                    ret["details"] = {
+                        "generated_tokens": generated_tokens,
+                        "finish_reason": finish_status.get_finish_reason(),
+                        "prompt_tokens": metadata.get("prompt_tokens", 0),
+                    }
+                if return_routed_experts and metadata.get("routed_experts") is not None:
+                    ret["routed_experts"] = metadata["routed_experts"]
 
             yield ("data:" + json.dumps(ret, ensure_ascii=False) + "\n\n").encode("utf-8")
 
