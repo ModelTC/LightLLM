@@ -1,7 +1,7 @@
 import asyncio
 import pickle
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
@@ -119,7 +119,7 @@ def test_oversized_grammar_compiled_once_per_http_request(compiler, monkeypatch,
 
     with patch.object(compiler, "_compile", wraps=compiler._compile) as compile_grammar:
         asyncio.run(run())
-        compile_grammar.assert_called_once_with("grammar", "json")
+        compile_grammar.assert_called_once_with("grammar", "json", ANY)
     assert not compiler.metadata_store._resident
     for req in reqs:
         req.set_compiled_grammar.assert_called_once()
@@ -169,7 +169,7 @@ def test_http_publishes_grammar_for_all_choices_before_forwarding(compiler, mode
             params = pickle.loads(pickle.dumps(SamplingParams.from_buffer_copy(params)))
             outputs = [result async for result in manager.generate("prompt", params, _multimodal_params(), None)]
             assert len(outputs) == 2
-            compile_grammar.assert_called_once_with("regex", "ab")
+            compile_grammar.assert_called_once_with("regex", "ab", ANY)
         manager.transfer_to_next_module_or_node.assert_awaited_once()
         assert not hasattr(params, "compiled_grammar")
 
