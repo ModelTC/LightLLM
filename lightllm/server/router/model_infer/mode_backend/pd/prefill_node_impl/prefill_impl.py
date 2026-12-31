@@ -3,6 +3,7 @@ import torch
 import torch.multiprocessing as mp
 from typing import List
 from lightllm.distributed.communication_op import broadcast
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.server.router.model_infer.infer_batch import InferReq
 from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask
 from lightllm.utils.device_utils import kv_trans_use_p2p
@@ -24,8 +25,9 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
     def init_custom(self):
         assert kv_trans_use_p2p()
         if self.dp_world_size > 1:
-            self._pd_decode_kv_ready_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
-            self._pd_decode_kv_ready_group = create_new_group_for_current_dp("nccl")
+            runtime: HardwareBackendRuntime = get_runtime()
+            self._pd_decode_kv_ready_tensor = torch.empty(1, dtype=torch.int32, device=runtime.target_device())
+            self._pd_decode_kv_ready_group = create_new_group_for_current_dp(runtime.dist_backend)
         return
 
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:

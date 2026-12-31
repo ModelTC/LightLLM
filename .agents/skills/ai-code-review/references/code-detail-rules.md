@@ -90,7 +90,7 @@ def build_batch(req_ids: list[int]) -> Batch:
 - **Scope.** Module-level definitions unless explicitly requested by the user.
 - **Checks**
   - Avoid mutable module state, global dictionaries, lists and singleton caches, along with global configuration constants and aliases for magic numbers.
-  - Pass configuration, thresholds, tile sizes and state explicitly or define them in a class, configuration object or local scope.
+  - Pass configuration, thresholds, tile sizes and state explicitly or define them in a class, configuration object or local scope. In particular, defaults that describe module behavior, data layout or resource budgets belong on the corresponding configuration class (such as `*Config` or `*AttConfig`) as defaulted fields validated at construction time—avoiding module-level constants while naturally allowing callers to override them.
   - Keep local values local. Reuse alone is insufficient reason to introduce an uppercase module constant or hidden mutable state.
   - Obtain explicit user agreement or instructions before adding a necessary module-level variable or constant.
   - **Verification and exemptions.** Scan added or modified module-level assignments (`Assign`/`AnnAssign`) file by file rather than skimming by eye. `logger`, `__all__`, and typing definitions (such as `TypeAlias`, `TypeVar`, and `ParamSpec`) are exempt.
@@ -101,10 +101,17 @@ def build_batch(req_ids: list[int]) -> Batch:
 ```python
 # Avoid introducing unrequested module-level constants or mutable caches.
 _DEFAULT_BLOCK_SIZE = 128
+DEFAULT_STAGED_BYTES = 64 * 1024 * 1024
 _TEMP_CACHE: dict[str, object] = {}
 
 
-# Use local scope or configuration or class attributes and pass values explicitly.
+# Put defaults on the corresponding config class or function parameters so callers can override them.
+@dataclass(frozen=True)
+class MyBackendConfig:
+    # Staging buffer size in bytes; callers may override per memory budget.
+    staged_bytes: int = 64 * 1024 * 1024
+
+
 def process_items(items: list[int], block_size: int = 128) -> None:
     ...
 ```
@@ -751,4 +758,64 @@ class AscendRuntime(HardwareBackendRuntime):
     # 与基类契约完全一致的简单覆写直接省略重复 docstring
     def empty_cache(self) -> None:
         torch.npu.empty_cache()
+```
+
+## D-21. Name multi-option switches after the dimension as an extensible mode parameter, not a concrete-scheme boolean
+
+- **Source.** Review-specific rule.
+- **Scope.** Naming and typing of added or modified function parameters, local variables and `@triton.jit` compile-time switches.
+- **Checks**
+  - **Distinguish binary predicates from extensible choice dimensions.** Reserve `bool` for genuinely binary on/off semantics. When a variable or parameter selects among multiple implementation, quantization or algorithm variants, do not name a `bool` after one specific variant (such as `nvfp4 = False` or `use_v2 = False`). Name it after the **abstract dimension** (such as `quant_mode`, `layout_mode` or `QUANT_MODE: tl.constexpr`) using self-describing literal or enum values (such as `"none"`, `"fp8"`, `"nvfp4"`).
+  - **Why.** With a concrete-scheme boolean, `False` hides what actually happens (another default scheme or no transformation at all, which misleads readers on inapplicable paths) and forces breaking signature changes once a third option is introduced. Dimension-named mode parameters keep every path explicit and extensible.
+  - **Reasonable boundary.** Inherently binary flags (such as `causal: bool`, `is_prefill: bool`, `has_sinks: bool` or `write: bool`) should stay `bool`.
+
+```python
+# Avoid naming a multi-option switch after one concrete variant; False is ambiguous and non-extensible.
+nvfp4 = False
+if need_quant:
+    nvfp4 = ...
+_pack_kernel[(n,)](..., NVFP4=nvfp4)
+
+
+# Prefer a dimension-named mode parameter whose values are self-describing and extensible.
+quant_mode = "none"
+if need_quant:
+    quant_mode = "nvfp4" if isinstance(state, NVFP4State) else "fp8"
+_pack_kernel[(n,)](..., QUANT_MODE=quant_mode)
+```
+
+## D-22. Avoid bare `*` keyword-only separators in function declarations
+
+- **Source.** Review-specific rule.
+- **Scope.** Newly added or modified function and method declarations in the diff (leave untouched legacy signatures alone).
+- **Checks**
+  - **Avoid bare `*,` in parameter lists.** Do not insert a standalone `*` separator (such as `def fn(a, b=0, *, c, d=1):` or `def fn(*, a, b):`) just to force keyword-only calls or to place a required parameter after optional defaulted ones. Such signatures hurt readability and look awkward.
+  - **Put required parameters first and rely on `D-02`.** Order all required parameters before optional parameters with default values. LightLLM already enforces named-argument calls (`param=value`) via `D-02` rather than relying on syntactic `*,` barriers.
+  - **Reasonable boundaries.**
+    - Keyword parameters that follow a genuine variadic `*args` (such as `def wrapper(*args, flag: bool = False):`) are standard Python syntax, not a bare `*` separator.
+    - Subclass overrides or callbacks that must match an untouched base-class, standard-library, or third-party signature already containing `*,` are exempt.
+    - Do not reorder parameters of existing public or cross-module APIs without checking callers; in automatic-edit mode, confirm with the user before changing public or external signatures.
+
+```python
+# Avoid: inserting a bare `*,` separator mid-signature (especially to put a required param after defaults).
+def create_gdn_state(
+    config: ConvSSMStateConfig,
+    request_capacity: int,
+    mtp_step: int = 0,
+    *,
+    device: str | torch.device,
+    ssm_state_mode: str = "native",
+) -> GDNState:
+    ...
+
+
+# Prefer: declare required parameters before optional defaults and rely on D-02 named arguments at call sites.
+def create_gdn_state(
+    config: ConvSSMStateConfig,
+    request_capacity: int,
+    device: str | torch.device,
+    mtp_step: int = 0,
+    ssm_state_mode: str = "native",
+) -> GDNState:
+    ...
 ```

@@ -5,6 +5,7 @@ from itertools import islice
 import numpy as np
 import torch
 
+from lightllm.platform import get_device
 from lightllm.common.basemodel.layer_weights.meta_weights.engram import prime_bucket_counts
 from lightllm.common.basemodel.triton_kernel.engram_hash import compute_engram_row_ids, restore_engram_history
 
@@ -48,11 +49,12 @@ class EngramHasher:
                 f"Engram tokenizer has {compressed_vocab_size} compressed IDs, "
                 f"checkpoint expects {expected_compressed_vocab_size}"
             )
-        self.token_id_to_compressed_id = torch.tensor(token_id_to_compressed_id, dtype=torch.int64, device="cuda")
+        device: torch.device = get_device()
+        self.token_id_to_compressed_id = torch.tensor(token_id_to_compressed_id, dtype=torch.int64, device=device)
         self.has_vision = config.get("vision_n_layers", 0) > 0
         self.compressed_pad_token_id = token_id_to_compressed_id[config["engram_pad_token_id"]]
         # One compressed token ID per physical KV slot on this rank, including the HOLD page.
-        self.compressed_token_ids_by_slot = torch.zeros(num_kv_token_slots, dtype=torch.int64, device="cuda")
+        self.compressed_token_ids_by_slot = torch.zeros(num_kv_token_slots, dtype=torch.int64, device=device)
         self.max_ngram_size = config["engram_max_ngram_size"]
         self.num_hash_heads = config["engram_n_heads"]
         bucket_counts_by_layer = []
@@ -72,9 +74,9 @@ class EngramHasher:
             bucket_counts_by_layer.append(layer_bucket_counts)
             # Each hash head owns a consecutive range of rows in the layer's embedding table.
             row_offsets_by_layer.append(np.cumsum([0, *layer_bucket_counts[:-1]]))
-        self.head_bucket_counts = torch.tensor(bucket_counts_by_layer, device="cuda")
-        self.head_row_offsets = torch.tensor(np.asarray(row_offsets_by_layer), device="cuda")
-        self.hash_multipliers = torch.tensor(np.asarray(hash_multipliers_by_layer), device="cuda")
+        self.head_bucket_counts = torch.tensor(bucket_counts_by_layer, device=device)
+        self.head_row_offsets = torch.tensor(np.asarray(row_offsets_by_layer), device=device)
+        self.hash_multipliers = torch.tensor(np.asarray(hash_multipliers_by_layer), device=device)
 
     def restore_token_history(self, history_rows: list[tuple[int, int, int]], request_to_kv_slots: torch.Tensor):
         restore_engram_history(

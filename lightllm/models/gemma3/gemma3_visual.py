@@ -7,6 +7,7 @@ from PIL import Image
 from typing import List, Union
 from safetensors import safe_open
 from io import BytesIO
+from lightllm.platform import get_device
 from lightllm.server.multimodal_params import MultimodalParams, ImageItem
 from lightllm.server.embed_cache.utils import read_shm, get_shm_name_data
 from lightllm.utils.log_utils import init_logger
@@ -35,10 +36,15 @@ class Gemma3VisionModel:
         self.avg_pool = nn.AvgPool2d(kernel_size=self.kernel_size, stride=self.kernel_size)
 
         self.vision_tower.requires_grad_(False)
-        self.device = torch.device("cpu")
 
         assert "model.mm_projector.linear" in self.projector_weights
         assert "model.mm_projector.norm" in self.projector_weights
+
+        target_device: torch.device = get_device()
+        self.device = target_device
+        self.vision_tower = self.vision_tower.to(device=target_device)
+        for k, v in self.projector_weights.items():
+            self.projector_weights[k] = v.to(device=target_device)
 
     def load_hf_model(self, config, weight_dir):
         from transformers import AutoConfig, AutoProcessor, Gemma3ForConditionalGeneration
@@ -70,12 +76,6 @@ class Gemma3VisionModel:
                             k.replace("multi_modal_projector.mm_soft_emb_norm.weight", "model.mm_projector.norm")
                         ] = d.get_tensor(k).to(torch.bfloat16)
 
-    def cuda(self):
-        self.vision_tower = self.vision_tower.cuda()
-        for k, v in self.projector_weights.items():
-            self.projector_weights[k] = v.cuda()
-        return self
-
     def gemma3_rms_norm(self, input, weight, eps: float = 1e-6):
         def _norm(x):
             return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
@@ -88,7 +88,7 @@ class Gemma3VisionModel:
 
     # batch images infer
     def forward(self, x):
-        x = x.to(torch.bfloat16).cuda()
+        x = x.to(device=self.device, dtype=torch.bfloat16)
         x = self.vision_tower(x, output_hidden_states=True).last_hidden_state
 
         batch_size, _, seq_length = x.shape

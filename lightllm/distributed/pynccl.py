@@ -41,17 +41,20 @@ from lightllm.distributed.pynccl_wrapper import (
     ncclRedOpTypeEnum,
     ncclUniqueId,
 )
+from lightllm.platform import DeviceStream, HardwareBackendRuntime, get_hardware_backend, get_runtime
 
 logger = logging.getLogger(__name__)
 
-_current_stream = None
 
+def get_collective_library_cls() -> type[NCCLLibrary]:
+    """按当前硬件平台返回集合通信库封装类（MUSA 返回 ``MCCLLibrary``，CUDA/ROCm 返回 ``NCCLLibrary``）。"""
+    if get_hardware_backend().platform_name == "musa" or (
+        torch.version.cuda is None and torch.version.hip is None and hasattr(torch, "musa")
+    ):
+        from lightllm.distributed.pymccl_wrapper import MCCLLibrary
 
-def current_stream() -> torch.cuda.Stream:
-    global _current_stream
-    if _current_stream is None:
-        _current_stream = torch.cuda.current_stream()
-    return _current_stream
+        return MCCLLibrary
+    return NCCLLibrary
 
 
 @dataclasses.dataclass
@@ -134,17 +137,13 @@ class PyNcclCommunicator:
         group: Union[ProcessGroup, StatelessP2PProcessGroup],
         device: Union[int, str, torch.device],
         library_path: Optional[str] = None,
-    ):
-        """
+    ) -> None:
+        """创建 NCCL 或 MCCL 通信器。调用方需为组内各 rank 分配不同设备。
+
         Args:
-            group: the process group to work on. If None, it will use the
-                default process group.
-            device: the device to bind the PyNcclCommunicator to. If None,
-                it will be bind to f"cuda:{local_rank}".
-            library_path: the path to the NCCL library. If None, it will
-                use the default library path.
-        It is the caller's responsibility to make sure each communicator
-        is bind to a unique device.
+            group: 交换通信元数据的进程组。
+            device: 通信器绑定的设备。省略卡号时，使用初始化时的当前设备。
+            library_path: 通信库路径，默认为自动查找。
         """
         if not isinstance(group, StatelessP2PProcessGroup):
             assert dist.is_initialized()
@@ -165,15 +164,8 @@ class PyNcclCommunicator:
             self.available = False
             self.disabled = True
             return
-        try:
-            self.nccl = NCCLLibrary(library_path)
-        except Exception:
-            # disable because of missing NCCL library
-            # e.g. in a non-GPU environment
-            self.available = False
-            self.disabled = True
-            return
-
+        collective_lib_cls: type[NCCLLibrary] = get_collective_library_cls()
+        self.nccl: NCCLLibrary = collective_lib_cls(so_file=library_path)
         self.available = True
         self.disabled = False
 
@@ -199,23 +191,18 @@ class PyNcclCommunicator:
                 group.send_obj(self.unique_id)
             else:
                 self.unique_id = group.recv_obj()
-        if isinstance(device, int):
-            device = torch.device(f"cuda:{device}")
-        elif isinstance(device, str):
-            device = torch.device(device)
-        # now `device` is a `torch.device` object
-        assert isinstance(device, torch.device)
-        self.device = device
-        # nccl communicator and stream will use this device
-        # `torch.cuda.device` is a context manager that changes the
-        # current cuda device to the specified one
-        with torch.cuda.device(device):
+        runtime: HardwareBackendRuntime = get_runtime()
+        device = runtime.target_device(device=device)
+        # nccl/mccl communicator and stream will use this device
+        with runtime.device_context(device):
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(self.world_size, self.unique_id, self.rank)
 
-            stream = current_stream()
+            stream: DeviceStream = runtime.current_stream(device=device)
+            # 流绑定了具体卡号，避免 "cuda" 等无索引设备与实际张量的设备不匹配。
+            self.device = stream.device
             # A small all_reduce for warmup.
             data = torch.zeros(1, device=device)
-            self.all_reduce(data)
+            self.all_reduce(in_tensor=data, stream=stream)
             stream.synchronize()
             del data
 
@@ -236,7 +223,7 @@ class PyNcclCommunicator:
         out_tensor = torch.empty_like(in_tensor)
 
         if stream is None:
-            stream = current_stream()
+            stream = get_runtime().current_stream(device=self.device)
         self.nccl.ncclAllReduce(
             buffer_type(in_tensor.data_ptr()),
             buffer_type(out_tensor.data_ptr()),
@@ -244,7 +231,7 @@ class PyNcclCommunicator:
             ncclDataTypeEnum.from_torch(in_tensor.dtype),
             ncclRedOpTypeEnum.from_torch(op),
             self.comm,
-            cudaStream_t(stream.cuda_stream),
+            cudaStream_t(_get_stream_handle(stream)),
         )
         return out_tensor
 
@@ -256,14 +243,14 @@ class PyNcclCommunicator:
             f"but the input tensor is on {tensor.device}"
         )
         if stream is None:
-            stream = current_stream()
+            stream = get_runtime().current_stream(device=self.device)
         self.nccl.ncclSend(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),
             ncclDataTypeEnum.from_torch(tensor.dtype),
             dst,
             self.comm,
-            cudaStream_t(stream.cuda_stream),
+            cudaStream_t(_get_stream_handle(stream)),
         )
 
     def recv(self, tensor: torch.Tensor, src: int, stream=None):
@@ -274,12 +261,20 @@ class PyNcclCommunicator:
             f"but the input tensor is on {tensor.device}"
         )
         if stream is None:
-            stream = current_stream()
+            stream = get_runtime().current_stream(device=self.device)
         self.nccl.ncclRecv(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),
             ncclDataTypeEnum.from_torch(tensor.dtype),
             src,
             self.comm,
-            cudaStream_t(stream.cuda_stream),
+            cudaStream_t(_get_stream_handle(stream)),
         )
+
+
+def _get_stream_handle(stream: Any) -> int:
+    if hasattr(stream, "cuda_stream"):
+        return int(stream.cuda_stream)
+    if hasattr(stream, "musa_stream"):
+        return int(stream.musa_stream)
+    raise AttributeError(f"Unsupported stream object without cuda_stream/musa_stream: {type(stream)!r}")

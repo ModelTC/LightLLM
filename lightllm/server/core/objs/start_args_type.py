@@ -248,7 +248,7 @@ class StartArgs:
     enable_torch_memory_saver: bool = field(default=False)
     enable_weight_cpu_backup: bool = field(default=False)
     offload_ngram_embedding: bool = field(default=False)
-    # 目标硬件平台名（对应 lightllm/platform/backends/ 下的后端实现，支持 cuda/musa/ascend），由 lightllm.platform 消费
+    # 目标硬件平台名（对应 lightllm/platform/backends/ 下的后端实现，支持 cuda/musa/ascend），由启动入口写入环境变量
     hardware_platform: str = field(default="cuda", metadata={"choices": ["cuda", "musa", "ascend"]})
     enable_torch_fallback: bool = field(default=False)
     enable_triton_fallback: bool = field(default=False)

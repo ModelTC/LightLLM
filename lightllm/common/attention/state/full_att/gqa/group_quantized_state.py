@@ -7,6 +7,7 @@ from math import prod
 
 import torch
 
+from lightllm.platform import DeviceLike, assert_on_device, get_device
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -90,7 +91,7 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
         self,
         layout_config: GroupQuantizedAttentionConfig,
         page_size: int = 1,
-        device: str | torch.device = "cuda",
+        device: DeviceLike | None = None,
     ) -> None:
         """按分组量化配置准备 KV 与动态 scale 存储。"""
         self.config = layout_config
@@ -102,7 +103,7 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
             for logical_layer_id in logical_layer_group
         }
         self.page_size = page_size
-        self.device = torch.device(device=device)
+        self.device = get_device(device=device)
         self.capacity = 0
         self.k_storage: torch.Tensor | None = None
         self.v_storage: torch.Tensor | None = None
@@ -165,11 +166,11 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
 
     def write_full_att_kv(self, logical_layer_id: int, token_indices: torch.Tensor, kv: torch.Tensor) -> None:
         """量化输入浮点 K/V，并将编码数据和分组 scale 写入相同 token 位置。"""
-        assert token_indices.is_cuda, "token indices must reside on CUDA"
+        assert_on_device(tensor=token_indices, name="token_indices")
         storage_layer_index = self.get_storage_layer_index(logical_layer_id=logical_layer_id)
         if not len(token_indices):
             return
-        assert self.k_storage.is_cuda, "KV writes require CUDA storage"
+        assert_on_device(tensor=self.k_storage, name="k_storage")
         # TODO：融合 K/V 两次量化写入，同时输出各自编码和动态 scale，保持分组及舍入语义。
         # K/V 分别写入独立存储，各自携带同一 token 的动态 scale。
         for offset, storage, scales_buffer in (
@@ -202,7 +203,8 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
 
     def copy_full_att_tokens(self, src_indices: torch.Tensor, dst_indices: torch.Tensor) -> None:
         """复制完整 token 数据；索引使用 Tensor，源与目标位置由调用方保证不重叠。"""
-        assert src_indices.is_cuda and dst_indices.is_cuda, "token indices must reside on CUDA"
+        assert_on_device(tensor=src_indices, name="src_indices")
+        assert_on_device(tensor=dst_indices, name="dst_indices")
         assert (
             src_indices.ndim == dst_indices.ndim == 1 and src_indices.numel() == dst_indices.numel()
         ), "token copies require equal one-dimensional index tensors"
@@ -210,12 +212,12 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
             torch.int32,
             torch.int64,
         ), "token indices must be integer tensors"
-        assert self.k_storage.is_cuda, "token copies require CUDA storage"
+        assert_on_device(tensor=self.k_storage, name="k_storage")
         if not src_indices.numel():
             return
         from lightllm.common.basemodel.triton_kernel.kv_move import copy_kv_buffer_to_kv_buffer
 
-        # 直接使用调用方提供的 CUDA 索引，保留原 dtype 和 stride。
+        # 直接使用调用方提供的设备端索引张量，保留原 dtype 和 stride。
         # 按字节直接从源槽位写到目标槽位，覆盖量化 scale 和 packed padding，不创建中间 KV。
         # 调用方保证源、目标集合不相交，且目标索引不重复，避免并行读写竞争。
         # TODO：将 K/V 编码及各自的动态 scale 的同索引 token 复制融合为一次 kernel 发射，
@@ -317,7 +319,8 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
         assert (
             type(remote_dp_full_att_state) is type(self) and remote_dp_full_att_state.config == self.config
         ), "DP copy requires the same encoding and equivalent TP state configurations"
-        assert src_token_indices.is_cuda and dst_token_indices.is_cuda, "DP token indices must reside on CUDA"
+        assert_on_device(tensor=src_token_indices, name="src_token_indices")
+        assert_on_device(tensor=dst_token_indices, name="dst_token_indices")
         assert src_token_indices.numel() == dst_token_indices.numel(), "source and destination token counts differ"
         copy_group_quantized_tokens(
             src_k_storage=remote_dp_full_att_state.k_storage,
@@ -351,7 +354,7 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
         layout: StateTransferLayout,
     ) -> None:
         """按布局直接写出有效 token 及配套字段，不创建中间 KV 存储。"""
-        assert pd_page_buffers.is_cuda, "PD pages must reside on CUDA"
+        assert_on_device(tensor=pd_page_buffers, name="pd_page_buffers")
         transfer_group_quantized_pages(
             k_storage=self.k_storage,
             v_storage=self.v_storage,
@@ -372,7 +375,7 @@ class GroupQuantizedFullAttentionState(FullAttentionState):
         layout: StateTransferLayout,
     ) -> None:
         """按布局直接恢复有效 token 及配套字段，保留未参与的存储区域。"""
-        assert pd_page_buffers.is_cuda, "PD pages must reside on CUDA"
+        assert_on_device(tensor=pd_page_buffers, name="pd_page_buffers")
         transfer_group_quantized_pages(
             k_storage=self.k_storage,
             v_storage=self.v_storage,

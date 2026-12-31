@@ -3,6 +3,7 @@ import functools
 from typing import Literal
 
 import torch
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.common.basemodel import InferStateInfo
 from lightllm.common.attention.state.bounded_att import (
     BoundedAttentionState,
@@ -197,7 +198,7 @@ class DeepseekV4InferStateInfo(InferStateInfo):
                     image_spans.append((batch_id, image_start, image["token_num"] - 3))
             if image_spans:
                 build_image_visibility(
-                    image_spans=torch.tensor(image_spans, dtype=torch.int32).cuda(non_blocking=True),
+                    image_spans=torch.tensor(image_spans, dtype=torch.int32).to(device=pos.device, non_blocking=True),
                     b_q_start_loc=self.b_q_start_loc,
                     b_ready_cache_len=self.b_ready_cache_len,
                     b_q_seq_len=self.b_q_seq_len,
@@ -281,8 +282,8 @@ def paged_mqa_metadata_row_limit(device: torch.device) -> int:
     的 196612 字节能通过，加上 65536 字节的 prefix_sum 后 H200（opt-in 232448）返回
     CUDA_ERROR_INVALID_VALUE。调用方按这个上限切行，每段单独要一份 scheduler。
     """
-    device_index = device.index if device.index is not None else torch.cuda.current_device()
+    runtime: HardwareBackendRuntime = get_runtime()
     # (4 * aligned + 1) * 4 字节 = prefix_sum + host 申请的 dynamic shared memory。
-    max_smem = torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+    max_smem = runtime.get_device_properties(device=device).shared_memory_per_block_optin
     max_aligned = (max_smem // 4 - 1) // 4
     return max(32, (max_aligned // 32) * 32)

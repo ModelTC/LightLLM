@@ -32,6 +32,7 @@ from lightllm.common.basemodel.triton_kernel.mhc import (
 )
 from lightllm.common.triton_utils.autotuner import Autotuner
 from lightllm.models.glm5_next.indexer import Glm5NextNsaInfer
+from lightllm.platform import get_device
 from lightllm.utils.config_utils import get_running_max_req_size_per_dp
 from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
@@ -537,7 +538,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         if args.run_mode == "decode":
             kv_token_capacity = min(kv_token_capacity, q_token_capacity)
         topk_size = triton.cdiv(int(self.network_config_["index_topk"]) + 3, 128) * 128
-        device = get_current_device_id()
+        device: torch.device = get_device(device=get_current_device_id())
         cu_seqlens_q = torch.arange(q_token_capacity + 1, dtype=torch.int32, device=device)
         Glm5NextTransformerLayerInfer.fp8_sparse_prefill_workspaces = [
             {

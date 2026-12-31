@@ -9,6 +9,7 @@ from lightllm.common.basemodel.triton_kernel.post_process.apply_constraint_mask 
 from lightllm.common.basemodel.triton_kernel.local_vocab_topk import local_vocab_greedy_logprob
 from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.utils.envs_utils import enable_env_vars, get_env_start_args
 
 
@@ -34,6 +35,7 @@ def sample(
     has_output=None,
     b_mtp_index: Optional[torch.Tensor] = None,
 ):
+    runtime: HardwareBackendRuntime = get_runtime()
     sampling_params_manager = g_infer_context.req_manager.req_sampling_params_manager
     (
         b_req_idx,
@@ -51,7 +53,8 @@ def sample(
         exist_req_use_random_seed,
         has_output_constraints,
     ) = _get_post_sample_tensors(reqs, sampling_params_manager, has_output)
-    eos_ids = g_pin_mem_manager.gen_from_list(key="eos_ids", data=eos_id, dtype=torch.int32).cuda(non_blocking=True)
+    eos_ids_cpu = g_pin_mem_manager.gen_from_list(key="eos_ids", data=eos_id, dtype=torch.int32)
+    eos_ids = runtime.to_device(tensor=eos_ids_cpu, non_blocking=True)
 
     # 这里需要区分历史token的频率惩罚类的系数的生效模式，目前支持两种在线统计方式:
     # 一种是基于 cpu 的，每个 req 对象利用其上绑定的dict对象out_token_id_count，每生成一个token就进行相应
@@ -112,7 +115,8 @@ def sample(
         and not has_output_constraints
         and not is_all_greedy
         and not topk_logprobs_rows
-        and logits.is_cuda
+        and runtime.device_type == "cuda"
+        and runtime.is_on_device(logits)
         and logits.dtype == torch.float32
         # FlashInfer softmax 要求 logits 内存连续，非连续视图回退旧路径。
         and logits.is_contiguous()
@@ -126,11 +130,15 @@ def sample(
     # penalty must not turn a masked -inf into NaN or re-enable a forbidden EOS.
     if has_output_constraints:
         # 在当前采样流上异步传输掩码，后续 kernel 按流顺序读取 GPU 数据。
+        req_to_bitmask = runtime.to_device(tensor=sampling_params_manager.req_to_bitmask, non_blocking=True)
+        req_to_bitmask_enabled = runtime.to_device(
+            tensor=sampling_params_manager.req_to_bitmask_enabled, non_blocking=True
+        )
         apply_constraint_mask(
             logits=logits,
             b_req_idx=b_req_idx,
-            req_to_bitmask=sampling_params_manager.req_to_bitmask.cuda(non_blocking=True),
-            req_to_bitmask_enabled=sampling_params_manager.req_to_bitmask_enabled.cuda(non_blocking=True),
+            req_to_bitmask=req_to_bitmask,
+            req_to_bitmask_enabled=req_to_bitmask_enabled,
             vocab_size=sampling_params_manager.vocab_size,
             b_mtp_index=b_mtp_index,
         )
@@ -227,7 +235,7 @@ def _top_p_top_k(probs: torch.Tensor, top_ps: torch.Tensor, top_ks: torch.Tensor
     probs_sum = torch.cumsum(probs_sort, dim=-1)
     probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
 
-    probs_sort[torch.arange(0, probs.shape[-1], device="cuda").view(1, -1) >= top_ks.view(-1, 1)] = 0.0
+    probs_sort[torch.arange(0, probs.shape[-1], device=probs.device).view(1, -1) >= top_ks.view(-1, 1)] = 0.0
 
     return probs_sort, probs_idx
 
@@ -351,15 +359,16 @@ def _get_post_sample_tensors(reqs: List[InferReq], sampling_params_manager, has_
             key="cu_invalid_token_num", data=cu_invalid_token_num, dtype=torch.int32
         )
 
+    runtime: HardwareBackendRuntime = get_runtime()
     return (
-        req_idxes_cpu.cuda(non_blocking=True),
-        temperatures_cpu.cuda(non_blocking=True),
-        top_ps_cpu.cuda(non_blocking=True),
-        top_ks_cpu.cuda(non_blocking=True),
-        length_penalty_param_cpu.cuda(non_blocking=True),
-        mask_eos_reqs_cpu.cuda(non_blocking=True),
-        invalid_token_ids_cpu.cuda(non_blocking=True) if has_invalid_token_ids else None,
-        cu_invalid_token_num_cpu.cuda(non_blocking=True) if has_invalid_token_ids else None,
+        runtime.to_device(tensor=req_idxes_cpu, non_blocking=True),
+        runtime.to_device(tensor=temperatures_cpu, non_blocking=True),
+        runtime.to_device(tensor=top_ps_cpu, non_blocking=True),
+        runtime.to_device(tensor=top_ks_cpu, non_blocking=True),
+        runtime.to_device(tensor=length_penalty_param_cpu, non_blocking=True),
+        runtime.to_device(tensor=mask_eos_reqs_cpu, non_blocking=True),
+        runtime.to_device(tensor=invalid_token_ids_cpu, non_blocking=True) if has_invalid_token_ids else None,
+        runtime.to_device(tensor=cu_invalid_token_num_cpu, non_blocking=True) if has_invalid_token_ids else None,
         is_all_greedy,
         has_invalid_token_ids,
         skip_top_k,

@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.platform import assert_on_device
+
 
 def commit_ssm_prefix(
     mtp_state_index: torch.Tensor,
@@ -17,7 +19,7 @@ def commit_ssm_prefix(
     accepted_lengths 含基准 token。req_verify_width 与 reqs 逐行对齐，是每个请求这次送去验证的 token 数。
     """
 
-    assert reqs.is_cuda, "commit_ssm_prefix requires CUDA requests"
+    assert_on_device(tensor=reqs, name="reqs")
     if reqs.numel():
         _commit_prefix[(triton.cdiv(reqs.numel(), 256),)](
             mtp_state_index,

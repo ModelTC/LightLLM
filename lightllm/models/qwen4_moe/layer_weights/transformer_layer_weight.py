@@ -17,6 +17,7 @@ from lightllm.common.basemodel.layer_weights.meta_weights import (
 from lightllm.common.basemodel.layer_weights.meta_weights.engram import prime_bucket_counts
 from lightllm.common.quantization.no_quant import NoQuantization
 from lightllm.common.quantization.quantize_method import WeightPack
+from lightllm.platform import get_device
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -519,7 +520,7 @@ class _GDNOutputAlignedProjection(NoQuantization):
         self._padded_weight = None
         if physical_width == width:
             return super()._create_weight(out_dims, in_dim, dtype, device_id)
-        self._padded_weight = torch.zeros((physical_width, in_dim), dtype=dtype, device=device_id)
+        self._padded_weight = torch.zeros((physical_width, in_dim), dtype=dtype, device=get_device(device=device_id))
         pack = WeightPack(weight=self._padded_weight[:width])
         return pack, self._split_weight_pack(pack, out_dims, -2)
 

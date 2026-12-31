@@ -30,6 +30,7 @@ class AscendBackend(HardwareBackend):
                 supports_nvfp4=False,
                 supports_tma=False,
                 supports_graph=False,
+                supports_host_memory_register=False,
                 default_pd_trans_mode="hccl",
             )
         return DeviceCapabilities(
@@ -38,5 +39,6 @@ class AscendBackend(HardwareBackend):
             supports_nvfp4=False,
             supports_tma=False,
             supports_graph=True,
+            supports_host_memory_register=False,
             default_pd_trans_mode="hccl",
         )

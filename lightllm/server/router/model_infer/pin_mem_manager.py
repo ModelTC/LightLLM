@@ -4,11 +4,13 @@ import collections
 from dataclasses import dataclass
 from typing import List, Dict, Union, Sequence
 
+from lightllm.platform import DeviceEvent, get_device, get_runtime
+
 
 @dataclass
 class AsyncPinnedCpuTensor:
     tensor: torch.Tensor
-    ready_event: torch.cuda.Event
+    ready_event: DeviceEvent
 
     def wait(self) -> None:
         self.ready_event.synchronize()
@@ -65,7 +67,7 @@ class PinMemTensorManager:
         gpu_tensor: torch.Tensor,
     ) -> AsyncPinnedCpuTensor:
         cpu_tensor = self.async_copy_from_gpu_tensor(key=key, gpu_tensor=gpu_tensor)
-        ready_event = torch.cuda.Event()
+        ready_event: DeviceEvent = get_runtime().create_event()
         ready_event.record()
         return AsyncPinnedCpuTensor(tensor=cpu_tensor, ready_event=ready_event)
 
@@ -105,7 +107,7 @@ class PinMemTensorManager:
         """返回指定 ``shape`` 的 GPU 常量 tensor 切片（按需扩容）。
 
         与 ``get_const_cpu_tensor`` 对称：热路径上需要 GPU 侧占位常量、又不想每 step
-        ``torch.full`` 时使用。设备取当前 CUDA device。
+        ``torch.full`` 时使用。设备取当前激活硬件设备。
         """
         size = 1
         for dim in shape:
@@ -115,7 +117,7 @@ class PinMemTensorManager:
             buf = self.key_to_const_gpu_tensor.get(key)
             if buf is None or buf.numel() < size:
                 n = max(size, 2048)
-                buf = torch.full((n,), fill_value, dtype=dtype, device="cuda")
+                buf = torch.full((n,), fill_value, dtype=dtype, device=get_device())
                 self.key_to_const_gpu_tensor[key] = buf
             else:
                 assert buf.dtype == dtype, f"const gpu tensor key={key!r} dtype mismatch: {buf.dtype} vs {dtype}"

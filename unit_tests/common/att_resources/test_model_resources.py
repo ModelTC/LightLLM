@@ -71,6 +71,7 @@ def make_resources(
                 )
             ),
             page_size=4,
+            device="cuda",
         )
         full.allocate_storage(16)
     else:
@@ -84,6 +85,7 @@ def make_resources(
                 tp_world_size=tp,
             ),
             page_size=4,
+            device="cuda",
         )
         full.allocate_storage(16)
     main, draft = create_full_attention_roles(full, 4)

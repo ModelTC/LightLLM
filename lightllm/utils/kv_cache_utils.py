@@ -6,8 +6,8 @@ import xxhash
 import threading
 import concurrent.futures
 import numpy as np
-import triton
 from functools import lru_cache
+from lightllm.platform import HardwareBackend, HardwareBackendRuntime, get_hardware_backend
 from lightllm.utils.cuda_host_memory import HOST_REGISTER_CHUNK_BYTES, register_host_memory, unregister_host_memory
 from lightllm.utils.envs_utils import (
     get_env_start_args,
@@ -112,7 +112,7 @@ def create_shm_kv_cache_ptr(key: int, size: int) -> int:
     if use_hugetlb:
         # 向上对齐到大页大小
         huge_sz = _get_default_hugepage_size()
-        size_to_alloc = triton.cdiv(requested_size, huge_sz) * huge_sz
+        size_to_alloc = ((requested_size + huge_sz - 1) // huge_sz) * huge_sz
         SHM_HUGETLB = 0o4000
         shmflg |= SHM_HUGETLB
         logger.info(
@@ -153,7 +153,8 @@ def create_shm_kv_cache_ptr(key: int, size: int) -> int:
         page_size = _get_default_hugepage_size() if use_hugetlb else 4096
         arr = np.ctypeslib.as_array(ctypes.cast(shm_addr, ctypes.POINTER(ctypes.c_uint8)), shape=(size_to_alloc,))
         worker_num = 8
-        chunk_size = triton.cdiv(size_to_alloc, worker_num * page_size) * page_size
+        worker_page_bytes = worker_num * page_size
+        chunk_size = ((size_to_alloc + worker_page_bytes - 1) // worker_page_bytes) * page_size
 
         def _warm_range(worker_id: int):
             start = worker_id * chunk_size
@@ -173,6 +174,10 @@ def create_shm_kv_cache_ptr(key: int, size: int) -> int:
 @lru_cache(maxsize=None)
 def register_shm_ptr_to_pin(shm_ptr: int, size: int) -> int:
     """Synchronously cudaHostRegister the given [shm_ptr, shm_ptr+size)."""
+    backend: HardwareBackend = get_hardware_backend()
+    assert (
+        backend.capabilities.supports_host_memory_register
+    ), f"{backend.platform_name} backend does not support host memory registration."
     tasks: list[tuple[int, int]] = []
     offset = 0
     while offset < size:
@@ -180,17 +185,14 @@ def register_shm_ptr_to_pin(shm_ptr: int, size: int) -> int:
         tasks.append((offset, seg_len))
         offset += seg_len
 
-    cuda = ctypes.CDLL("/usr/local/cuda/targets/x86_64-linux/lib/libcudart.so")
-    cuda.cudaHostGetDevicePointer.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_int]
-    cuda.cudaHostGetDevicePointer.restype = ctypes.c_int
-
+    runtime: HardwareBackendRuntime = backend.runtime
     device_id = get_current_device_id()
-    torch.cuda.set_device(device_id)
+    runtime.set_device(device=device_id)
     desc = f"pid {os.getpid()} Registering pinned host memory"
 
     def _register_one_segment(task: Tuple[int, int]):
         offset, seg_len = task
-        torch.cuda.set_device(device_id)
+        runtime.set_device(device=device_id)
         address = shm_ptr + offset
         try:
             register_host_memory(address, seg_len)
@@ -209,11 +211,7 @@ def register_shm_ptr_to_pin(shm_ptr: int, size: int) -> int:
                 for future in tqdm(concurrent.futures.as_completed(futures), total=len(futures), desc=desc):
                     future.result()
 
-        device_ptr = ctypes.c_void_p()
-        host_ptr = ctypes.c_void_p(shm_ptr)
-        result = cuda.cudaHostGetDevicePointer(ctypes.byref(device_ptr), host_ptr, 0)
-        if result != 0:
-            raise RuntimeError(f"cudaHostGetDevicePointer failed with error code {result}")
+        device_ptr: int = runtime.get_host_device_pointer(address=shm_ptr)
     except BaseException:
         # The executor has joined all workers. Undo completed registrations before a retry.
         for future in futures:
@@ -226,8 +224,8 @@ def register_shm_ptr_to_pin(shm_ptr: int, size: int) -> int:
                 logger.exception(f"Failed to unregister CPU KV cache segment at address {address}")
         raise
 
-    logger.info(f"cudaHostGetDevicePointer success, host_ptr={host_ptr.value}, device_ptr={device_ptr.value}")
-    return device_ptr.value
+    logger.info(f"get_host_device_pointer success, host_ptr={shm_ptr}, device_ptr={device_ptr}")
+    return device_ptr
 
 
 @lru_cache(maxsize=None)
@@ -324,7 +322,7 @@ def interleave_pages_across_numa_nodes(libc, addr: int, size: int) -> bool:
 
     if enable_huge_page():
         huge_sz = _get_default_hugepage_size()
-        size = triton.cdiv(size, huge_sz) * huge_sz
+        size = ((size + huge_sz - 1) // huge_sz) * huge_sz
 
     def _mbind(mode, mask):
         nodemask = ctypes.c_ulong(mask)

@@ -1,5 +1,6 @@
 import torch
 
+from lightllm.platform import to_device
 from lightllm.common.basemodel import TransformerLayerWeight
 from lightllm.common.basemodel.layer_weights.meta_weights import (
     COLMMWeight,
@@ -85,9 +86,10 @@ class Glm4MoeLiteMTPTransformerLayerWeight(TransformerLayerWeight):
             kv_b_proj_ = weights[f"model.layers.{self.layer_num_}.self_attn.kv_b_proj.weight"]
             # for deepseek_v3, the bmm operator is not quantized
             if self.quant_cfg.quantized_weight:
+                kv_b_scale_ = weights[f"model.layers.{self.layer_num_}.self_attn.kv_b_proj." + weight_scale_suffix]
                 kv_b_proj_ = weight_dequant(
-                    kv_b_proj_.cuda(),
-                    weights[f"model.layers.{self.layer_num_}.self_attn.kv_b_proj." + weight_scale_suffix].cuda(),
+                    to_device(tensor=kv_b_proj_),
+                    to_device(tensor=kv_b_scale_),
                 ).cpu()
             k_b_proj_, v_b_proj_ = self._split_kv_b_proj(kv_b_proj_)
             weights[f"model.layers.{self.layer_num_}.self_attn.k_b_proj.weight"] = k_b_proj_

@@ -186,7 +186,8 @@ def group_cache(bits):
     )
 
     state = GroupQuantizedFullAttentionState(
-        GroupQuantizedAttentionConfig(((0,),), KV_HEADS, DIM, torch.bfloat16, bits=bits, group_size=8)
+        GroupQuantizedAttentionConfig(((0,),), KV_HEADS, DIM, torch.bfloat16, bits=bits, group_size=8),
+        device="cuda",
     )
     state.allocate_storage(3 * CAP)
     kv = torch.randn(

@@ -29,7 +29,12 @@ from lightllm.distributed import dist_group_manager
 from lightllm.models import get_model
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.utils.dist_utils import init_distributed_env
-from lightllm.utils.envs_utils import get_unique_server_name, set_env_start_args, set_unique_server_name
+from lightllm.utils.envs_utils import (
+    get_unique_server_name,
+    set_env_hardware_platform,
+    set_env_start_args,
+    set_unique_server_name,
+)
 from lightllm.utils.service_shm_cleanup import ServiceShmCleanup
 
 if TYPE_CHECKING:
@@ -325,6 +330,7 @@ def main():
         pd_kv_page_size=2048,
     )
     parsed = parser.parse_args()
+    set_env_hardware_platform(platform_name=parsed.hardware_platform)
     if parsed.tp != 1 or parsed.dp != 1 or parsed.mtp_mode not in (None, "vanilla_with_att"):
         parser.error("this validation uses TP=1, DP=1 and optionally native vanilla_with_att MTP")
     with socket.socket() as port:

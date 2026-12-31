@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.platform import assert_on_device, get_device
+
 from ...types import StateTransferLayout
 from ...utils import merge_contiguous_tail_dims, view_max_copy_dtype
 
@@ -24,14 +26,14 @@ def transfer_qsa_pages(
 ) -> None:
     """直接搬运 QSA 的 K、V 与 indexer.k 字段，同步由调用方负责。"""
     assert grid_num > 0, "grid_num must be positive"
-    assert k_storage.is_cuda, "page transfers require CUDA State storage"
+    assert_on_device(tensor=k_storage, name="k_storage")
     assert page_buffers.ndim >= 2, "page buffers must include a leading page dimension"
     assert isinstance(page_indices, list), "page indices must be a list"
     if page_buffers.device.type == "cpu":
         assert page_buffers.is_pinned(), "CPU pages must be pinned or registered"
     page_tokens = layout.tokens_per_page
     assert page_tokens is not None and page_tokens > 0, "QSA transfers require a positive token capacity"
-    assert token_indices.is_cuda, "token indices must reside on CUDA"
+    assert_on_device(tensor=token_indices, name="token_indices")
     token_count = token_indices.numel()
     assert len(page_indices) == triton.cdiv(x=token_count, y=page_tokens), "QSA token and page counts differ"
     if write and page_readies is not None:
@@ -41,14 +43,15 @@ def transfer_qsa_pages(
     if token_count == 0:
         return
 
+    device: torch.device = get_device()
     page_ids = torch.tensor(data=page_indices, dtype=torch.int64, pin_memory=True).to(
-        device=torch.cuda.current_device(),
+        device=device,
         non_blocking=True,
     )
     device_page_readies = None
     if write and page_readies is not None:
         device_page_readies = torch.tensor(data=page_readies, dtype=torch.bool, pin_memory=True).to(
-            device=torch.cuda.current_device(),
+            device=device,
             non_blocking=True,
         )
 

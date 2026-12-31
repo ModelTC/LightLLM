@@ -622,6 +622,7 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         completion_tokens = 0
         cached_tokens = 0
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
+            aborted = finish_status.status == FinishStatus.FINISHED_ABORTED
             finish_status = _convert_openai_finish_status(finish_status, sub_req_id)
             prompt_tokens = metadata["prompt_tokens"]
             cached_tokens = metadata.get("prompt_cache_len", 0)
@@ -683,6 +684,12 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                 normal_text, calls = _process_tools_stream(
                     index=choice_index, delta=delta, parser_dict=parser_dict, request=request
                 )
+                trailing_text = ""
+                if current_finish_reason is not None:
+                    normal_stop = current_finish_reason == "stop" and not aborted
+                    trailing_text, pending_calls = parser_dict[choice_index].flush(allow_unclosed=normal_stop)
+                    if pending_calls:
+                        calls = [*calls, *pending_calls]
 
                 # 1) if there's normal_text, output it as normal content
                 if normal_text and (normal_text.strip() or not has_emitted_tool_calls[sub_req_id]):
@@ -806,6 +813,17 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
                             model=request.model,
                         )
                         yield f"data: {_serialize_sse_chunk(chunk, _choice_nulls)}\n\n"
+
+                if trailing_text and (trailing_text.strip() or not has_emitted_tool_calls[sub_req_id]):
+                    choice = ChatCompletionStreamResponseChoice(
+                        index=choice_index, delta=DeltaMessage(content=trailing_text), finish_reason=None
+                    )
+                    chunk = ChatCompletionStreamResponse(
+                        id=chat_completion_id, created=created_time, choices=[choice], model=request.model
+                    )
+                    choice_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None
+                    payload = _serialize_sse_chunk(chunk=chunk, choice_nulls=_choice_nulls, logprobs=choice_logprobs)
+                    yield f"data: {payload}\n\n"
             else:
                 if delta:
                     content_logprobs = logprob_buffer.content_logprobs() if logprob_buffer is not None else None

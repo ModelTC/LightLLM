@@ -22,7 +22,7 @@ def capture_env(monkeypatch):
     monkeypatch.setattr(Autotuner, "_autotune_warmup_kernel_type", None)
     monkeypatch.setattr(autotuner_module.dist, "is_initialized", lambda: False)
     monkeypatch.setattr(autotuner_module.KernelConfigs, "get_config_file_name", lambda params: "configs.json")
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
 
     class FakeGraph:

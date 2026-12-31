@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from typing import List, Union
 from safetensors.torch import load_file
 from transformers.processing_utils import ProcessorMixin
+from lightllm.platform import get_device
 from lightllm.server.multimodal_params import AudioItem
 
 
@@ -90,21 +91,19 @@ class WhisperAudioModel:
         else:
             self.data_type = torch.float16
 
-    def cuda(self):
-        self.audio = self.audio.cuda()
-        for k, v in self.projector_weights.items():
-            self.projector_weights[k] = v.cuda()
-        self.device = torch.device("cuda")
-        return self
-
     def load_model(self, weight_dir, config):
         self.audio_processor = WhisperProcessor.from_pretrained(weight_dir)
         from lightllm.models.whisper.modeling_whisper import WhisperEncoder, WhisperConfig
 
         self.audio = WhisperEncoder(WhisperConfig(**config["audio_config"])).to(self.data_type)
-        self.device = torch.device("cpu")
         self.projector_weights = {}
         self.load_weight(weight_dir)
+
+        target_device: torch.device = get_device()
+        self.device = target_device
+        self.audio = self.audio.to(device=target_device)
+        for k, v in self.projector_weights.items():
+            self.projector_weights[k] = v.to(device=target_device)
 
     def load_weight(self, weight_dir):
         weight_path = os.path.join(weight_dir, "model.safetensors.index.json")
@@ -135,8 +134,8 @@ class WhisperAudioModel:
     def forward(self, audio_values, audio_lens_after_cnn):
         audio_values = audio_values.to(self.data_type).to(device=self.device)
         audio_values = audio_values.squeeze(1)
-        # TODO: Avoid constructing CUDA tensors directly from Python or NumPy data.
-        audio_lens_after_cnn = torch.tensor(audio_lens_after_cnn).cuda()
+        # TODO: Avoid constructing device tensors directly from Python or NumPy data.
+        audio_lens_after_cnn = torch.tensor(audio_lens_after_cnn, device=self.device)
         max_len_in_batch = torch.max(audio_lens_after_cnn).item()
 
         padding_mask = torch.ones([audio_values.size(0), max_len_in_batch]).to(

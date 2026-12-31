@@ -2,6 +2,8 @@
 
 import torch
 
+from lightllm.platform import DeviceLike
+
 from .utils import create_page_pool_tensor, register_page_pool_tensor
 
 
@@ -11,7 +13,7 @@ class WindowPagesPool:
         size: int,
         snapshot_shape: tuple[int, int, int],
         dtype: torch.dtype,
-        device: str | torch.device | int = "cpu",
+        device: DeviceLike = "cpu",
         pin_memory: bool = True,
     ) -> None:
         # [页槽位, 物理层, 时间窗口, 字段宽度]；只保存快照，不保存请求或长度元数据。

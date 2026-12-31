@@ -293,7 +293,7 @@ def test_cpu_cache_transfer_rejects_cpu_state(kind: str, write: bool):
     layout = transfer_layout(state)
     pages = torch.zeros((1, layout.byte_end), dtype=torch.uint8)
     ids = torch.tensor([0], dtype=torch.int64)
-    with pytest.raises(AssertionError, match="CUDA State storage"):
+    with pytest.raises(AssertionError, match=r"^kv?_storage must be on \w+, got cpu$"):
         if write:
             state.write_to_cpu(
                 token_indices=ids,
@@ -375,35 +375,35 @@ def test_full_state_interfaces_reject_cpu_token_indices(kind: str) -> None:
     cuda_ids = torch.tensor([1], dtype=torch.int64, device="cuda")
     cpu_pages = torch.empty((1, layout.byte_end), dtype=torch.uint8, pin_memory=True)
     pd_pages = torch.empty((1, layout.byte_end), dtype=torch.uint8, device="cuda")
-    with pytest.raises(AssertionError, match="token indices must reside on CUDA"):
+    with pytest.raises(AssertionError, match=r"^token_indices must be on \w+, got cpu$"):
         state.write_full_att_kv(state.config.logical_layer_groups[0][0], cpu_ids, torch.empty(0, device="cuda"))
-    for src, dst in ((cpu_ids, cuda_ids), (cuda_ids, cpu_ids)):
-        with pytest.raises(AssertionError, match="token indices must reside on CUDA"):
+    for src, dst, invalid in ((cpu_ids, cuda_ids, "src"), (cuda_ids, cpu_ids, "dst")):
+        with pytest.raises(AssertionError, match=rf"^{invalid}_indices must be on cuda, got cpu$"):
             state.copy_full_att_tokens(src, dst)
-        with pytest.raises(AssertionError, match="token indices must reside on CUDA"):
+        with pytest.raises(AssertionError, match=rf"^{invalid}_token_indices must be on cuda, got cpu$"):
             state.copy_tokens_from_dp(src, dst, state)
-    with pytest.raises(AssertionError, match="token indices must reside on CUDA"):
+    with pytest.raises(AssertionError, match=r"^token_indices must be on \w+, got cpu$"):
         state.write_to_cpu(
             token_indices=cpu_ids,
             cpu_page_buffers=cpu_pages,
             cpu_page_indices=[0],
             layout=layout,
         )
-    with pytest.raises(AssertionError, match="token indices must reside on CUDA"):
+    with pytest.raises(AssertionError, match=r"^token_indices must be on \w+, got cpu$"):
         state.read_from_cpu(
             cpu_page_buffers=cpu_pages,
             cpu_page_indices=[0],
             token_indices=cpu_ids,
             layout=layout,
         )
-    with pytest.raises(AssertionError, match="token indices must reside on CUDA"):
+    with pytest.raises(AssertionError, match=r"^token_indices must be on \w+, got cpu$"):
         state.write_to_pd_page(
             token_indices=cpu_ids,
             pd_page_buffers=pd_pages,
             pd_page_index=0,
             layout=layout,
         )
-    with pytest.raises(AssertionError, match="token indices must reside on CUDA"):
+    with pytest.raises(AssertionError, match=r"^token_indices must be on \w+, got cpu$"):
         state.read_from_pd_page(
             pd_page_buffers=pd_pages,
             token_indices=cpu_ids,
