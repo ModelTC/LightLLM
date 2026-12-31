@@ -23,6 +23,7 @@ from ..tokenizer import encode_to_numpy, get_tokenizer
 from ..httpserver.req_id_generator_client import ReqIDGenerator
 from ..httpserver.req_id_generator_server import convert_sub_id_to_group_id
 from fastapi import Request
+from lightllm.utils.config_utils import get_vocab_size
 from lightllm.utils.log_utils import init_logger
 from lightllm.server.metrics.manager import MetricClient
 from lightllm.server.router.dynamic_prompt.shared_arr import SharedArray
@@ -89,6 +90,8 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         self.disable_pd_cache_high_priority = args.disable_pd_cache_high_priority
 
         self.tokenizer = get_tokenizer(args.model_dir, args.tokenizer_mode, trust_remote_code=args.trust_remote_code)
+        # 与 Prefill 收到预分词输入时的词表边界保持一致，在选点前拒绝越界 ID。
+        self.vocab_size = max(get_vocab_size(model_path=args.model_dir), self.tokenizer.vocab_size)
         self.output_grammar_compiler = create_output_grammar_compiler(args, self.tokenizer)
 
         self.first_time_costs = MovingAverage()
@@ -147,8 +150,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         return
 
     async def _async_count_tokens(
-        self, prompt: str, multimodal_params: MultimodalParams, sampling_params: SamplingParams
+        self, prompt: Union[str, List[int]], multimodal_params: MultimodalParams, sampling_params: SamplingParams
     ) -> int:
+        if isinstance(prompt, list) and not multimodal_params.images and not multimodal_params.audios:
+            return len(prompt)
         pool = getattr(self, "_tokenizer_pool", None)
         if pool is None:
             # 每个 PD Master worker 独立限制分词并行度，避免长输入占满事件循环的默认线程池。
@@ -205,7 +210,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     def generate(
         self,
-        prompt: Union[str, List[int]],
+        prompt: Union[str, List[int], np.ndarray],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -218,7 +223,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     async def _generate(
         self,
-        prompt: Union[str, List[int]],
+        prompt: Union[str, List[int], np.ndarray],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -240,12 +245,21 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     async def _generate_choices(
         self,
-        prompt: Union[str, List[int]],
+        prompt: Union[str, List[int], np.ndarray],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
     ):
-        assert isinstance(prompt, str), "prompt must be str"
+        # 原生聊天模板可能直接返回 token ID，分段续跑时也必须保留原始分词边界。
+        if isinstance(prompt, np.ndarray):
+            if prompt.ndim != 1 or not np.issubdtype(prompt.dtype, np.integer):
+                raise InvalidRequestError("Expected a one-dimensional array of token IDs.")
+            prompt = prompt.tolist()
+        if not isinstance(prompt, str):
+            if not isinstance(prompt, list) or any(
+                type(token) is not int or not 0 <= token < self.vocab_size for token in prompt
+            ):
+                raise InvalidRequestError("Expected a string or a list of token IDs within the model vocabulary.")
         start_time = time.time()
         await multimodal_params.verify_and_preload(request)
         # 计算输入的 input_token_num, 进行校验，如果输入+输出参数设置太长，则将
@@ -300,7 +314,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     async def _generate_one(
         self,
-        prompt: str,
+        prompt: Union[str, List[int]],
         origin_sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -354,7 +368,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
     async def _generate_one_attempt(
         self,
-        prompt: str,
+        prompt: Union[str, List[int]],
         origin_sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,
@@ -410,6 +424,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
             )
 
             history_gen_token_strs = []
+            history_gen_token_ids = []
             origin_prompt_cache_len = None
             segment_index = 0
             # 后续分段的 prompt 会追加已生成内容；始终保留所有分段中最小的 prompt token 数，
@@ -441,14 +456,20 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
                 # 分段请求始终复用循环外选定的 P 节点；这里只按每段实际发送的
                 # prompt 更新该节点的在途 prefill 负载，不会重新选点。
-                block_prompt = prompt + "".join(history_gen_token_strs)
+                block_prompt = prompt
+                if history_gen_token_strs:
+                    block_prompt = prompt + "".join(history_gen_token_strs)
+                elif history_gen_token_ids:
+                    block_prompt = prompt + history_gen_token_ids
                 if segment_index > 0:
                     pending_prefill_load_chars = len(block_prompt)
                     await self.pd_node_stats.add_dispatched_info(
                         p_node=p_node, chars=pending_prefill_load_chars, req_num=1
                     )
                 sampling_params.constraint_out_params.pd_previous_output_len = 0
-                if history_gen_token_strs and sampling_params.constraint_out_params.has_constraint():
+                if history_gen_token_ids and sampling_params.constraint_out_params.has_constraint():
+                    sampling_params.constraint_out_params.pd_previous_output_len = len(history_gen_token_ids)
+                elif history_gen_token_strs and sampling_params.constraint_out_params.has_constraint():
                     block_token_num = await self._async_count_tokens(block_prompt, multimodal_params, sampling_params)
                     # 原始输入长度已在准入时计算；长度差作为重新编码后的历史输出长度。
                     # TODO: 暂不处理 PD 分段续跑时的跨边界分词合并；该问题主要出现在 /generate
@@ -500,7 +521,10 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
 
                     # 容量 marker 已在上方过滤，能走到这里的每个 token 都立即扣减全局剩余输出额度。
                     remaining_max_new_tokens -= 1
-                    history_gen_token_strs.append(request_output)
+                    if isinstance(prompt, str):
+                        history_gen_token_strs.append(request_output)
+                    elif metadata.get("id") is not None:
+                        history_gen_token_ids.append(metadata["id"])
                     prompt_tokens = min(prompt_tokens, metadata["prompt_tokens"])
                     metadata["prompt_tokens"] = prompt_tokens
                     needs_prefill_first_token = metadata.pop("needs_prefill_first_token", True)
@@ -636,7 +660,7 @@ class HttpServerManagerForPDMaster(HttpPdNormalManagerHelper, HttpPdPrefillFirst
         p_node: PD_Client_Obj,
         d_node: PD_Client_Obj,
         start_time: float,
-        prompt: str,
+        prompt: Union[str, List[int]],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,

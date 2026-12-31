@@ -71,6 +71,7 @@ Documentation List
    Qwen3.5 Deployment <cookbook/qwen35_deployment>
    Qwen4-35B-A3B Deployment <cookbook/qwen4_deployment>
    SenseNova Loop Deployment <cookbook/sensenova_loop_deployment>
+   SenseNova Loop MoE Deployment <cookbook/sensenova_loop_moe_deployment>
 
 .. toctree::
    :maxdepth: 1

@@ -29,7 +29,7 @@ class HttpPdPrefillFirstManagerHelper:
     async def fetch_prefill_first_stream(
         self: HttpServerManagerForPDMaster,
         p_node: PD_Client_Obj,
-        prompt: str,
+        prompt: str | list[int],
         sampling_params: SamplingParams,
         multimodal_params: MultimodalParams,
         request: Request,

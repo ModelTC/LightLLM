@@ -72,6 +72,7 @@ Lightllm 整合了众多的开源方案的优点，包括但不限于 FasterTran
    Qwen3.5 部署 <cookbook/qwen35_deployment>
    Qwen4-35B-A3B 部署 <cookbook/qwen4_deployment>
    SenseNova Loop 部署 <cookbook/sensenova_loop_deployment>
+   SenseNova Loop MoE 部署 <cookbook/sensenova_loop_moe_deployment>
 
 .. toctree::
    :maxdepth: 1

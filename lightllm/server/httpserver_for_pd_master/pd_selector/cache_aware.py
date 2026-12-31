@@ -29,7 +29,7 @@ from lightllm.utils.envs_utils import get_pd_long_prefix_affinity_max_age_second
 from lightllm.utils.log_utils import init_logger
 
 from .pd_selector import PDSelectionExtraInfo
-from .prompt_cache_tree import PromptCacheMatchResult
+from .prompt_cache_tree import PromptCacheKey, PromptCacheMatchResult
 
 
 logger = init_logger(__name__)
@@ -54,7 +54,7 @@ class CacheAwareConfig:
     max_node_count: int = 1_000_000
     # 每次 LRU 驱逐的叶节点数量。
     evict_node_batch: int = 10_000
-    # 每隔 sample_stride 个字符抽 1 个作为前缀树 key，降低匹配开销与内存。
+    # 前缀树每隔 sample_stride 个字符或 token 抽样一次，降低匹配开销与内存。
     sample_stride: int = 512
     # 达到长度、命中率和记录新鲜度门槛的历史前缀可以优先于空闲节点，但仍受 balance_rel_threshold 限制。
     long_prefix_min_chars: int = 65536
@@ -116,18 +116,23 @@ class CacheAwarePolicy:
         self.prompt_cache_tree = prompt_cache_tree
         self.balance_rel_threshold_controller = BalanceRelThresholdController()
 
+    def sample_prompt(self, prompt: str | list[int]) -> PromptCacheKey:
+        """文本按字符抽样，原生模板按 token ID 抽样，不做反分词。"""
+        sampled = prompt[:: self.config.sample_stride]
+        return sampled if isinstance(sampled, str) else tuple(sampled)
+
     async def select_worker(
-        self, workers: List[PD_Client_Obj], request_text: str
+        self, workers: List[PD_Client_Obj], request_text: str | list[int]
     ) -> tuple[Optional[PD_Client_Obj], PDSelectionExtraInfo]:
         """
         为一次请求选择 prefill worker。
 
         Args:
             workers: 当前可用的 prefill worker 列表。
-            request_text: 原始 prompt 文本，长度必须大于 1。
+            request_text: 非空的 prompt 文本或 token ID 列表。
 
         Raises:
-            ValueError: request_text 长度不大于 1 时抛出。
+            ValueError: request_text 为空时抛出。
 
         决策顺序：
           1) workers 为空 -> 返回 None；
@@ -141,8 +146,8 @@ class CacheAwarePolicy:
         """
         if not workers:
             return None, PDSelectionExtraInfo()
-        if len(request_text) <= 1:
-            raise ValueError(f"request_text length must be > 1, got {len(request_text)}")
+        if not request_text:
+            raise ValueError("request_text must not be empty")
 
         cache_worker, cache_match = await self._get_cache_worker(workers, request_text)
         request_load = len(request_text)
@@ -191,11 +196,11 @@ class CacheAwarePolicy:
         self.balance_rel_threshold_controller.update_config(self.config)
 
     async def _get_cache_worker(
-        self, workers: List[PD_Client_Obj], request_text: str
+        self, workers: List[PD_Client_Obj], request_text: str | list[int]
     ) -> tuple[Optional[PD_Client_Obj], PromptCacheMatchResult]:
         """在指定候选节点中返回达到匹配阈值的 cache 节点。"""
         result = await self.prompt_cache_tree.prefix_match_sampled(
-            request_text[:: self.config.sample_stride],
+            self.sample_prompt(prompt=request_text),
             len(request_text),
             self.config.sample_stride,
         )

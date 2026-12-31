@@ -54,7 +54,7 @@ class PDSelector:
         """记录推理侧返回的 prompt cache 命中率；非 cache-aware 策略无需处理。"""
         return
 
-    async def insert_prompt_cache(self, prompt: str, p_node: PD_Client_Obj) -> None:
+    async def insert_prompt_cache(self, prompt: Union[str, List[int]], p_node: PD_Client_Obj) -> None:
         """记录成功进入推理的 prompt；非 cache-aware 策略无需处理。"""
         return
 
@@ -141,7 +141,6 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
     async def select_p_d_node(
         self, prompt: Union[str, List[int]], sampling_params: SamplingParams, multimodal_params: MultimodalParams
     ) -> Tuple[PD_Client_Obj, PD_Client_Obj, PDSelectionExtraInfo]:
-        assert isinstance(prompt, str), "prompt must be a string for cache-aware selection"
         await self.pd_node_stats.update_dispatched_info(p_nodes=self.prefill_nodes)
         p_node, selection_extra_info = await self.policy.select_worker(self.prefill_nodes, request_text=prompt)
         # 前缀查询期间 P 节点可能已经重连；即使 connection_key 相同，旧对象持有的 WebSocket 也已失效。
@@ -161,8 +160,8 @@ class LoadBalancedCacheAwareSelector(AdaptiveLoadSelector):
     def record_prompt_cache_hit_rate(self, cache_hit_rate: float) -> None:
         self.policy.record_prompt_cache_hit_rate(cache_hit_rate)
 
-    async def insert_prompt_cache(self, prompt: str, p_node: PD_Client_Obj) -> None:
+    async def insert_prompt_cache(self, prompt: Union[str, List[int]], p_node: PD_Client_Obj) -> None:
         sample_stride = self.policy.config.sample_stride
         await self.policy.prompt_cache_tree.insert_sampled(
-            prompt[::sample_stride], p_node.connection_key, sample_stride
+            self.policy.sample_prompt(prompt=prompt), p_node.connection_key, sample_stride
         )

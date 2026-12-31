@@ -3,8 +3,10 @@
 import asyncio
 import random
 from types import SimpleNamespace
+from typing import AsyncIterator
 from unittest.mock import AsyncMock, Mock, call
 
+import numpy as np
 import pytest
 
 from lightllm.server.core.objs import FinishStatus, SamplingParams
@@ -36,7 +38,7 @@ from lightllm.server.httpserver_for_pd_master.pd_selector.prompt_cache_tree_serv
     PromptCacheTreeState,
 )
 from lightllm.server.pd_io_struct import PD_Client_Obj
-from lightllm.utils.error_utils import ServerBusyError
+from lightllm.utils.error_utils import InvalidRequestError, ServerBusyError
 
 
 PROMPT = "x" * 2048
@@ -689,6 +691,76 @@ def test_segment_counters_clear_at_first_token_and_restart_for_continuation(back
             )
         else:
             selector.policy.prompt_cache_tree.insert_sampled.assert_not_awaited()
+
+
+def test_token_prompt_preserves_cache_key_and_continuation(backend: str) -> None:
+    """原生模板的 ID 和无法单独解码的输出 token 都应原样传给下一段。"""
+    manager, state = _generator_manager(backend, "cache_aware")
+    manager.max_req_total_len = 4096
+    manager.vocab_size = 8192
+    manager._log_req_header = AsyncMock()
+    manager.metric_client = Mock()
+    manager._async_count_tokens = AsyncMock(wraps=manager._async_count_tokens)
+    params = SamplingParams()
+    params.init(None, max_new_tokens=3, regular_constraint="ab")
+    prompt = np.arange(513, dtype=np.int64)
+    segments = []
+
+    async def generate_segment(
+        p_node: PD_Client_Obj,
+        d_node: PD_Client_Obj,
+        start_time: float,
+        block_prompt: list[int],
+        sampling_params: SamplingParams,
+        multimodal: SimpleNamespace,
+        request: None,
+        origin_request_id: int,
+    ) -> AsyncIterator[tuple]:
+        segments.append((block_prompt, sampling_params.constraint_out_params.pd_previous_output_len))
+        req_id = sampling_params.group_request_id
+        if len(segments) == 1:
+            yield req_id, "", {"id": 1234, "prompt_tokens": 513}, FinishStatus()
+            yield req_id, "", {"id": 99}, FinishStatus(FinishStatus.FINISHED_PD_DECODE_CAPACITY)
+        else:
+            yield req_id, "ab", {"id": 5678, "prompt_tokens": 514}, FinishStatus(FinishStatus.FINISHED_STOP)
+
+    manager._wait_to_token_package = generate_segment
+
+    async def run() -> None:
+        generator = manager._generate_choices(
+            prompt=prompt,
+            sampling_params=params,
+            multimodal_params=SimpleNamespace(verify_and_preload=AsyncMock(), images=[], audios=[]),
+            request=None,
+        )
+        results = [item async for item in generator]
+        assert [item[2]["id"] for item in results] == [1234, 5678]
+        assert [item[2]["prompt_tokens"] for item in results] == [513, 513]
+        assert segments == [(prompt.tolist(), 0), (prompt.tolist() + [1234], 1)]
+        manager._async_count_tokens.assert_awaited_once()
+        prefill = manager.pd_manager.prefill_nodes[0]
+        assert _pending(state, prefill) == (0, 0)
+        _, _, hit = await manager.select_p_d_node(
+            prompt=prompt.tolist(), sampling_params=params, multimodal_params=None
+        )
+        assert hit.estimated_cache_hit_rate == 1
+        _, _, miss = await manager.select_p_d_node(
+            prompt="".join(map(chr, prompt)), sampling_params=params, multimodal_params=None
+        )
+        assert miss.estimated_cache_hit_rate == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("prompt", [[[1]], [1.5], [True], np.array([[1]]), [-1], [8192]])
+def test_invalid_token_prompt_rejected_before_dispatch(prompt: list | np.ndarray) -> None:
+    manager = _manager()
+    manager.vocab_size = 8192
+    generator = manager._generate_choices(
+        prompt=prompt, sampling_params=_params(), multimodal_params=None, request=None
+    )
+    with pytest.raises(InvalidRequestError):
+        asyncio.run(anext(generator))
 
 
 def test_continuation_tokenization_failure_clears_reserved_counter(backend):

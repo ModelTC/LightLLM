@@ -7,6 +7,9 @@ from typing import Dict, Optional
 
 from sortedcontainers import SortedDict
 
+# 字符和 token ID 使用不同类型的边，避免混淆文本和预分词请求。tuple 可经 RPyC 按值传输。
+PromptCacheKey = str | tuple[int, ...]
+
 
 @dataclass(slots=True)
 class PromptCacheMatchResult:
@@ -15,9 +18,9 @@ class PromptCacheMatchResult:
     # 匹配终点关联的 prefill 连接标识（connection_key），可区分同一服务的不同 DP 连接；
     # 匹配停在 root 时为 None。该标识记录历史处理位置，不保证 KV cache 仍然驻留。
     prefill_node: Optional[str]
-    # 匹配到的原始 prompt 字符数：从 text[0] 到最后一个命中采样点（含）的连续前缀长度。
+    # 从首元素到最后一个命中采样点的前缀长度。文本按字符、预分词输入按 token 计。
     matched_char_count: int
-    # 输入 prompt 的原始字符数 len(text)。
+    # 原始输入长度，与 matched_char_count 单位相同，用于估算前缀命中率。
     input_char_count: int
     # 命中节点最近一次由 prompt 插入更新的单调时钟时间戳；未命中时为 None。
     last_insert_time: Optional[float]
@@ -25,11 +28,13 @@ class PromptCacheMatchResult:
 
 @dataclass(slots=True)
 class _PromptCacheNode:
-    """单字符边的 trie 节点：parent --edge_char--> self。"""
+    """单字符或 token ID 边的 trie 节点：parent --edge_char--> self。"""
 
-    children: Dict[str, "_PromptCacheNode"] = field(default_factory=dict)
+    # 前缀匹配按采样到的字符或 token ID 查找子节点。
+    children: Dict[str | int, "_PromptCacheNode"] = field(default_factory=dict)
     parent: Optional["_PromptCacheNode"] = None
-    edge_char: Optional[str] = None
+    # 驱逐时用于从父节点移除当前边，根节点无入边。
+    edge_char: Optional[str | int] = None
     last_prefill_node: Optional[str] = None
     last_insert_time: Optional[float] = None
     last_time_mark: int = 0
@@ -39,7 +44,7 @@ class PromptCacheTree:
     """
     用于 cache-aware 选点的 prompt 前缀缓存树。
 
-    调用方先按 sample_stride 将 prompt 抽稀成 key，树再按单字符建树/匹配。
+    调用方先按 sample_stride 将 prompt 抽稀成 key，树再按字符或 token ID 建树和匹配。
     整棵树节点数有上限；超限时按 LRU 从叶节点批量删除。
     """
 
@@ -51,7 +56,7 @@ class PromptCacheTree:
     ) -> None:
         """
         Args:
-            sample_stride: 每隔多少个字符抽 1 个作为 trie key。
+            sample_stride: 每隔多少个字符或 token 抽取一个作为 trie key。
             max_node_count: 树中允许的最大节点数（不含 root）；超限时触发 LRU 驱逐。
             evict_node_batch: 每次驱逐时在超出量基础上额外腾出的节点缓冲数。
         """
@@ -70,7 +75,7 @@ class PromptCacheTree:
         self._lock = RLock()
         self._time_mark_lock = Lock()
 
-    def insert_sampled(self, key: str, prefill_node: str, sample_stride: int) -> None:
+    def insert_sampled(self, key: PromptCacheKey, prefill_node: str, sample_stride: int) -> None:
         """将抽稀后的 prompt key 写入树，并关联到 prefill_node。
 
         路径上的节点会更新 last_prefill_node 与 LRU 时间戳；写入后若超
@@ -128,17 +133,19 @@ class PromptCacheTree:
             child = None
             self._evict_if_needed()
 
-    def prefix_match_sampled(self, key: str, input_char_count: int, sample_stride: int) -> PromptCacheMatchResult:
+    def prefix_match_sampled(
+        self, key: PromptCacheKey, input_char_count: int, sample_stride: int
+    ) -> PromptCacheMatchResult:
         """匹配已经按 sample_stride 抽稀的 prompt key。
 
         Args:
             key: 已按 sample_stride 抽稀的 prompt key。
-            input_char_count: 原始 prompt 的字符数。
+            input_char_count: 原始 prompt 的字符数或 token 数。
             sample_stride: 调用方生成 key 时使用的抽样步长，必须与树配置一致。
 
         返回说明：
-          - matched_char_count：匹配到的原始 prompt 字符数；
-          - input_char_count：原始 prompt 字符数；
+          - matched_char_count：匹配到的原始 prompt 前缀长度；
+          - input_char_count：原始 prompt 长度；
           - prefill_node 为 None：匹配停在 root（无任何 key 字符命中）；
           - prefill_node 为非空 str：匹配停在非 root 节点，取该节点的 last_prefill_node；
           - last_insert_time：命中节点最近一次由 prompt 插入更新的单调时钟时间戳。
