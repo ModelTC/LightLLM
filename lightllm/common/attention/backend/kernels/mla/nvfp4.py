@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from lightllm.common.basemodel.triton_kernel.kv_copy.nvfp4 import decode_e2m1
+from lightllm.platform import assert_on_device
 
 
 class NVFP4MLAPlan(NamedTuple):
@@ -120,9 +121,11 @@ def nvfp4_mla_attention(
     Returns:
         原地写入完成的 ``out`` 张量。
     """
-    assert q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and q.ndim == 3
+    assert_on_device(tensor=q, name="q")
+    assert q.dtype in (torch.bfloat16, torch.float16) and q.ndim == 3
     assert packed_kv.dtype == torch.uint8 and packed_kv.ndim == 3 and packed_kv.shape[1] == 1
-    assert packed_kv.is_cuda and packed_kv.device == q.device and packed_kv.stride(-1) == 1
+    assert_on_device(tensor=packed_kv, name="packed_kv")
+    assert packed_kv.device == q.device and packed_kv.stride(-1) == 1
     assert indices.ndim == 2
     assert indices.dtype in (torch.int32, torch.int64) and indices.device == q.device
     rows, heads, dim = q.shape

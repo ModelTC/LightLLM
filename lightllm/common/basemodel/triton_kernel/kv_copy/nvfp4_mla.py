@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.platform import assert_on_device
+
 from .nvfp4 import encode_e2m1
 
 
@@ -22,7 +24,9 @@ def quantize_nvfp4_mla(
         out: 目标打包字节缓存，形状 ``[slots, 1, dim // 2 + dim // 16 + rope_dim * 2]``，dtype 为 uint8。
         rope_dim: 末尾保留原始精度的 RoPE 通道数，可为 0。
     """
-    assert kv.is_cuda and token_indices.is_cuda and out.is_cuda
+    assert_on_device(tensor=kv, name="kv")
+    assert_on_device(tensor=token_indices, name="token_indices")
+    assert_on_device(tensor=out, name="out")
     assert kv.device == token_indices.device == out.device
     assert kv.ndim == out.ndim == 3 and kv.shape[1] == out.shape[1] == 1
     assert kv.dtype in (torch.bfloat16, torch.float16) and out.dtype == torch.uint8

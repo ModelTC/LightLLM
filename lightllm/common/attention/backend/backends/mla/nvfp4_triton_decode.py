@@ -108,9 +108,7 @@ class NVFP4MLADecodeBackend(DecodeAttentionBackend[NVFP4MLAAttConfig, NVFP4MLADe
         att_config: NVFP4MLAAttConfig,
         build_info: AttentionBuildInfo,
     ) -> None:
-        if (
-            torch.version.hip is not None
-            or not torch.cuda.is_available()
-            or torch.cuda.get_device_capability() < (8, 9)
-        ):
-            raise NotImplementedError("NVFP4 MLA requires an NVIDIA GPU with compute capability 8.9 or newer")
+        from lightllm.platform import get_hardware_backend
+
+        if not get_hardware_backend().capabilities.supports_fp8:
+            raise NotImplementedError("NVFP4 MLA requires a device with native FP8 (E4M3) support such as NVIDIA SM89+")

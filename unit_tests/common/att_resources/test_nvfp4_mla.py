@@ -609,7 +609,9 @@ def test_nvfp4_mla_prefill_breaks_prefill_cuda_graph_and_replays_new_metadata(mo
     layer._context_attention_kernel(q=q_buf, kv=kv_buf, infer_state=capture_infer, layer_weight=layer_weight)
     torch.cuda.synchronize()
 
-    with BreakableCudaGraph(mem_pool=torch.cuda.graph_pool_handle()) as graph:
+    from lightllm.platform import get_hardware_backend
+
+    with BreakableCudaGraph(mem_pool=get_hardware_backend().graph.graph_pool_handle()) as graph:
         graph_out = layer._context_attention_kernel(
             q=q_buf, kv=kv_buf, infer_state=capture_infer, layer_weight=layer_weight
         )
@@ -655,13 +657,52 @@ def test_nvfp4_mla_decode_requires_graph_capacity_and_selector_registration(monk
     assert type(selector.select(att_config=att_config, phase="decode", microbatch_index=0)) is NVFP4MLADecodeBackend
 
     with monkeypatch.context() as mp:
-        mp.setattr(target=torch.cuda, name="get_device_capability", value=lambda *a, **kw: (8, 0))
+        backend_stub = SimpleNamespace(capabilities=SimpleNamespace(supports_fp8=False))
+        mp.setattr("lightllm.platform.get_hardware_backend", lambda: backend_stub)
         for backend_cls in (NVFP4MLAPrefillBackend, NVFP4MLADecodeBackend):
-            with pytest.raises(NotImplementedError, match="compute capability 8.9"):
+            with pytest.raises(NotImplementedError, match="native FP8"):
                 backend_cls.check_runtime_available(role="main", att_config=att_config, build_info=info)
         mp.setattr(target=selector_module, name="runtime_is_available", value=lambda **kw: False)
         with pytest.raises(ValueError, match="runtime check failed"):
             selector.select(att_config=att_config, phase="prefill", microbatch_index=0)
+
+    # 验证 create_mla_state 与 NVFP4MLAState 均经由 platform.get_device 解析默认及整型设备。
+    from lightllm.common.attention.state.full_att.mla import nvfp4_state as nvfp4_state_mod
+    from lightllm.platform import get_runtime
+
+    with monkeypatch.context() as mp:
+        mp.setattr(target=nvfp4_state_mod, name="get_device", value=lambda device=None: torch.device("cpu"))
+        default_state = create_mla_state(
+            config=NVFP4MLAConfig(
+                logical_layer_groups=((0,),),
+                latent_dim=576,
+                rope_dim=64,
+                latent_dtype=torch.bfloat16,
+            ),
+            page_size=4,
+        )
+        assert default_state.device == torch.device("cpu")
+
+    seen_devices: list[object] = []
+
+    def fake_target_device(device=None):
+        seen_devices.append(device)
+        return torch.device("meta")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(target=get_runtime(), name="target_device", value=fake_target_device)
+        int_state = create_mla_state(
+            config=NVFP4MLAConfig(
+                logical_layer_groups=((0,),),
+                latent_dim=576,
+                rope_dim=64,
+                latent_dtype=torch.bfloat16,
+            ),
+            page_size=4,
+            device=2,
+        )
+        assert seen_devices == [2]
+        assert int_state.device == torch.device("meta")
 
     no_cap_backend = NVFP4MLADecodeBackend(
         role="main",
