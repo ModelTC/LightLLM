@@ -273,8 +273,10 @@ async def _handle_streaming_completion(
 
         yield "data: [DONE]\n\n"
 
+    stream = stream_results()
+    wrapped_stream = safe_sse_stream_wrapper(stream_generator=stream)
     return CustomStreamingResponse(
-        safe_sse_stream_wrapper(stream_results()),
+        content=wrapped_stream,
         media_type="text/event-stream",
         background=BackgroundTasks(),
     )
@@ -364,7 +366,7 @@ def _build_completion_response(
             if request.echo:
                 text = result["prompt_text"] + text
 
-            logprobs_data = _build_logprobs_data(
+            logprobs_data: Optional[dict[str, Any]] = _build_logprobs_data(
                 result=result,
                 request=request,
                 tokenizer=g_objs.httpserver_manager.tokenizer,

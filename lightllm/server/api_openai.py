@@ -174,15 +174,15 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         return create_error_response(HTTPStatus.BAD_REQUEST, "The function call feature is not supported")
 
     created_time = int(time.time())
-    multimodal_params = _build_multimodal_params(request)
-    tools = _select_chat_template_tools(request)
+    multimodal_params: MultimodalParams = _build_multimodal_params(request=request)
+    tools: Optional[List[dict]] = _select_chat_template_tools(request=request)
     prompt = await build_prompt(request, tools)
 
     start_args = get_env_start_args()
     reasoning_parser_name: Optional[str] = start_args.reasoning_parser
     tokenizer = g_objs.httpserver_manager.tokenizer
 
-    sampling_params = _build_chat_sampling_params(
+    sampling_params: Union[SamplingParams, Response] = _build_chat_sampling_params(
         request=request,
         tokenizer=tokenizer,
         start_args=start_args,
@@ -190,13 +190,13 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
     if isinstance(sampling_params, Response):
         return sampling_params
 
-    force_thinking = _is_force_thinking_mode(request) if reasoning_parser_name else False
+    force_thinking: bool = _is_force_thinking_mode(request) if reasoning_parser_name else False
     server_args = getattr(g_objs, "args", None)
     tool_call_parser: str = (
         getattr(server_args, "tool_call_parser", None) if server_args is not None else None
     ) or "llama3"
 
-    logprob_buffer_factory = _build_chat_logprob_buffer_factory(
+    logprob_buffer_factory: Optional[Callable[[], ChatLogprobBuffer]] = _build_chat_logprob_buffer_factory(
         request=request,
         tokenizer=tokenizer,
         reasoning_parser_name=reasoning_parser_name,
@@ -226,8 +226,9 @@ async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Req
         return await collect_chat_completion_response(ctx=ctx)
 
     stream = ChatCompletionStreamPipeline(ctx=ctx).stream_sse()
+    wrapped_stream = safe_sse_stream_wrapper(stream_generator=stream)
     return CustomStreamingResponse(
-        safe_sse_stream_wrapper(stream),
+        content=wrapped_stream,
         media_type="text/event-stream",
         background=BackgroundTasks(),
     )

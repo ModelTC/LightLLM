@@ -123,7 +123,7 @@ async def collect_chat_completion_response(ctx: ChatCompletionExecutionContext) 
             "Failed to parse fc related info to json format!",
         )
 
-    usage = _build_usage_info(
+    usage: UsageInfo = _build_usage_info(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         cached_tokens=cached_tokens,
@@ -156,6 +156,9 @@ class ChatCompletionStreamPipeline:
             - 示例（单 choice 含思考与工具调用）：
               `RoleOpenedEvent(0)` -> `ReasoningDeltaEvent(0, "分析")` -> `ToolCallDeltaEvent(0, name="ping", ...)`
               -> `ChoiceFinishedEvent(0, finish_reason="tool_calls")` -> `UsageEvent(usage=...)`。
+
+        - 设计初衷：作为协议无关的扩展入口保留，供后续 `/v1/responses`、Anthropic `/v1/messages` 等
+          协议适配器直接消费强类型语义事件，避免先编码为 OpenAI SSE 再二次反序列化。
         """
         async for sub_req_id, request_output, metadata, finish_status in self._ctx.results_generator:
             events = self._process_token(
@@ -169,18 +172,15 @@ class ChatCompletionStreamPipeline:
 
         yield self._build_usage_event()
 
-    async def stream_sse(self, sink: Optional[OpenAISseSink] = None) -> AsyncGenerator[Union[str, bytes], None]:
-        """在单一 `async for` 内驱动同步分流并通过协议 Sink 直接产出 OpenAI SSE 帧。
-
-        Args:
-            sink: 可选的 SSE 编码器；为 `None` 时自动创建默认 `OpenAISseSink`。
+    async def stream_sse(self) -> AsyncGenerator[Union[str, bytes], None]:
+        """在单一 `async for` 内驱动同步分流并通过 `OpenAISseSink` 直接产出 OpenAI SSE 帧。
 
         Yields:
             逐条编码后的 `data: {...}\\n\\n` 字符串帧，以及流末尾的 `UsageEvent` 帧与 `b"data: [DONE]\\n\\n"`。
 
         - 所有中间 Stage 均为同步调用，避免多层 `async for` 调度开销；当某 token 未产生可见输出时不会产出空帧。
         """
-        active_sink = sink or OpenAISseSink(
+        active_sink = OpenAISseSink(
             created_time=self._ctx.created_time,
             model=self._ctx.request.model,
         )
@@ -234,8 +234,8 @@ class ChatCompletionStreamPipeline:
 
         processor = self._choices.get(sub_req_id)
         if processor is None:
-            group_request_id = convert_sub_id_to_group_id(sub_req_id)
-            choice_index = sub_req_id - group_request_id
+            group_request_id: int = convert_sub_id_to_group_id(sub_req_id)
+            choice_index: int = sub_req_id - group_request_id
             processor = SingleChoiceStreamProcessor(ctx=self._ctx, choice_index=choice_index)
             self._choices[sub_req_id] = processor
 
@@ -253,7 +253,7 @@ class ChatCompletionStreamPipeline:
             if self._ctx.reasoning_parser_name
             else None
         )
-        usage = _build_usage_info(
+        usage: UsageInfo = _build_usage_info(
             prompt_tokens=self._prompt_tokens,
             completion_tokens=self._completion_tokens,
             cached_tokens=self._cached_tokens,
@@ -537,7 +537,7 @@ class ToolCallStreamStage:
             tool_call_parser=tool_call_parser,
             messages=messages,
         )
-        self._tool_call_ids: dict[Optional[int], str] = {}
+        self._tool_call_ids: dict[int, str] = {}
         self._emitted_tool_calls: bool = False
         # 活跃未闭工具调用在缓冲期间的最大静默时长（单位：秒，> 0），超时后补发空 arguments="" 保活包
         self._keepalive_interval_seconds: float = keepalive_interval_seconds
@@ -616,7 +616,7 @@ class ToolCallStreamStage:
             # 整块缓冲型或局部阻塞型工具解析器在攒长参数期间会持续无输出；
             # 仅对“已发工具头且尚未闭合”的活跃调用按间隔发空串 arguments=""，防止客户端/网关超时断联。
             now = time.monotonic()
-            active_tool_index = self._parser.active_streaming_tool_index
+            active_tool_index: Optional[int] = self._parser.active_streaming_tool_index
             if (
                 active_tool_index is not None
                 and active_tool_index in self._tool_call_ids
@@ -673,7 +673,7 @@ class ToolCallStreamStage:
                     actual_call = actual_call[:-latest_delta_len]
                 call_item.parameters = expected_call.replace(actual_call, "", 1)
 
-        stream_index: Optional[int] = getattr(call_item, "tool_index", None)
+        stream_index: int = call_item.tool_index
         if call_item.name:
             if stream_index not in self._tool_call_ids:
                 self._tool_call_ids[stream_index] = self._parser.generate_tool_call_id(call_item=call_item)
@@ -708,16 +708,13 @@ class ToolCallStreamStage:
                 )
             return events
 
-        arguments = (
-            (call_item.parameters if call_item.parameters is not None else "") if is_tool_head else call_item.parameters
-        )
         return [
             ToolCallDeltaEvent(
                 choice_index=self._choice_index,
                 tool_index=stream_index,
                 tool_call_id=tool_call_id if is_tool_head else None,
                 name=function_name,
-                arguments=arguments,
+                arguments=call_item.parameters,
                 is_head=is_tool_head,
             )
         ]
@@ -734,10 +731,10 @@ class OpenAISseSink:
     # 终态 choice chunk 中需显式序列化为 null 的 choice 字段集合
     _FINAL_CHOICE_NULLS: ClassVar[tuple[str, ...]] = ("logprobs", "token_ids", "stop_reason")
 
-    def __init__(self, created_time: int, model: str, chat_completion_id: Optional[str] = None) -> None:
+    def __init__(self, created_time: int, model: str) -> None:
         self._created_time: int = created_time
         self._model: str = model
-        self._chat_completion_id: str = chat_completion_id or f"chatcmpl-{uuid.uuid4().hex}"
+        self._chat_completion_id: str = f"chatcmpl-{uuid.uuid4().hex}"
 
     def encode(self, event: ChatStreamEvent) -> str:
         """将单条强类型语义事件编码为一条 `data: {...}\\n\\n` SSE 帧字符串。
@@ -896,15 +893,15 @@ class ToolCallDeltaEvent:
 
     # 目标 choice 下标，范围 [0, request.n - 1]（0-based），由协议 Sink 写入 choices[0].index
     choice_index: int
-    # 当前回复内工具调用的流式序号（通常从 0 递增，无索引时为 None），由协议 Sink 写入 tool_calls[0].index 供客户端聚合
-    tool_index: Optional[int]
+    # 当前回复内工具调用的流式序号（来自 ToolCallItem.tool_index，通常从 0 递增），由协议 Sink 写入 tool_calls[0].index
+    tool_index: int
     # 工具调用唯一标识（默认 "call_<24位hex>"，kimi_k2 为 "functions.<name>:<全局idx>"）；仅 is_head=True 时非空，续传帧为 None
     tool_call_id: Optional[str]
     # 被调用函数名；仅 is_head=True 时为非空函数名，续传帧为 None
     name: Optional[str]
     # 函数参数 JSON 增量片段；首帧为 "" 或完整参数，续传帧为参数分片（允许 "" 保活帧），
     # 由协议 Sink 写入 tool_calls[0].function.arguments
-    arguments: Optional[str]
+    arguments: str
     # 是否为工具调用首帧（True/False）；True 时协议 Sink 输出 id 与 type="function"，False 时二者均为 None
     is_head: bool
 
@@ -1047,11 +1044,11 @@ class _SingleChoiceNonStreamCollector:
                 text, call_info_list = parser.parse_non_stream(text)
                 tool_calls = []
                 for call_info in call_info_list:
-                    tool_id = parser.generate_tool_call_id(call_item=call_info)
+                    tool_id: str = parser.generate_tool_call_id(call_item=call_info)
                     tool_calls.append(
                         ToolCall(
                             id=tool_id,
-                            index=getattr(call_info, "tool_index", None),
+                            index=call_info.tool_index,
                             type="function",
                             function=FunctionResponse(name=call_info.name, arguments=call_info.parameters),
                         )

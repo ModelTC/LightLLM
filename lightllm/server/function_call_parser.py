@@ -28,12 +28,16 @@ from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 from pydantic import BaseModel, Field
 
-from lightllm.utils.envs_utils import enable_tool_name_check
+from lightllm.utils.envs_utils import enable_env_vars
 
 from .api_models import Tool
 
 logger = logging.getLogger(__name__)
-ENABLE_TOOL_NAME_CHECK: bool = enable_tool_name_check()
+# 环境变量 LIGHTLLM_ENABLE_TOOL_NAME_CHECK（默认 False，重启生效，取值遵循 enable_env_vars: ON/TRUE/1）：
+# 作用：统一控制全部 11 个流式与非流式工具调用解析器是否校验工具名必须存在于请求 `tools` 列表中。
+# 价值：消除各解析器对未定义工具名处理不一致的问题；开启时记录 warning 并丢弃未定义调用（不消耗 tool_index），
+# 关闭时透传非空工具名交由客户端处理。
+ENABLE_TOOL_NAME_CHECK: bool = enable_env_vars("LIGHTLLM_ENABLE_TOOL_NAME_CHECK")
 
 TOOLS_TAG_LIST = [
     "<|plugin|>",
@@ -697,7 +701,7 @@ class KimiK2Detector(BaseFormatDetector):
         # 统计历史 assistant 消息中的 tool_calls 总数，作为 Kimi-K2 本轮全局编号偏移量
         self._history_tool_calls_cnt: int = 0
         for msg in messages or ():
-            if getattr(msg, "role", None) == "assistant":
+            if msg.role == "assistant":
                 tool_calls = getattr(msg, "tool_calls", None)
                 if tool_calls is not None:
                     self._history_tool_calls_cnt += len(list(tool_calls))
@@ -804,7 +808,11 @@ class KimiK2Detector(BaseFormatDetector):
                     return StreamingParseResult(normal_text="", calls=calls)
                 function_name = m.group("name")
                 if not self._is_valid_tool_name(name=function_name, tool_indices=self._tool_indices):
-                    end_match = re.search(r"<\|tool_call_begin\|>.*?<\|tool_call_end\|>", current_text, re.DOTALL)
+                    end_match = re.search(
+                        pattern=r"<\|tool_call_begin\|>.*?<\|tool_call_end\|>",
+                        string=current_text,
+                        flags=re.DOTALL,
+                    )
                     if end_match:
                         logger.warning(f"Model attempted to call undefined function: {function_name}")
                         self._buffer = current_text[end_match.end() :]
@@ -993,7 +1001,11 @@ class DeepSeekV31Detector(BaseFormatDetector):
                 func_name = partial_match.group(1).strip()
                 func_args_raw = partial_match.group(2).strip()
                 if not self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
-                    end_match = re.search(r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>", current_text, re.DOTALL)
+                    end_match = re.search(
+                        pattern=r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>",
+                        string=current_text,
+                        flags=re.DOTALL,
+                    )
                     logger.warning(f"Model attempted to call undefined function: {func_name}")
                     self._buffer = current_text[end_match.end() :] if end_match else ""
                     return StreamingParseResult(normal_text="", calls=calls)
@@ -1181,7 +1193,11 @@ class DeepSeekV3Detector(BaseFormatDetector):
                 func_name = partial_match.group(2).strip()
                 func_args_raw = partial_match.group(3).strip()
                 if not self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
-                    end_match = re.search(r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>", current_text, re.DOTALL)
+                    end_match = re.search(
+                        pattern=r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>",
+                        string=current_text,
+                        flags=re.DOTALL,
+                    )
                     if end_match:
                         logger.warning(f"Model attempted to call undefined function: {func_name}")
                         self._buffer = current_text[end_match.end() :]

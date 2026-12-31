@@ -49,12 +49,9 @@ async def _yield_items(items: list[tuple[int, str, dict[str, Any], int]]):
         yield sub_req_id, text, metadata, FinishStatus(status)
 
 
-async def _collect_sse_frames(
-    pipeline: ChatCompletionStreamPipeline,
-    sink: OpenAISseSink | None = None,
-) -> list[str | bytes]:
+async def _collect_sse_frames(pipeline: ChatCompletionStreamPipeline) -> list[str | bytes]:
     frames: list[str | bytes] = []
-    async for frame in pipeline.stream_sse(sink=sink):
+    async for frame in pipeline.stream_sse():
         frames.append(frame)
     return frames
 
@@ -174,8 +171,8 @@ def test_stream_events_and_stream_sse_are_byte_identical(monkeypatch: pytest.Mon
     assert events[-2].finish_reason == "tool_calls"
     assert isinstance(events[-1], UsageEvent)
 
-    # 验证 stream_events + OpenAISseSink.encode 与 stream_sse 完全逐字节一致（固定 tool_call_id 忽略随机 uuid）
-    fixed_sink_1 = OpenAISseSink(created_time=999, model="v41", chat_completion_id="chatcmpl-fixed")
+    # 验证 stream_events + OpenAISseSink.encode 与 stream_sse 完全逐帧一致（忽略随机 id）
+    fixed_sink_1 = OpenAISseSink(created_time=999, model="v41")
     encoded_from_events: list[str | bytes] = [fixed_sink_1.encode(event=e) for e in events]
     encoded_from_events.append(fixed_sink_1.done_frame())
 
@@ -188,15 +185,16 @@ def test_stream_events_and_stream_sse_are_byte_identical(monkeypatch: pytest.Mon
         logprob_buffer_factory=None,
         results_generator=_yield_items(items),
     )
-    fixed_sink_2 = OpenAISseSink(created_time=999, model="v41", chat_completion_id="chatcmpl-fixed")
-    frames_from_sse = asyncio.run(_collect_sse_frames(ChatCompletionStreamPipeline(ctx=ctx_sse), sink=fixed_sink_2))
+    frames_from_sse = asyncio.run(_collect_sse_frames(ChatCompletionStreamPipeline(ctx=ctx_sse)))
 
-    # 统一 tool_call_id 后断言逐帧完全一致
+    # 统一随机 chatcmpl/tool_call_id 后断言逐帧完全一致
     assert len(encoded_from_events) == len(frames_from_sse)
     assert encoded_from_events[-1] == frames_from_sse[-1] == b"data: [DONE]\n\n"
     for f1, f2 in zip(encoded_from_events[:-1], frames_from_sse[:-1]):
         p1 = json.loads(f1[6:])
         p2 = json.loads(f2[6:])
+        assert p1["id"].startswith("chatcmpl-") and p2["id"].startswith("chatcmpl-")
+        p1["id"] = p2["id"] = "chatcmpl-norm"
         for p in (p1, p2):
             for c in p.get("choices", []):
                 for tc in c.get("delta", {}).get("tool_calls") or []:
@@ -241,7 +239,7 @@ def test_stages_and_sink_work_synchronously_in_isolation(monkeypatch: pytest.Mon
     ]
     assert tool_stage.has_emitted_tool_calls is False
 
-    sink = OpenAISseSink(created_time=1, model="demo", chat_completion_id="chatcmpl-1")
+    sink = OpenAISseSink(created_time=1, model="demo")
     with pytest.raises(TypeError, match="Unsupported chat stream event"):
         sink.encode(event="bad_event")  # type: ignore[arg-type]
 
@@ -480,7 +478,7 @@ def test_tool_call_stream_stage_throttled_keepalive_and_safety_guards(monkeypatc
         tools=TOOLS,
         tool_call_parser="deepseekv41",
     )
-    sink = OpenAISseSink(created_time=600, model="v41", chat_completion_id="chatcmpl-keepalive")
+    sink = OpenAISseSink(created_time=600, model="v41")
 
     # 1. 工具名尚未解析完成前，即使超过保活间隔也绝不发无头空包
     now[0] = 10.0
