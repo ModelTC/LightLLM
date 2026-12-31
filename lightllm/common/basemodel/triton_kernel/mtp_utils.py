@@ -12,6 +12,7 @@ from lightllm.utils.envs_utils import get_diverse_max_batch_shared_group_size
 @triton.jit
 def _fwd_kernel_build_mtp_shared_group_markers(
     b_req_idx,
+    b_req_idx_stride,
     b_mark_mtp_shared_group,
     batch_size,
     hold_req_id,
@@ -19,13 +20,13 @@ def _fwd_kernel_build_mtp_shared_group_markers(
     SCAN_BLOCK_SIZE: tl.constexpr,
 ):
     current_row = tl.program_id(axis=0)
-    current_req_idx = tl.load(b_req_idx + current_row)
+    current_req_idx = tl.load(b_req_idx + current_row * b_req_idx_stride)
 
     # HOLD rows never participate in request grouping. Each one directly forms
     # an independent one-row group, even when multiple HOLD rows are adjacent.
     has_next_row = current_row + 1 < batch_size
     next_req_idx = tl.load(
-        b_req_idx + current_row + 1,
+        b_req_idx + (current_row + 1) * b_req_idx_stride,
         mask=has_next_row,
         other=-1,
     )
@@ -46,7 +47,7 @@ def _fwd_kernel_build_mtp_shared_group_markers(
     scanned_rows = current_row - backward_offsets
     valid_scanned_rows = scanned_rows >= 0
     scanned_req_idx = tl.load(
-        b_req_idx + scanned_rows,
+        b_req_idx + scanned_rows * b_req_idx_stride,
         mask=valid_scanned_rows,
         other=-1,
     )
@@ -75,6 +76,7 @@ def build_mtp_shared_group_markers(b_req_idx: torch.Tensor, hold_req_id: int) ->
     """
 
     assert b_req_idx.is_cuda
+    assert b_req_idx.ndim == 1
     batch_size = b_req_idx.shape[0]
     if batch_size == 0:
         return torch.empty((0,), dtype=torch.int32, device=b_req_idx.device)
@@ -84,6 +86,7 @@ def build_mtp_shared_group_markers(b_req_idx: torch.Tensor, hold_req_id: int) ->
     b_mark_mtp_shared_group = torch.zeros((batch_size,), dtype=torch.int32, device=b_req_idx.device)
     _fwd_kernel_build_mtp_shared_group_markers[(batch_size,)](
         b_req_idx=b_req_idx,
+        b_req_idx_stride=b_req_idx.stride(0),
         b_mark_mtp_shared_group=b_mark_mtp_shared_group,
         batch_size=batch_size,
         hold_req_id=hold_req_id,
@@ -98,13 +101,15 @@ def build_mtp_shared_group_markers(b_req_idx: torch.Tensor, hold_req_id: int) ->
 @triton.jit
 def _fwd_kernel_mtp_verify(
     req_to_next_token_ids,
-    req_to_next_token_ids_stride,
+    req_to_next_token_ids_stride0,
+    req_to_next_token_ids_stride1,
     new_next_token_ids,
     mtp_accept_len,
     b_req_mtp_start_loc,
     b_req_idx,
     accepted_index,
     verify_batch_size,
+    verify_width,
     BLOCK_SIZE: tl.constexpr,
 ):
     cur_index = tl.program_id(0)
@@ -123,8 +128,10 @@ def _fwd_kernel_mtp_verify(
     req_offset = req_start_loc + offset
 
     cur_next_token_id = tl.load(
-        req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride + offset + 1,
-        mask=offset + 1 < req_mtp_num,
+        req_to_next_token_ids
+        + cur_req_idx * req_to_next_token_ids_stride0
+        + (offset + 1) * req_to_next_token_ids_stride1,
+        mask=(offset + 1 < req_mtp_num) & (offset + 1 < verify_width),
         other=-1,
     )
     cur_new_next_token_id = tl.load(new_next_token_ids + req_offset, mask=offset + 1 < req_mtp_num, other=-2)
@@ -157,6 +164,7 @@ def mtp_verify(
         accepted_index: (verify_batch_size,)
         accepted_index: [1, 0, 1, 1, 0], 0 means the token is not accepted, 1 means the token is accepted.
     """
+    assert req_to_next_token_ids.ndim == 2
     verify_width = req_to_next_token_ids.shape[1]
     BLOCK_SIZE = 16
     assert verify_width <= BLOCK_SIZE, f"verify_width must be less than {BLOCK_SIZE}"
@@ -165,18 +173,22 @@ def mtp_verify(
     assert new_next_token_ids.shape == b_req_idx.shape
     mtp_accept_len = torch.empty((num_reqs,), dtype=torch.int32, device=new_next_token_ids.device)
     accepted_index = torch.empty((verify_batch_size,), dtype=torch.int32, device=new_next_token_ids.device)
+    if num_reqs == 0:
+        return mtp_accept_len, accepted_index
 
     grid = (num_reqs,)
     num_warps = 1
     _fwd_kernel_mtp_verify[grid](
         req_to_next_token_ids=req_to_next_token_ids,
-        req_to_next_token_ids_stride=req_to_next_token_ids.stride(0),
+        req_to_next_token_ids_stride0=req_to_next_token_ids.stride(0),
+        req_to_next_token_ids_stride1=req_to_next_token_ids.stride(1),
         new_next_token_ids=new_next_token_ids,
         mtp_accept_len=mtp_accept_len,
         b_req_mtp_start_loc=b_req_mtp_start_loc,
         b_req_idx=b_req_idx,
         accepted_index=accepted_index,
         verify_batch_size=verify_batch_size,
+        verify_width=verify_width,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
         num_stages=1,
@@ -433,6 +445,7 @@ def mtp_scatter_next_token_ids(
     assert draft_step < verify_width
     if req_to_next_token_scores is not None:
         assert schedule_scores is not None
+        assert req_to_next_token_scores.shape == req_to_next_token_ids.shape
         assert schedule_scores.shape == draft_token_ids.shape
 
     HAS_NEXT_TOKEN_SCORES = req_to_next_token_scores is not None
@@ -474,26 +487,34 @@ def mtp_scatter_next_token_ids(
 @triton.jit
 def _fwd_kernel_gen_b_req_mtp_start_loc(
     b_mtp_index,
+    b_mtp_index_stride,
     b_req_mtp_start_loc,
     num_reqs: tl.constexpr,
     batch_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     offset = tl.arange(0, BLOCK_SIZE)
-    cur_mtp_index = tl.load(b_mtp_index + offset, mask=offset < batch_size, other=-1)
+    cur_mtp_index = tl.load(b_mtp_index + offset * b_mtp_index_stride, mask=offset < batch_size, other=-1)
     non_zero_mask = tl.where(cur_mtp_index == 0, 1, 0)  # 1 0 1 0 0
     output_offset = tl.cumsum(non_zero_mask) - 1
-    tl.store(b_req_mtp_start_loc + output_offset, offset, mask=non_zero_mask == 1)
+    store_mask = (non_zero_mask == 1) & (output_offset >= 0) & (output_offset < num_reqs)
+    tl.store(b_req_mtp_start_loc + output_offset, offset, mask=store_mask)
     return
 
 
 def gen_b_req_mtp_start_loc(b_mtp_index: torch.Tensor, num_reqs: int):
+    assert b_mtp_index.ndim == 1, f"b_mtp_index must be 1D, got shape {b_mtp_index.shape}"
+    assert num_reqs >= 0, f"num_reqs must be non-negative, got {num_reqs}"
     b_req_mtp_start_loc = torch.empty((num_reqs,), dtype=torch.int32, device=b_mtp_index.device)
-    BLOCK_SIZE = triton.next_power_of_2(b_mtp_index.shape[0])
+    if num_reqs == 0:
+        return b_req_mtp_start_loc
     batch_size = b_mtp_index.shape[0]
+    assert batch_size >= num_reqs, f"b_mtp_index length ({batch_size}) must be >= num_reqs ({num_reqs})"
+    BLOCK_SIZE = triton.next_power_of_2(batch_size)
     grid = (1,)
     _fwd_kernel_gen_b_req_mtp_start_loc[grid](
         b_mtp_index=b_mtp_index,
+        b_mtp_index_stride=b_mtp_index.stride(0),
         b_req_mtp_start_loc=b_req_mtp_start_loc,
         num_reqs=num_reqs,
         batch_size=batch_size,

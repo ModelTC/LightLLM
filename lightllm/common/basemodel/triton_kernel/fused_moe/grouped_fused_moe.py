@@ -1,4 +1,5 @@
 """Fused MoE kernel."""
+
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/layers/fused_moe/fused_moe.py
 # of the vllm-project/vllm GitHub repository.
@@ -21,7 +22,7 @@
 import torch
 import triton
 import triton.language as tl
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Optional
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.vllm_utils import vllm_ops
 from lightllm.utils.device_utils import triton_support_tensor_descriptor
@@ -122,21 +123,27 @@ def moe_align1_kernel(
 
     for start_loc in tl.range(0, experts_info_n, TOKEN_BLOCK_SIZE, num_stages=NUM_STAGE):
         n_range = start_loc + off_n
-        topk_weights_data = tl.load(topk_weights + n_range, mask=n_range < experts_info_n, other=0)
+        in_range = n_range < experts_info_n
+        topk_weights_data = tl.load(topk_weights + n_range, mask=in_range, other=0)
         expert_data = tl.load(
-            experts_info_ptr + expert_id * experts_info_stride0 + n_range, mask=n_range < experts_info_n, other=0
+            experts_info_ptr + expert_id * experts_info_stride0 + n_range * experts_info_stride1,
+            mask=in_range,
+            other=0,
         )
-        cumsum_expert_data = tl.cumsum(expert_data) + pre_sum
-        pre_sum = tl.max(cumsum_expert_data)
+        is_hit = tl.where((expert_data == 1) & in_range, 1, 0)
+        cumsum_expert_data = tl.cumsum(is_hit, axis=0) + pre_sum
+        pre_sum += tl.sum(is_hit, axis=0)
+        write_pos = cumsum_expert_data - 1
+        write_mask = (expert_data == 1) & in_range & (write_pos >= 0) & (write_pos < experts_info_n)
         tl.store(
-            experts_info_ptr + expert_id * experts_info_stride0 + cumsum_expert_data - 1,
+            experts_info_ptr + expert_id * experts_info_stride0 + write_pos * experts_info_stride1,
             n_range,
-            mask=(expert_data == 1) & (n_range < experts_info_n),
+            mask=write_mask,
         )
         tl.store(
-            experts_topk_weight + expert_id * experts_topk_weight_stride0 + cumsum_expert_data - 1,
+            experts_topk_weight + expert_id * experts_topk_weight_stride0 + write_pos * experts_topk_weight_stride1,
             topk_weights_data,
-            mask=(expert_data == 1) & (n_range < experts_info_n),
+            mask=write_mask,
         )
 
     tl.store(expert_token_num_ptr + expert_id, pre_sum)
@@ -183,11 +190,25 @@ def moe_align1(
 
     exports_token_num = [1, 2, 1, 0]
     """
+    assert experts_info.ndim == 2 and topk_weights.ndim == 2 and experts_weight_info.ndim == 2
     expert_num, token_num_mul_topk = experts_info.shape
-    topk_num = topk_weights.shape[1]
+    token_num, topk_num = topk_weights.shape
+    assert topk == topk_num, f"topk ({topk}) must match topk_weights.shape[1] ({topk_num})"
+    assert (
+        token_num_mul_topk == token_num * topk_num
+    ), f"experts_info.shape[1] ({token_num_mul_topk}) must equal token_num * topk ({token_num * topk_num})"
+    assert (
+        experts_weight_info.shape == experts_info.shape
+    ), f"experts_weight_info.shape ({experts_weight_info.shape}) must match experts_info.shape ({experts_info.shape})"
     assert token_num_mul_topk <= FFN_MOE_CHUNK_SIZE * topk_num, "need split to handle seq len too long"
-    assert exports_token_num.shape[0] == expert_num
-    assert topk_weights.is_contiguous()
+    assert exports_token_num.ndim == 1 and exports_token_num.shape[0] >= expert_num
+    assert experts_info.is_contiguous() and experts_weight_info.is_contiguous()
+    assert topk_weights.is_contiguous() and exports_token_num.is_contiguous()
+    if expert_num == 0:
+        return
+    if token_num_mul_topk == 0:
+        exports_token_num[:expert_num].zero_()
+        return
     if token_num_mul_topk <= 512:
         TOKEN_BLOCK_SIZE = 256
     else:
@@ -944,15 +965,21 @@ def grouped_matmul(
         topk_num=topk_num,
         token_scale_ptr=token_input_scale,
         weight_scale_ptr=expert_to_weights_scale,
-        weight_scale_stride0=expert_to_weights_scale.stride(0)
-        if expert_to_weights_scale is not None and expert_to_weights_scale.ndim >= 1
-        else 0,
-        weight_scale_stride1=expert_to_weights_scale.stride(1)
-        if expert_to_weights_scale is not None and expert_to_weights_scale.ndim >= 2
-        else 0,
-        weight_scale_stride2=expert_to_weights_scale.stride(2)
-        if expert_to_weights_scale is not None and expert_to_weights_scale.ndim == 3
-        else 0,
+        weight_scale_stride0=(
+            expert_to_weights_scale.stride(0)
+            if expert_to_weights_scale is not None and expert_to_weights_scale.ndim >= 1
+            else 0
+        ),
+        weight_scale_stride1=(
+            expert_to_weights_scale.stride(1)
+            if expert_to_weights_scale is not None and expert_to_weights_scale.ndim >= 2
+            else 0
+        ),
+        weight_scale_stride2=(
+            expert_to_weights_scale.stride(2)
+            if expert_to_weights_scale is not None and expert_to_weights_scale.ndim == 3
+            else 0
+        ),
         token_ptr=token_inputs,
         token_desc=token_desc,
         token_stride_0=token_inputs.stride(0),
