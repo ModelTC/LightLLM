@@ -1,7 +1,8 @@
 from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import threading
-from typing import TYPE_CHECKING, Callable, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Sequence, Tuple
 
 from lightllm.utils.envs_utils import (
     get_model_grammar_cache_max_bytes,
@@ -39,11 +40,31 @@ class OutputConstraintStateFactory:
             max_cache_bytes=get_model_grammar_cache_max_bytes(),
             max_entry_bytes=get_model_grammar_cache_max_entry_bytes(),
         )
+        self._executor: Optional[ThreadPoolExecutor] = None
+        self._executor_lock = threading.Lock()
 
     def _deserialize(self, payload: bytes) -> "CompiledGrammar":
         import xgrammar as xgr
 
         return xgr.CompiledGrammar.deserialize_json(payload.decode("utf-8"), self.tokenizer_info)
+
+    def submit_create_state(
+        self,
+        shm_req: "Req",
+        sampling_params: "InferSamplingParams",
+    ) -> Tuple[Optional[ConstraintState], Optional[Future]]:
+        """无语法约束时同步快速返回；携带编译语法时移交后台线程池反序列化，避免阻塞 infer_loop。"""
+        constraint_params = sampling_params.shm_param.constraint_out_params
+        if not constraint_params.has_constraint():
+            return None, None
+        if not constraint_params.has_grammar_constraint():
+            return self.create_state(shm_req=shm_req, sampling_params=sampling_params), None
+        fut = self._get_executor().submit(
+            self.create_state,
+            shm_req=shm_req,
+            sampling_params=sampling_params,
+        )
+        return None, fut
 
     def create_state(self, shm_req: "Req", sampling_params: "InferSamplingParams") -> Optional[ConstraintState]:
         try:
@@ -75,6 +96,23 @@ class OutputConstraintStateFactory:
             logger.exception("Failed to initialize output grammar")
             return ConstraintState(matcher=None, in_reasoning=False, error=str(exc))
 
+    def close(self) -> None:
+        """关闭延迟创建的后台反序列化线程池并等待在途任务退出。"""
+        with self._executor_lock:
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            with self._executor_lock:
+                if self._executor is None:
+                    # XGrammar C++ 反序列化会释放 GIL；每 rank 保留 2 个后台线程，
+                    # 既允许不同大语法并发加载，又避免多卡同机时线程数膨胀。
+                    self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="grammar_deser")
+        return self._executor
+
 
 class _DigestGrammarCache:
     """按 payload SHA-256 摘要作为 key、并按 ``memory_size_bytes`` 限制容量的 LRU 缓存。"""
@@ -97,6 +135,8 @@ class _DigestGrammarCache:
         self._cache: OrderedDict[Tuple[bytes, int], Tuple["CompiledGrammar", int]] = OrderedDict()
         self._cache_bytes = 0
         self._lock = threading.Lock()
+        # 合并同 key 并发未命中，避免多请求同时到达时重复反序列化同一份大语法。
+        self._inflight: Dict[Tuple[bytes, int], threading.Event] = {}
 
     def __call__(self, payload: bytes) -> "CompiledGrammar":
         payload_len = len(payload)
@@ -108,29 +148,34 @@ class _DigestGrammarCache:
             return self._loader(payload)
 
         key = (hashlib.sha256(payload).digest(), payload_len)
-        with self._lock:
-            cached = self._cache.get(key)
-            if cached is not None:
-                self._cache.move_to_end(key)
-                return cached[0]
+        while True:
+            with self._lock:
+                cached = self._cache.get(key)
+                if cached is not None:
+                    self._cache.move_to_end(key)
+                    return cached[0]
+                inflight_event = self._inflight.get(key)
+                if inflight_event is None:
+                    inflight_event = threading.Event()
+                    self._inflight[key] = inflight_event
+                    break
+            inflight_event.wait()
 
-        grammar = self._loader(payload)
-        entry_bytes = int(grammar.memory_size_bytes)
-        if entry_bytes > self._max_cache_bytes:
-            return grammar
         evicted = []
-        with self._lock:
-            existing = self._cache.get(key)
-            if existing is not None:
-                self._cache.move_to_end(key)
-                evicted.append(grammar)
-                grammar = existing[0]
-            else:
-                self._cache[key] = (grammar, entry_bytes)
-                self._cache_bytes += entry_bytes
-                while self._cache_bytes > self._max_cache_bytes:
-                    _, (old, old_len) = self._cache.popitem(last=False)
-                    self._cache_bytes -= old_len
-                    evicted.append(old)
-        evicted.clear()
-        return grammar
+        try:
+            grammar = self._loader(payload)
+            entry_bytes = int(grammar.memory_size_bytes)
+            if entry_bytes <= self._max_cache_bytes:
+                with self._lock:
+                    self._cache[key] = (grammar, entry_bytes)
+                    self._cache_bytes += entry_bytes
+                    while self._cache_bytes > self._max_cache_bytes:
+                        _, (old, old_len) = self._cache.popitem(last=False)
+                        self._cache_bytes -= old_len
+                        evicted.append(old)
+            return grammar
+        finally:
+            with self._lock:
+                self._inflight.pop(key, None)
+                inflight_event.set()
+            evicted.clear()

@@ -264,6 +264,11 @@ def test_request_admission_loads_shared_artifacts_without_compilation(
         assert all(req.output_constraint is None for req in reqs.values())
         return
     assert reqs[3].output_constraint is None and reqs[4].output_constraint is None
+    assert reqs[3].output_constraint_future is None and reqs[4].output_constraint_future is None
+    for req_id in (1, 2):
+        assert reqs[req_id].output_constraint_future is not None
+        reqs[req_id].output_constraint_future.result(timeout=5.0)
+        reqs[req_id].finalize_output_constraint()
     assert len(load_calls) == 1
     assert reqs[1].output_constraint.matcher is not reqs[2].output_constraint.matcher
     mask = allowed([reqs[1], reqs[2], reqs[3]])
