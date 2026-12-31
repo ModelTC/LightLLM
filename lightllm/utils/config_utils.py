@@ -234,12 +234,8 @@ def auto_set_fused_shared_experts(args) -> None:
         "qwen3_5_text",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
-        "qwen4_moe",
-        "qwen4_exp",
-        "qwen4_moe_text",
-        "qwen4_exp_text",
     }
-    if model_type not in supported_model_types:
+    if model_type not in supported_model_types and not uses_qwen4_backbone(model_type=model_type):
         logger.info(f"do not enable fused shared experts: unsupported model_type={model_type}")
         return
 
@@ -280,7 +276,8 @@ def get_hidden_size(model_path: str) -> Optional[int]:
 
 def get_eos_token_ids(model_path: str) -> Optional[List[int]]:
     # Gemma4 and Qwen4 publish their stop IDs in generation_config.json.
-    if get_model_type(model_path) in ("gemma4", "qwen4_moe", "qwen4_exp", "qwen4_moe_text", "qwen4_exp_text"):
+    model_type = get_model_type(model_path)
+    if model_type == "gemma4" or uses_qwen4_backbone(model_type=model_type):
         try:
             generation_config_path = os.path.join(model_path, "generation_config.json")
             with open(generation_config_path, "r") as file:
@@ -433,7 +430,7 @@ def has_vision_module(model_path: str) -> bool:
             return True
         elif model_type == "neo_chat":
             return True
-        elif model_type in ("qwen4_moe", "qwen4_exp"):
+        elif uses_qwen4_backbone(model_type=model_type):
             return model_cfg.get("vision_config") is not None
         elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe"]:
             return True
@@ -474,17 +471,13 @@ def is_linear_att_mixed_model(model_path: str) -> bool:
 
         model_cfg, _ = PretrainedConfig.get_config_dict(model_path)
         model_type = model_cfg["model_type"]
-        return model_type in [
+        return uses_qwen4_backbone(model_type=model_type) or model_type in [
             "qwen3_next",
             "qwen3_5",
             "sensenova_loop",
             "qwen3_5_moe",
             "qwen3_5_text",
             "qwen3_5_moe_text",
-            "qwen4_moe",
-            "qwen4_exp",
-            "qwen4_moe_text",
-            "qwen4_exp_text",
             "glm5_next",
             "glm5_next_text",
         ]
@@ -497,6 +490,21 @@ def is_linear_att_mixed_model(model_path: str) -> bool:
 def is_hybrid_att_model(model_path: str) -> bool:
     """Models whose non-full attention state follows hybrid checkpoint pages."""
     return get_model_type(model_path) in ("deepseek_v4", "deepseek_v41") or is_linear_att_mixed_model(model_path)
+
+
+def is_sensenova_loop_moe(model_type: Optional[str]) -> bool:
+    """同时接受使用旧 model_type 导出的无 Engram 权重。"""
+    return model_type in ("sensenova_loop_moe", "qwen4_moe_stateloop", "qwen4_moe_loopop")
+
+
+def uses_qwen4_backbone(model_type: Optional[str]) -> bool:
+    """识别共享 Qwen4 分词、混合注意力和服务配置的模型。"""
+    return is_sensenova_loop_moe(model_type=model_type) or model_type in (
+        "qwen4_moe",
+        "qwen4_exp",
+        "qwen4_moe_text",
+        "qwen4_exp_text",
+    )
 
 
 def get_model_type(model_path: str) -> Optional[str]:
@@ -527,16 +535,12 @@ def get_tool_call_parser_for_model(model_path: str) -> Optional[str]:
         return None
 
     # Qwen3.5 and Qwen4 series
-    if model_type in [
+    if uses_qwen4_backbone(model_type=model_type) or model_type in [
         "qwen3_5",
         "sensenova_loop",
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
-        "qwen4_moe",
-        "qwen4_exp",
-        "qwen4_moe_text",
-        "qwen4_exp_text",
     ]:
         return "qwen3_coder"
 
@@ -580,7 +584,7 @@ def get_reasoning_parser_for_model(model_path: str) -> Optional[str]:
         return None
 
     # Qwen3, Qwen3.5 and Qwen4 series
-    if model_type in [
+    if uses_qwen4_backbone(model_type=model_type) or model_type in [
         "qwen3",
         "qwen3_moe",
         "qwen3_vl",
@@ -593,10 +597,6 @@ def get_reasoning_parser_for_model(model_path: str) -> Optional[str]:
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
-        "qwen4_moe",
-        "qwen4_exp",
-        "qwen4_moe_text",
-        "qwen4_exp_text",
     ]:
         return "qwen3"
 

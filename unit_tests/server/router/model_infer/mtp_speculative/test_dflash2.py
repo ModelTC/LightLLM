@@ -4,8 +4,34 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.batch_objs import ModelMtpOutputCollector, ModelOutput, PostLayerOutput
+from lightllm.models.llama.model import LlamaTpPartModel
+from lightllm.models.qwen3_dflash2.model import Qwen3DFlash2Model
 from lightllm.server.router.model_infer.mtp_speculative.proposers.proposal_type import DFlashSpecProposal
 from lightllm.server.router.model_infer.mtp_speculative.proposers.dflash2 import DFlash2Proposer
+
+
+@pytest.mark.parametrize("kv_heads", [2, 4, 8])
+def test_dflash2_tp4_shards_or_replicates_kv_heads(kv_heads: int) -> None:
+    model = Qwen3DFlash2Model.__new__(Qwen3DFlash2Model)
+    model.args = SimpleNamespace(llm_kv_type="None", mtp_step=7)
+    model.tp_world_size_ = 4
+    model.load_way = "HF"
+    model.enable_tpsp_mix_mode = False
+    model.config = dict(num_attention_heads=16, num_key_value_heads=kv_heads, selector_top_k=16, block_size=8)
+    model._verify_params()
+    assert model.config["num_key_value_heads"] == kv_heads
+
+
+def test_tp4_kv_replication_requires_opt_in_and_divisible_heads() -> None:
+    model = LlamaTpPartModel.__new__(LlamaTpPartModel)
+    model.tp_world_size_ = 4
+    model.load_way = "HF"
+    model.config = dict(num_attention_heads=16, num_key_value_heads=2)
+    with pytest.raises(AssertionError, match="KV heads"):
+        model._verify_params()
+    model.config["num_key_value_heads"] = 3
+    with pytest.raises(AssertionError, match="KV heads"):
+        model._verify_params(allow_kv_replication=True)
 
 
 @pytest.mark.parametrize("dynamic_verify", [False, True])

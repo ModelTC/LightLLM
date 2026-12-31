@@ -22,7 +22,10 @@ from lightllm.utils.multinode_utils import send_and_receive_node_ip
 from lightllm.utils.redis_utils import start_redis_service
 from lightllm.utils.shm_size_check import check_recommended_shm_size
 from lightllm.server.core.objs.start_args_type import StartArgs
+from lightllm.utils import config_utils
 from lightllm.utils.config_utils import (
+    is_sensenova_loop_moe,
+    uses_qwen4_backbone,
     has_audio_module,
     has_vision_module,
     is_hybrid_att_model,
@@ -40,8 +43,13 @@ from lightllm.utils.dist_check_utils import auto_configure_allreduce_flags_from_
 logger = init_logger(__name__)
 
 
-def _set_envs_and_config(args: StartArgs):
+def _set_envs_and_config(args: StartArgs) -> None:
     mp.set_start_method("spawn", force=True)
+    # 原版检查点仍使用导出时的类型名，普通服务与 PD 对外公布相同模型名。
+    if args.model_name == "default_model_name" and args.model_dir:
+        model_type = config_utils.get_model_type(model_path=args.model_dir)
+        if is_sensenova_loop_moe(model_type=model_type):
+            args.model_name = "sensenova_loop_moe"
 
 
 def _launch_subprocesses(args: StartArgs):
@@ -797,10 +805,8 @@ def _validate_and_normalize_ssm_config(args: StartArgs):
         logger.info(f"SSM mode: replay, config: {config}")
     else:
         logger.info(f"SSM mode: {args.ssm_state_mode}")
-    from lightllm.utils.config_utils import get_model_type
-
-    model_type = get_model_type(args.model_dir)
-    is_gdn_or_kda = model_type in (
+    model_type = config_utils.get_model_type(args.model_dir)
+    is_gdn_or_kda = uses_qwen4_backbone(model_type=model_type) or model_type in (
         "glm5_next",
         "glm5_next_text",
         "qwen3_next",
@@ -808,10 +814,6 @@ def _validate_and_normalize_ssm_config(args: StartArgs):
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
-        "qwen4_moe",
-        "qwen4_exp",
-        "qwen4_moe_text",
-        "qwen4_exp_text",
         "sensenova_loop",
     )
     if is_gdn_or_kda:

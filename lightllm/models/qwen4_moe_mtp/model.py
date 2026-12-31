@@ -32,6 +32,13 @@ class Qwen4MoeMTPModel(Qwen4MoeTpPartModel):
     def _verify_params(self):
         super()._verify_params()
         assert not self.mtp_previous_draft_models, "Qwen4-MoE MTP uses one recurrent predictor"
+        for key in ("hidden_size", "hc_count", "vocab_size"):
+            if self.config[key] != self.main_model.config[key]:
+                raise ValueError(f"Qwen4 MTP {key} must match the target model")
+
+    def _filter_hf_weight_keys(self, keys: list[str]) -> list[str]:
+        """只加载预测头，保留目标模型共享的词嵌入和输出头。"""
+        return [key for key in keys if key.startswith("mtp.")]
 
     def _init_weights(self):
         self.pre_post_weight = self.pre_and_post_weight_class(self.data_type, self.config)

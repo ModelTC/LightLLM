@@ -86,8 +86,11 @@ class LlamaTpPartModel(TpPartBaseModel):
             self.config["num_key_value_heads"] = self.config["num_attention_heads"]
         return
 
-    def _verify_params(self):
+    def _verify_params(self, *, allow_kv_replication: bool = False) -> None:
         assert self.load_way in ["HF", "DS"], "llama only supports HF and DS format to load Now!"
-        assert self.config["num_key_value_heads"] % self.tp_world_size_ == 0
+        kv_heads = self.config["num_key_value_heads"]
+        assert kv_heads > 0 and (
+            kv_heads % self.tp_world_size_ == 0 or (allow_kv_replication and self.tp_world_size_ % kv_heads == 0)
+        ), f"Cannot distribute {kv_heads} KV heads across TP={self.tp_world_size_}"
         assert self.config["num_attention_heads"] % self.tp_world_size_ == 0
         return

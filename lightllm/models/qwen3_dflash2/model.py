@@ -38,7 +38,8 @@ class Qwen3DFlash2Model(Qwen3DFlashModel):
         return config
 
     def _verify_params(self):
-        LlamaTpPartModel._verify_params(self)
+        # KVROWNMMWeight and the GQA cache repeat each KV head across adjacent TP ranks.
+        LlamaTpPartModel._verify_params(self, allow_kv_replication=True)
         assert not self.enable_tpsp_mix_mode, "Qwen3 DFlash2 draft model does not support TP-SP"
 
         if self.args.llm_kv_type == "fp8kv_sph":

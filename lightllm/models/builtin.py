@@ -105,6 +105,11 @@ ModelRegistry.register(["qwen3_5"], "lightllm.models.qwen3_5.model:Qwen3_5TpPart
 ModelRegistry.register(
     "sensenova_loop", "lightllm.models.sensenova_loop.model:SenseNovaLoopTpPartModel", is_multimodal=True
 )
+ModelRegistry.register(
+    ["sensenova_loop_moe", "qwen4_moe_stateloop", "qwen4_moe_loopop"],
+    "lightllm.models.sensenova_loop_moe.model:SenseNovaLoopMoeTpPartModel",
+    is_multimodal=True,
+)
 ModelRegistry.register("qwen3_5_moe", "lightllm.models.qwen3_5_moe.model:Qwen3_5MOETpPartModel", is_multimodal=True)
 ModelRegistry.register("qwen3_moe", "lightllm.models.qwen3_moe.model:Qwen3MOEModel")
 ModelRegistry.register(

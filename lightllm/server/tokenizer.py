@@ -21,6 +21,7 @@ from typing import Any, Union
 import numpy as np
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 from transformers.configuration_utils import PretrainedConfig
+from lightllm.utils.config_utils import uses_qwen4_backbone
 from lightllm.utils.log_utils import init_logger
 from .fast_tokenizer import FastTokenizerAccelerator
 
@@ -120,7 +121,7 @@ def get_tokenizer(
         tokenizer = QWen3VLTokenizer(
             tokenizer=tokenizer, image_processor=processor.image_processor, model_cfg=model_cfg
         )
-    elif model_type in ("qwen4_moe", "qwen4_exp", "qwen4_moe_text", "qwen4_exp_text"):
+    elif uses_qwen4_backbone(model_type=model_type):
         from ..models.qwen4_moe.tokenizer import Qwen4MoeTokenizer
 
         tokenizer = Qwen4MoeTokenizer(tokenizer=tokenizer, model_path=tokenizer_name, model_cfg=model_cfg)

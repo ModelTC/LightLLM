@@ -30,6 +30,7 @@ from lightllm.utils.shm_port_args import get_shm_port_args
 from lightllm.server.embed_cache.embed_cache_client import CpuEmbedCacheClient
 from lightllm.server.visualserver import set_vit_att_backend
 from lightllm.server.embed_cache.afs_utils import SepEmbedHandler
+from lightllm.utils.config_utils import uses_qwen4_backbone
 from lightllm.utils.log_utils import init_logger
 from lightllm.server.visualserver.model_infer.vision_peak_vram_hold import VisionPeakVramHolder
 
@@ -91,7 +92,7 @@ class VisualModelRpcServer(rpyc.Service):
                 self.model = (
                     Qwen2_5_VisionTransformerPretrainedModel(kvargs, **model_cfg["vision_config"]).eval().bfloat16()
                 )
-            elif self.model_type in ("qwen4_moe", "qwen4_exp"):
+            elif uses_qwen4_backbone(model_type=self.model_type):
                 from lightllm.models.qwen4_moe.vision import Qwen4MoeVisionTransformer
 
                 self.model = Qwen4MoeVisionTransformer(kvargs, **model_cfg["vision_config"]).eval().bfloat16()
