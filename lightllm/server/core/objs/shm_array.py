@@ -17,7 +17,12 @@ class ShmArray:
         self.dtype = dtype
 
     def create_shm(self):
-        self.shm = create_or_link_shm(self.name, self.dest_size)
+        try:
+            # Reused request slots only need to attach; avoid the file lock on this hot path.
+            self.shm = create_or_link_shm(self.name, self.dest_size, force_mode="link")
+        except (FileNotFoundError, ValueError):
+            # Keep creation and size-changing recreation serialized by the original file lock.
+            self.shm = create_or_link_shm(self.name, self.dest_size)
         self.arr = np.ndarray(self.shape, dtype=self.dtype, buffer=self.shm.buf)
 
     def link_shm(self):
