@@ -46,6 +46,9 @@ def _set_envs_and_config(args: StartArgs):
 
 def _launch_subprocesses(args: StartArgs):
     _validate_pd_features(args)
+    if args.enable_rl and args.enable_disk_cache:
+        # RL 更新权重依赖 flush_cache 清空 prompt cache；disk cache 中的页面无法清空，会继续命中旧权重的 KV。
+        raise ValueError("--enable_rl does not support --enable_disk_cache: flush_cache cannot clear disk cache pages")
     configure_decode_open_file_limit(args)
     _set_envs_and_config(args)
 

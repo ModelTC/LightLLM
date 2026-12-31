@@ -53,6 +53,17 @@ class RlBackendOps:
     def flush_cache(self, request: FlushCacheReq):
         if self.backend.radix_cache is not None:
             self.backend.radix_cache.flush_cache()
+        # CPU cache 页面只按 prompt token hash 匹配，不区分模型权重。更新权重前若不一起清空，
+        # 新请求仍会加载旧权重计算的 KV。页面索引由 DP master 维护，因此只由 DP master 清空。
+        if self.backend.args.enable_cpu_cache and self.backend.is_master_in_dp:
+            cpu_cache_client = self.backend.multi_level_cache_module.cpu_cache_client
+            cpu_cache_client.lock.acquire_sleep1ms()
+            try:
+                busy_page_num = cpu_cache_client.flush_unreferenced_pages()
+            finally:
+                cpu_cache_client.lock.release()
+            if busy_page_num > 0:
+                self.logger.warning(f"flush cache kept {busy_page_num} CPU cache pages that are still in use")
         return True, "Succeeded to flush cache."
 
     def _iter_memory_tags(self, tags: Optional[List[MemoryTag]]):
