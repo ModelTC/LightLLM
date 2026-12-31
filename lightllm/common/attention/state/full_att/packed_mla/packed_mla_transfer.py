@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from lightllm.platform import get_device, is_on_device
+from lightllm.platform import assert_on_device, get_device
 
 from ...types import StateTransferLayout
 from ...utils import merge_contiguous_tail_dims, view_max_copy_dtype
@@ -32,20 +32,20 @@ def transfer_packed_mla_pages(
 ) -> None:
     """直接搬运 latent 及配套字段；CPU 传入页列表，PD 传入 [pd_page_index]，同步由调用方负责。
 
-    外部页为 pinned/注册 CPU 内存或 CUDA PD buffer；跨卡指针由调用方提前建立 peer/IPC 映射。
+    外部页为 pinned/注册 CPU 内存或设备上的 PD buffer；跨卡指针由调用方提前建立 peer/IPC 映射。
     单页和多页统一通过页索引 Tensor 定位，共用布局和拷贝 kernel。
     grid_num 控制每个字段发射的 program 数，默认 24；kernel 跳步循环覆盖全部搬运单元。
     num_warps 控制每个 program 的 warp 数，num_stages 控制循环级流水深度。
     """
     assert grid_num > 0, "grid_num must be positive"
-    assert is_on_device(kv_storage), "page transfers require CUDA State storage"
+    assert_on_device(tensor=kv_storage, name="kv_storage")
     assert page_buffers.ndim >= 2, "page buffers must include a leading page dimension"
     assert isinstance(page_indices, list), "page indices must be a list"
     if page_buffers.device.type == "cpu":
         assert page_buffers.is_pinned(), "CPU pages must be pinned or registered"
     page_tokens = layout.tokens_per_page
     assert page_tokens is not None and page_tokens > 0, "KV transfers require a positive token capacity"
-    assert is_on_device(token_indices), "token indices must reside on CUDA"
+    assert_on_device(tensor=token_indices, name="token_indices")
     token_count = token_indices.numel()
     assert len(page_indices) == triton.cdiv(x=token_count, y=page_tokens), "KV token and page counts differ"
     if write and page_readies is not None:

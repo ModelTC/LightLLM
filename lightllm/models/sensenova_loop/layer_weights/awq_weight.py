@@ -21,7 +21,7 @@ class LoopINT4EmbeddingWeight(EmbeddingWeight):
 
     def _create_weight(self):
         self.local_vocab_size = self.tp_vocab_end_id - self.tp_vocab_start_id
-        device: torch.device = get_device(self.device_id_)
+        device: torch.device = get_device(device=self.device_id_)
         self.qweight = torch.empty((self.local_vocab_size, self.dim // 8), dtype=torch.int32, device=device)
         shape = (self.local_vocab_size, self.dim // self.group_size)
         # Keep scales in FP32 so F16 checkpoint scales are not rounded before lookup.

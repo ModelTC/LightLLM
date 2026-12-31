@@ -88,10 +88,10 @@ def init_vision_distributed_env(kvargs):
         port=kvargs["visual_nccl_port"],
         rank=kvargs["tp_rank_id"],
         world_size=tp_world_size,
-        device_id=device_id,
+        device=device_id,
     )
     # warmup communicator
-    _a = torch.zeros([1], device=runtime.target_device(device_id=device_id))
+    _a = torch.zeros([1], device=runtime.target_device(device=device_id))
     dist.all_reduce(_a)
     del _a
 
@@ -120,9 +120,9 @@ def init_audio_distributed_env(kvargs):
         port=kvargs["audio_nccl_port"],
         rank=tp_rank_id,
         world_size=tp_world_size,
-        device_id=device_id,
+        device=device_id,
     )
-    _a = torch.zeros([1], device=runtime.target_device(device_id=device_id))
+    _a = torch.zeros([1], device=runtime.target_device(device=device_id))
     dist.all_reduce(_a)
     del _a
 
@@ -153,10 +153,10 @@ def init_distributed_env(kvargs):
         port=kvargs["nccl_port"],
         rank=kvargs["rank_id"],
         world_size=kvargs["world_size"],
-        device_id=device_id,
+        device=device_id,
     )
     # warmup communicator
-    _a = torch.zeros([1], device=runtime.target_device(device_id=device_id))
+    _a = torch.zeros([1], device=runtime.target_device(device=device_id))
     dist.all_reduce(_a)
     del _a
 

@@ -66,7 +66,7 @@ class ViTPreAndPostLayerWeight(PreAndPostLayerWeight):
 
     def _cuda(self, cpu_tensor):
         device_id = get_current_device_id()
-        return to_device(tensor=cpu_tensor.contiguous().to(self.data_type_), device_id=device_id)
+        return to_device(tensor=cpu_tensor.contiguous().to(self.data_type_), device=device_id)
 
     def _get_pos_embed(self, H, W):
         pos_embed = self.position_embedding[:, 1:, :]

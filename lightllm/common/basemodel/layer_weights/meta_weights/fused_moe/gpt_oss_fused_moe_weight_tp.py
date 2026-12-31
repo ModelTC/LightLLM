@@ -241,5 +241,5 @@ class GPTOSSFusedMoeWeightTP(FusedMoeWeight):
     def _to_device(self, cpu_tensor: torch.Tensor) -> torch.Tensor:
         return to_device(
             tensor=cpu_tensor.contiguous().to(self.data_type_),
-            device_id=get_current_device_id(),
+            device=get_current_device_id(),
         )

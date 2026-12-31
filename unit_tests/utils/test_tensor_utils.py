@@ -57,6 +57,8 @@ def test_ptr_to_tensor_and_no_ref_views_across_layouts(device):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_tensor_to_no_ref_tensor_releases_origin_storage_and_works_in_cuda_graph():
+    # 先回收前序用例遗留的循环引用，避免影响显存基线。
+    gc.collect()
     torch.cuda.synchronize()
     base_mem = torch.cuda.memory_allocated()
     big = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device="cuda")

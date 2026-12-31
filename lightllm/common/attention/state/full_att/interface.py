@@ -81,7 +81,7 @@ class CoreInterface(ABC):
     def copy_full_att_tokens(self, src_indices: torch.Tensor, dst_indices: torch.Tensor) -> None:
         """复制全部所辖层的完整 token 数据，包含动态 scale、indexer 字段，保持原存储表示。
 
-        源和目标索引为存储设备上的等长一维 CUDA 整数 Tensor，位置不重叠，直接使用原 dtype 和 stride。"""
+        源和目标索引为存储设备上的等长一维整数 Tensor，位置不重叠，直接使用原 dtype 和 stride。"""
         raise NotImplementedError()
 
 
@@ -143,7 +143,7 @@ class DpCopyInterface(ABC):
     ) -> None:
         """复制其他 DP 同一 TP 分片的完整 token 数据，包含量化参数及 indexer 字段。
 
-        源、目标索引须已位于各自存储的 CUDA 设备，可为 int32/int64；接口不转换设备或 dtype。
+        源、目标索引须已位于各自存储所在的设备上，可为 int32/int64，接口不转换设备或 dtype。
         调用方保证 peer/IPC 可访问、源数据就绪、目标索引唯一，且源目标数据区域不重叠。
         """
         raise NotImplementedError()

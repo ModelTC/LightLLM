@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 import torch
 
+from lightllm.platform import DeviceLike
+
 from .gqa_state import GQAAttentionConfig, GQAFullAttentionState
 
 
@@ -24,7 +26,7 @@ class NVFP4FullAttentionState(GQAFullAttentionState):
         self,
         layout_config: NVFP4AttentionConfig,
         page_size: int = 1,
-        device: str | torch.device | None = None,
+        device: DeviceLike | None = None,
     ) -> None:
         super().__init__(layout_config=layout_config, page_size=page_size, device=device)
         self.storage_dtype = torch.uint8

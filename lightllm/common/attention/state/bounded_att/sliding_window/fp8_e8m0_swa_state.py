@@ -9,7 +9,7 @@ from math import prod
 
 import torch
 
-from lightllm.platform import get_device
+from lightllm.platform import DeviceLike, get_device
 
 from ...utils import deepcopy_result
 from ...types import PageKind, StateTransferLayout, TensorField, TransferRegion
@@ -74,9 +74,9 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
         config: FP8E8M0SlidingWindowConfig,
         request_capacity: int,
         mtp_step: int = 0,
-        device: str | torch.device | None = None,
+        device: DeviceLike | None = None,
     ) -> None:
-        device = get_device(device)
+        device = get_device(device=device)
         self.config = config
         self.state_name: str | None = None
         self.request_capacity = request_capacity
@@ -107,7 +107,7 @@ class FP8E8M0SlidingWindowState(BoundedAttentionState):
         self,
         big_page_capacity: int,
         small_page_capacity: int = 0,
-        device: str | torch.device | int = "cpu",
+        device: DeviceLike = "cpu",
         pin_memory: bool = True,
     ) -> None:
         """大小页只保存时间有序 KV，不保存 ring padding 或 MTP 候选位置。"""

@@ -13,6 +13,7 @@ import uuid
 import pytest
 import torch
 
+from lightllm.platform import get_runtime
 from lightllm.server.core.objs import ConstraintOutParams, FinishStatus, StartArgs
 from lightllm.server.router.model_infer.mode_backend.generic_post_process import (
     _get_post_sample_tensors,
@@ -106,16 +107,14 @@ def make_mask_buffers(reqs, verify_width=1):
 
 
 def prepare_sampling_tensors(reqs, manager, has_output=None):
-    # Exercise production sampling preparation with CPU parameter tensors;
-    # CUDA integration tests use the real pinned-memory manager and transfers.
-    def cpu_tensor(key, data, dtype):
-        tensor = torch.tensor(data, dtype=dtype)
-        return SimpleNamespace(
-            cuda=lambda non_blocking: tensor,
-            to=lambda device=None, non_blocking=False: tensor,
-        )
+    # 使用真实 CPU 张量执行采样参数准备和设备转换，避免依赖锁页内存和当前 GPU。
+    def cpu_tensor(key: str, data: list, dtype: torch.dtype) -> torch.Tensor:
+        return torch.tensor(data, dtype=dtype, device="cpu")
 
-    with patch.object(g_pin_mem_manager, "gen_from_list", side_effect=cpu_tensor):
+    with (
+        patch.object(g_pin_mem_manager, "gen_from_list", side_effect=cpu_tensor),
+        patch.object(get_runtime(), "target_device", return_value=torch.device("cpu")),
+    ):
         return _get_post_sample_tensors(reqs, manager, has_output)
 
 

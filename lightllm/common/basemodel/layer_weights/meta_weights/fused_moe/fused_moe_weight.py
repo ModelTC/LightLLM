@@ -219,7 +219,7 @@ class FusedMoeWeight(BaseWeightTpl):
         intermediate_size = self.split_inter_size
         self.e_score_correction_bias = None
         self.per_expert_scale = None
-        target_device: torch.device = get_device(self.device_id_)
+        target_device: torch.device = get_device(device=self.device_id_)
         # Create e_score_correction_bias
         if self.e_score_correction_bias_name:
             self.e_score_correction_bias = torch.empty(

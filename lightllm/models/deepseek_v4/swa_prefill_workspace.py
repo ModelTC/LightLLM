@@ -86,7 +86,7 @@ class SwaPrefillBuffer:
         self.kv_buffer = torch.empty(
             (len(model.layers_infer), token_num, slot_bytes),
             dtype=torch.uint8,
-            device=get_device(get_current_device_id()),
+            device=get_device(device=get_current_device_id()),
         )
 
     def prepare(self, infer_state: "DeepseekV4InferStateInfo") -> SwaPrefillWorkspace:

@@ -137,17 +137,13 @@ class PyNcclCommunicator:
         group: Union[ProcessGroup, StatelessP2PProcessGroup],
         device: Union[int, str, torch.device],
         library_path: Optional[str] = None,
-    ):
-        """
+    ) -> None:
+        """创建 NCCL 或 MCCL 通信器。调用方需为组内各 rank 分配不同设备。
+
         Args:
-            group: the process group to work on. If None, it will use the
-                default process group.
-            device: the device to bind the PyNcclCommunicator to. If None,
-                it will be bind to f"cuda:{local_rank}".
-            library_path: the path to the NCCL library. If None, it will
-                use the default library path.
-        It is the caller's responsibility to make sure each communicator
-        is bind to a unique device.
+            group: 交换通信元数据的进程组。
+            device: 通信器绑定的设备。省略卡号时，使用初始化时的当前设备。
+            library_path: 通信库路径，默认为自动查找。
         """
         if not isinstance(group, StatelessP2PProcessGroup):
             assert dist.is_initialized()
@@ -196,18 +192,14 @@ class PyNcclCommunicator:
             else:
                 self.unique_id = group.recv_obj()
         runtime: HardwareBackendRuntime = get_runtime()
-        if isinstance(device, int):
-            device = runtime.target_device(device_id=device)
-        elif isinstance(device, str):
-            device = torch.device(device)
-        # now `device` is a `torch.device` object
-        assert isinstance(device, torch.device)
-        self.device = device
+        device = runtime.target_device(device=device)
         # nccl/mccl communicator and stream will use this device
         with runtime.device_context(device):
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(self.world_size, self.unique_id, self.rank)
 
-            stream: DeviceStream = runtime.current_stream(device_id=device.index)
+            stream: DeviceStream = runtime.current_stream(device=device)
+            # 流绑定了具体卡号，避免 "cuda" 等无索引设备与实际张量的设备不匹配。
+            self.device = stream.device
             # A small all_reduce for warmup.
             data = torch.zeros(1, device=device)
             self.all_reduce(in_tensor=data, stream=stream)
@@ -231,7 +223,7 @@ class PyNcclCommunicator:
         out_tensor = torch.empty_like(in_tensor)
 
         if stream is None:
-            stream = get_runtime().current_stream(device_id=self.device.index)
+            stream = get_runtime().current_stream(device=self.device)
         self.nccl.ncclAllReduce(
             buffer_type(in_tensor.data_ptr()),
             buffer_type(out_tensor.data_ptr()),
@@ -251,7 +243,7 @@ class PyNcclCommunicator:
             f"but the input tensor is on {tensor.device}"
         )
         if stream is None:
-            stream = get_runtime().current_stream(device_id=self.device.index)
+            stream = get_runtime().current_stream(device=self.device)
         self.nccl.ncclSend(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),
@@ -269,7 +261,7 @@ class PyNcclCommunicator:
             f"but the input tensor is on {tensor.device}"
         )
         if stream is None:
-            stream = get_runtime().current_stream(device_id=self.device.index)
+            stream = get_runtime().current_stream(device=self.device)
         self.nccl.ncclRecv(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),

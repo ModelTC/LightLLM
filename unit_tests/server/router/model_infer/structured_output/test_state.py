@@ -251,8 +251,9 @@ def test_request_admission_loads_shared_artifacts_without_compilation(
     context.infer_req_ids = []
     context.vocab_size = compiler.vocab_size
     monkeypatch.setattr(infer_batch, "g_infer_context", context)
-    # Exercise the real InferReq constructor, including its internal grammar initialization.
-    context.add_reqs(requests)
+    # 使用 CPU 流构造真实的 InferReq，覆盖请求内部的语法初始化。
+    with patch.object(infer_batch.get_runtime(), "current_stream", return_value=torch.cpu.current_stream()):
+        context.add_reqs(requests)
     reqs = context.requests_mapping
     assert [reqs[req_id].dp_rank_in_node for req_id in (1, 2, 3, 4)] == [
         current_dp_rank,

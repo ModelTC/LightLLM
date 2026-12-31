@@ -120,7 +120,7 @@ class ReqTokenIndex(ABC):
         self.gpu_index_submitted_len = end
 
     def _wait_for_index_stream(self) -> None:
-        current_stream: DeviceStream = get_runtime().current_stream(device_id=self._index_stream.device.index)
+        current_stream: DeviceStream = get_runtime().current_stream(device=self._index_stream.device)
         if current_stream != self._index_stream:
             current_stream.wait_stream(self._index_stream)
 

@@ -538,7 +538,7 @@ class Glm5NextTransformerLayerInfer(TransformerLayerInferTpl):
         if args.run_mode == "decode":
             kv_token_capacity = min(kv_token_capacity, q_token_capacity)
         topk_size = triton.cdiv(int(self.network_config_["index_topk"]) + 3, 128) * 128
-        device: torch.device = get_device(get_current_device_id())
+        device: torch.device = get_device(device=get_current_device_id())
         cu_seqlens_q = torch.arange(q_token_capacity + 1, dtype=torch.int32, device=device)
         Glm5NextTransformerLayerInfer.fp8_sparse_prefill_workspaces = [
             {

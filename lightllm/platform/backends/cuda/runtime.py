@@ -43,8 +43,8 @@ class CudaRuntime(HardwareBackendRuntime):
     def device_context(self, device: DeviceLike) -> ContextManager[None]:
         return torch.cuda.device(self._parse(device))
 
-    def get_device_name(self, device_id: Optional[int] = None) -> str:
-        return torch.cuda.get_device_name(device_id)
+    def get_device_name(self, device: Optional[DeviceLike] = None) -> str:
+        return torch.cuda.get_device_name(self._parse(device))
 
     def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
         return torch.cuda.get_device_properties(self._parse(device))
@@ -103,8 +103,8 @@ class CudaRuntime(HardwareBackendRuntime):
     def stream(self, stream: Optional[DeviceStream]) -> ContextManager[None]:
         return torch.cuda.stream(stream)
 
-    def current_stream(self, device_id: Optional[int] = None) -> torch.cuda.Stream:
-        return torch.cuda.current_stream(device_id)
+    def current_stream(self, device: Optional[DeviceLike] = None) -> torch.cuda.Stream:
+        return torch.cuda.current_stream(self._parse(device))
 
     def create_event(self, **kwargs: Any) -> torch.cuda.Event:
         return torch.cuda.Event(**kwargs)

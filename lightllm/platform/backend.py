@@ -92,7 +92,7 @@ class HardwareBackendRuntime(ABC):
     def visible_devices_env(self) -> str:
         """返回控制可见设备的环境变量名（如 ``"CUDA_VISIBLE_DEVICES"``、``"ASCEND_RT_VISIBLE_DEVICES"``）。"""
 
-    def dist_init_kwargs(self, target_device: torch.device) -> dict[str, Any]:
+    def dist_init_kwargs(self, device: torch.device) -> dict[str, Any]:
         """返回传递给 ``torch.distributed.init_process_group`` 的平台专属附加参数。
 
         设计初衷：``init_process_group`` 采用模板方法统一处理设备切换与基础参数，而不同硬件的
@@ -111,7 +111,7 @@ class HardwareBackendRuntime(ABC):
         port: int,
         rank: int,
         world_size: int,
-        device_id: int,
+        device: DeviceLike,
     ) -> None:
         """按当前硬件平台的通信后端完成设备绑定并初始化默认分布式进程组。
 
@@ -123,9 +123,10 @@ class HardwareBackendRuntime(ABC):
             port: TCPStore 协调端口。
             rank: 当前进程全局 rank 编号。
             world_size: 进程组总进程数。
-            device_id: 当前进程需要绑定的本机设备索引。
+            device: 当前进程需要绑定的本机设备。
         """
-        target_device: torch.device = self.target_device(device_id=device_id)
+        target_device: Optional[torch.device] = self._parse(device)
+        assert target_device is not None, "init_process_group requires a concrete device"
         self.set_device(device=target_device)
 
         kwargs: dict[str, Any] = {
@@ -134,7 +135,7 @@ class HardwareBackendRuntime(ABC):
             "rank": rank,
             "world_size": world_size,
         }
-        kwargs.update(self.dist_init_kwargs(target_device))
+        kwargs.update(self.dist_init_kwargs(device=target_device))
         dist.init_process_group(**kwargs)
 
     # --- 设备探测与上下文管理 ---
@@ -158,11 +159,17 @@ class HardwareBackendRuntime(ABC):
     def device_context(self, device: DeviceLike) -> ContextManager[None]:
         """返回临时切换当前设备的上下文管理器，退出后自动恢复原设备（对应 ``torch.cuda.device``）。"""
 
-    def target_device(self, device_id: Optional[int] = None) -> torch.device:
-        """构造归属当前平台的 ``torch.device`` 对象；``device_id`` 为 ``None`` 时取当前活动卡号。"""
-        if device_id is None:
-            device_id = self.current_device()
-        return torch.device(self.device_type, device_id)
+    def target_device(self, device: Optional[DeviceLike] = None) -> torch.device:
+        """按当前平台解析卡号或默认设备，显式设备字符串和对象保留其设备类型。"""
+        if device is None:
+            return torch.device(self.device_type, self.current_device())
+        if isinstance(device, torch.device):
+            return device
+        if isinstance(device, int) and not isinstance(device, bool):
+            return torch.device(self.device_type, device)
+        if isinstance(device, str):
+            return torch.device(device)
+        raise TypeError(f"Invalid device: {device}")
 
     def is_on_device(self, tensor: torch.Tensor) -> bool:
         """判断张量是否位于当前硬件平台上（替代硬编码 ``tensor.is_cuda``）。"""
@@ -171,24 +178,24 @@ class HardwareBackendRuntime(ABC):
     def to_device(
         self,
         tensor: torch.Tensor,
-        device_id: Optional[int] = None,
+        device: Optional[DeviceLike] = None,
         non_blocking: bool = False,
     ) -> torch.Tensor:
-        """将张量搬运至当前硬件平台的指定设备（替代硬编码 ``tensor.cuda(...)``）。
+        """将张量搬运至 ``target_device`` 解析出的设备。
 
         Args:
             tensor: 待搬运张量。
-            device_id: 目标卡号；为 ``None`` 时搬运至当前活动设备。
+            device: 卡号、设备字符串或 ``torch.device``，默认为当前活动设备。
             non_blocking: 若源张量位于锁页主机内存，是否启用异步拷贝。
 
         Returns:
             位于目标设备上的张量。
         """
-        target: torch.device = self.target_device(device_id=device_id)
+        target: torch.device = self.target_device(device=device)
         return tensor.to(device=target, non_blocking=non_blocking)
 
     @abstractmethod
-    def get_device_name(self, device_id: Optional[int] = None) -> str:
+    def get_device_name(self, device: Optional[DeviceLike] = None) -> str:
         """返回指定设备的型号名称字符串（如 ``"NVIDIA H200"``），用于日志与能力探测。"""
 
     @abstractmethod
@@ -282,7 +289,7 @@ class HardwareBackendRuntime(ABC):
         """返回切换当前执行流的上下文管理器，对应 ``torch.cuda.stream`` 等接口。"""
 
     @abstractmethod
-    def current_stream(self, device_id: Optional[int] = None) -> DeviceStream:
+    def current_stream(self, device: Optional[DeviceLike] = None) -> DeviceStream:
         """返回指定设备上当前正在使用的执行流对象。"""
 
     @abstractmethod
@@ -307,17 +314,7 @@ class HardwareBackendRuntime(ABC):
         """
         if device is None:
             return None
-        if isinstance(device, bool):
-            raise TypeError(f"Invalid device: {device}")
-        if isinstance(device, torch.device):
-            _device = device
-        elif isinstance(device, int):
-            _device = torch.device(self.device_type, device)
-        elif isinstance(device, str):
-            _device = torch.device(device)
-        else:
-            raise TypeError(f"Invalid device: {device}")
-
+        _device: torch.device = self.target_device(device=device)
         if _device.type != self.device_type:
             raise ValueError(f"Expected device type {self.device_type!r}, got {_device.type!r} ({_device})")
 

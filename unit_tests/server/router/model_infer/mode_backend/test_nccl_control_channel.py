@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import rpyc
 import pytest
+import torch
 
 from lightllm.distributed import pynccl_wrapper
 from lightllm.server.router.model_infer.mode_backend.pd import nccl_kv_transporter as module
@@ -304,6 +305,28 @@ def test_mccl_library_loads_symbols_falls_back_soname_and_rejects_missing_symbol
             pymccl_wrapper.MCCLLibrary.path_to_library_cache.pop(key, None)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("device", ["cuda", torch.device("cuda")])
+def test_pynccl_communicator_binds_unindexed_device(
+    monkeypatch: pytest.MonkeyPatch, device: str | torch.device
+) -> None:
+    from lightllm.distributed import pynccl
+    from lightllm.platform.backends.cuda.runtime import CudaRuntime
+
+    # 使用真实 CUDA 设备和流，只替换需要另一个 rank 的通信库。
+    runtime = CudaRuntime()
+    library_cls = Mock()
+    library_cls.return_value.ncclGetUniqueId.return_value = pynccl.ncclUniqueId()
+    monkeypatch.setattr(target=pynccl, name="get_runtime", value=lambda: runtime)
+    monkeypatch.setattr(target=pynccl, name="get_collective_library_cls", value=lambda: library_cls)
+    group = pynccl.StatelessP2PProcessGroup.create(src_id=0, dest_id=1, is_server=True, store=Mock())
+    with runtime.device_context(device=runtime.device_count() - 1):
+        expected = runtime.target_device()
+        comm = pynccl.PyNcclCommunicator(group=group, device=device)
+    assert comm.device == expected
+    library_cls.return_value.ncclAllReduce.assert_called_once()
+
+
 def test_pynccl_communicator_uses_runtime_device_context_and_stream_handle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -312,7 +335,9 @@ def test_pynccl_communicator_uses_runtime_device_context_and_stream_handle(
     from lightllm.distributed import pynccl
 
     events: list[tuple[str, object]] = []
-    musa_stream = SimpleNamespace(musa_stream=4096, synchronize=lambda: events.append(("sync", 4096)))
+    musa_stream = SimpleNamespace(
+        device=torch.device("cpu"), musa_stream=4096, synchronize=lambda: events.append(("sync", 4096))
+    )
 
     @contextlib.contextmanager
     def _fake_device_ctx(dev):
@@ -321,9 +346,9 @@ def test_pynccl_communicator_uses_runtime_device_context_and_stream_handle(
         events.append(("exit_ctx", dev))
 
     fake_runtime = SimpleNamespace(
-        target_device=lambda device_id: module.torch.device("cpu"),
+        target_device=lambda device: module.torch.device("cpu"),
         device_context=_fake_device_ctx,
-        current_stream=lambda device_id=None: musa_stream,
+        current_stream=lambda device=None: musa_stream,
     )
 
     class _FakeCollectiveLib:

@@ -208,7 +208,7 @@ class AttentionBackendManager:
             raise RuntimeError("shared workspace is already initialized")
         scratch_size = self._max_backend_scratch_bytes()
         reused_size = self._max_role_phase_reused_bytes()
-        device: torch.device = get_device(get_current_device_id())
+        device: torch.device = get_device(device=get_current_device_id())
         self._scratch = torch.empty(scratch_size, dtype=torch.int8, device=device) if scratch_size else None
         self._reused = torch.empty(reused_size, dtype=torch.int8, device=device) if reused_size else None
         self._workspace_initialized = True

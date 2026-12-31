@@ -30,6 +30,9 @@ from lightllm.common.attention.state.bounded_att import (
     create_kda_state,
 )
 from lightllm.common.attention.state.bounded_att import WindowCompressorStateConfig, create_window_compressor_state
+from lightllm.common.attention.state.bounded_att.ple import PLEState, PLEStateConfig
+from lightllm.common.attention.state.full_att.qsa import QSAAttentionConfig, QSAFullAttentionState
+from lightllm.platform import DeviceLike, get_runtime
 
 
 @pytest.mark.parametrize(
@@ -270,3 +273,25 @@ def test_state_creation_defaults_device_via_platform_get_device(monkeypatch: pyt
         page_size=4,
     )
     assert gqa_state.device == torch.device("cpu")
+
+
+def test_qsa_ple_and_page_pool_resolve_integer_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 用 meta 设备验证各入口传递的卡号，无需实际分配显存。
+    devices: list[DeviceLike | None] = []
+
+    def target_device(device: DeviceLike | None = None) -> torch.device:
+        devices.append(device)
+        return torch.device("meta")
+
+    monkeypatch.setattr(target=get_runtime(), name="target_device", value=target_device)
+    qsa_config = QSAAttentionConfig(
+        logical_layer_groups=((0,),), global_head_num=1, head_dim=16, dtype=torch.bfloat16, indexer_dim=4
+    )
+    ple_config = PLEStateConfig(logical_layer_ids=(0,), conv_history_len=3, conv_channels=8, conv_dtype=torch.bfloat16)
+    qsa = QSAFullAttentionState(layout_config=qsa_config, device=1)
+    ple = PLEState(config=ple_config, request_capacity=2, device=2)
+    ple.initialize_page_pools(big_page_capacity=1, device=3)
+
+    assert devices == [1, 2, 3]
+    assert qsa.device == ple.conv_input_history.device == torch.device("meta")
+    assert ple.big_pages_pool.buffer.device == torch.device("meta")

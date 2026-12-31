@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import torch
+from lightllm.platform import DeviceLike
 
 from ..base_state import FullAttentionState
 from .packed_mla_state import PackedMLAAttentionConfig, PackedMLALogicalConfig, PackedMLAFullAttentionState
@@ -12,7 +12,7 @@ from .fp8_e8m0_packed_mla_state import FP8E8M0PackedMLAConfig, FP8E8M0PackedMLAS
 def create_packed_mla_state(
     config: PackedMLALogicalConfig,
     page_size: int = 1,
-    device: str | torch.device | None = None,
+    device: DeviceLike | None = None,
 ) -> FullAttentionState:
     """Create a packed MLA State; packed formats always include an indexer field."""
     assert type(config) is PackedMLALogicalConfig, "packed MLA creation requires PackedMLALogicalConfig"

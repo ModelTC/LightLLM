@@ -621,15 +621,16 @@
             <ul class="ul-mono">
               <li>• device_type / dist_backend (abstract)</li>
               <li>• visible_devices_env (abstract)</li>
-              <li>• dist_init_kwargs(target_device) [钩子]</li>
+              <li>• dist_init_kwargs(device) [钩子]</li>
               <li>• init_process_group(...) [模板方法]</li>
             </ul>
+            <p class="small muted">覆写 <code>dist_init_kwargs</code> 时请使用参数名 <code>device</code>。平台按关键字传入已解析的 <code>torch.device</code> 对象。</p>
           </div>
           <div class="subcard">
             <div class="subcard-title">2. 设备探测与上下文管理</div>
             <ul class="ul-mono">
               <li>• is_available / device_count / current_device</li>
-              <li>• set_device(dev) / device_context(dev)</li>
+              <li>• set_device(device) / device_context(device)</li>
               <li>• target_device / is_on_device / to_device [基类]</li>
               <li>• get_device_name / get_device_properties</li>
             </ul>
@@ -637,7 +638,7 @@
           <div class="subcard">
             <div class="subcard-title">3. 显存与锁页主机内存</div>
             <ul class="ul-mono">
-              <li>• mem_get_info(dev) / memory_allocated(dev)</li>
+              <li>• mem_get_info(device) / memory_allocated(device)</li>
               <li>• empty_cache() -&gt; None</li>
               <li>• register_host_memory(addr, size) [默认 NotImpl]</li>
               <li>• unregister_host_memory / get_host_device_pointer</li>
@@ -648,7 +649,7 @@
             <ul class="ul-mono">
               <li>• create_stream(**kwargs) -&gt; DeviceStream</li>
               <li>• stream(stream) -&gt; ContextManager</li>
-              <li>• current_stream(device_id) -&gt; DeviceStream</li>
+              <li>• current_stream(device) -&gt; DeviceStream</li>
               <li>• create_event(**kwargs) -&gt; DeviceEvent</li>
               <li>• synchronize(device) -&gt; None</li>
             </ul>

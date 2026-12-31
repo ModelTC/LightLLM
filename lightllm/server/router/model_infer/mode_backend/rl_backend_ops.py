@@ -278,7 +278,7 @@ class RlBackendOps:
             monkey_patch_torch_reductions()
             runtime: HardwareBackendRuntime = get_runtime()
             infered_device: int = runtime.current_device()
-            target_device: torch.device = runtime.target_device(device_id=infered_device)
+            target_device: torch.device = runtime.target_device(device=infered_device)
 
             if request.load_format == "flattened_bucket":
                 with cuda_rebuild_device_fallback(infered_device):
@@ -325,7 +325,7 @@ class RlBackendOps:
             if zmq_handle in (None, "", "auto"):
                 zmq_handle = get_zmq_handle(device_id=self.backend.current_device_id)
             use_shm = request.use_shm
-            recv_device: torch.device = get_device(self.backend.current_device_id)
+            recv_device: torch.device = get_device(device=self.backend.current_device_id)
             self.logger.debug(
                 "[LightLLM] RlBackendOps.update_weights_from_ipc: request.ipc_handle=%r, "
                 "resolved zmq_handle=%r, device_id=%s",

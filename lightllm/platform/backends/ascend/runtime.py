@@ -53,13 +53,16 @@ class AscendRuntime(HardwareBackendRuntime):
     def device_context(self, device: DeviceLike) -> ContextManager[None]:
         return self._npu().device(self._parse(device))
 
-    def target_device(self, device_id: Optional[int] = None) -> torch.device:
-        # 构造 torch.device("npu", ...) 前需确保 torch_npu 已注册 PrivateUse1 "npu" 后端。
-        self._npu()
-        return super().target_device(device_id=device_id)
+    def target_device(self, device: Optional[DeviceLike] = None) -> torch.device:
+        # 按卡号或 NPU 字符串构造设备前先注册 torch_npu。默认卡由 current_device() 按需加载。
+        if (isinstance(device, int) and not isinstance(device, bool)) or (
+            isinstance(device, str) and device.partition(":")[0] == self.device_type
+        ):
+            self._npu()
+        return super().target_device(device=device)
 
-    def get_device_name(self, device_id: Optional[int] = None) -> str:
-        return self._npu().get_device_name(device_id)
+    def get_device_name(self, device: Optional[DeviceLike] = None) -> str:
+        return self._npu().get_device_name(self._parse(device))
 
     def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
         return self._npu().get_device_properties(self._parse(device))
@@ -90,8 +93,8 @@ class AscendRuntime(HardwareBackendRuntime):
     def stream(self, stream: Optional[DeviceStream]) -> ContextManager[None]:
         return self._npu().stream(stream)
 
-    def current_stream(self, device_id: Optional[int] = None) -> DeviceStream:
-        return self._npu().current_stream(device_id)
+    def current_stream(self, device: Optional[DeviceLike] = None) -> DeviceStream:
+        return self._npu().current_stream(self._parse(device))
 
     def create_event(self, **kwargs: Any) -> DeviceEvent:
         return self._npu().Event(**kwargs)

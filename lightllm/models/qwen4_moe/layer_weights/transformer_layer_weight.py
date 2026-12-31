@@ -520,7 +520,7 @@ class _GDNOutputAlignedProjection(NoQuantization):
         self._padded_weight = None
         if physical_width == width:
             return super()._create_weight(out_dims, in_dim, dtype, device_id)
-        self._padded_weight = torch.zeros((physical_width, in_dim), dtype=dtype, device=get_device(device_id))
+        self._padded_weight = torch.zeros((physical_width, in_dim), dtype=dtype, device=get_device(device=device_id))
         pack = WeightPack(weight=self._padded_weight[:width])
         return pack, self._split_weight_pack(pack, out_dims, -2)
 

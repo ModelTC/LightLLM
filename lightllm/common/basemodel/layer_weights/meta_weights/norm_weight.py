@@ -19,7 +19,9 @@ class RMSNormWeight(BaseWeightTpl, PlatformAwareOp):
         self._create_weight()
 
     def _create_weight(self):
-        self.weight: torch.Tensor = torch.empty(self.dim, dtype=self.data_type_, device=get_device(self.device_id_))
+        self.weight: torch.Tensor = torch.empty(
+            self.dim, dtype=self.data_type_, device=get_device(device=self.device_id_)
+        )
         self.weight.load_ok = False
 
     def load_hf_weights(self, weights: Dict[str, torch.Tensor]):
@@ -170,7 +172,7 @@ class LayerNormWeight(BaseWeightTpl, PlatformAwareOp):
         self._create_weight()
 
     def _create_weight(self):
-        device: torch.device = get_device(self.device_id_)
+        device: torch.device = get_device(device=self.device_id_)
         self.weight: torch.Tensor = torch.empty(self.dim, dtype=self.data_type_, device=device)
         self.bias: torch.Tensor = torch.empty(self.dim, dtype=self.data_type_, device=device)
         self.weight.load_ok = False
@@ -296,7 +298,7 @@ class QKRMSNORMWeight(BaseWeightTpl, PlatformAwareOp):
         self._create_weight()
 
     def _create_weight(self):
-        device: torch.device = get_device(self.device_id_)
+        device: torch.device = get_device(device=self.device_id_)
         self.q_weight: torch.Tensor = torch.empty(self.dim, dtype=self.data_type_, device=device)
         self.k_weight: torch.Tensor = torch.empty(self.dim, dtype=self.data_type_, device=device)
         self.q_weight.load_ok = False

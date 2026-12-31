@@ -11,10 +11,10 @@ from lightllm.platform import (
     DeviceLike,
     HardwareBackend,
     HardwareBackendRuntime,
+    assert_on_device,
     get_device,
     get_hardware_backend,
     get_runtime,
-    is_on_device,
 )
 
 from lightllm.utils.dist_utils import get_current_device_id
@@ -230,7 +230,7 @@ class AttentionStateManager:
             # 权重和固定运行态已分配，用当前设备剩余显存扣除保留比例及 PD buffer。
             runtime: HardwareBackendRuntime = get_runtime()
             runtime.empty_cache()
-            gpu_device: torch.device = runtime.target_device(device_id=get_current_device_id())
+            gpu_device: torch.device = runtime.target_device(device=get_current_device_id())
             free_bytes, total_bytes = runtime.mem_get_info(device=gpu_device)
             budget = int(free_bytes - total_bytes * (1 - mem_fraction)) - pd_reserved_bytes
 
@@ -287,7 +287,7 @@ class AttentionStateManager:
         assert self.full_att_allocator is None, "resources already initialized"
         full_states = self.get_full_attention_states()
         assert full_states, "the shared token index domain requires a full-attention State"
-        resolved_device: torch.device = get_device(device)
+        resolved_device: torch.device = get_device(device=device)
         assert resolved_device.type != "meta", "allocate_storage does not support meta device"
         for state in full_states:
             # 管理器统一设置实际页规格和设备；State 的分配接口只接收 token 容量。
@@ -432,13 +432,13 @@ class AttentionStateManager:
         req_verify_width: torch.Tensor,
         role: str,
     ) -> None:
-        """传入 CUDA 请求索引、int32 接受步数和每个请求的验证宽度；无参与 State 时为空操作。
+        """传入设备上的请求索引、int32 接受步数和每个请求的验证宽度；无参与 State 时为空操作。
 
         req_verify_width 与请求逐行对齐，是每个请求这次送去验证的 token 数。Replay 用它剪掉未接受尾部。
         """
-        assert (
-            is_on_device(req_indices) and is_on_device(accepted_steps) and is_on_device(req_verify_width)
-        ), "commit inputs must be CUDA tensors"
+        assert_on_device(tensor=req_indices, name="req_indices")
+        assert_on_device(tensor=accepted_steps, name="accepted_steps")
+        assert_on_device(tensor=req_verify_width, name="req_verify_width")
         assert role in MODEL_ROLES, f"unknown model role {role}"
         for state in self.get_bounded_attention_states(role):
             state.commit_bounded_att_state(req_indices, accepted_steps, req_verify_width)

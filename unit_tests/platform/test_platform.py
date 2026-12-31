@@ -2,6 +2,7 @@ import ast
 import ctypes.util
 import os
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ import lightllm.platform as platform_pkg
 from lightllm.platform import ops as ops_mod
 from lightllm.platform.backend import (
     DeviceCapabilities,
+    DeviceLike,
     HardwareBackend,
     HardwareBackendGraph,
     HardwareBackendRuntime,
@@ -317,6 +319,32 @@ def test_cuda_and_musa_capabilities_and_runtime_parse(monkeypatch):
     with pytest.raises(ValueError, match="Expected device type"):
         runtime._parse("cpu")
 
+    # 8. get_device_name / current_stream 均经由 _parse 拦截 bool 与跨平台设备
+    cuda_runtime = CudaRuntime()
+    with pytest.raises(TypeError, match="Invalid device"):
+        cuda_runtime.get_device_name(device=True)
+    with pytest.raises(TypeError, match="Invalid device"):
+        cuda_runtime.current_stream(device=True)
+    with pytest.raises(ValueError, match="Expected device type"):
+        cuda_runtime.get_device_name(device="cpu")
+    with pytest.raises(ValueError, match="Expected device type"):
+        cuda_runtime.current_stream(device="cpu")
+
+    # 9. init_process_group 传无索引设备时应先解析出具体卡号再透传给 dist_init_kwargs
+    seen_dist_devices: list[torch.device] = []
+
+    class _RecordingInitRuntime(_FakeRuntime):
+        def dist_init_kwargs(self, device: torch.device) -> dict[str, object]:
+            seen_dist_devices.append(device)
+            return {}
+
+    monkeypatch.setattr(target=torch.distributed, name="init_process_group", value=Mock())
+    init_runtime = _RecordingInitRuntime()
+    init_runtime.init_process_group(host="127.0.0.1", port=12345, rank=0, world_size=1, device="cuda")
+    assert seen_dist_devices == [torch.device("cuda", 0)]
+    with pytest.raises(ValueError, match="Expected device type"):
+        init_runtime.init_process_group(host="127.0.0.1", port=12345, rank=0, world_size=1, device="cpu")
+
 
 def test_musa_device_binding_and_tensor_placement(monkeypatch: pytest.MonkeyPatch) -> None:
     from lightllm.platform import backend
@@ -333,7 +361,7 @@ def test_musa_device_binding_and_tensor_placement(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(target=torch.cuda, name="set_device", value=bind)
     monkeypatch.setattr(target=torch.distributed, name="init_process_group", value=init_group)
     runtime = MusaRuntime()
-    runtime.init_process_group(host="127.0.0.1", port=12345, rank=0, world_size=1, device_id=2)
+    runtime.init_process_group(host="127.0.0.1", port=12345, rank=0, world_size=1, device=2)
     bind.assert_called_once()
     device = bind.call_args.args[0]
     assert (device.type, device.index) == ("musa", 2)
@@ -532,6 +560,18 @@ def test_musa_host_mapping_and_rollback(monkeypatch: pytest.MonkeyPatch, error: 
     assert [call.args[0] for call in load_library.call_args_list] == [None, "libmusart.so", "libmusart.so.4"]
 
 
+@pytest.mark.parametrize(
+    "backend_cls, device_type", [(CudaBackend, "cuda"), (MusaBackend, "musa"), (AscendBackend, "npu")]
+)
+def test_assert_on_device_reports_expected_and_actual_device(
+    monkeypatch: pytest.MonkeyPatch, backend_cls: type[HardwareBackend], device_type: str
+) -> None:
+    backend = backend_cls()
+    monkeypatch.setattr(target=platform_pkg, name="get_hardware_backend", value=lambda: backend)
+    with pytest.raises(AssertionError, match=rf"^token_indices must be on {device_type}, got cpu$"):
+        platform_pkg.assert_on_device(tensor=torch.empty(0, device="cpu"), name="token_indices")
+
+
 def test_runtime_device_helpers_and_package_shortcuts(monkeypatch):
     # 1. 各后端 visible_devices_env 契约
     assert CudaRuntime().visible_devices_env == "CUDA_VISIBLE_DEVICES"
@@ -628,14 +668,18 @@ def test_runtime_device_helpers_and_package_shortcuts(monkeypatch):
 
         assert platform_pkg.get_runtime() is cpu_runtime
         assert platform_pkg.get_device() == torch.device("cpu", 0)
-        assert platform_pkg.get_device(0) == torch.device("cpu", 0)
-        assert platform_pkg.get_device("cpu") == torch.device("cpu")
+        assert platform_pkg.get_device(device=0) == torch.device("cpu", 0)
+        assert platform_pkg.get_device(device=2) == torch.device("cpu", 2)
+        assert platform_pkg.get_device(device="cpu") == torch.device("cpu")
         meta_dev = torch.device("meta")
-        assert platform_pkg.get_device(meta_dev) is meta_dev
+        assert platform_pkg.get_device(device=meta_dev) is meta_dev
 
         t = torch.zeros(4, dtype=torch.float32, device="cpu")
         assert platform_pkg.is_on_device(t) is True
-        assert platform_pkg.to_device(t, non_blocking=True).device.type == "cpu"
+        assert platform_pkg.to_device(tensor=t, non_blocking=True).device.type == "cpu"
+        assert platform_pkg.to_device(tensor=t, device=0).device.type == "cpu"
+        assert platform_pkg.to_device(tensor=t, device="cpu") is t
+        assert platform_pkg.to_device(tensor=t, device=meta_dev).device == meta_dev
 
         # 不同 device_type 返回 False
         cuda_fake = _FakeRuntime(available=True, device_type="cuda", dist_backend="nccl")
@@ -658,7 +702,7 @@ def test_cuda_runtime_real_host_memory_register_roundtrip():
         device_ptr = runtime.get_host_device_pointer(address=address)
         assert device_ptr > 0
         with runtime.device_context(0):
-            gpu_buf = runtime.to_device(tensor=buf, device_id=0, non_blocking=True)
+            gpu_buf = runtime.to_device(tensor=buf, device=0, non_blocking=True)
             runtime.synchronize(0)
             assert runtime.is_on_device(gpu_buf) is True
             assert runtime.memory_allocated(0) >= size_bytes
@@ -713,19 +757,22 @@ def test_int_device_resolution_uses_platform_get_device(
 ) -> None:
     import lightllm.common.attention.state.manager as state_manager_mod
     import lightllm.common.basemodel.layer_infer.cache_tensor_manager as cache_mgr_mod
-    from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState
+    from lightllm.common.attention.state.full_att import GQAAttentionConfig, GQAFullAttentionState, create_gqa_state
     from lightllm.common.rope.config import RopeConfig
     from lightllm.common.rope.rope import Rope, get_rope
 
-    seen_backend_device_ids: list[int | None] = []
+    seen_backend_device_ids: list[DeviceLike | None] = []
+
+    # 这里只验证设备解析，CPU 测试无需分配锁页内存。
+    monkeypatch.setattr(
+        target=state_manager_mod,
+        name="FullAttKVAllocator",
+        value=partial(state_manager_mod.FullAttKVAllocator, pin_memory=False),
+    )
 
     class _RecordingRuntime(_FakeRuntime):
-        def target_device(self, device_id: int | None = None) -> torch.device:
-            seen_backend_device_ids.append(device_id)
-            if device_id is None:
-                return torch.device("cpu")
-            if isinstance(device_id, bool):
-                raise TypeError("bool is not a valid device_id")
+        def target_device(self, device: DeviceLike | None = None) -> torch.device:
+            seen_backend_device_ids.append(device)
             return torch.device("cpu")
 
     class _RecordingBackend(HardwareBackend):
@@ -758,6 +805,9 @@ def test_int_device_resolution_uses_platform_get_device(
             head_dim=4,
             dtype=torch.float32,
         )
+        state = create_gqa_state(config=gqa_cfg, device=2)
+        assert seen_backend_device_ids == [2]
+        assert state.device == torch.device("cpu")
         for dev, expected_calls in ((0, [0]), (None, [None]), ("cpu", [])):
             seen_backend_device_ids.clear()
             mgr = state_manager_mod.AttentionStateManager(request_capacity=2)
@@ -769,7 +819,7 @@ def test_int_device_resolution_uses_platform_get_device(
             assert state.device == torch.device("cpu")
 
         with pytest.raises(TypeError):
-            _FakeRuntime().target_device(device_id=True)
+            _FakeRuntime().target_device(device=True)
 
         # 2. CacheTensorManager.alloc_tensor: int / None 走后端 target_device，"cpu" 不触发后端探测
         cache_mgr = cache_mgr_mod.CacheTensorManager()
@@ -920,7 +970,7 @@ def test_get_current_device_name_uses_platform_runtime(monkeypatch: pytest.Monke
     from lightllm.utils import device_utils
 
     class _NamedRuntime(_FakeRuntime):
-        def get_device_name(self, device_id=None) -> str:
+        def get_device_name(self, device: DeviceLike | None = None) -> str:
             return "NVIDIA GeForce RTX 4090"
 
     monkeypatch.setattr(target=platform_pkg, name="get_runtime", value=lambda: _NamedRuntime(available=True))
@@ -966,8 +1016,10 @@ def test_set_env_start_args_does_not_probe_cuda(monkeypatch: pytest.MonkeyPatch)
     assert os.environ["LIGHTLLM_START_ARGS"] == '{"model_dir": "/tmp/fake"}'
 
 
-def test_ascend_runtime_lazy_imports_torch_npu_only_on_npu_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    from lightllm.platform.backends.ascend import graph as ascend_graph_mod
+@pytest.mark.parametrize("device", [0, "npu", "npu:0"])
+def test_ascend_runtime_lazy_imports_torch_npu_only_on_npu_calls(
+    monkeypatch: pytest.MonkeyPatch, device: DeviceLike
+) -> None:
     from lightllm.platform.backends.ascend import runtime as ascend_runtime_mod
 
     imported: list[str] = []
@@ -985,21 +1037,32 @@ def test_ascend_runtime_lazy_imports_torch_npu_only_on_npu_calls(monkeypatch: py
     monkeypatch.setattr(target=ascend_runtime_mod.importlib, name="import_module", value=_fake_import)
 
     # 构造与纯元数据读取不得触发 torch_npu 导入
-    runtime = ascend_runtime_mod.AscendRuntime()
-    graph = ascend_graph_mod.AscendGraph()
+    backend = AscendBackend()
+    runtime = backend.runtime
+    graph = backend.graph
+    monkeypatch.setattr(target=platform_pkg, name="get_hardware_backend", value=lambda: backend)
     assert runtime.device_type == "npu"
     assert runtime.dist_backend == "hccl"
     assert runtime.visible_devices_env == "ASCEND_RT_VISIBLE_DEVICES"
-    assert runtime.is_on_device(torch.zeros(1)) is False
+    cpu_tensor = torch.zeros(1, device="cpu")
+    assert runtime.is_on_device(tensor=cpu_tensor) is False
+    assert runtime.target_device(device="cpu") == cpu_tensor.device
+    assert runtime.to_device(tensor=cpu_tensor, device=cpu_tensor.device) is cpu_tensor
+    assert platform_pkg.get_device(device="cpu") == cpu_tensor.device
+    assert platform_pkg.get_device(device="meta") == torch.device("meta")
+    with pytest.raises(TypeError, match="Invalid device"):
+        runtime.target_device(device=True)
+    with pytest.raises(TypeError, match="Invalid device"):
+        runtime._parse(True)
     assert imported == []
 
-    # target_device 需先懒加载 torch_npu 注册 PrivateUse1 "npu" 后端
-    monkeypatch.setattr(
-        target=HardwareBackendRuntime,
-        name="target_device",
-        value=lambda self, device_id=None: f"npu:{device_id}",
-    )
-    assert runtime.target_device(device_id=0) == "npu:0"
+    # 首次按卡号或 NPU 字符串解析时必须先加载 torch_npu，避免更改测试进程的 PrivateUse1 注册。
+    def resolve_device(self: HardwareBackendRuntime, device: DeviceLike | None = None) -> torch.device:
+        assert imported == ["torch_npu"]
+        return torch.device("meta", 0)
+
+    monkeypatch.setattr(target=HardwareBackendRuntime, name="target_device", value=resolve_device)
+    assert platform_pkg.get_device(device=device) == torch.device("meta", 0)
     assert imported == ["torch_npu"]
 
     # 已注册 torch.npu 后，后续 runtime / graph 调用直接复用，不再重复导入
@@ -1012,7 +1075,7 @@ def test_device_name_predicates_return_false_when_runtime_unavailable(monkeypatc
     from lightllm.utils import device_utils
 
     class _UnavailableRuntime(_FakeRuntime):
-        def get_device_name(self, device_id=None) -> str:
+        def get_device_name(self, device: DeviceLike | None = None) -> str:
             raise AssertionError("unavailable runtime must not query device name")
 
     monkeypatch.setattr(target=platform_pkg, name="get_runtime", value=lambda: _UnavailableRuntime(available=False))
@@ -1049,7 +1112,7 @@ def test_pinned_h2d_copier_skips_native_cuda_batch_on_non_cuda_runtime(monkeypat
     fake_stream = SimpleNamespace(cuda_stream=0, device=torch.device("cpu"))
 
     class _MusaStreamRuntime(_FakeRuntime):
-        def current_stream(self, device_id=None):
+        def current_stream(self, device: DeviceLike | None = None):
             return fake_stream
 
         def create_stream(self, **kwargs):
@@ -1252,7 +1315,7 @@ class _FakeRuntime(HardwareBackendRuntime):
     def device_context(self, device):
         return nullcontext()
 
-    def get_device_name(self, device_id=None) -> str:
+    def get_device_name(self, device: DeviceLike | None = None) -> str:
         return "fake"
 
     def get_device_properties(self, device):
@@ -1284,7 +1347,7 @@ class _FakeRuntime(HardwareBackendRuntime):
     def stream(self, stream):
         raise NotImplementedError
 
-    def current_stream(self, device_id=None):
+    def current_stream(self, device: DeviceLike | None = None):
         return None
 
     def create_event(self, **kwargs):

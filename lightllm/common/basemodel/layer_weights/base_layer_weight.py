@@ -38,5 +38,5 @@ class BaseLayerWeight:
         cast_tensor = cpu_tensor.contiguous().to(self.data_type_)
         return to_device(
             tensor=cast_tensor,
-            device_id=get_current_device_id(),
+            device=get_current_device_id(),
         )

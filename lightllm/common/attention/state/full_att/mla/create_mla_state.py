@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import torch
+from lightllm.platform import DeviceLike
 
 from ..base_state import FullAttentionState
 from .mla_state import MLAConfig, MLAFullAttentionState
@@ -11,7 +11,7 @@ from .mla_state import MLAConfig, MLAFullAttentionState
 def create_mla_state(
     config: MLAConfig,
     page_size: int = 1,
-    device: str | torch.device | None = None,
+    device: DeviceLike | None = None,
 ) -> FullAttentionState:
     """Create a normal latent MLA State without indexer fields."""
     assert type(config) is MLAConfig, "normal MLA creation requires MLAConfig"

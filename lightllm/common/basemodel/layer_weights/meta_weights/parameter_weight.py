@@ -26,7 +26,7 @@ class ParameterWeight(BaseWeightTpl):
             self._create_weight()
 
     def _create_weight(self):
-        device: torch.device = get_device(self.device_id_)
+        device: torch.device = get_device(device=self.device_id_)
         if self.weight_shape is not None:
             self.weight = torch.empty(*self.weight_shape, dtype=self.data_type_, device=device)
             self.weight.load_ok = False

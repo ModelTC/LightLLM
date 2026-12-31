@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-import torch
+from lightllm.platform import DeviceLike
 
 from .gqa_state import GQAAttentionConfig, GQAFullAttentionState
 from .group_quantized_state import GroupQuantizedAttentionConfig, GroupQuantizedFullAttentionState
@@ -16,7 +16,7 @@ def create_gqa_state(
     config: GQAAttentionConfig,
     kv_type: Literal["None", "int4kv", "int8kv", "fp8kv_spt", "fp8kv_sph", "nvfp4kv"] = "None",
     page_size: int = 1,
-    device: str | torch.device | None = None,
+    device: DeviceLike | None = None,
     group_size: int = 8,
 ) -> GQAFullAttentionState | GroupQuantizedFullAttentionState | StaticFP8FullAttentionState | NVFP4FullAttentionState:
     """按编码参数创建 GQA（含 MHA/MQA）State，普通 token 容量由后续流程分配。

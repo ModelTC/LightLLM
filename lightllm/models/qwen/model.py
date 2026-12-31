@@ -50,4 +50,4 @@ class QWenTpPartModel(LlamaTpPartModel):
         seq_length = config["seq_length"]
         lengths = torch.arange(1, config["max_seq_length"] + 1, dtype=torch.float64)
         logn = (lengths.log() / math.log(seq_length)).clamp_min(1.0)
-        self.logn_tensor = logn.to(device=get_device(get_current_device_id()), dtype=torch.float32)
+        self.logn_tensor = logn.to(device=get_device(device=get_current_device_id()), dtype=torch.float32)

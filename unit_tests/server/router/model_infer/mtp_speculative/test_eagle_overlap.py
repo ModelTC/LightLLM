@@ -96,7 +96,7 @@ def _patch_cpu_req_start_rows(monkeypatch):
 
 
 def test_dp_overlap_req_start_rows_rejects_nonempty_cpu_input():
-    with pytest.raises(AssertionError, match="must be a CUDA tensor"):
+    with pytest.raises(AssertionError, match=r"^b_mtp_index must be on \w+, got cpu$"):
         get_dp_overlap_req_start_rows(
             b_mtp_index=torch.tensor([0, 1], dtype=torch.int32),
             req_num=1,

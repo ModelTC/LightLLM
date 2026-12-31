@@ -60,7 +60,7 @@ class EngramTableWeight(BaseWeightTpl):
         if not self.offload:
             self._load_lock = Lock()
             self._load_flags = np.zeros(load_flag_count, dtype=np.uint8)
-            device: torch.device = get_device(self.device_id_)
+            device: torch.device = get_device(device=self.device_id_)
             self._tables = tuple(
                 torch.empty((self._rows, width), dtype=dtype, device=device) for width, dtype in tensor_layout
             )

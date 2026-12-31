@@ -28,7 +28,7 @@ def test_musa_weight_ipc_uses_device_uuid_across_visible_device_orders(
         current_device=lambda: 0,
         device_count=lambda: len(uuids),
         get_device_properties=lambda device: SimpleNamespace(uuid=uuids[device]),
-        target_device=lambda device_id=0: SimpleNamespace(type="musa", index=device_id),
+        target_device=lambda device=0: SimpleNamespace(type="musa", index=device),
     )
     monkeypatch.setattr(
         target=platform_pkg, name="get_hardware_backend", value=lambda: SimpleNamespace(runtime=runtime)
@@ -45,7 +45,7 @@ def test_musa_weight_ipc_uses_device_uuid_across_visible_device_orders(
     ops = RlBackendOps(backend=SimpleNamespace(current_device_id=1, logger=Mock(), model=Mock()))
     success, message = ops.update_weights_from_ipc(request=UpdateWeightsFromIPCReq(ipc_handle=handle, use_shm=use_shm))
     assert success, message
-    receiver.assert_called_once_with(zmq_handle=address, device=runtime.target_device(device_id=1), use_shm=use_shm)
+    receiver.assert_called_once_with(zmq_handle=address, device=runtime.target_device(device=1), use_shm=use_shm)
 
 
 def test_musa_weight_sender_allocates_on_runtime_device(monkeypatch: pytest.MonkeyPatch) -> None:

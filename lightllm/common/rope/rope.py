@@ -21,7 +21,7 @@ class _RopeBase:
         self.config = config
         from lightllm.platform import get_device
 
-        target_device: torch.device = get_device(device)
+        target_device: torch.device = get_device(device=device)
         key = (config.table_key(), dtype, target_device)
         if key not in self._tables:
             cos, sin = config.build_cos_sin()

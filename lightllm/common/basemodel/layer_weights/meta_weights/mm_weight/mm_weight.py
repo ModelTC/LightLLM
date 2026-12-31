@@ -95,7 +95,7 @@ class MMWeightTpl(BaseWeightTpl):
             self.bias = torch.empty(
                 sum(self.out_dims),
                 dtype=self.data_type_,
-                device=get_device(get_current_device_id()),
+                device=get_device(device=get_current_device_id()),
             )
             # bias_list shares storage with bias for each output shard
             self.bias_list = torch.split(self.bias, self.out_dims, dim=0)
@@ -209,7 +209,7 @@ class BMMWeightTpl(BaseWeightTpl):
             self.dim1,
             self.dim2,
             dtype=self.data_type_,
-            device=get_device(get_current_device_id()),
+            device=get_device(device=get_current_device_id()),
         )
         self.weight.load_ok = False
         return

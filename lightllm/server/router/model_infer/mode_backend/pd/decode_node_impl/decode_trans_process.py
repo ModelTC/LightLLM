@@ -135,7 +135,7 @@ class _DecodeTransModule:
         kv_move_buffer = allocate_transfer_buffer(
             self.resource_managers[device_id],
             self.args.pd_kv_page_num,
-            device=runtime.target_device(device_id=device_id),
+            device=runtime.target_device(device=device_id),
         )
         self.kv_move_buffer = kv_move_buffer
         self.copy_cuda_stream = runtime.create_stream(priority=-1)
@@ -190,7 +190,7 @@ class _DecodeTransModule:
                 cpu_token_indices = torch.tensor([0], dtype=torch.long, device="cpu")
                 token_indices = runtime.to_device(
                     tensor=cpu_token_indices,
-                    device_id=self.kv_move_buffer.device.index,
+                    device=self.kv_move_buffer.device,
                     non_blocking=True,
                 )
                 copy_page(
@@ -470,7 +470,7 @@ class _DecodeTransModule:
                     # 索引上传和后续页拷贝使用同一流，保证执行顺序。
                     token_indices = runtime.to_device(
                         tensor=cpu_token_indices,
-                        device_id=self.kv_move_buffer.device.index,
+                        device=self.kv_move_buffer.device,
                         non_blocking=True,
                     )
                 copy_page(

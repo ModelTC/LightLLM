@@ -20,7 +20,7 @@ def is_tesla():
     runtime: HardwareBackendRuntime = get_runtime()
     if not runtime.is_available():
         return False
-    return "Tesla" in runtime.get_device_name(device_id=0)
+    return "Tesla" in runtime.get_device_name(device=0)
 
 
 @lru_cache(maxsize=None)
@@ -30,7 +30,7 @@ def is_hopper():
     runtime: HardwareBackendRuntime = get_runtime()
     if not runtime.is_available():
         return False
-    device_name: str = runtime.get_device_name(device_id=0)
+    device_name: str = runtime.get_device_name(device=0)
     return "H100" in device_name or "H200" in device_name or "H800" in device_name or "Hopper" in device_name
 
 
@@ -41,7 +41,7 @@ def is_4090():
     runtime: HardwareBackendRuntime = get_runtime()
     if not runtime.is_available():
         return False
-    device_name: str = runtime.get_device_name(device_id=0)
+    device_name: str = runtime.get_device_name(device=0)
     return "4090" in device_name or "RTX 4090" in device_name
 
 
@@ -146,9 +146,9 @@ def init_p2p(device_index):
     runtime: "HardwareBackendRuntime" = get_runtime()
     num_gpus: int = runtime.device_count()
     tensor = torch.zeros((1,))
-    tensor = runtime.to_device(tensor=tensor, device_id=device_index)
+    tensor = runtime.to_device(tensor=tensor, device=device_index)
     for j in range(num_gpus):
-        runtime.to_device(tensor=tensor, device_id=j)
+        runtime.to_device(tensor=tensor, device=j)
 
     runtime.empty_cache()
     return
@@ -332,7 +332,7 @@ def is_5090_gpu() -> bool:
     try:
         from lightllm.platform import get_runtime
 
-        gpu_name: str = get_runtime().get_device_name(device_id=0)
+        gpu_name: str = get_runtime().get_device_name(device=0)
         if "5090" in gpu_name:
             return True
         else:

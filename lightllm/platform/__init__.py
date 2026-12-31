@@ -56,13 +56,14 @@ def get_device(device: Optional[DeviceLike] = None) -> torch.device:
 
     - ``None``：返回当前激活硬件平台的活动设备；
     - ``int``：按当前激活硬件平台构造对应卡号的 ``torch.device``；
-    - ``torch.device`` / ``str``：直接返回对应 ``torch.device``（不触发硬件后端探测，兼容 ``"cpu"`` / ``"meta"``）。
+    - ``torch.device`` 对象和 CPU、meta 设备字符串直接解析，无需初始化硬件后端；
+    - 其他设备字符串由当前后端解析，以便按需注册设备类型。
     """
-    if device is None or isinstance(device, int):
-        return get_hardware_backend().runtime.target_device(device_id=device)
     if isinstance(device, torch.device):
         return device
-    return torch.device(device)
+    if isinstance(device, str) and device.partition(":")[0] in ("cpu", "meta"):
+        return torch.device(device)
+    return get_hardware_backend().runtime.target_device(device=device)
 
 
 def is_on_device(tensor: torch.Tensor) -> bool:
@@ -70,16 +71,22 @@ def is_on_device(tensor: torch.Tensor) -> bool:
     return get_hardware_backend().runtime.is_on_device(tensor=tensor)
 
 
+def assert_on_device(tensor: torch.Tensor, name: str) -> None:
+    """校验张量的设备类型，允许同一平台的不同卡号。失败时指出参数名和实际设备。"""
+    runtime: HardwareBackendRuntime = get_hardware_backend().runtime
+    assert runtime.is_on_device(tensor=tensor), f"{name} must be on {runtime.device_type}, got {tensor.device}"
+
+
 def to_device(
     tensor: torch.Tensor,
-    device_id: Optional[int] = None,
+    device: Optional[DeviceLike] = None,
     non_blocking: bool = False,
 ) -> torch.Tensor:
-    """将张量搬运至当前激活硬件平台的指定设备（替代全仓高频 ``tensor.cuda(...)``）。
+    """将张量搬运至指定设备，目标设备的解析规则与 ``get_device`` 一致。
 
     Args:
         tensor: 待搬运张量。
-        device_id: 目标卡号；为 ``None`` 时搬运至当前活动设备。
+        device: 卡号、设备字符串或 ``torch.device``，默认为当前活动设备。
         non_blocking: 若源张量位于锁页主机内存，是否启用异步拷贝。
 
     Returns:
@@ -87,7 +94,7 @@ def to_device(
     """
     return get_hardware_backend().runtime.to_device(
         tensor=tensor,
-        device_id=device_id,
+        device=device,
         non_blocking=non_blocking,
     )
 
@@ -121,6 +128,7 @@ __all__ = [
     "HardwareBackendGraph",
     "HardwareBackendRuntime",
     "OpDispatcher",
+    "assert_on_device",
     "get_device",
     "get_hardware_backend",
     "get_runtime",

@@ -7,7 +7,7 @@ from math import prod
 
 import torch
 
-from lightllm.platform import HardwareBackend, get_hardware_backend, get_runtime
+from lightllm.platform import DeviceLike, HardwareBackend, get_device, get_hardware_backend, get_runtime
 from lightllm.utils.cuda_host_memory import register_cpu_tensor_storage
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
@@ -23,7 +23,7 @@ logger = init_logger(__name__)
 def create_page_pool_tensor(
     size: tuple[int, ...],
     dtype: torch.dtype,
-    device: str | torch.device | int = "cpu",
+    device: DeviceLike = "cpu",
     pin_memory: bool = True,
 ) -> torch.Tensor:
     """按 DP fetch 开关创建页池 Tensor，保留调用方指定的设备及 pin_memory 行为。
@@ -37,7 +37,7 @@ def create_page_pool_tensor(
     copy_() 或 .to("cuda") 搬运跨段数据可能触发 cudaErrorInvalidValue。
     页池与 GPU 之间请使用 copy_bounded_att_tensors 或直接访问映射内存的专用内核。
     """
-    device = torch.device(device)
+    device = get_device(device=device)
     pin_memory = pin_memory and device.type == "cpu"
     shared = device.type == "cpu" and get_env_start_args().enable_dp_prompt_cache_fetch
     nbytes = prod(size) * dtype.itemsize
