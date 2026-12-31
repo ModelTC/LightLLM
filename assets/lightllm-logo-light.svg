@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2270" height="484" viewBox="0 0 2270 484" role="img" aria-label="LightLLM">
+  <defs>
+    <linearGradient id="lightllm-outer" gradientUnits="userSpaceOnUse" x1="20" y1="412" x2="345" y2="100">
+      <stop offset="0%" stop-color="#0B1957"/>
+      <stop offset="55%" stop-color="#1A3DB8"/>
+      <stop offset="100%" stop-color="#2D6BFF"/>
+    </linearGradient>
+    <linearGradient id="lightllm-mid" gradientUnits="userSpaceOnUse" x1="115" y1="331" x2="390" y2="55">
+      <stop offset="0%" stop-color="#1242D6"/>
+      <stop offset="55%" stop-color="#1E82FF"/>
+      <stop offset="100%" stop-color="#3CC8FF"/>
+    </linearGradient>
+    <linearGradient id="lightllm-inner" gradientUnits="userSpaceOnUse" x1="215" y1="250" x2="432" y2="18">
+      <stop offset="0%" stop-color="#1692FF"/>
+      <stop offset="55%" stop-color="#36D1FF"/>
+      <stop offset="100%" stop-color="#8DF2FF"/>
+    </linearGradient>
+  </defs>
+  <g id="symbol" transform="translate(4, -4) scale(0.96)">
+    <path id="L-outer" fill="url(#lightllm-outer)" d="M69.72 132.18L135.99 101.7 88.33 340Q85.73 353 98.73 353H342.9L310.45 412H48.76Q13.76 412 20.76 377Z"/>
+    <path id="L-mid" fill="url(#lightllm-mid)" d="M160.7 90.33L226.96 59.85 187.13 259Q184.53 272 197.53 272H387.45L355 331H147.56Q112.56 331 119.56 296Z"/>
+    <path id="L-inner" fill="url(#lightllm-inner)" d="M251.67 48.48L317.94 18 285.94 178Q283.34 191 296.34 191H432L399.55 250H246.37Q211.37 250 218.37 215Z"/>
+  </g>
+  <g id="wordmark" fill="#090C12" fill-rule="evenodd" transform="translate(480, 2)">
+    <path id="L-1" transform="translate(0 0)" d="M0 74.8L56 49V302Q56 323 77 323H188L159.4 375H47C15 375 0 360 0 328Z"/>
+    <path id="i-2" transform="translate(212 0)" d="M4 138H60V375H4ZM32 48C52 48 62 57 62 76S52 104 32 104 2 95 2 76 12 48 32 48Z"/>
+    <path id="g-3" transform="translate(308 0)" d="M174 138H228V364C228 436 193 468 122 468H20L45.3 422H120C159 422 174 406 174 369V344C158 364 136 375 103 375C38 375 0 337 0 263V245C0 173 39 133 104 133C138 133 160 145 174 167ZM114 181C74 181 55 203 55 247V261C55 305 74 327 114 327C155 327 174 305 174 261V247C174 203 155 181 114 181Z"/>
+    <path id="h-4" transform="translate(576 0)" d="M0 74.8L56 49V164C71 144 96 133 128 133C189 133 221 169 221 234V375H165V238C165 199 148 182 113 182C76 182 56 202 56 241V375H0Z"/>
+    <path id="t-5" transform="translate(820 0)" d="M37 102.8L93 77V138H168L142.15 185H93V289C93 317 103 327 131 327H164L137.6 375H122C62 375 37 351 37 294V185H0V138H37Z"/>
+    <path id="L-6" transform="translate(1022 0)" d="M0 74.8L56 49V302Q56 323 77 323H188L159.4 375H47C15 375 0 360 0 328Z"/>
+    <path id="L-7" transform="translate(1232 0)" d="M0 74.8L56 49V302Q56 323 77 323H188L159.4 375H47C15 375 0 360 0 328Z"/>
+    <path id="M-8" transform="translate(1444 0)" d="M0 51H63L159 260 255 51H318V375H262V168L180 342H138L56 168V375H0Z"/>
+  </g>
+</svg>
