@@ -27,7 +27,7 @@ from .api_models import (
     UsageInfo,
 )
 from .api_stream_obj import CustomStreamingResponse
-from .chat_completion_handler import _convert_openai_finish_status
+from .chat_completion_handler import convert_openai_finish_status
 from .httpserver.req_id_generator_server import convert_sub_id_to_group_id
 from .multimodal_params import MultimodalParams
 
@@ -35,7 +35,7 @@ from .multimodal_params import MultimodalParams
 # --- 公开入口 ---
 
 
-async def completions_impl(request: CompletionRequest, raw_request: Request) -> Response:
+async def completions_impl(request: CompletionRequest, raw_request: Request) -> Union[CompletionResponse, Response]:
     """`/v1/completions` 主入口：校验参数、规范化单条/批量 prompt 并分发至流式或非流式执行。
 
     Args:
@@ -143,7 +143,7 @@ async def _process_prompts_completion(
     raw_request: Request,
     request: CompletionRequest,
     created_time: int,
-) -> Response:
+) -> Union[CompletionResponse, Response]:
     from .api_http import g_objs
 
     if request.stream:
@@ -175,9 +175,11 @@ async def _process_prompts_completion(
         individual_sampling_params = SamplingParams.from_buffer_copy(sampling_params)
 
         # Convert token array to string for _collect_generation_results
-        prompt_str: Union[str, list[int]] = prompt
-        if isinstance(prompt, list):
-            prompt_str = g_objs.httpserver_manager.tokenizer.decode(prompt, skip_special_tokens=False)
+        prompt_str: str = (
+            g_objs.httpserver_manager.tokenizer.decode(prompt, skip_special_tokens=False)
+            if isinstance(prompt, list)
+            else prompt
+        )
 
         generator = g_objs.httpserver_manager.generate(
             prompt,
@@ -224,10 +226,10 @@ async def _handle_streaming_completion(
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
-        group_request_id: Any = None
+        group_request_id: Optional[int] = None
 
         async for sub_req_id, request_output, metadata, finish_status in results_generator:
-            finish_status = _convert_openai_finish_status(finish_status=finish_status, sub_req_id=sub_req_id)
+            finish_status = convert_openai_finish_status(finish_status=finish_status, sub_req_id=sub_req_id)
             group_request_id = convert_sub_id_to_group_id(sub_req_id)
             choice_index = sub_req_id - group_request_id
             prompt_tokens = metadata["prompt_tokens"]
@@ -237,9 +239,11 @@ async def _handle_streaming_completion(
 
             output_text = request_output
             if request.echo and metadata.get("is_first_token", False):
-                prompt_str: Union[str, list[int]] = prompt
-                if isinstance(prompt, list):
-                    prompt_str = g_objs.httpserver_manager.tokenizer.decode(prompt, skip_special_tokens=False)
+                prompt_str: str = (
+                    g_objs.httpserver_manager.tokenizer.decode(prompt, skip_special_tokens=False)
+                    if isinstance(prompt, list)
+                    else prompt
+                )
                 output_text = prompt_str + output_text
 
             stream_choice = CompletionStreamChoice(
@@ -297,7 +301,7 @@ async def _collect_generation_results(
     prompt_token_ids: dict[int, Any] = {}
 
     async for sub_req_id, request_output, metadata, finish_status in generator:
-        finish_status = _convert_openai_finish_status(finish_status=finish_status, sub_req_id=sub_req_id)
+        finish_status = convert_openai_finish_status(finish_status=finish_status, sub_req_id=sub_req_id)
         if sub_req_id not in prompt_token_ids:
             prompt_logprobs[sub_req_id] = metadata.get("prompt_logprobs")
             prompt_token_ids[sub_req_id] = metadata.get("prompt_token_ids")
@@ -388,10 +392,7 @@ def _build_completion_response(
         prompt_tokens_details=PromptTokensDetails(cached_tokens=total_cached_tokens),
     )
 
-    if is_batch:
-        group_request_id = f"cmpl-batch-{uuid.uuid4().hex[:8]}"
-    else:
-        group_request_id = f"cmpl-{uuid.uuid4().hex[:8]}"
+    group_request_id = f"cmpl-batch-{uuid.uuid4().hex[:8]}" if is_batch else f"cmpl-{uuid.uuid4().hex[:8]}"
 
     return CompletionResponse(
         id=group_request_id,

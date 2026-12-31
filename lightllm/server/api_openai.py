@@ -1,14 +1,33 @@
 import asyncio
-import collections
+from http import HTTPStatus
 import time
+from typing import Any, Callable, Dict, List, Optional, Union
+
+import ujson as json
 import uvloop
-import requests
-import os
-from io import BytesIO
-import pickle
+from fastapi import BackgroundTasks, Request
+from fastapi.responses import Response
 
+from lightllm.server.core.objs.sampling_params import SamplingParams, StopStrMatchMode
 from lightllm.server.reasoning_parser import ReasoningParser
+from lightllm.utils.envs_utils import (
+    get_env_start_args,
+    is_stop_matching_in_reasoning_enabled,
+)
+from lightllm.utils.log_utils import init_logger
 
+from .api_errors import (
+    create_error_response,
+    safe_sse_stream_wrapper,
+    safe_sse_stream_wrapper as _safe_stream_wrapper,  # noqa: F401  # re-exported for existing tests
+)
+from .api_models import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    CompletionRequest,  # noqa: F401  # re-exported for existing unit tests
+)
+from .api_stream_obj import CustomStreamingResponse
+from .build_prompt import build_prompt
 from .chat_completion_handler import (
     ChatCompletionExecutionContext,
     ChatCompletionStreamPipeline,
@@ -17,44 +36,9 @@ from .chat_completion_handler import (
 )
 from .chat_logprob_buffer import ChatLogprobBuffer
 from .completion_handler import completions_impl  # noqa: F401  # re-exported for api_http and tests
-from .build_prompt import build_prompt, init_tokenizer
+from .multimodal_params import MultimodalParams
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-import ujson as json
-from http import HTTPStatus
-from PIL import Image
-import multiprocessing as mp
-from typing import Any, AsyncGenerator, Optional, Union, List, Dict, Tuple
-from typing import Callable
-from lightllm.server import TokenLoad
-from fastapi import BackgroundTasks, FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import Response, JSONResponse
-from lightllm.server.core.objs.sampling_params import SamplingParams, StopStrMatchMode
-from .multimodal_params import MultimodalParams
-from .httpserver.manager import HttpServerManager
-from .httpserver_for_pd_master.manager import HttpServerManagerForPDMaster
-from .api_lightllm import lightllm_get_score
-from lightllm.utils.envs_utils import (
-    get_env_start_args,
-    get_lightllm_websocket_max_message_size,
-    is_stop_matching_in_reasoning_enabled,
-)
-
-from lightllm.utils.log_utils import init_logger
-from lightllm.server.metrics.manager import MetricClient
-from lightllm.utils.envs_utils import get_unique_server_name
-from dataclasses import dataclass
-
-from .api_errors import (
-    create_error_response,
-    safe_sse_stream_wrapper,
-    safe_sse_stream_wrapper as _safe_stream_wrapper,  # noqa: F401  # re-exported for existing tests
-)
-from .api_stream_obj import CustomStreamingResponse
-from .api_models import (
-    ChatCompletionRequest,
-    CompletionRequest,  # noqa: F401  # re-exported for existing unit tests
-)
 
 logger = init_logger(__name__)
 
@@ -102,11 +86,8 @@ def _build_multimodal_params(request: ChatCompletionRequest) -> MultimodalParams
     multimodal_params_dict = {"images": [], "audios": []}
     for message in request.messages:
         if isinstance(message.content, list):
-            texts = []
             for content in message.content:
-                if content.type == "text" and content.text:
-                    texts.append(content.text)
-                elif content.type == "image_url" and content.image_url is not None:
+                if content.type == "image_url" and content.image_url is not None:
                     img = content.image_url.url
                     if img.startswith("http://") or img.startswith("https://"):
                         multimodal_params_dict["images"].append({"type": "url", "data": img})
@@ -160,7 +141,9 @@ def _select_chat_template_tools(request: ChatCompletionRequest) -> Optional[List
     return tools
 
 
-async def chat_completions_impl(request: ChatCompletionRequest, raw_request: Request) -> Response:
+async def chat_completions_impl(
+    request: ChatCompletionRequest, raw_request: Request
+) -> Union[ChatCompletionResponse, Response]:
     """`/v1/chat/completions` 主入口：完成请求校验、采样与缓冲准备，并分发至非流式或流式执行器。"""
     from .api_http import g_objs
 

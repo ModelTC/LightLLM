@@ -5,9 +5,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from lightllm.server import api_openai
+from lightllm.server import api_openai, chat_completion_handler
 from lightllm.server.api_models import ChatCompletionRequest, CompletionRequest
-from lightllm.server.api_openai import (
+from lightllm.server.completion_handler import (
     _build_completion_response,
     _collect_generation_results,
 )
@@ -303,7 +303,7 @@ def test_openai_maps_backend_abort_to_stop(monkeypatch, api, stream):
     )
     monkeypatch.setattr(api_openai, "get_env_start_args", lambda: SimpleNamespace(reasoning_parser=None))
     log = Mock()
-    monkeypatch.setattr(api_openai.logger, "info", log)
+    monkeypatch.setattr(chat_completion_handler.logger, "info", log)
 
     async def build_prompt(*args):
         return "Prompt"

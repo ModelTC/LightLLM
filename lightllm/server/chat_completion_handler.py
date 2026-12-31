@@ -76,7 +76,9 @@ class ChatCompletionExecutionContext:
     results_generator: AsyncGenerator[tuple[int, str, dict[str, Any], FinishStatus], None]
 
 
-async def collect_chat_completion_response(ctx: ChatCompletionExecutionContext) -> Response:
+async def collect_chat_completion_response(
+    ctx: ChatCompletionExecutionContext,
+) -> Union[ChatCompletionResponse, Response]:
     """消费整条推理流并组装非流式 `/v1/chat/completions` 响应（解析异常时返回 HTTP 400）。
 
     Args:
@@ -92,10 +94,10 @@ async def collect_chat_completion_response(ctx: ChatCompletionExecutionContext) 
     - 内部 `FINISHED_ABORTED` 会在记录前映射为 OpenAI 兼容的 `FINISHED_STOP`。
     """
     collectors: dict[int, _SingleChoiceNonStreamCollector] = {}
-    group_request_id: Any = None
+    group_request_id: Optional[int] = None
 
     async for sub_req_id, request_output, metadata, finish_status in ctx.results_generator:
-        finish_status = _convert_openai_finish_status(finish_status=finish_status, sub_req_id=sub_req_id)
+        finish_status = convert_openai_finish_status(finish_status=finish_status, sub_req_id=sub_req_id)
         group_request_id = convert_sub_id_to_group_id(sub_req_id)
 
         collector = collectors.get(sub_req_id)
@@ -220,11 +222,11 @@ class ChatCompletionStreamPipeline:
             GenerationError: 首 token（`completion_tokens == 1`）即返回 `FINISHED_ERROR` 时抛出，
                 使外层在发送 HTTP 200 响应头前有机会返回真实错误码。
 
-        - 必须在 `_convert_openai_finish_status` 改写状态之前记录 `aborted`，供下游 `ToolCallStreamStage`
+        - 必须在 `convert_openai_finish_status` 改写状态之前记录 `aborted`，供下游 `ToolCallStreamStage`
           区分正常 `stop` 与被中止的 `abort`（禁止在中止时补全未闭合工具调用）。
         """
         aborted = finish_status.status == FinishStatus.FINISHED_ABORTED
-        finish_status = _convert_openai_finish_status(finish_status=finish_status, sub_req_id=sub_req_id)
+        finish_status = convert_openai_finish_status(finish_status=finish_status, sub_req_id=sub_req_id)
         self._prompt_tokens = metadata["prompt_tokens"]
         self._cached_tokens = metadata.get("prompt_cache_len", 0)
         self._completion_tokens += 1
@@ -260,6 +262,15 @@ class ChatCompletionStreamPipeline:
             reasoning_tokens=reasoning_tokens,
         )
         return UsageEvent(usage=usage)
+
+
+def convert_openai_finish_status(finish_status: FinishStatus, sub_req_id: int) -> FinishStatus:
+    """将内部 FINISHED_ABORTED 映射为 OpenAI 兼容的 FINISHED_STOP（Chat 与 Completion 入口共用）。"""
+    if finish_status.status == FinishStatus.FINISHED_ABORTED:
+        # TODO: OpenAI 响应模型暂不接受 abort，先映射为 stop；后续统一取消与应用侧 stop 的对外语义。
+        logger.info(f"OpenAI maps finish_reason=abort to stop for compatibility, sub_req_id={sub_req_id}")
+        return FinishStatus(FinishStatus.FINISHED_STOP)
+    return finish_status
 
 
 # --- 单 Choice 流式处理器与同步 Stage ---
@@ -446,10 +457,10 @@ class ReasoningStreamStage:
         Returns:
             二元组 `(events, downstream_text)`：
             - `events`: 本步产出的 `ReasoningDeltaEvent` 列表（0 或 1 条）。
-            - `downstream_text`: 剥离思维链与 `<think>`/`</think>` 标记后继续交给下游 Stage 的正文（可能为 `""` 或 `None`）。
+            - `downstream_text`: 剥离思维链与 `<think>`/`</think>` 标记后继续交给下游 Stage 的正文（无正文时为 `""`）。
 
         - 典型输入输出示例：
-          - 思考中：`text="先分析"` (`separate_reasoning=True`) -> `([ReasoningDeltaEvent("先分析")], None)`
+          - 思考中：`text="先分析"` (`separate_reasoning=True`) -> `([ReasoningDeltaEvent("先分析")], "")`
           - 跨结束标签：`text="完毕</think>答案"` (`separate_reasoning=True`) -> `([ReasoningDeltaEvent("完毕")], "答案")`
           - 已出思考区：`text="<tool_call>..."` -> `([], "<tool_call>...")`
           - 不拆思维链：`text="完毕</think>答案"` (`separate_reasoning=False`) -> `([], "完毕答案")`
@@ -459,8 +470,9 @@ class ReasoningStreamStage:
         if parsed_token_id is not None:
             self._parser.update_reasoning_token_count(parsed_token_id, text)
         reasoning_text, normal_text = self._parser.parse_stream_chunk(text, token_id=parsed_token_id)
+        downstream_text: str = normal_text or ""
         if not reasoning_text:
-            return [], normal_text
+            return [], downstream_text
 
         if self._separate_reasoning:
             choice_logprobs = logprob_buffer.reasoning_logprobs() if logprob_buffer is not None else None
@@ -469,8 +481,8 @@ class ReasoningStreamStage:
                 text=reasoning_text,
                 logprobs=choice_logprobs,
             )
-            return [event], normal_text
-        return [], reasoning_text + (normal_text or "")
+            return [event], downstream_text
+        return [], reasoning_text + downstream_text
 
     def flush(self, logprob_buffer: Optional[ChatLogprobBuffer]) -> list[ChatStreamEvent]:
         """在当前 choice 结束时刷出解析器中尚未释放的缓冲思维链与残余正文。
@@ -663,7 +675,7 @@ class ToolCallStreamStage:
             det = self._parser.detector
             ti = call_item.tool_index
             if ti >= 0 and ti < len(det.prev_tool_call_arr) and ti < len(det.streamed_args_for_tool):
-                latest_delta_len = len(call_item.parameters) if isinstance(call_item.parameters, str) else 0
+                latest_delta_len = len(call_item.parameters)
                 expected_call = json.dumps(
                     det.prev_tool_call_arr[ti].get("arguments", {}),
                     ensure_ascii=False,
@@ -674,50 +686,44 @@ class ToolCallStreamStage:
                 call_item.parameters = expected_call.replace(actual_call, "", 1)
 
         stream_index: int = call_item.tool_index
-        if call_item.name:
-            if stream_index not in self._tool_call_ids:
-                self._tool_call_ids[stream_index] = self._parser.generate_tool_call_id(call_item=call_item)
-            tool_call_id: Optional[str] = self._tool_call_ids[stream_index]
-            function_name: Optional[str] = call_item.name
-        else:
-            tool_call_id = self._tool_call_ids.get(stream_index)
-            function_name = None
-
-        is_tool_head = call_item.name is not None
-        if is_tool_head and call_item.parameters:
-            events = [
+        if not call_item.name:
+            return [
                 ToolCallDeltaEvent(
                     choice_index=self._choice_index,
                     tool_index=stream_index,
-                    tool_call_id=tool_call_id,
-                    name=function_name,
-                    arguments="",
-                    is_head=True,
+                    tool_call_id=None,
+                    name=None,
+                    arguments=call_item.parameters,
+                    is_head=False,
                 )
             ]
-            for arg_delta in _split_tool_argument_delta(arguments=call_item.parameters):
-                events.append(
-                    ToolCallDeltaEvent(
-                        choice_index=self._choice_index,
-                        tool_index=stream_index,
-                        tool_call_id=None,
-                        name=None,
-                        arguments=arg_delta,
-                        is_head=False,
-                    )
-                )
-            return events
 
-        return [
+        if stream_index not in self._tool_call_ids:
+            self._tool_call_ids[stream_index] = self._parser.generate_tool_call_id(call_item=call_item)
+        tool_call_id: str = self._tool_call_ids[stream_index]
+
+        events: list[ToolCallDeltaEvent] = [
             ToolCallDeltaEvent(
                 choice_index=self._choice_index,
                 tool_index=stream_index,
-                tool_call_id=tool_call_id if is_tool_head else None,
-                name=function_name,
-                arguments=call_item.parameters,
-                is_head=is_tool_head,
+                tool_call_id=tool_call_id,
+                name=call_item.name,
+                arguments="",
+                is_head=True,
             )
         ]
+        for arg_delta in _split_tool_argument_delta(arguments=call_item.parameters):
+            events.append(
+                ToolCallDeltaEvent(
+                    choice_index=self._choice_index,
+                    tool_index=stream_index,
+                    tool_call_id=None,
+                    name=None,
+                    arguments=arg_delta,
+                    is_head=False,
+                )
+            )
+        return events
 
 
 # --- 协议编码 Sink ---
@@ -1133,11 +1139,11 @@ def _serialize_sse_chunk(
     return json.dumps(d, ensure_ascii=False)
 
 
-def _split_tool_argument_delta(arguments: Optional[str]) -> list[str]:
+def _split_tool_argument_delta(arguments: str) -> list[str]:
     """将整段工具参数 JSON 字符串拆分为 OpenAI 风格的流式参数增量片段。
 
     Args:
-        arguments: 单次解析产出的完整工具参数字符串，可为空串或 `None`。
+        arguments: 单次解析产出的完整工具参数字符串（可为空串）。
 
     Returns:
         按发送顺序排列的参数分片列表，拼接后与原 `arguments` 完全一致。
@@ -1145,7 +1151,7 @@ def _split_tool_argument_delta(arguments: Optional[str]) -> list[str]:
     - 用于工具头与完整参数在同一 chunk 产出的场景，拆分后依次发送首括号、中间体与尾括号，
       使下游观察到“工具头(`arguments=""`) -> 分片参数”的增量流形态。
     - 拆分规则示例：
-      - `None` / `""` -> `[]`
+      - `""` -> `[]`
       - 长度 `<= 2`（如 `"{}"`）-> `["{}"]`
       - 外层由 `{...}` 或 `[...]` 包裹且长度 `> 2`（如 `'{"city": "上海"}'`）-> `["{", '"city": "上海"', "}"]`
       - 其他格式 -> 原样返回 `[arguments]`
@@ -1155,19 +1161,5 @@ def _split_tool_argument_delta(arguments: Optional[str]) -> list[str]:
     if len(arguments) <= 2:
         return [arguments]
     if arguments[0] in "{[" and arguments[-1] in "}]":
-        middle = arguments[1:-1]
-        chunks = [arguments[0]]
-        if middle:
-            chunks.append(middle)
-        chunks.append(arguments[-1])
-        return [chunk for chunk in chunks if chunk]
+        return [arguments[0], arguments[1:-1], arguments[-1]]
     return [arguments]
-
-
-def _convert_openai_finish_status(finish_status: FinishStatus, sub_req_id: int) -> FinishStatus:
-    """将内部 FINISHED_ABORTED 映射为 OpenAI 兼容的 FINISHED_STOP。"""
-    if finish_status.status == FinishStatus.FINISHED_ABORTED:
-        # TODO: OpenAI 响应模型暂不接受 abort，先映射为 stop；后续统一取消与应用侧 stop 的对外语义。
-        logger.info(f"OpenAI maps finish_reason=abort to stop for compatibility, sub_req_id={sub_req_id}")
-        return FinishStatus(FinishStatus.FINISHED_STOP)
-    return finish_status
