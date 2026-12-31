@@ -720,6 +720,7 @@ def test_enable_tool_name_check_applies_uniformly_to_all_parsers(
         assert non_stream_calls == []
     else:
         assert len(non_stream_calls) == 1
+        assert non_stream_calls[0].tool_index == 0
         assert non_stream_calls[0].name == "unknown_tool"
         assert json.loads(non_stream_calls[0].parameters) == {"city": "上海"}
 
@@ -747,3 +748,194 @@ def test_enable_tool_name_check_applies_uniformly_to_all_parsers(
     else:
         assert emitted_names == ["unknown_tool"]
         assert json.loads("".join(emitted_args)) == {"city": "上海"}
+
+
+@pytest.mark.parametrize(
+    "parser_name, full_text",
+    [
+        (
+            "qwen25",
+            '<tool_call>\n{"name": "lookup", "arguments": {"city": "北京"}}\n</tool_call>\n'
+            '<tool_call>\n{"name": "unknown_tool", "arguments": {"city": "上海"}}\n</tool_call>',
+        ),
+        (
+            "mistral",
+            '[TOOL_CALLS] [{"name": "lookup", "arguments": {"city": "北京"}}, '
+            '{"name": "unknown_tool", "arguments": {"city": "上海"}}]',
+        ),
+        (
+            "llama3",
+            '<|python_tag|>{"name": "lookup", "parameters": {"city": "北京"}}; '
+            '{"name": "unknown_tool", "parameters": {"city": "上海"}}',
+        ),
+        (
+            "kimi_k2",
+            "<|tool_calls_section_begin|>"
+            '<|tool_call_begin|>functions.lookup:0<|tool_call_argument_begin|>{"city": "北京"}<|tool_call_end|>'
+            '<|tool_call_begin|>functions.unknown_tool:1<|tool_call_argument_begin|>{"city": "上海"}<|tool_call_end|>'
+            "<|tool_calls_section_end|>",
+        ),
+        (
+            "deepseekv3",
+            "<｜tool▁calls▁begin｜>"
+            '<｜tool▁call▁begin｜>function<｜tool▁sep｜>lookup\n```json\n{"city": "北京"}\n```<｜tool▁call▁end｜>\n'
+            '<｜tool▁call▁begin｜>function<｜tool▁sep｜>unknown_tool\n```json\n{"city": "上海"}\n```<｜tool▁call▁end｜>'
+            "<｜tool▁calls▁end｜>",
+        ),
+        (
+            "deepseekv31",
+            "<｜tool▁calls▁begin｜>"
+            '<｜tool▁call▁begin｜>lookup<｜tool▁sep｜>{"city": "北京"}<｜tool▁call▁end｜>\n'
+            '<｜tool▁call▁begin｜>unknown_tool<｜tool▁sep｜>{"city": "上海"}<｜tool▁call▁end｜>'
+            "<｜tool▁calls▁end｜>",
+        ),
+        (
+            "deepseekv32",
+            "<｜DSML｜function_calls>"
+            '<｜DSML｜invoke name="lookup">'
+            '<｜DSML｜parameter name="city" string="true">北京</｜DSML｜parameter></｜DSML｜invoke>'
+            '<｜DSML｜invoke name="unknown_tool">'
+            '<｜DSML｜parameter name="city" string="true">上海</｜DSML｜parameter></｜DSML｜invoke>'
+            "</｜DSML｜function_calls>",
+        ),
+        (
+            "deepseekv4",
+            "<｜DSML｜tool_calls>"
+            '<｜DSML｜invoke name="lookup">'
+            '<｜DSML｜parameter name="city" string="true">北京</｜DSML｜parameter></｜DSML｜invoke>'
+            '<｜DSML｜invoke name="unknown_tool">'
+            '<｜DSML｜parameter name="city" string="true">上海</｜DSML｜parameter></｜DSML｜invoke>'
+            "</｜DSML｜tool_calls>",
+        ),
+        (
+            "deepseekv41",
+            f"<{DSML}calls>"
+            f'<{DSML}invoke name="lookup">'
+            f'<{DSML}parameter name="city" string="true">北京</{DSML}parameter></{DSML}invoke>'
+            f'<{DSML}invoke name="unknown_tool">'
+            f'<{DSML}parameter name="city" string="true">上海</{DSML}parameter></{DSML}invoke>'
+            f"</{DSML}calls>",
+        ),
+        (
+            "qwen3_coder",
+            "<tool_call>\n<function=lookup>\n<parameter=city>\n北京\n</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=unknown_tool>\n<parameter=city>\n上海\n</parameter>\n</function>\n</tool_call>",
+        ),
+        (
+            "glm47",
+            "<tool_call>lookup\n<arg_key>city</arg_key><arg_value>北京</arg_value></tool_call>\n"
+            "<tool_call>unknown_tool\n<arg_key>city</arg_key><arg_value>上海</arg_value></tool_call>",
+        ),
+    ],
+)
+def test_non_stream_tool_index_is_sequential_across_all_parsers(
+    monkeypatch: pytest.MonkeyPatch,
+    parser_name: str,
+    full_text: str,
+) -> None:
+    import lightllm.server.function_call_parser as parser_module
+
+    monkeypatch.setattr(parser_module, "ENABLE_TOOL_NAME_CHECK", False)
+    _, calls = FunctionCallParser(tools=TOOLS, tool_call_parser=parser_name).parse_non_stream(full_text)
+    assert [(call.tool_index, call.name) for call in calls] == [(0, "lookup"), (1, "unknown_tool")]
+
+
+@pytest.mark.parametrize(
+    "parser_name, blank_chunks",
+    [
+        (
+            "deepseekv41",
+            [f'<{DSML}calls><{DSML}invoke name="   ">', f"</{DSML}invoke></{DSML}calls>"],
+        ),
+        (
+            "deepseekv32",
+            ['<｜DSML｜function_calls><｜DSML｜invoke name=" \t ">', "</｜DSML｜invoke></｜DSML｜function_calls>"],
+        ),
+        (
+            "qwen25",
+            ['<tool_call>\n{"name": "   ", "arguments": {}}\n</tool_call>'],
+        ),
+        (
+            "qwen25",
+            ['<tool_call>\n{"name": ["bad"], "arguments": {}}\n</tool_call>'],
+        ),
+        (
+            "mistral",
+            ['[TOOL_CALLS] [{"name": "   ", "arguments": {}}]'],
+        ),
+        (
+            "llama3",
+            ['<|python_tag|>{"name": 123, "parameters": {}}'],
+        ),
+        (
+            "qwen3_coder",
+            ["<tool_call>\n<function=   >\n</function>\n</tool_call>"],
+        ),
+        (
+            "glm47",
+            ["<tool_call>   \n<arg_key>city</arg_key><arg_value>上海</arg_value></tool_call>"],
+        ),
+    ],
+)
+def test_blank_and_non_string_tool_names_rejected_even_when_check_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    parser_name: str,
+    blank_chunks: list[str],
+) -> None:
+    import lightllm.server.function_call_parser as parser_module
+
+    monkeypatch.setattr(parser_module, "ENABLE_TOOL_NAME_CHECK", False)
+    full_text = "".join(blank_chunks)
+
+    _, non_stream_calls = FunctionCallParser(tools=TOOLS, tool_call_parser=parser_name).parse_non_stream(full_text)
+    assert non_stream_calls == []
+
+    stream_parser = FunctionCallParser(tools=TOOLS, tool_call_parser=parser_name)
+    stream_calls = []
+    for chunk in blank_chunks:
+        _, calls = stream_parser.parse_stream_chunk(chunk)
+        stream_calls.extend(calls)
+    _, flush_calls = stream_parser.flush(allow_unclosed=True)
+    stream_calls.extend(flush_calls)
+    assert stream_calls == []
+
+
+@pytest.mark.parametrize(
+    "enable_check, output_text",
+    [
+        (True, f'<{DSML}calls><{DSML}invoke name="unknown_tool"></{DSML}invoke></{DSML}calls>'),
+        (False, f'<{DSML}calls><{DSML}invoke name=""></{DSML}invoke></{DSML}calls>'),
+        (False, f'<{DSML}calls><{DSML}invoke name="   "></{DSML}invoke></{DSML}calls>'),
+    ],
+)
+def test_non_stream_collector_omits_tool_calls_when_zero_valid_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_check: bool,
+    output_text: str,
+) -> None:
+    import lightllm.server.function_call_parser as parser_module
+
+    monkeypatch.setattr(parser_module, "ENABLE_TOOL_NAME_CHECK", enable_check)
+    request = ChatCompletionRequest(
+        model="v41",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=TOOLS,
+        stream=False,
+    )
+    items = [(0, output_text, {"prompt_tokens": 3, "prompt_cache_len": 0, "id": 1}, FinishStatus.FINISHED_STOP)]
+    ctx = ChatCompletionExecutionContext(
+        request=request,
+        created_time=123456,
+        reasoning_parser_name=None,
+        force_thinking=False,
+        tool_call_parser="deepseekv41",
+        logprob_buffer_factory=None,
+        results_generator=_yield_items(items),
+    )
+    response = asyncio.run(collect_chat_completion_response(ctx=ctx))
+    assert not isinstance(response, JSONResponse)
+    choice = response.choices[0]
+    assert choice.finish_reason == "stop"
+    assert choice.message.tool_calls is None
+    dumped = response.model_dump(exclude_none=True)
+    assert "tool_calls" not in dumped["choices"][0]["message"]

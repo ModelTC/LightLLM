@@ -1042,17 +1042,18 @@ class _SingleChoiceNonStreamCollector:
                     messages=self.ctx.request.messages,
                 )
                 text, call_info_list = parser.parse_non_stream(text)
-                tool_calls = []
-                for call_info in call_info_list:
-                    tool_id: str = parser.generate_tool_call_id(call_item=call_info)
-                    tool_calls.append(
-                        ToolCall(
-                            id=tool_id,
-                            index=call_info.tool_index,
-                            type="function",
-                            function=FunctionResponse(name=call_info.name, arguments=call_info.parameters),
+                if call_info_list:
+                    tool_calls = []
+                    for call_info in call_info_list:
+                        tool_id: str = parser.generate_tool_call_id(call_item=call_info)
+                        tool_calls.append(
+                            ToolCall(
+                                id=tool_id,
+                                index=call_info.tool_index,
+                                type="function",
+                                function=FunctionResponse(name=call_info.name, arguments=call_info.parameters),
+                            )
                         )
-                    )
             except Exception as e:
                 logger.error(f"Exception: {e}")
                 raise _ChoiceParseError() from e

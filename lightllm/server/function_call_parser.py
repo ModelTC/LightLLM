@@ -163,24 +163,26 @@ class BaseFormatDetector(ABC):
         """
         return {tool.function.name: i for i, tool in enumerate(tools) if tool.function.name}
 
-    def _is_valid_tool_name(self, name: Optional[str], tool_indices: Dict[str, int]) -> bool:
-        """校验工具名是否合法：关闭 ENABLE_TOOL_NAME_CHECK 时仅要求非空，开启时必须在 tool_indices 中。"""
-        if not name:
+    def _is_valid_tool_name(self, name: Any, tool_indices: Dict[str, int]) -> bool:
+        """校验工具名是否合法：要求非空白字符串，开启 ENABLE_TOOL_NAME_CHECK 时还必须在 tool_indices 中。"""
+        if not isinstance(name, str) or not name.strip():
             return False
         return not ENABLE_TOOL_NAME_CHECK or name in tool_indices
 
-    def parse_base_json(self, action: Any, tools: List[Tool]) -> List[ToolCallItem]:
+    def parse_base_json(self, action: Any, tools: List[Tool], start_index: int = 0) -> List[ToolCallItem]:
         tool_indices = self._get_tool_indices(tools)
         if not isinstance(action, list):
             action = [action]
 
-        results = []
+        results: List[ToolCallItem] = []
         for act in action:
+            if not isinstance(act, dict):
+                continue
             name = act.get("name")
             if self._is_valid_tool_name(name=name, tool_indices=tool_indices):
                 results.append(
                     ToolCallItem(
-                        tool_index=-1,  # Caller should update this based on the actual tools array called
+                        tool_index=start_index + len(results),
                         name=name,
                         parameters=json.dumps(
                             act.get("parameters") or act.get("arguments", {}),
@@ -461,7 +463,7 @@ class Qwen25Detector(BaseFormatDetector):
         for match_result in match_result_list:
             try:
                 parsed_call = json.loads(match_result.strip())
-                calls.extend(self.parse_base_json(parsed_call, tools))
+                calls.extend(self.parse_base_json(action=parsed_call, tools=tools, start_index=len(calls)))
             except json.JSONDecodeError as e:
                 logger.warning(f"Failed to parse JSON part: {match_result}, JSON parse error: {str(e)}")
                 continue
@@ -960,7 +962,7 @@ class DeepSeekV31Detector(BaseFormatDetector):
                 func_args = json.loads(func_args)
                 # construct match_result for parse_base_json
                 match_result = {"name": func_name, "parameters": func_args}
-                calls.extend(self.parse_base_json(match_result, tools))
+                calls.extend(self.parse_base_json(action=match_result, tools=tools, start_index=len(calls)))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
@@ -1150,7 +1152,7 @@ class DeepSeekV3Detector(BaseFormatDetector):
                 func_args = json.loads(func_args)
                 # construct match_result for parse_base_json
                 match_result = {"name": func_name, "parameters": func_args}
-                calls.extend(self.parse_base_json(match_result, tools))
+                calls.extend(self.parse_base_json(action=match_result, tools=tools, start_index=len(calls)))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
@@ -1590,7 +1592,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
             calls.append(
                 ToolCallItem(
-                    tool_index=tool_indices.get(func_name, -1),
+                    tool_index=len(calls),
                     name=func_name,
                     parameters=args_json,
                 )
@@ -1919,7 +1921,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
             )
 
         return ToolCallItem(
-            tool_index=tool_indices.get(func_name, -1),
+            tool_index=0,
             name=func_name,
             parameters=json.dumps(param_dict, ensure_ascii=False),
         )
