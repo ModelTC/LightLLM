@@ -14,7 +14,6 @@
 import ast
 import json
 import math
-import os
 import orjson
 import logging
 import re
@@ -29,10 +28,12 @@ from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 from pydantic import BaseModel, Field
 
+from lightllm.utils.envs_utils import enable_tool_name_check
+
 from .api_models import Tool
 
 logger = logging.getLogger(__name__)
-ENABLE_TOOL_NAME_CHECK = os.getenv("LIGHTLLM_ENABLE_TOOL_NAME_CHECK", "False").upper() in ["ON", "TRUE", "1"]
+ENABLE_TOOL_NAME_CHECK: bool = enable_tool_name_check()
 
 TOOLS_TAG_LIST = [
     "<|plugin|>",
@@ -158,6 +159,12 @@ class BaseFormatDetector(ABC):
         """
         return {tool.function.name: i for i, tool in enumerate(tools) if tool.function.name}
 
+    def _is_valid_tool_name(self, name: Optional[str], tool_indices: Dict[str, int]) -> bool:
+        """校验工具名是否合法：关闭 ENABLE_TOOL_NAME_CHECK 时仅要求非空，开启时必须在 tool_indices 中。"""
+        if not name:
+            return False
+        return not ENABLE_TOOL_NAME_CHECK or name in tool_indices
+
     def parse_base_json(self, action: Any, tools: List[Tool]) -> List[ToolCallItem]:
         tool_indices = self._get_tool_indices(tools)
         if not isinstance(action, list):
@@ -166,7 +173,7 @@ class BaseFormatDetector(ABC):
         results = []
         for act in action:
             name = act.get("name")
-            if name and (not ENABLE_TOOL_NAME_CHECK or name in tool_indices):
+            if self._is_valid_tool_name(name=name, tool_indices=tool_indices):
                 results.append(
                     ToolCallItem(
                         tool_index=-1,  # Caller should update this based on the actual tools array called
@@ -265,7 +272,7 @@ class BaseFormatDetector(ABC):
                 is_current_complete = _is_complete_json(current_text[start_idx : start_idx + end_idx])
 
                 # Validate tool name if present
-                if "name" in obj and obj["name"] not in self._tool_indices:
+                if "name" in obj and not self._is_valid_tool_name(name=obj["name"], tool_indices=self._tool_indices):
                     # Invalid tool name - reset state
                     self._buffer = ""
                     self.current_tool_id = -1
@@ -293,7 +300,7 @@ class BaseFormatDetector(ABC):
             if not self.current_tool_name_sent:
                 function_name = current_tool_call.get("name")
 
-                if function_name and function_name in self._tool_indices:
+                if self._is_valid_tool_name(name=function_name, tool_indices=self._tool_indices):
                     # If this is a new tool (current_tool_id was -1), initialize it
                     if self.current_tool_id == -1:
                         self.current_tool_id = 0
@@ -731,6 +738,7 @@ class KimiK2Detector(BaseFormatDetector):
 
             logger.debug("function_call_tuples: %s", function_call_tuples)
 
+            tool_indices = self._get_tool_indices(tools)
             tool_calls = []
             for match in function_call_tuples:
                 function_id, function_args = match
@@ -740,6 +748,10 @@ class KimiK2Detector(BaseFormatDetector):
                     continue
                 function_name = m.group("name")
                 function_idx = int(m.group("index"))
+
+                if not self._is_valid_tool_name(name=function_name, tool_indices=tool_indices):
+                    logger.warning(f"Model attempted to call undefined function: {function_name}")
+                    continue
 
                 logger.info(f"function_name {function_name}")
 
@@ -791,6 +803,12 @@ class KimiK2Detector(BaseFormatDetector):
                     logger.warning("Unexpected tool_call_id format: %s", function_id)
                     return StreamingParseResult(normal_text="", calls=calls)
                 function_name = m.group("name")
+                if not self._is_valid_tool_name(name=function_name, tool_indices=self._tool_indices):
+                    end_match = re.search(r"<\|tool_call_begin\|>.*?<\|tool_call_end\|>", current_text, re.DOTALL)
+                    if end_match:
+                        logger.warning(f"Model attempted to call undefined function: {function_name}")
+                        self._buffer = current_text[end_match.end() :]
+                    return StreamingParseResult(normal_text="", calls=calls)
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -974,6 +992,11 @@ class DeepSeekV31Detector(BaseFormatDetector):
             if partial_match:
                 func_name = partial_match.group(1).strip()
                 func_args_raw = partial_match.group(2).strip()
+                if not self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
+                    end_match = re.search(r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>", current_text, re.DOTALL)
+                    logger.warning(f"Model attempted to call undefined function: {func_name}")
+                    self._buffer = current_text[end_match.end() :] if end_match else ""
+                    return StreamingParseResult(normal_text="", calls=calls)
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -1157,6 +1180,12 @@ class DeepSeekV3Detector(BaseFormatDetector):
             if partial_match:
                 func_name = partial_match.group(2).strip()
                 func_args_raw = partial_match.group(3).strip()
+                if not self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
+                    end_match = re.search(r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>", current_text, re.DOTALL)
+                    if end_match:
+                        logger.warning(f"Model attempted to call undefined function: {func_name}")
+                        self._buffer = current_text[end_match.end() :]
+                    return StreamingParseResult(normal_text="", calls=calls)
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -1300,7 +1329,7 @@ class Glm47Detector(BaseFormatDetector):
         """Check if the text contains a GLM-4.7 format tool call."""
         return self.bot_token in text
 
-    def _parse_xml_arguments(self, arg_text: str, tool: Tool) -> dict:
+    def _parse_xml_arguments(self, arg_text: str, tool: Optional[Tool]) -> dict:
         """
         Parse XML-style arguments into a dictionary.
 
@@ -1314,7 +1343,7 @@ class Glm47Detector(BaseFormatDetector):
             return {}
 
         args = {}
-        properties = (tool.function.parameters or {}).get("properties", {})
+        properties = (tool.function.parameters or {}).get("properties", {}) if tool is not None else {}
         matches = self.func_arg_regex.findall(arg_text)
         for key, value in matches:
             key = key.strip()
@@ -1364,12 +1393,13 @@ class Glm47Detector(BaseFormatDetector):
                 arg_text = func_detail.group(2) if func_detail.group(2) else ""
 
                 # Validate function name
-                if func_name not in tool_indices:
+                if not self._is_valid_tool_name(name=func_name, tool_indices=tool_indices):
                     logger.warning(f"Model attempted to call undefined function: {func_name}")
                     continue
 
                 # Parse XML arguments to JSON
-                func_args = self._parse_xml_arguments(arg_text, tools[tool_indices[func_name]])
+                matched_tool = tools[tool_indices[func_name]] if func_name in tool_indices else None
+                func_args = self._parse_xml_arguments(arg_text, matched_tool)
 
                 calls.append(
                     ToolCallItem(
@@ -1418,10 +1448,12 @@ class Glm47Detector(BaseFormatDetector):
                 if not self._streaming_tool_name_checked and ("\n" in search_text or "<arg_key>" in search_text):
                     self._streaming_tool_name_checked = True
                     match = self.func_name_regex.match("".join(self._streaming_tool_chunks))
-                    if match and match.group(1).strip() in self._get_tool_indices(tools):
-                        name = match.group(1).strip()
-                        self._streaming_tool_name = name
-                        self.current_tool_id += 1
+                    if match:
+                        candidate_name = match.group(1).strip()
+                        if self._is_valid_tool_name(name=candidate_name, tool_indices=self._get_tool_indices(tools)):
+                            name = candidate_name
+                            self._streaming_tool_name = name
+                            self.current_tool_id += 1
                 self._streaming_tool_tail = search_text[-(len(self.eot_token) - 1) :]
                 if self._streaming_tool_name is not None:
                     calls.append(ToolCallItem(tool_index=self.current_tool_id, name=name, parameters=""))
@@ -1533,7 +1565,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
         invoke_matches = self.invoke_regex.findall(text)
         for func_name, invoke_body in invoke_matches:
-            if func_name not in tool_indices:
+            if not self._is_valid_tool_name(name=func_name, tool_indices=tool_indices):
                 logger.warning(f"Model attempted to call undefined function: {func_name}")
                 continue
 
@@ -1542,7 +1574,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
             calls.append(
                 ToolCallItem(
-                    tool_index=tool_indices[func_name],
+                    tool_index=tool_indices.get(func_name, -1),
                     name=func_name,
                     parameters=args_json,
                 )
@@ -1591,6 +1623,18 @@ class DeepSeekV32Detector(BaseFormatDetector):
             if complete_invoke_match:
                 func_name = complete_invoke_match.group(1)
                 invoke_body = complete_invoke_match.group(2)
+                if not self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
+                    logger.warning(f"Model attempted to call undefined function: {func_name}")
+                    invoke_end_pos = current_text.find(self.invoke_end_token, complete_invoke_match.start())
+                    self._buffer = (
+                        current_text[invoke_end_pos + len(self.invoke_end_token) :]
+                        if invoke_end_pos != -1
+                        else current_text[complete_invoke_match.end() :]
+                    )
+                    self._last_arguments = ""
+                    self.current_tool_name_sent = False
+                    self._accumulated_params = []
+                    return StreamingParseResult(normal_text="", calls=calls)
 
                 if self.current_tool_id == -1:
                     self.current_tool_id = 0
@@ -1673,7 +1717,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
                     self.streamed_args_for_tool.append("")
 
                 if not self.current_tool_name_sent:
-                    if func_name in self._tool_indices:
+                    if self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
                         calls.append(
                             ToolCallItem(
                                 tool_index=self.current_tool_id,
@@ -1832,7 +1876,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         func_name = function_str[:end_index].strip()
         tool_indices = self._get_tool_indices(tools)
-        if not func_name or (ENABLE_TOOL_NAME_CHECK and func_name not in tool_indices):
+        if not self._is_valid_tool_name(name=func_name, tool_indices=tool_indices):
             logger.warning(f"Model attempted to call undefined function: {func_name}")
             return None
 
@@ -1876,7 +1920,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
             return None
 
         function_name = text[name_start:name_end].strip()
-        if not function_name or (ENABLE_TOOL_NAME_CHECK and function_name not in self._tool_indices):
+        if not self._is_valid_tool_name(name=function_name, tool_indices=self._tool_indices):
             return None
         return function_name
 
@@ -2074,7 +2118,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                 invoke = self.invoke_regex.search(self._buffer, 0, body_end)
             if invoke is not None:
                 name, body = invoke.groups()
-                if name in self._get_tool_indices(tools):
+                if self._is_valid_tool_name(name=name, tool_indices=self._get_tool_indices(tools)):
                     calls.append(
                         ToolCallItem(
                             tool_index=self.current_tool_id,
@@ -2100,7 +2144,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
 
             if not self.current_tool_name_sent:
                 match = self.partial_invoke_regex.search(self._buffer)
-                if match and match.group(1) in self._get_tool_indices(tools):
+                if match and self._is_valid_tool_name(name=match.group(1), tool_indices=self._get_tool_indices(tools)):
                     calls.append(ToolCallItem(tool_index=self.current_tool_id, name=match.group(1), parameters=""))
                     self.current_tool_name_sent = True
             break

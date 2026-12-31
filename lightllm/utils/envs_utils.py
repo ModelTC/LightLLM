@@ -115,6 +115,18 @@ def enable_env_vars(args):
     return os.getenv(args, "False").upper() in ["ON", "TRUE", "1"]
 
 
+def enable_tool_name_check() -> bool:
+    """是否校验模型生成的工具名必须位于请求 `tools` 列表中（环境变量 ``LIGHTLLM_ENABLE_TOOL_NAME_CHECK``，默认关闭）。
+
+    - 作用与价值：统一控制所有流式与非流式工具调用解析器对未定义工具名的过滤行为，避免各模型解析器表现不一致。
+    - 取值与默认：接受 ``1`` / ``true`` / ``on``（大小写不敏感）开启，未设置或其他值默认为 ``False``。
+    - 行为说明：开启时丢弃不在请求 ``tools`` 列表中的工具调用并记录 warning（不消耗 `tool_index`）；
+      关闭时允许透传非空工具名，交由客户端自行处理或纠错。
+    - 生效时机：通过 ``enable_env_vars`` 缓存读取，修改环境变量后需重启进程生效。
+    """
+    return enable_env_vars("LIGHTLLM_ENABLE_TOOL_NAME_CHECK")
+
+
 def get_env_use_ue8m0_scales() -> bool:
     return os.getenv("LIGHTLLM_USE_UE8M0_SCALES", "0").upper() in ["ON", "TRUE", "1"]
 

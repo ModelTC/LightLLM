@@ -628,3 +628,124 @@ def test_tool_call_stream_stage_does_not_double_emit_for_qwen3_and_glm47(monkeyp
         assert (
             len(body_events) == 1 and isinstance(body_events[0], ToolCallDeltaEvent) and body_events[0].arguments == ""
         )
+
+
+@pytest.mark.parametrize("enable_check", [False, True])
+@pytest.mark.parametrize(
+    "parser_name,unknown_chunks",
+    [
+        ("qwen25", ['<tool_call>\n{"name": "unknown_tool", ', '"arguments": {"city": "上海"}}\n</tool_call>']),
+        ("mistral", ['[TOOL_CALLS] [{"name": "unknown_tool", ', '"arguments": {"city": "上海"}}]']),
+        ("llama3", ['<|python_tag|>{"name": "unknown_tool", ', '"parameters": {"city": "上海"}}']),
+        (
+            "kimi_k2",
+            [
+                "<|tool_calls_section_begin|>",
+                "<|tool_call_begin|>",
+                "functions.unknown_tool:0",
+                "<|tool_call_argument_begin|>",
+                '{"city": "上海"}',
+                "<|tool_call_end|>",
+                "<|tool_calls_section_end|>",
+            ],
+        ),
+        (
+            "deepseekv3",
+            [
+                "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>unknown_tool\n",
+                '```json\n{"city": "上海"}\n```<｜tool▁call▁end｜>',
+                "<｜tool▁calls▁end｜>",
+            ],
+        ),
+        (
+            "deepseekv31",
+            [
+                '<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>unknown_tool<｜tool▁sep｜>{"city": "上海"}',
+                "<｜tool▁call▁end｜>",
+                "<｜tool▁calls▁end｜>",
+            ],
+        ),
+        (
+            "deepseekv32",
+            [
+                '<｜DSML｜function_calls><｜DSML｜invoke name="unknown_tool">',
+                '<｜DSML｜parameter name="city" string="true">上海</｜DSML｜parameter>',
+                "</｜DSML｜invoke></｜DSML｜function_calls>",
+            ],
+        ),
+        (
+            "deepseekv4",
+            [
+                '<｜DSML｜tool_calls><｜DSML｜invoke name="unknown_tool">',
+                '<｜DSML｜parameter name="city" string="true">上海</｜DSML｜parameter>',
+                "</｜DSML｜invoke></｜DSML｜tool_calls>",
+            ],
+        ),
+        (
+            "deepseekv41",
+            [
+                f'<{DSML}calls><{DSML}invoke name="unknown_tool">',
+                f'<{DSML}parameter name="city" string="true">上海</{DSML}parameter>',
+                f"</{DSML}invoke></{DSML}calls>",
+            ],
+        ),
+        (
+            "qwen3_coder",
+            [
+                "<tool_call>\n<function=unknown_tool>\n",
+                "<parameter=city>\n上海\n</parameter>\n</function>\n</tool_call>",
+            ],
+        ),
+        (
+            "glm47",
+            [
+                "<tool_call>unknown_tool\n<arg_key>city</arg_key>",
+                "<arg_value>上海</arg_value></tool_call>",
+            ],
+        ),
+    ],
+)
+def test_enable_tool_name_check_applies_uniformly_to_all_parsers(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_check: bool,
+    parser_name: str,
+    unknown_chunks: list[str],
+) -> None:
+    import lightllm.server.function_call_parser as parser_module
+
+    monkeypatch.setattr(parser_module, "ENABLE_TOOL_NAME_CHECK", enable_check)
+    full_text = "".join(unknown_chunks)
+
+    # 1. 非流式路径
+    _, non_stream_calls = FunctionCallParser(tools=TOOLS, tool_call_parser=parser_name).parse_non_stream(full_text)
+    if enable_check:
+        assert non_stream_calls == []
+    else:
+        assert len(non_stream_calls) == 1
+        assert non_stream_calls[0].name == "unknown_tool"
+        assert json.loads(non_stream_calls[0].parameters) == {"city": "上海"}
+
+    # 2. 流式路径
+    stream_parser = FunctionCallParser(tools=TOOLS, tool_call_parser=parser_name)
+    emitted_names: list[str] = []
+    emitted_args: list[str] = []
+    for chunk in unknown_chunks:
+        _, calls = stream_parser.parse_stream_chunk(chunk)
+        for item in calls:
+            if item.name:
+                emitted_names.append(item.name)
+            if item.parameters:
+                emitted_args.append(item.parameters)
+    _, flush_calls = stream_parser.flush(allow_unclosed=True)
+    for item in flush_calls:
+        if item.name:
+            emitted_names.append(item.name)
+        if item.parameters:
+            emitted_args.append(item.parameters)
+
+    if enable_check:
+        assert emitted_names == []
+        assert emitted_args == []
+    else:
+        assert emitted_names == ["unknown_tool"]
+        assert json.loads("".join(emitted_args)) == {"city": "上海"}

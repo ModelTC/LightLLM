@@ -121,7 +121,10 @@ def test_buffered_arguments_keep_the_stream_alive_without_repeating_the_name():
     assert calls[0].name == "Write"
 
 
-def test_undefined_buffered_tool_does_not_consume_a_call_index():
+def test_undefined_buffered_tool_does_not_consume_a_call_index(monkeypatch):
+    import lightllm.server.function_call_parser as parser_module
+
+    monkeypatch.setattr(parser_module, "ENABLE_TOOL_NAME_CHECK", True)
     parser = FunctionCallParser(TOOLS, "glm47")
     _, calls = parser.parse_stream_chunk("<tool_call>unknown\n<arg_key>content</arg_key><arg_value>x")
     assert calls == []
@@ -129,6 +132,24 @@ def test_undefined_buffered_tool_does_not_consume_a_call_index():
     assert len(calls) == 1
     assert calls[0].name == "Read"
     assert calls[0].tool_index == 0
+
+
+def test_undefined_tool_accepted_when_name_check_disabled(monkeypatch):
+    import lightllm.server.function_call_parser as parser_module
+
+    monkeypatch.setattr(parser_module, "ENABLE_TOOL_NAME_CHECK", False)
+    text = "<tool_call>unknown<arg_key>content</arg_key><arg_value>x</arg_value></tool_call>"
+    _, non_stream_calls = FunctionCallParser(TOOLS, "glm47").parse_non_stream(text)
+    assert len(non_stream_calls) == 1
+    assert non_stream_calls[0].name == "unknown"
+    assert json.loads(non_stream_calls[0].parameters) == {"content": "x"}
+
+    _, stream_calls = collect_chunks(
+        ["<tool_call>unknown\n<arg_key>content</arg_key><arg_value>x", "</arg_value></tool_call>"]
+    )
+    assert len(stream_calls) == 1
+    assert stream_calls[0]["name"] == "unknown"
+    assert json.loads(stream_calls[0]["arguments"]) == {"content": "x"}
 
 
 @pytest.mark.parametrize("end_split", range(1, len("</tool_call>")))
