@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from lightllm.platform import DeviceLike, get_runtime
 from lightllm.server.router.model_infer.mode_backend.pd.decode_node_impl import decode_trans_process
 from lightllm.server.router.model_infer.mode_backend.pd.prefill_node_impl import prefill_trans_process
 
@@ -30,19 +31,20 @@ def test_pd_uploads_cpu_indices_on_copy_stream_and_skips_runtime_pages(
     )
     uploads = []
     copies = []
-    original_cuda = torch.Tensor.cuda
+    runtime = get_runtime()
+    original_to_device = runtime.to_device
 
-    def track_upload(tensor: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
-        uploads.append(
-            (tensor.device.type, tensor.is_pinned(), kwargs.get("non_blocking"), torch.cuda.current_stream())
-        )
-        return original_cuda(tensor, *args, **kwargs)
+    def track_upload(
+        tensor: torch.Tensor, device: DeviceLike | None = None, non_blocking: bool = False
+    ) -> torch.Tensor:
+        uploads.append((tensor.device.type, device, tensor.is_pinned(), non_blocking, torch.cuda.current_stream()))
+        return original_to_device(tensor=tensor, device=device, non_blocking=non_blocking)
 
     def capture_copy(**kwargs: object) -> None:
         indices = kwargs["token_indices"]
         copies.append((kwargs, None if indices is None else indices.clone()))
 
-    monkeypatch.setattr(torch.Tensor, "cuda", track_upload)
+    monkeypatch.setattr(runtime, "to_device", track_upload)
     monkeypatch.setattr(implementation, "copy_page", capture_copy)
     monkeypatch.setattr(implementation, "create_kv_transporter", lambda **kwargs: SimpleNamespace())
     monkeypatch.setattr(implementation.threading.Thread, "start", lambda self: None)
@@ -57,6 +59,7 @@ def test_pd_uploads_cpu_indices_on_copy_stream_and_skips_runtime_pages(
     )
 
     # 构造时两个 DP 的预热均上传单个零索引。
+    assert module.kv_move_buffer.device == torch.device("cuda", device_id)
     assert [indices.cpu().tolist() for _, indices in copies] == [[0], [0]]
     assert [kwargs["dp_rank_in_node"] for kwargs, _ in copies] == [0, 1]
 
@@ -96,12 +99,17 @@ def test_pd_uploads_cpu_indices_on_copy_stream_and_skips_runtime_pages(
         copy_loop()
     module.copy_cuda_stream.synchronize()
     assert copies[-1][1].cpu().tolist() == [9, 8]
-    assert all(
-        device == "cpu" and not pinned and non_blocking and stream == module.copy_cuda_stream
-        for device, pinned, non_blocking, stream in uploads
-    )
+    # 即使当前卡恰好正确，也要检查预热和实际上传均显式传入了缓冲区设备。
+    assert len(uploads) == 5
+    for source, device, pinned, non_blocking, stream in uploads:
+        assert source == "cpu" and not pinned and non_blocking
+        assert device == module.kv_move_buffer.device
+        assert stream == module.copy_cuda_stream
     assert all(kwargs["write_to_pd_page"] is prefill for kwargs, _ in copies)
-    assert all(indices is None or indices.is_cuda and indices.dtype == torch.long for _, indices in copies)
+    assert all(
+        indices is None or (indices.device == module.kv_move_buffer.device and indices.dtype == torch.long)
+        for _, indices in copies
+    )
 
 
 class _StopLoop(Exception):

@@ -25,21 +25,25 @@ https://github.com/verl-project/verl/blob/main/verl/workers/rollout/vllm_rollout
 
 import gc
 from multiprocessing import shared_memory
-from typing import TypedDict
+from typing import Optional, TypedDict
 
 import torch
 import zmq
 from torch.multiprocessing.reductions import reduce_tensor
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.utils.rl.torch_cuda_ipc import (
     cuda_device_to_uuid,
     get_current_device_id,
-    get_current_device_name,
     rebuild_cuda_ipc_tensor,
 )
 
 
-def get_zmq_handle() -> str:
-    return f"ipc:///tmp/rl-colocate-zmq-{cuda_device_to_uuid(get_current_device_id())}.sock"
+def get_zmq_handle(device_id: Optional[int] = None) -> str:
+    """收发双方用物理设备 UUID 约定地址，兼容不同的可见卡顺序。"""
+    if device_id is None:
+        device_id = get_current_device_id()
+    device_uuid = cuda_device_to_uuid(device=device_id)
+    return f"ipc:///tmp/rl-colocate-zmq-{device_uuid}.sock"
 
 
 class TensorMetadata(TypedDict):
@@ -128,7 +132,7 @@ class BucketedWeightSender:
 
                 # fill the tensor bucket
                 if offset + weight.nbytes > self.bucket_size:
-                    torch.cuda.synchronize()
+                    get_runtime().synchronize()
                     self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
                     self.socket.recv()
                     bucket_meta = {}
@@ -149,7 +153,7 @@ class BucketedWeightSender:
                 offset += weight.nbytes
 
             # send the last bucket
-            torch.cuda.synchronize()
+            get_runtime().synchronize()
             self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": True})
             self.socket.recv()
         finally:
@@ -162,29 +166,26 @@ class BucketedWeightSender:
 
     def _init_buffer(self):
         """build communication buffer"""
-        buffer, shm = None, None
         if not self.use_shm:
-            buffer = torch.empty(
+            self.buffer = torch.empty(
                 self.bucket_size,
                 dtype=torch.uint8,
-                device=f"{get_current_device_name()}:{get_current_device_id()}",
+                device=get_runtime().target_device(),
             )
-            handle = reduce_tensor(buffer)
+            handle = reduce_tensor(self.buffer)
             self.socket.send_pyobj(handle)
         else:
             import uuid
 
             # Create unique name for shared memory
             shm_name = f"verl_weights_{uuid.uuid4().hex}"
-            shm = create_shared_memory(self.bucket_size, shm_name)
-            buffer = torch.frombuffer(shm.buf, dtype=torch.uint8)
+            self.shm = create_shared_memory(self.bucket_size, shm_name)
+            self.buffer = torch.frombuffer(self.shm.buf, dtype=torch.uint8)
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
             self.socket.send_pyobj(comm_metadata)
 
         self.socket.recv()
-        self.buffer = buffer
-        self.shm = shm
 
     def _cleanup(self):
         """clean up"""
@@ -199,8 +200,9 @@ class BucketedWeightSender:
             del self.shm
             self.shm = None
         gc.collect()
-        torch.cuda.ipc_collect()
-        torch.cuda.empty_cache()
+        runtime: HardwareBackendRuntime = get_runtime()
+        runtime.ipc_collect()
+        runtime.empty_cache()
 
 
 class BucketedWeightReceiver:
@@ -258,7 +260,7 @@ class BucketedWeightReceiver:
                     else:
                         tensor = tensor.to(self.device)
                     weights.append((name, tensor))
-                torch.cuda.synchronize()
+                get_runtime().synchronize()
                 self.socket.send(b"")
                 on_bucket_received(dict(weights))
                 del weights, tensor
@@ -275,18 +277,15 @@ class BucketedWeightReceiver:
     def _init_buffer(self):
         """Receive and rebuild communication buffer from sender."""
         comm_metadata = self.socket.recv_pyobj()
-        buffer, shm = None, None
         if not self.use_shm:
             handle = comm_metadata
-            buffer = rebuild_cuda_ipc_tensor(handle, self.device.index)
-            assert buffer.dtype == torch.uint8
+            self.buffer = rebuild_cuda_ipc_tensor(handle, self.device.index)
+            assert self.buffer.dtype == torch.uint8
         else:
             shm_name = comm_metadata["name"]
             shm_size = comm_metadata["size"]
-            buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
+            self.buffer, self.shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
         self.socket.send(b"")
-        self.buffer = buffer
-        self.shm = shm
 
     def _cleanup(self):
         """clean up"""
@@ -295,7 +294,8 @@ class BucketedWeightReceiver:
             self.socket = None
         # Synchronize before releasing the buffer to ensure all async ops
         # referencing it (e.g. clone, .to()) have completed.
-        torch.cuda.synchronize()
+        runtime: HardwareBackendRuntime = get_runtime()
+        runtime.synchronize()
         del self.buffer
         self.buffer = None
         if self.shm is not None:
@@ -303,5 +303,5 @@ class BucketedWeightReceiver:
             del self.shm
             self.shm = None
         gc.collect()
-        torch.cuda.ipc_collect()
-        torch.cuda.empty_cache()
+        runtime.ipc_collect()
+        runtime.empty_cache()

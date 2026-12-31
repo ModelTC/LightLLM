@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Dict, Tuple, Optional, Callable, Any, Union, Sequence
 from lightllm.common.req_manager import ReqManager
 from lightllm.common.attention.state import AttentionStateManager
+from lightllm.platform import DeviceStream, get_device, get_runtime, to_device
 from lightllm.utils.infer_utils import mark_start, mark_end
 from lightllm.server.core.objs import Req, SamplingParams, FinishStatus, ShmReqManager
 from lightllm.server.router.dynamic_prompt.radix_cache import RadixCache, TreeNode
@@ -48,7 +49,7 @@ class InferenceContext:
     output_constraint_state_factory: Optional["OutputConstraintStateFactory"] = None
     token_lookback_depth: int = 0
 
-    overlap_stream: torch.cuda.Stream = None  # 一些情况下推理进程进行异步折叠操作的异步流对象。
+    overlap_stream: Optional[DeviceStream] = None  # 一些情况下推理进程进行异步折叠操作的异步流对象。
     is_hybrid_att_model: bool = False  # 使用大小页 checkpoint 的混合 attention 模型。
 
     def register(
@@ -132,9 +133,9 @@ class InferenceContext:
         self.cpu_embed_cache_client = CpuEmbedCacheClient(create_meta_data=False, init_shm_data=False)
         return
 
-    def get_overlap_stream(self) -> torch.cuda.Stream:
+    def get_overlap_stream(self) -> DeviceStream:
         if self.overlap_stream is None:
-            self.overlap_stream = torch.cuda.Stream()
+            self.overlap_stream = get_runtime().create_stream()
         return self.overlap_stream
 
     def add_reqs(self, requests: List[Tuple[int, int, Any, int]], init_prefix_cache: bool = True) -> List["InferReq"]:
@@ -618,11 +619,11 @@ class InferReq:
             self.get_chuncked_input_token_ids = self.get_chuncked_input_token_ids_for_hybrid_att
 
         self._init_all_state()
-        self.token_index = create_req_token_index(self, index_stream=torch.cuda.current_stream())
+        self.token_index = create_req_token_index(self, index_stream=get_runtime().current_stream())
 
         self.generator = None
         if self.sampling_param.shm_param.seed != -1:
-            self.generator = torch.Generator(device="cuda")
+            self.generator = torch.Generator(device=get_device())
             self.generator.manual_seed(self.sampling_param.shm_param.seed)
 
         if init_prefix_cache:
@@ -776,8 +777,11 @@ class InferReq:
 
                             # 将 对应的 value_tensors 中的 kv 数据 拷贝到 tail_mems 中对应的数据去
                             g_infer_context.att_state_manager.copy_full_att_tokens(
-                                value_tensor[cur_big_page_tokens:shared_kv_len].to(device="cuda", non_blocking=True),
-                                tail_mems.to(device="cuda", non_blocking=True),
+                                to_device(
+                                    tensor=value_tensor[cur_big_page_tokens:shared_kv_len],
+                                    non_blocking=True,
+                                ),
+                                to_device(tensor=tail_mems, non_blocking=True),
                             )
                             # 尾部 KV 换到新 mem 后，同步拷贝已捕获的 top-k prompt logprobs。
                             self.prompt_selected_logprobs.copy_capture_slots_if_needed(

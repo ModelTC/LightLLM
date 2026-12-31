@@ -1,10 +1,18 @@
 import torch
 import bisect
-import triton
 import inspect
 from dataclasses import dataclass, fields, is_dataclass
 from functools import wraps
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, ContextManager, List, Optional, Tuple
+from lightllm.platform import (
+    DeviceGraph,
+    HardwareBackend,
+    HardwareBackendGraph,
+    HardwareBackendRuntime,
+    get_hardware_backend,
+    get_runtime,
+    is_on_device,
+)
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
@@ -22,8 +30,8 @@ class BreakableCudaGraph:
 
     def __init__(self, mem_pool: Any) -> None:
         self.mem_pool = mem_pool
-        self.steps: List[torch.cuda.CUDAGraph | Callable[[InferStateInfo], None]] = []
-        self._current_ctx: Optional[torch.cuda.graph] = None
+        self.steps: List[DeviceGraph | Callable[[InferStateInfo], None]] = []
+        self._current_ctx: Optional[ContextManager[None]] = None
 
     def __enter__(self) -> "BreakableCudaGraph":
         assert BreakableCudaGraph.current is None, "nested BreakableCudaGraph capture is not supported"
@@ -47,15 +55,17 @@ class BreakableCudaGraph:
         self._open_segment()
 
     def replay(self, infer_state: InferStateInfo) -> None:
+        graph_backend: HardwareBackendGraph = get_hardware_backend().graph
         for step in self.steps:
-            if isinstance(step, torch.cuda.CUDAGraph):
-                step.replay()
-            else:
+            if callable(step):
                 step(infer_state)
+            else:
+                graph_backend.replay_graph(graph_obj=step)
 
     def _open_segment(self) -> None:
-        graph_obj = torch.cuda.CUDAGraph()
-        ctx = torch.cuda.graph(graph_obj, pool=self.mem_pool)
+        graph_backend: HardwareBackendGraph = get_hardware_backend().graph
+        graph_obj: DeviceGraph = graph_backend.create_graph()
+        ctx: ContextManager[None] = graph_backend.graph(graph_obj=graph_obj, pool=self.mem_pool)
         ctx.__enter__()
         self.steps.append(graph_obj)
         self._current_ctx = ctx
@@ -93,7 +103,7 @@ def eager_on_prefill_graph(fn: Callable) -> Callable:
         raw_args = {name: (None if name == "infer_state" else value) for name, value in bound.arguments.items()}
         detached_args = _map_tensors(
             value=raw_args,
-            fn=lambda tensor: tensor_to_no_ref_tensor(tensor) if tensor.is_cuda else tensor,
+            fn=lambda tensor: tensor_to_no_ref_tensor(tensor) if is_on_device(tensor) else tensor,
         )
 
         def run_eager(new_infer_state: InferStateInfo) -> None:
@@ -115,7 +125,8 @@ class PrefillCudaGraph:
         if decode_cuda_graph is not None:
             self.mempool = decode_cuda_graph.mempool  # prefill 和 decode 共享一个 mempool
         else:
-            self.mempool = torch.cuda.graph_pool_handle() if torch.cuda.is_available() else None
+            backend: HardwareBackend = get_hardware_backend()
+            self.mempool = backend.graph.graph_pool_handle() if backend.capabilities.supports_graph else None
 
         self.args = get_env_start_args()
         self.enable_prefill_microbatch_overlap = self.args.enable_prefill_microbatch_overlap
@@ -138,7 +149,8 @@ class PrefillCudaGraph:
         graph_handle_token_nums.sort()
         if self.args.enable_tpsp_mix_mode:
             graph_handle_token_nums = [
-                triton.cdiv(e, self.tp_world_size) * self.tp_world_size for e in graph_handle_token_nums
+                ((e + self.tp_world_size - 1) // self.tp_world_size) * self.tp_world_size
+                for e in graph_handle_token_nums
             ]
             graph_handle_token_nums = list(set(graph_handle_token_nums))
             graph_handle_token_nums.sort()
@@ -174,7 +186,7 @@ class PrefillCudaGraph:
         graph_input_tensors = [tensor_to_no_ref_tensor(e) for e in graph_input_tensors]
         graph_out_tensors = _map_tensors(
             value=graph_out_tensors,
-            fn=lambda tensor: tensor_to_no_ref_tensor(tensor) if tensor.is_cuda else tensor,
+            fn=lambda tensor: tensor_to_no_ref_tensor(tensor) if is_on_device(tensor) else tensor,
         )
 
         graph_hidden_collector = infer_state.hidden_collector
@@ -274,19 +286,21 @@ class PrefillCudaGraph:
         from .basemodel import TpPartBaseModel
 
         model: TpPartBaseModel = model
+        runtime: HardwareBackendRuntime = get_runtime()
+        device: torch.device = runtime.target_device()
 
         # prefill cuda graph init
         for handle_token_num in self.graph_handle_token_nums[::-1]:
             logger.info(f"Capture prefill cudagraph, handle_token_num: {handle_token_num}")
             total_token_num = handle_token_num
-            input_ids = torch.tensor([1 for _ in range(total_token_num)], dtype=torch.int64, device="cuda")
-            b_req_idx = torch.tensor([model.req_manager.HOLD_REQUEST_ID], dtype=torch.int32, device="cuda")
-            b_seq_len = torch.empty(1, dtype=torch.int32, device="cuda")
+            input_ids = torch.tensor([1 for _ in range(total_token_num)], dtype=torch.int64, device=device)
+            b_req_idx = torch.tensor([model.req_manager.HOLD_REQUEST_ID], dtype=torch.int32, device=device)
+            b_seq_len = torch.empty(1, dtype=torch.int32, device=device)
             b_seq_len.fill_(total_token_num)
-            b_mtp_index = torch.zeros(1, dtype=torch.int32, device="cuda")
-            b_is_decode_req = torch.zeros(1, dtype=torch.bool, device="cuda")
-            b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device="cuda")
-            b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device="cuda")
+            b_mtp_index = torch.zeros(1, dtype=torch.int32, device=device)
+            b_is_decode_req = torch.zeros(1, dtype=torch.bool, device=device)
+            b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device=device)
+            b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device=device)
 
             model_input = ModelInput(
                 batch_size=1,
@@ -318,7 +332,7 @@ class PrefillCudaGraph:
             for var_name, var_value in list(locals().items()):
                 if isinstance(var_value, torch.Tensor):
                     del locals()[var_name]
-            torch.cuda.empty_cache()
+            runtime.empty_cache()
 
         logger.info(
             f"Capture repfill cudagraph success, token_num <={self.max_handle_token_num} " f"will infer with cudagraph."
@@ -331,20 +345,22 @@ class PrefillCudaGraph:
         from .basemodel import TpPartBaseModel
 
         model: TpPartBaseModel = model
+        runtime: HardwareBackendRuntime = get_runtime()
+        device: torch.device = runtime.target_device()
 
         for handle_token_num in self.graph_handle_token_nums[::-1]:
             prefill_batches = []
             for micro_batch_index in [0, 1]:
                 # dummy prefill, capture the cudagraph
                 total_token_num = handle_token_num
-                input_ids = torch.tensor([1 for _ in range(total_token_num)], dtype=torch.int64, device="cuda")
-                b_req_idx = torch.tensor([model.req_manager.HOLD_REQUEST_ID], dtype=torch.int32, device="cuda")
-                b_seq_len = torch.empty(1, dtype=torch.int32, device="cuda")
+                input_ids = torch.tensor([1 for _ in range(total_token_num)], dtype=torch.int64, device=device)
+                b_req_idx = torch.tensor([model.req_manager.HOLD_REQUEST_ID], dtype=torch.int32, device=device)
+                b_seq_len = torch.empty(1, dtype=torch.int32, device=device)
                 b_seq_len.fill_(total_token_num)
-                b_mtp_index = torch.zeros(1, dtype=torch.int32, device="cuda")
-                b_is_decode_req = torch.zeros(1, dtype=torch.bool, device="cuda")
-                b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device="cuda")
-                b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device="cuda")
+                b_mtp_index = torch.zeros(1, dtype=torch.int32, device=device)
+                b_is_decode_req = torch.zeros(1, dtype=torch.bool, device=device)
+                b_ready_cache_len = torch.zeros(1, dtype=torch.int32, device=device)
+                b_prefill_start_loc = torch.zeros(1, dtype=torch.int32, device=device)
 
                 micro_batch = ModelInput(
                     batch_size=1,
@@ -371,7 +387,7 @@ class PrefillCudaGraph:
                 for var_name, var_value in list(locals().items()):
                     if isinstance(var_value, torch.Tensor):
                         del locals()[var_name]
-                torch.cuda.empty_cache()
+                runtime.empty_cache()
 
             _ = model.forward(prefill_batches)
 
@@ -384,7 +400,7 @@ class PrefillCudaGraph:
             for var_name, var_value in list(locals().items()):
                 if isinstance(var_value, torch.Tensor):
                     del locals()[var_name]
-            torch.cuda.empty_cache()
+            runtime.empty_cache()
 
         logger.info(
             f"Capture overlap cudagraph success, handle_token_num <={self.max_handle_token_num} "

@@ -287,7 +287,7 @@ def test_reset_requests_preserves_pages(cls: type[KDAState] | type[GDNState]):
     assert state.mtp_state_index[0] == 0
     assert (state.small_pages_pool.conv_state[0] == 7).all()
     assert (state.small_pages_pool.ssm_state[0] == 11).all()
-    with pytest.raises(AssertionError, match="CUDA tensors"):
+    with pytest.raises(AssertionError, match=r"^req_indices must be on \w+, got cpu$"):
         state.commit_bounded_att_state(
             torch.tensor([0]),
             torch.tensor([1], dtype=torch.int32),

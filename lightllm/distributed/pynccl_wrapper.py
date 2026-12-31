@@ -37,7 +37,7 @@
 # recompilation of the code every time we want to switch between different
 # versions. This current implementation, with a **pure** Python wrapper, is
 # more flexible. We can easily switch between different versions of NCCL by
-# changing the environment variable `VLLM_NCCL_SO_PATH`, or the `so_file`
+# changing the environment variable `LIGHTLLM_NCCL_SO_PATH`, or the `so_file`
 # variable in the code.
 
 import ctypes
@@ -50,21 +50,23 @@ from torch.distributed import ReduceOp
 
 import logging
 
+from lightllm.utils.envs_utils import get_env_nccl_so_path
+
 logger = logging.getLogger(__name__)
 
 
 def find_nccl_library() -> str:
     """
-    We either use the library file specified by the `VLLM_NCCL_SO_PATH`
+    We either use the library file specified by the `LIGHTLLM_NCCL_SO_PATH`
     environment variable, or we find the library file brought by PyTorch.
     After importing `torch`, `libnccl.so.2` or `librccl.so.1` can be
     found by `ctypes` automatically.
     """
-    so_file = None
+    so_file: Optional[str] = get_env_nccl_so_path()
 
     # manually load the nccl library
     if so_file:
-        logger.info("Found nccl from environment variable VLLM_NCCL_SO_PATH=%s", so_file)
+        logger.info("Found nccl from environment variable LIGHTLLM_NCCL_SO_PATH=%s", so_file)
     else:
         if torch.version.cuda is not None:
             so_file = "libnccl.so.2"
@@ -271,7 +273,7 @@ class NCCLLibrary:
                 "Otherwise, the nccl library might not exist, be corrupted "
                 "or it does not support the current platform %s. "
                 "If you already have the library, please set the "
-                "environment variable VLLM_NCCL_SO_PATH"
+                "environment variable LIGHTLLM_NCCL_SO_PATH"
                 " to point to the correct nccl library path.",
                 so_file,
                 platform.platform(),

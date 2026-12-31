@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.platform import DeviceStream, get_runtime
+
 from ..utils import merge_contiguous_tail_dims, view_max_copy_dtype
 
 
@@ -68,7 +70,7 @@ def _launch_copy_kernel(
 ) -> None:
     """使用整理后的视图地址和共享布局，在当前流上发射一次聚合拷贝。"""
     # 确保当前设备上下文已经建立；纯 CPU 页池之间的复制也使用这个设备和流。
-    stream = torch.cuda.current_stream()
+    stream: DeviceStream = get_runtime().current_stream()
     source, destination = copies[0]
     source_pointers, destination_pointers = [], []
     for src_tensor, dst_tensor in copies:

@@ -271,7 +271,7 @@ class PlatformRegistry:
 # 推荐 1：没有真实需求直接删掉，需要时再加
 # 推荐 2：若确需为外部扩展预留钩子，须写完整中文注释说明设计初衷与预期消费方
 class HardwareBackendRuntime(ABC):
-    def dist_init_kwargs(self, target_device: torch.device) -> dict[str, Any]:
+    def dist_init_kwargs(self, device: torch.device) -> dict[str, Any]:
         """返回传递给 init_process_group 的平台专属附加参数。
 
         设计初衷：供 HCCL 等需额外传 pg_options 或 device_id 的后端子类覆写，无需复制建组流程；

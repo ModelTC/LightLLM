@@ -1,11 +1,42 @@
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from lightllm.common.attention.state import AttentionStateManager
 from lightllm.common.attention.state.full_att import create_compressed_att_state
 from lightllm.models.deepseek_v4.config import DSV4AttentionConfig
-from test.att_resources import validate_model_cache
+from lightllm.utils.envs_utils import get_env_hardware_platform
+
+# 直接从脚本目录导入，避免被 Python 标准库的 test 包遮蔽。
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(path=str(Path(__file__).resolve().parents[3] / "test" / "att_resources"))
+    import validate_model_cache
+
+
+def test_validator_sets_hardware_platform_before_model_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    class StopBeforeModelSetup(Exception):
+        pass
+
+    argv = [
+        "validate_model_cache.py",
+        "--model_dir",
+        "/tmp/dummy",
+        "--hardware_platform",
+        "musa",
+        "--report",
+        "out.json",
+    ]
+    monkeypatch.setattr(target=sys, name="argv", value=argv)
+    monkeypatch.setenv(name="LIGHTLLM_HARDWARE_PLATFORM", value="")
+    monkeypatch.setattr(
+        target=validate_model_cache, name="set_unique_server_name", value=Mock(side_effect=StopBeforeModelSetup)
+    )
+    with pytest.raises(StopBeforeModelSetup):
+        validate_model_cache.main()
+    assert get_env_hardware_platform() == "musa"
 
 
 @pytest.mark.parametrize("draft_count,bad_role", [(0, None), (2, None), (2, "main"), (2, "draft1")])

@@ -219,7 +219,7 @@ def test_cache_only_matches_full_prefill_cache_writes(monkeypatch, kv_type, requ
     stores = []
     for role in ("main", "draft0"):
         if kv_type == "fp8kv_dsa":
-            full = FP8E8M0PackedMLAState(FP8E8M0PackedMLAConfig(logical_layer_groups=((layer_id,),)))
+            full = FP8E8M0PackedMLAState(FP8E8M0PackedMLAConfig(logical_layer_groups=((layer_id,),)), device="cuda")
         else:
             full = PackedMLAFullAttentionState(
                 PackedMLAAttentionConfig(
@@ -246,6 +246,7 @@ def test_cache_only_matches_full_prefill_cache_writes(monkeypatch, kv_type, requ
             ),
             request_capacity=4,
             mtp_step=1,
+            device="cuda",
         )
         tail.buffer.normal_()
         resources.register_state(role, full)
@@ -364,6 +365,7 @@ def test_cache_only_prefill_cuda_graph_replays_multi_request_k_pools(monkeypatch
         ),
         request_capacity=4,
         mtp_step=1,
+        device="cuda",
     )
     tail.buffer.normal_()
     resources.register_state("draft0", full)

@@ -1,4 +1,10 @@
 import torch
+from lightllm.platform import (
+    DeviceStream,
+    HardwareBackendRuntime,
+    get_hardware_backend,
+    get_runtime,
+)
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
 from lightllm.common.attention.backend.backends.cx_swa import (
@@ -28,11 +34,11 @@ from lightllm.models.deepseek_v4.triton_kernel.topk_softplus_sqrt import topk_so
 
 class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
     @classmethod
-    def get_prefill_aux_stream(cls: type["DeepseekV4TransformerLayerInfer"]) -> torch.cuda.Stream:
+    def get_prefill_aux_stream(cls: type["DeepseekV4TransformerLayerInfer"]) -> DeviceStream:
         """Return the single C4 prefill auxiliary stream shared by every layer in this process."""
-        stream: torch.cuda.Stream | None = getattr(cls, "_prefill_aux_stream", None)
+        stream: DeviceStream | None = getattr(cls, "_prefill_aux_stream", None)
         if stream is None:
-            stream = torch.cuda.Stream()
+            stream = get_runtime().create_stream()
             setattr(cls, "_prefill_aux_stream", stream)
         return stream
 
@@ -291,12 +297,13 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             infer_state.is_prefill
             and self.compress_ratio == 4
             and c4_aux is not None
-            and not torch.cuda.is_current_stream_capturing()
+            and not get_hardware_backend().graph.is_capturing()
         ):
-            aux_stream = self.get_prefill_aux_stream()
-            main_stream = torch.cuda.current_stream()
+            runtime: HardwareBackendRuntime = get_runtime()
+            aux_stream: DeviceStream = self.get_prefill_aux_stream()
+            main_stream: DeviceStream = runtime.current_stream()
             aux_stream.wait_stream(main_stream)  # aux waits for x / q_lora produced on main
-            with torch.cuda.stream(aux_stream):
+            with runtime.stream(stream=aux_stream):
                 # x / q_lora are main-allocated and read here -> record so the allocator won't reuse them.
                 x.record_stream(aux_stream)
                 q_lora.record_stream(aux_stream)

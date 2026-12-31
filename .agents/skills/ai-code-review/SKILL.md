@@ -1,12 +1,13 @@
 ---
 name: ai-code-review
 description: >-
-  Standardized 6-step automated AI code review workflow for the LightLLM repository.
+  Standardized 7-step automated AI code review workflow for the LightLLM repository.
   Use when asked to review a pull request, branch diff, commit, or local changes.
-  Evaluate PR scope and value, propose or apply simpler designs, find P0/P1
-  bugs with ignore rules and real-environment checks, review incremental code
-  details, run 3 convergence passes and optional 200+ boundary tests on a real
-  small model, and deliver a final Markdown report.
+  Evaluate PR scope and value, propose or apply simpler designs, find P0/P1 bugs
+  with ignore rules and real-environment checks, review incremental code details,
+  review and optimize multi-hardware platform support, run 3 convergence passes
+  and optional 200+ boundary tests on a real small model, and deliver a final
+  Markdown report.
 ---
 
 # LightLLM automated AI code review
@@ -20,11 +21,11 @@ Use this workflow for code reviews in the LightLLM repository.
 Confirm both settings before starting. Honor any choices the user has already given without asking again.
 
 1. **May the reviewer edit code automatically?** (`yes` / `no`)
-   - **No, review only.** In Steps 2–4, describe simpler solutions, report `P0`/`P1` bugs and list violations in the diff. Leave the code unchanged.
-   - **Yes, automatic edits.** Apply simpler designs in Step 2, fix confirmed `P0`/`P1` bugs in Step 3 and correct incremental violations in Step 4. **A Step 1 `REJECT` still forbids all edits.**
-2. **Run final tests on a real model in Step 5.3?** (`yes` / `no`)
-   - **Yes.** After the three passes in Step 5.1 converge and the required checks in Step 5.2 pass, run Step 5.3 on a real small model with 200+ boundary cases.
-   - **No.** Skip Step 5.3. Still complete Step 5.1 and, **whenever the reviewer edited code**, the unit tests and basic checks in Step 5.2. Record “Final model tests disabled at the user's request” in Step 6.
+   - **No, review only.** In Steps 2–5, describe simpler solutions, report `P0`/`P1` bugs, list violations in the diff and assess multi-hardware platform support. Leave the code unchanged.
+   - **Yes, automatic edits.** Apply simpler designs in Step 2, fix confirmed `P0`/`P1` bugs in Step 3, correct incremental violations in Step 4 and optimize multi-hardware platform support in Step 5. **A Step 1 `REJECT` still forbids all edits.**
+2. **Run final tests on a real model in Step 6.3?** (`yes` / `no`)
+   - **Yes.** After the three passes in Step 6.1 converge and the required checks in Step 6.2 pass, run Step 6.3 on a real small model with 200+ boundary cases.
+   - **No.** Skip Step 6.3. Still complete Step 6.1 and, **whenever the reviewer edited code**, the unit tests and basic checks in Step 6.2. Record “Final model tests disabled at the user's request” in Step 7.
 
 If a choice is missing, wait for the user to confirm before changing code or starting a model service.
 
@@ -57,7 +58,7 @@ Before reading the implementation in detail, compare the PR title and descriptio
 #### Step 1 decision
 
 - **Proceed** when the PR has one clear purpose and demonstrated value or a reasonable cost to benefit ratio.
-- **Reject or return for splitting (`REJECT`)** if the PR mixes substantially unrelated work or its minimal benefit comes at the cost of architecture and readability. **Go straight to Step 6. Skip Steps 2–5. Do not edit code even if automatic edits were allowed.** Give the decision, evidence and proposed split or alternative. Omit minor style comments. Flag any urgent risk of severe security issues or data corruption.
+- **Reject or return for splitting (`REJECT`)** if the PR mixes substantially unrelated work or its minimal benefit comes at the cost of architecture and readability. **Go straight to Step 7. Skip Steps 2–6. Do not edit code even if automatic edits were allowed.** Give the decision, evidence and proposed split or alternative. Omit minor style comments. Flag any urgent risk of severe security issues or data corruption.
 
 ---
 
@@ -135,25 +136,39 @@ Review **function, variable and class names**, including method and parameter na
 
 ---
 
-### Step 5. Perform three review passes and test boundary cases on a real small model
+### Step 5. Review and optimize multi-hardware platform support
+
+Evaluate how added or modified code affects multi-hardware platform support (CUDA, Ascend NPU, MUSA and future accelerators), identify single-hardware coupling or portability gaps and optimize directly when automatic edits are allowed.
+
+- **Key checks**
+  - **Common-flow platform abstraction.** Verify that main inference flows, serving, scheduling, communication and shared utilities use `lightllm.platform` (`get_runtime()`, `get_device()`, `is_on_device()`, `to_device()`, `get_hardware_backend()`, `backend.graph`, `backend.capabilities`) and `LIGHTLLM_HARDWARE_PLATFORM`, rather than hardcoding `torch.cuda.*`, `.cuda()`, `.is_cuda`, `"nccl"`, `CUDA_VISIBLE_DEVICES` or raw GPU model/arch checks.
+  - **Cross-platform imports and isolation.** Ensure shared modules do not unconditionally import hardware-specific libraries (`triton`, `flash_attn`, `sgl_kernel`, `torch_npu`, etc.) at module top level; assess whether new shared ops or attention paths should use `lightllm/platform/ops/` (`@platform_op`) or platform-aware registries with a clear error or fallback on unsupported hardware; verify `S-10` decoupling for changes under `lightllm/platform/backends/`.
+- **Reasonable boundaries.** Explicitly hardware-specific kernels, operators and backends may call native hardware APIs directly. Do not force artificial wrappers inside hardware-specific kernels or require every PR to implement all hardware backends at once; focus on clean boundary isolation so other platforms still import and run safely.
+- **Deliverables and execution**
+  - **Review only (default).** Report affected files and line numbers, multi-hardware impact, optimization suggestions and any non-CUDA adaptation gaps. If unaffected, write “No negative impact on multi-hardware platform support.”
+  - **Automatic edits allowed.** Directly migrate straightforward single-hardware hardcoding in common flows to `lightllm.platform` and convert unsafe top-level hardware imports to lazy imports when safe, then report changes and validation results. Leave major operator refactors or new backend implementations to the user.
+
+---
+
+### Step 6. Perform three review passes and test boundary cases on a real small model
 
 Complete the review passes first. Start a real service for broad boundary testing only once the review converges.
 
-#### 5.1 Repeat Steps 1–4 for three passes
+#### 6.1 Repeat Steps 1–5 for three passes
 
-- **Run Steps 1–4 three times** unless Step 1 returns `REJECT`, which goes directly to Step 6. Start each independent pass from the latest code. After automatic edits, review the updated diff through all four steps to catch new defects and missed effects on related modules.
-- **Keep stable decisions.** Focus later passes on changes and missed issues. Avoid reversing sound structural choices from earlier passes as you move between simplification and rule checks.
-- **Exit criteria (at most three passes).** Proceed to Steps 5.2 and 5.3 only after **no new valid issues emerge**. If pass three still finds new `P0`/`P1` bugs or unresolved implementation or architecture issues, **stop**. Report findings for each pass, explain what remains unsettled and leave the decision to the user.
+- **Run Steps 1–5 three times** unless Step 1 returns `REJECT`, which goes directly to Step 7. Start each independent pass from the latest code. After automatic edits, review the updated diff through all five steps to catch new defects and missed effects on related modules.
+- **Keep stable decisions.** Focus later passes on changes and missed issues. Avoid reversing sound structural choices from earlier passes as you move between simplification, rule checks and multi-hardware adjustments.
+- **Exit criteria (at most three passes).** Proceed to Steps 6.2 and 6.3 only after **no new valid issues emerge**. If pass three still finds new `P0`/`P1` bugs or unresolved implementation, architecture or multi-hardware issues, **stop**. Report findings for each pass, explain what remains unsettled and leave the decision to the user.
 
-#### 5.2 Mandatory unit tests and basic checks after edits, even when final model tests are disabled
+#### 6.2 Mandatory unit tests and basic checks after edits, even when final model tests are disabled
 
-- **Whenever the reviewer edits code in Steps 2, 3 or 4, run unit tests even if Step 5.3 is disabled.** Run the affected modules' `unit_tests/`. Where coverage is missing, add targeted tests when possible and run them to completion.
+- **Whenever the reviewer edits code in Steps 2–5, run unit tests even if Step 6.3 is disabled.** Run the affected modules' `unit_tests/`. Where coverage is missing, add targeted tests when possible and run them to completion.
 - **Static checks.** For edited `.py` files, run a syntax check such as `python3 -m py_compile` and the read-only checks from `.pre-commit-config.yaml` using `black --check --line-length=120 --target-version=py310` and `flake8 --max-line-length=120`.
 - If GPUs or tools are unavailable, identify each skipped check and its specific blocker. Claim success only for completed checks.
 
-#### 5.3 Start a relevant small model and run 200+ boundary cases when enabled
+#### 6.3 Start a relevant small model and run 200+ boundary cases when enabled
 
-> If the user disabled final model tests, skip this subsection, retain the requirements of Step 5.2 and record “Final model tests disabled at the user's request” in Step 6.
+> If the user disabled final model tests, skip this subsection, retain the requirements of Step 6.2 and record “Final model tests disabled at the user's request” in Step 7.
 
 - **Model and configuration.** Start a **real service** and prefer a **small model** that exercises the changed path. Consult [inference-tests](../inference-tests/SKILL.md) for relevant launch examples. Ensure the settings activate the affected branches and features.
 - **Coverage and quality.** Design and run **at least 200 distinct boundary cases** based on the changed logic, input domain, runtime states and neighboring modules. Cover applicable combinations of empty, very short and long inputs, aligned and unaligned length, page, chunk and batch boundaries, special characters, multibyte text and special tokens, concurrency, cancellation, pause and resume, invalid or missing arguments and key feature switches. Exclude duplicate requests. If the domain genuinely has fewer than 200 independent boundaries, report the actual maximum. Avoid artificial combinations to meet a quota.
@@ -165,7 +180,7 @@ Complete the review passes first. Start a real service for broad boundary testin
 
 ---
 
-### Step 6. Deliver a final Markdown report
+### Step 7. Deliver a final Markdown report
 
 After the preceding steps or an immediate Step 1 rejection, summarize the review in **Markdown**. Include all of the following.
 
@@ -176,7 +191,8 @@ After the preceding steps or an immediate Step 1 rejection, summarize the review
   - Simplification (Step 2). Explain the changes applied or present the simpler alternative.
   - Bugs (Step 3). List `P0` and `P1` findings with location, real trigger, impact and fix status. Include `P2` only on explicit request.
   - Incremental details and naming (Step 4). List corrected violations and renames with rule IDs and identify decisions left to the user.
-- **Review and verification (Step 5).** Summarize all three passes, unit tests and static checks for reviewer edits, real-model results for 200+ boundary cases and outstanding gaps.
+  - Multi-hardware platform support (Step 5). Summarize multi-hardware impact, applied or suggested optimizations and remaining adaptation gaps.
+- **Review and verification (Step 6).** Summarize all three passes, unit tests and static checks for reviewer edits, real-model results for 200+ boundary cases and outstanding gaps.
 
 #### Suggested report template
 
@@ -197,8 +213,9 @@ Describe the problem, benefit to the system and whether the PR has one clear pur
 - **Simplification (Step 2)**  Describe changes applied or proposed. If none, write “The current solution is sufficiently simple.”
 - **Bugs (Step 3, P0/P1 only)**  For each issue, give severity, location, real trigger, impact and status (fixed automatically or awaiting user analysis). If none, write “No P0/P1 bugs found.”
 - **Implementation details (Step 4, diff only)**  Include rule IDs, corrections, naming adjustments and pending decisions. If none, write “No incremental rule or naming issues found.”
+- **Multi-hardware platform support (Step 5)**  Summarize impact, applied or suggested optimizations and any non-CUDA adaptation gaps. If unaffected, write “No negative impact on multi-hardware platform support.”
 
-### Review and verification (Step 5)
+### Review and verification (Step 6)
 - **Three passes**  Summarize the findings in passes 1, 2 and 3 and whether they converged.
 - **Unit tests and basic checks (required after edits)**  List actual `unit_tests/`, syntax checks and read-only `black` and `flake8` commands and results. Identify cases with no edits or environmental limitations.
 - **Real small model and 200+ boundary cases**  Give the model, key launch arguments, counts by category and in total, pass/fail counts and failure reproductions. If disabled, write “Final model tests disabled at the user's request.” If blocked, explain why.
@@ -216,6 +233,7 @@ Before delivering the report, verify each item.
 - [ ] Step 1 evaluated responsibility and value. Any `REJECT` includes evidence and a proposed split or alternative.
 - [ ] Every reported `P0`/`P1` passed the [bug ignore rules](./references/bug-ignore-rules.md) and is reachable in the real service. `P2` was excluded by default.
 - [ ] Step 4 checks and edits covered only added or changed code and left legacy code untouched.
-- [ ] Step 5 accurately reports all three passes, the unit tests and static checks required after edits, and either the 200+ case results, “Final model tests disabled at the user's request” or the environmental limitations.
-- [ ] The Step 6 Markdown report includes the verdict, PR purpose, PR changes and reviewer changes.
+- [ ] Step 5 evaluated and, when authorized, optimized multi-hardware platform support, and recorded the results in Step 7.
+- [ ] Step 6 accurately reports all three passes, the unit tests and static checks required after edits, and either the 200+ case results, “Final model tests disabled at the user's request” or the environmental limitations.
+- [ ] The Step 7 Markdown report includes the verdict, PR purpose, PR changes and reviewer changes.
 - [ ] Local untracked temporary files were excluded from findings.

@@ -5,6 +5,7 @@ import multiprocessing as mp
 from multiprocessing.pool import Pool
 from multiprocessing.pool import util, worker
 from typing import Callable, Any, Dict, List
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.watchdog_utils import Watchdog
 
@@ -33,7 +34,8 @@ def run_func(func, args):
 def mp_tuning(func, args: Dict[str, Any]):
     # 修复 pool 中的进程无法启动子进程进行 kernel tuning 的问题
     Pool._repopulate_pool_static = fix_repopulate_pool_static
-    device_count = torch.cuda.device_count()
+    runtime: HardwareBackendRuntime = get_runtime()
+    device_count: int = runtime.device_count()
 
     with mp.Pool(processes=device_count) as pool:
         tasks = []
@@ -59,7 +61,6 @@ def mp_tuning(func, args: Dict[str, Any]):
 
 
 def set_seed():
-    import torch
     import random
     import numpy as np
 
@@ -67,9 +68,9 @@ def set_seed():
     torch.manual_seed(seed)
     random.seed(seed)
     np.random.seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
+    runtime: HardwareBackendRuntime = get_runtime()
+    if runtime.is_available():
+        runtime.manual_seed_all(seed=seed)
     return
 
 
@@ -97,7 +98,8 @@ def tuning_configs(device_id, device_count, **configs):
     test_kwargs = configs.pop("test_func_args")
     get_test_configs_func = configs.pop("get_test_configs_func")
 
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(device_id)
+    runtime: HardwareBackendRuntime = get_runtime()
+    os.environ[runtime.visible_devices_env] = str(device_id)
     best_config, best_cost_time = None, float("inf")
     queue = mp.Queue()
     test_configs_list = []

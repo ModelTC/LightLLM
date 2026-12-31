@@ -5,26 +5,30 @@ from weakref import finalize
 
 import torch
 
+from lightllm.platform import HardwareBackend, HardwareBackendRuntime, get_hardware_backend, get_runtime
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
-# Portable 允许同一进程中的多个 CUDA 上下文使用已注册的内存。
-# 多个进程共享同一块内存时，各进程仍需分别注册自己的地址映射。
-CUDA_HOST_REGISTER_PORTABLE = 1
-CUDA_HOST_REGISTER_MAPPED = 2
 HOST_REGISTER_CHUNK_BYTES = 128 * 1024 * 1024
 
 
 def register_host_memory(address: int, size_bytes: int) -> None:
     """在当前进程中注册指定的主机内存地址范围。"""
-    flags = CUDA_HOST_REGISTER_PORTABLE | CUDA_HOST_REGISTER_MAPPED
-    torch.cuda.check_error(torch.cuda.cudart().cudaHostRegister(address, size_bytes, flags))
+    backend: HardwareBackend = get_hardware_backend()
+    assert (
+        backend.capabilities.supports_host_memory_register
+    ), f"{backend.platform_name} backend does not support host memory registration."
+    backend.runtime.register_host_memory(address=address, size_bytes=size_bytes)
 
 
 def unregister_host_memory(address: int) -> None:
     """使用注册时的起始地址注销对应的主机内存区域。"""
-    torch.cuda.check_error(torch.cuda.cudart().cudaHostUnregister(address))
+    backend: HardwareBackend = get_hardware_backend()
+    assert (
+        backend.capabilities.supports_host_memory_register
+    ), f"{backend.platform_name} backend does not support host memory registration."
+    backend.runtime.unregister_host_memory(address=address)
 
 
 # TODO(cudaHostRegister-fragmentation): 当前调用方（engram/storage.py、bounded_att/utils.py）
@@ -65,7 +69,7 @@ def register_cpu_tensor_storage(tensor: torch.Tensor, *, chunked: bool = False) 
 
     storage = tensor.untyped_storage()
     address = storage.data_ptr()
-    device_id = torch.cuda.current_device()
+    device_id: int = get_runtime().current_device()
     end = address + storage.nbytes()
     registered = []
     try:
@@ -96,8 +100,9 @@ def register_cpu_tensor_storage(tensor: torch.Tensor, *, chunked: bool = False) 
 
 
 def _unregister_cpu_storage(addresses: list[int], device_id: int) -> None:
-    with torch.cuda.device(device_id):
-        torch.cuda.synchronize(device=device_id)
+    runtime: HardwareBackendRuntime = get_runtime()
+    with runtime.device_context(device=device_id):
+        runtime.synchronize(device=device_id)
         for address in reversed(addresses):
             try:
                 unregister_host_memory(address)

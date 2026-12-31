@@ -5,6 +5,7 @@ import triton
 
 from lightllm.common.basemodel.layer_weights.meta_weights import EmbeddingWeight, ROWMMWeight
 from lightllm.models.sensenova_loop.triton_kernel.awq import int4_embedding_kernel
+from lightllm.platform import get_device
 
 
 class LoopINT4EmbeddingWeight(EmbeddingWeight):
@@ -20,12 +21,13 @@ class LoopINT4EmbeddingWeight(EmbeddingWeight):
 
     def _create_weight(self):
         self.local_vocab_size = self.tp_vocab_end_id - self.tp_vocab_start_id
-        self.qweight = torch.empty((self.local_vocab_size, self.dim // 8), dtype=torch.int32, device=self.device_id_)
+        device: torch.device = get_device(device=self.device_id_)
+        self.qweight = torch.empty((self.local_vocab_size, self.dim // 8), dtype=torch.int32, device=device)
         shape = (self.local_vocab_size, self.dim // self.group_size)
         # Keep scales in FP32 so F16 checkpoint scales are not rounded before lookup.
-        self.scales = torch.empty(shape, dtype=torch.float32, device=self.device_id_)
+        self.scales = torch.empty(shape, dtype=torch.float32, device=device)
         # The kernel consumes unpacked zero points; the checkpoint may store them packed.
-        self.qzeros = torch.empty(shape, dtype=torch.uint8, device=self.device_id_)
+        self.qzeros = torch.empty(shape, dtype=torch.uint8, device=device)
         self.loaded = set()
 
     def load_hf_weights(self, weights):
@@ -41,7 +43,7 @@ class LoopINT4EmbeddingWeight(EmbeddingWeight):
                 raise ValueError(f"Invalid packed embedding tensor shape: {name}")
             source = source[self.tp_vocab_start_id : self.tp_vocab_end_id]
             if packed_zeros:
-                source = source.to(self.device_id_)
+                source = source.to(device=target.device)
                 shifts = torch.arange(8, device=source.device) * 4
                 source = ((source.unsqueeze(-1) >> shifts) & 0xF).flatten(1)[:, : target.shape[1]]
             target.copy_(source)

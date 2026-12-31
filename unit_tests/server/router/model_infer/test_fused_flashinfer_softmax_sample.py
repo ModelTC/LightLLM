@@ -18,6 +18,10 @@ class _FakeCudaTensor(torch.Tensor):
     def is_cuda(self):
         return True
 
+    @property
+    def device(self):
+        return torch.device("cuda", 0)
+
 
 def _make_req(
     *,
@@ -39,19 +43,17 @@ def _make_fake_ctx(vocab_size: int = 32, *, with_bitmask: bool = False) -> Simpl
             req_sampling_params_manager=SimpleNamespace(
                 vocab_size=vocab_size,
                 penalty_counter_mode="gpu_cache",
-                req_to_bitmask=SimpleNamespace(cuda=lambda **kw: None) if with_bitmask else None,
-                req_to_bitmask_enabled=SimpleNamespace(cuda=lambda **kw: None) if with_bitmask else None,
+                req_to_bitmask=SimpleNamespace(cuda=lambda **kw: None, to=lambda **kw: None) if with_bitmask else None,
+                req_to_bitmask_enabled=(
+                    SimpleNamespace(cuda=lambda **kw: None, to=lambda **kw: None) if with_bitmask else None
+                ),
             )
         )
     )
 
 
 def _make_fake_pin_mgr(device: str = "cpu") -> SimpleNamespace:
-    return SimpleNamespace(
-        gen_from_list=lambda key, data, dtype: SimpleNamespace(
-            cuda=lambda non_blocking=True: torch.tensor(data, dtype=dtype, device=device)
-        )
-    )
+    return SimpleNamespace(gen_from_list=lambda key, data, dtype: torch.tensor(data, dtype=dtype, device=device))
 
 
 def _has_cuda_flashinfer() -> bool:
@@ -167,6 +169,7 @@ def test_sample_fused_flashinfer_softmax_dispatch_and_guards(monkeypatch: pytest
         monkeypatch.setitem(sys.modules, "flashinfer.sampling", fake_sampling)
 
         with (
+            patch.object(gpp.get_runtime(), "target_device", return_value=torch.device("cpu")),
             patch.object(gpp, "g_infer_context", _make_fake_ctx(32, with_bitmask=has_output_constraints)),
             patch.object(gpp, "g_pin_mem_manager", _make_fake_pin_mgr("cpu")),
             patch.object(gpp, "_get_post_sample_tensors", _fake_post_tensors),

@@ -5,6 +5,7 @@ import numpy as np
 import torch
 
 from lightllm.distributed.communication_op import all_reduce
+from lightllm.platform import get_device
 from lightllm.utils.dist_utils import get_dp_size
 from lightllm.utils.log_utils import init_logger
 
@@ -59,8 +60,9 @@ class EngramTableWeight(BaseWeightTpl):
         if not self.offload:
             self._load_lock = Lock()
             self._load_flags = np.zeros(load_flag_count, dtype=np.uint8)
+            device: torch.device = get_device(device=self.device_id_)
             self._tables = tuple(
-                torch.empty((self._rows, width), dtype=dtype, device=self.device_id_) for width, dtype in tensor_layout
+                torch.empty((self._rows, width), dtype=dtype, device=device) for width, dtype in tensor_layout
             )
             return self._tables
 

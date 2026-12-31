@@ -4,16 +4,15 @@ from __future__ import annotations
 
 from typing import ContextManager, Optional
 
-import torch
-
 from lightllm.platform.backend import DeviceGraph, DeviceStream, HardwareBackendGraph
+from lightllm.platform.backends.ascend.runtime import AscendRuntime
 
 
 class AscendGraph(HardwareBackendGraph):
     """基于 ``torch.npu.NPUGraph`` 的设备图捕获/回放适配骨架。"""
 
     def create_graph(self) -> DeviceGraph:
-        return torch.npu.NPUGraph()
+        return AscendRuntime._npu().NPUGraph()
 
     def graph(
         self,
@@ -21,10 +20,10 @@ class AscendGraph(HardwareBackendGraph):
         pool: Optional[object] = None,
         stream: Optional[DeviceStream] = None,
     ) -> ContextManager[None]:
-        return torch.npu.graph(graph_obj, pool=pool, stream=stream)
+        return AscendRuntime._npu().graph(graph_obj, pool=pool, stream=stream)
 
     def graph_pool_handle(self) -> object:
-        return torch.npu.graph_pool_handle()
+        return AscendRuntime._npu().graph_pool_handle()
 
     def is_capturing(self) -> bool:
-        return bool(torch.npu.is_current_stream_capturing())
+        return bool(AscendRuntime._npu().is_current_stream_capturing())

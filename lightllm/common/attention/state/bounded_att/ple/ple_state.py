@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.platform import DeviceLike, get_device
+
 from ...types import AxisMapping, PageKind, StateTransferLayout, TensorField, TransferRegion
 from ...utils import deepcopy_result
 from ..base_state import BoundedAttentionState
@@ -54,7 +56,7 @@ class PLEState(BoundedAttentionState):
         config: PLEStateConfig,
         request_capacity: int,
         mtp_step: int = 0,
-        device: str | torch.device = "meta",
+        device: DeviceLike = "meta",
     ) -> None:
         """初始化各请求卷积历史运行态缓冲区与可选的 MTP 状态游标。"""
         self.config = config
@@ -69,6 +71,7 @@ class PLEState(BoundedAttentionState):
             config.conv_history_len + mtp_step,
             config.conv_channels,
         )
+        device = get_device(device=device)
         self.conv_input_history = torch.zeros(conv_shape, dtype=config.conv_dtype, device=device)
         self.mtp_state_index = torch.zeros(request_capacity, dtype=torch.int32, device=device) if mtp_step else None
         self.big_pages_pool: WindowPagesPool | None = None
@@ -82,7 +85,7 @@ class PLEState(BoundedAttentionState):
         self,
         big_page_capacity: int,
         small_page_capacity: int = 0,
-        device: str | torch.device | int = "cpu",
+        device: DeviceLike = "cpu",
         pin_memory: bool = True,
     ) -> None:
         """创建保存 PLE 卷积前缀历史的大页与小页快照池；容量为 0 表示不启用对应页池。"""

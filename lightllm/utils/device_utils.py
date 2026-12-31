@@ -3,32 +3,46 @@ import time
 import torch
 import shutil
 import subprocess
-from enum import Enum
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from functools import lru_cache
 from lightllm.utils.log_utils import init_logger
+
+if TYPE_CHECKING:
+    from lightllm.platform import HardwareBackendRuntime
 
 logger = init_logger(__name__)
 
 
 @lru_cache(maxsize=None)
 def is_tesla():
-    return "Tesla" in torch.cuda.get_device_name(0)
+    from lightllm.platform import get_runtime
+
+    runtime: HardwareBackendRuntime = get_runtime()
+    if not runtime.is_available():
+        return False
+    return "Tesla" in runtime.get_device_name(device=0)
 
 
 @lru_cache(maxsize=None)
 def is_hopper():
-    return (
-        "H100" in torch.cuda.get_device_name(0)
-        or "H200" in torch.cuda.get_device_name(0)
-        or "H800" in torch.cuda.get_device_name(0)
-        or "Hopper" in torch.cuda.get_device_name(0)
-    )
+    from lightllm.platform import get_runtime
+
+    runtime: HardwareBackendRuntime = get_runtime()
+    if not runtime.is_available():
+        return False
+    device_name: str = runtime.get_device_name(device=0)
+    return "H100" in device_name or "H200" in device_name or "H800" in device_name or "Hopper" in device_name
 
 
 @lru_cache(maxsize=None)
 def is_4090():
-    return "4090" in torch.cuda.get_device_name(0) or "RTX 4090" in torch.cuda.get_device_name(0)
+    from lightllm.platform import get_runtime
+
+    runtime: HardwareBackendRuntime = get_runtime()
+    if not runtime.is_available():
+        return False
+    device_name: str = runtime.get_device_name(device=0)
+    return "4090" in device_name or "RTX 4090" in device_name
 
 
 @lru_cache(maxsize=None)
@@ -41,8 +55,8 @@ def get_device_sm_count():
 
 
 @lru_cache(maxsize=None)
-def is_sm100_gpu():
-    return torch.cuda.get_device_capability()[0] == 10
+def is_sm100_gpu() -> bool:
+    return is_nvidia() and torch.cuda.get_device_capability()[0] == 10
 
 
 @lru_cache(maxsize=None)
@@ -106,10 +120,12 @@ def is_nvidia():
 
 
 @lru_cache(maxsize=None)
-def get_current_device_name():
-    if torch.cuda.is_available() or is_musa():
-        device = torch.cuda.current_device()
-        gpu_name = torch.cuda.get_device_name(device)
+def get_current_device_name() -> Optional[str]:
+    from lightllm.platform import get_runtime
+
+    runtime: HardwareBackendRuntime = get_runtime()
+    if runtime.is_available():
+        gpu_name: str = runtime.get_device_name()
         # 4090 trans to 4090 D
         if "4090" in gpu_name and "4090 D" not in gpu_name:
             gpu_name = gpu_name.replace("4090", "4090 D")
@@ -125,13 +141,16 @@ def init_p2p(device_index):
     """
     torch 调用跨卡的to操作后，triton编译的算子便能自动操作跨卡tensor。
     """
-    num_gpus = torch.cuda.device_count()
-    tensor = torch.zeros((1,))
-    tensor = tensor.to(f"cuda:{device_index}")
-    for j in range(num_gpus):
-        tensor.to(f"cuda:{j}")
+    from lightllm.platform import get_runtime
 
-    torch.cuda.empty_cache()
+    runtime: "HardwareBackendRuntime" = get_runtime()
+    num_gpus: int = runtime.device_count()
+    tensor = torch.zeros((1,))
+    tensor = runtime.to_device(tensor=tensor, device=device_index)
+    for j in range(num_gpus):
+        runtime.to_device(tensor=tensor, device=j)
+
+    runtime.empty_cache()
     return
 
 
@@ -279,8 +298,10 @@ def set_sm_limit(percent: int, gpu_index=0):
 
 @lru_cache(maxsize=None)
 def support_tma() -> bool:
+    from lightllm.platform import get_hardware_backend
+
     # 5090 关闭 tma feature，实际测试开了没啥用
-    return is_nvidia() and torch.cuda.get_device_capability() >= (9, 0) and not is_5090_gpu()
+    return get_hardware_backend().capabilities.supports_tma
 
 
 @lru_cache(maxsize=None)
@@ -309,49 +330,12 @@ def triton_support_tensor_descriptor() -> bool:
 @lru_cache(maxsize=None)
 def is_5090_gpu() -> bool:
     try:
-        gpu_name = torch.cuda.get_device_name(0)
+        from lightllm.platform import get_runtime
+
+        gpu_name: str = get_runtime().get_device_name(device=0)
         if "5090" in gpu_name:
             return True
         else:
             return False
-    except:
+    except Exception:
         return False
-
-
-class Platform(Enum):
-    """hardware platform enum"""
-
-    CUDA = "cuda"
-    ASCEND = "ascend"  # ascend
-    CAMBRICON = "cambricon"  # cambricon
-    MUSA = "musa"  # musa
-    ROCM = "rocm"  # rocm
-    CPU = "cpu"  # cpu
-
-
-# 目前仅支持cuda 和 musa
-def get_platform(platform_name: Optional[str] = None) -> Platform:
-    """
-    get hardware platform.
-
-    Args:
-        platform_name: platform name (cuda, ascend, cambricon, musa, rocm, cpu)
-
-    Returns:
-        Platform: platform enum value
-    """
-    assert platform_name in ["cuda", "musa"], f"Only support cuda and musa now, but got {platform_name}"
-    platform_name = platform_name.lower()
-    platform_map = {
-        "cuda": Platform.CUDA,
-        "ascend": Platform.ASCEND,
-        "cambricon": Platform.CAMBRICON,
-        "musa": Platform.MUSA,
-        "rocm": Platform.ROCM,
-        "cpu": Platform.CPU,
-    }
-
-    platform = platform_map.get(platform_name)
-    if platform is None:
-        raise ValueError(f"Unknown platform name: {platform_name}")
-    return platform

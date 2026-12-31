@@ -10,6 +10,7 @@ from typing import Literal
 
 import torch
 
+from lightllm.platform import DeviceLike, get_device
 from lightllm.utils.envs_utils import get_env_start_args
 
 from ...utils import deepcopy_result
@@ -84,8 +85,9 @@ class WindowCompressorState(BoundedAttentionState):
         config: WindowCompressorStateConfig,
         request_capacity: int,
         mtp_step: int = 0,
-        device: str | torch.device = "cuda",
+        device: DeviceLike | None = None,
     ) -> None:
+        device = get_device(device=device)
         self.config = config
         self.state_name: str | None = None
         self.request_capacity = request_capacity
@@ -117,7 +119,7 @@ class WindowCompressorState(BoundedAttentionState):
         self,
         big_page_capacity: int,
         small_page_capacity: int = 0,
-        device: str | torch.device | int = "cpu",
+        device: DeviceLike = "cpu",
         pin_memory: bool = True,
     ) -> None:
         """只为跨步重叠历史创建快照池；无重叠时保持 None。"""

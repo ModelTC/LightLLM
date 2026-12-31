@@ -11,6 +11,7 @@ from lightllm.common.basemodel.layer_weights.meta_weights.mm_weight.mm_slicer im
 from lightllm.common.basemodel.layer_weights.meta_weights.fused_moe.impl import create_fuse_moe_impl
 from lightllm.common.basemodel.moe_route_info_manager import get_moe_capture_callback
 from lightllm.common.quantization.quantize_method import QuantizationMethod
+from lightllm.platform import get_device
 from lightllm.utils.envs_utils import get_redundancy_expert_ids, get_redundancy_expert_num, get_env_start_args
 from lightllm.utils.dist_utils import get_global_world_size, get_global_rank
 from lightllm.utils.log_utils import init_logger
@@ -218,12 +219,13 @@ class FusedMoeWeight(BaseWeightTpl):
         intermediate_size = self.split_inter_size
         self.e_score_correction_bias = None
         self.per_expert_scale = None
+        target_device: torch.device = get_device(device=self.device_id_)
         # Create e_score_correction_bias
         if self.e_score_correction_bias_name:
             self.e_score_correction_bias = torch.empty(
                 (self.n_routed_experts,),
                 dtype=self.data_type_,
-                device=f"cuda:{self.device_id_}",
+                device=target_device,
             )
             self.e_score_correction_bias.load_ok = False
 
@@ -231,7 +233,7 @@ class FusedMoeWeight(BaseWeightTpl):
             self.per_expert_scale = torch.empty(
                 (self.n_routed_experts,),
                 dtype=torch.float32,
-                device=f"cuda:{self.device_id_}",
+                device=target_device,
             )
             self.per_expert_scale.load_ok = False
 

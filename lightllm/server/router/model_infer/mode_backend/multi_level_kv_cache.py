@@ -13,6 +13,7 @@ from lightllm.utils.dist_utils import create_new_group_for_current_dp
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.multimodal_chunk_utils import clamp_mm_cache_len
+from lightllm.platform import DeviceEvent, DeviceStream, HardwareBackendRuntime, get_runtime
 
 logger = init_logger(__name__)
 
@@ -24,14 +25,17 @@ class MultiLevelKvCacheModule(object):
         from .base_backend import ModeBackend
 
         self.backend: ModeBackend = backend
+        runtime: HardwareBackendRuntime = get_runtime()
+        device: torch.device = runtime.target_device()
+        dist_backend: str = runtime.dist_backend
         self.gloo_group = create_new_group_for_current_dp("gloo")
         self.filter_group = create_new_group_for_current_dp("gloo")
-        self.init_sync_group = create_new_group_for_current_dp("nccl")
+        self.init_sync_group = create_new_group_for_current_dp(dist_backend)
         dist.barrier(group=self.init_sync_group)
-        self.offload_sync_group = create_new_group_for_current_dp("nccl")
+        self.offload_sync_group = create_new_group_for_current_dp(dist_backend)
         dist.barrier(group=self.offload_sync_group)
-        self.offload_sync_tensor = torch.empty((1,), dtype=torch.int32, device="cuda")
-        self.load_sync_tensor = torch.empty((1,), dtype=torch.int32, device="cuda")
+        self.offload_sync_tensor = torch.empty((1,), dtype=torch.int32, device=device)
+        self.load_sync_tensor = torch.empty((1,), dtype=torch.int32, device=device)
 
         self.offload_tasks: Deque[OffloadTask] = deque()
         self.load_tasks: Deque["LoadTask"] = deque()
@@ -52,28 +56,29 @@ class MultiLevelKvCacheModule(object):
         logger.info("MultiLevelKvCacheModule: CPU cache load waits on a recorded event.")
         return False
 
-    def get_cpu_load_stream(self) -> torch.cuda.Stream:
+    def get_cpu_load_stream(self) -> DeviceStream:
         """把 CPU cache 拉回 GPU 的流，与计算流分开。"""
         stream = getattr(self, "_cpu_load_stream", None)
         if stream is None:
-            stream = torch.cuda.Stream()
+            stream = get_runtime().create_stream()
             setattr(self, "_cpu_load_stream", stream)
         return stream
 
-    def get_cpu_offload_stream(self) -> torch.cuda.Stream:
+    def get_cpu_offload_stream(self) -> DeviceStream:
         """把 GPU KV 写出到 CPU cache 的流。"""
         stream = getattr(self, "_cpu_offload_stream", None)
         if stream is None:
-            stream = torch.cuda.Stream()
+            stream = get_runtime().create_stream()
             setattr(self, "_cpu_offload_stream", stream)
         return stream
 
     def load_cpu_cache_to_reqs(self, reqs: List[InferReq]):
+        runtime: HardwareBackendRuntime = get_runtime()
         idle_token_num = g_infer_context.get_can_alloc_token_num()
         direct_releases = []
         load_stream = self.get_cpu_load_stream()
         # 当前流上刚写好 token index 等元数据，拉取先等它。
-        load_stream.wait_stream(torch.cuda.current_stream())
+        load_stream.wait_stream(runtime.current_stream())
         if self.need_sync_compute_stream():
             # 计算在 overlap 流上，拷贝前先等已经提交的计算结束。
             load_stream.wait_stream(g_infer_context.get_overlap_stream())
@@ -127,7 +132,7 @@ class MultiLevelKvCacheModule(object):
                 need_pages = page_list[ready_page_num:matched_page_num]
 
                 start_token_len = page_len_list[ready_page_num - 1] if ready_page_num else 0
-                with torch.cuda.stream(load_stream):
+                with runtime.stream(load_stream):
                     self.read_req_from_cpu(
                         req=req,
                         cpu_page_indices=need_pages,
@@ -137,7 +142,7 @@ class MultiLevelKvCacheModule(object):
                     # 等所有 DP rank 的这次拷贝都提交后，再记录完成事件。
                     if self.backend.dp_world_size > 1:
                         dist.all_reduce(self.load_sync_tensor, group=self.init_sync_group)
-                    event = torch.cuda.Event()
+                    event = runtime.create_event()
                     event.record()
                 self.load_tasks.append(LoadTask(req_obj=req, pages=page_list, event=event))
                 req.cpu_cache_load_task_status = InferReq._CpuCacheTaskStatus.RUNNING
@@ -224,7 +229,7 @@ class MultiLevelKvCacheModule(object):
         true_finished_reqs = []
         offload_stream = self.get_cpu_offload_stream()
         # 当前流上刚写好的 KV，写出先等它。
-        offload_stream.wait_stream(torch.cuda.current_stream())
+        offload_stream.wait_stream(get_runtime().current_stream())
         if self.need_sync_compute_stream():
             # 计算在 overlap 流上，写出前先等已经提交的计算结束。
             offload_stream.wait_stream(g_infer_context.get_overlap_stream())
@@ -276,8 +281,9 @@ class MultiLevelKvCacheModule(object):
         """选择请求可缓存的前缀，分配 CPU 页并提交写出，返回待确认完成的任务。"""
         assert CacheTier.CPU in req.cache_tiers
         disk_offload_enable = CacheTier.DISK in req.cache_tiers
+        runtime: HardwareBackendRuntime = get_runtime()
         # KV 和 bounded 快照均在 offload 流上复制，由后续完成事件统一确认就绪。
-        with torch.cuda.stream(self.get_cpu_offload_stream()):
+        with runtime.stream(self.get_cpu_offload_stream()):
             # 综合考虑后只对prompt做缓存管理，不包含decode内容，这里与radix cache不一致
             token_hash_list = req.shm_req.token_hash_list.get_all()
             page_len_list = req.shm_req.token_hash_page_len_list.get_all()
@@ -375,7 +381,7 @@ class MultiLevelKvCacheModule(object):
             if self.backend.dp_world_size > 1:
                 dist.all_reduce(self.offload_sync_tensor, op=dist.ReduceOp.MAX, group=self.offload_sync_group)
 
-            sync_event = torch.cuda.Event()
+            sync_event = runtime.create_event()
             sync_event.record()
             req.cpu_cache_offload_task_status = InferReq._CpuCacheTaskStatus.RUNNING
             trans_task = OffloadTask(
@@ -449,14 +455,14 @@ class OffloadTask:
     page_indexes: torch.Tensor
     page_readies: torch.Tensor
     req_obj: InferReq
-    sync_event: torch.cuda.Event
+    sync_event: DeviceEvent
 
 
 @dataclasses.dataclass
 class LoadTask:
     req_obj: InferReq
     pages: List[int]
-    event: torch.cuda.Event
+    event: DeviceEvent
 
 
 class LoadTaskHelper:

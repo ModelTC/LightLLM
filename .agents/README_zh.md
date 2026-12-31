@@ -13,7 +13,7 @@
 
 ## 代码审查
 
-[六步审查流程](skills/ai-code-review/SKILL_ZH.md) 包含报告模板和自检清单。Step 2 查阅[代码简化规则](skills/ai-code-review/references/simplification-rules_zh.md)，Step 3 查阅 [Bug 忽略规则](skills/ai-code-review/references/bug-ignore-rules_zh.md)，Step 4 查阅[代码实现细节规则](skills/ai-code-review/references/code-detail-rules_zh.md)。
+[七步审查流程](skills/ai-code-review/SKILL_ZH.md) 包含报告模板和自检清单。Step 2 查阅[代码简化规则](skills/ai-code-review/references/simplification-rules_zh.md)，Step 3 查阅 [Bug 忽略规则](skills/ai-code-review/references/bug-ignore-rules_zh.md)，Step 4 查阅[代码实现细节规则](skills/ai-code-review/references/code-detail-rules_zh.md)。
 
 - 工作区改动　`$ai-code-review 审查当前未提交改动`
 - 分支或 PR　`$ai-code-review 审查 main..HEAD`

@@ -43,10 +43,8 @@ class CudaRuntime(HardwareBackendRuntime):
     def device_context(self, device: DeviceLike) -> ContextManager[None]:
         return torch.cuda.device(self._parse(device))
 
-    def get_device_name(self, device_id: Optional[int] = None) -> str:
-        if device_id is None:
-            device_id = self.current_device()
-        return torch.cuda.get_device_name(device_id)
+    def get_device_name(self, device: Optional[DeviceLike] = None) -> str:
+        return torch.cuda.get_device_name(self._parse(device))
 
     def get_device_properties(self, device: DeviceLike) -> DeviceProperties:
         return torch.cuda.get_device_properties(self._parse(device))
@@ -56,12 +54,22 @@ class CudaRuntime(HardwareBackendRuntime):
         return torch.cuda.mem_get_info(self._parse(device))
 
     def memory_allocated(self, device: Optional[DeviceLike] = None) -> int:
-        if device is None:
-            return int(torch.cuda.memory_allocated())
         return int(torch.cuda.memory_allocated(self._parse(device)))
+
+    def memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
+        return int(torch.cuda.memory_reserved(self._parse(device)))
+
+    def max_memory_reserved(self, device: Optional[DeviceLike] = None) -> int:
+        return int(torch.cuda.max_memory_reserved(self._parse(device)))
+
+    def reset_peak_memory_stats(self, device: Optional[DeviceLike] = None) -> None:
+        torch.cuda.reset_peak_memory_stats(self._parse(device))
 
     def empty_cache(self) -> None:
         torch.cuda.empty_cache()
+
+    def ipc_collect(self) -> None:
+        torch.cuda.ipc_collect()
 
     def register_host_memory(self, address: int, size_bytes: int) -> None:
         assert address > 0, f"address must be positive, got {address}"
@@ -95,18 +103,13 @@ class CudaRuntime(HardwareBackendRuntime):
     def stream(self, stream: Optional[DeviceStream]) -> ContextManager[None]:
         return torch.cuda.stream(stream)
 
-    def current_stream(self, device_id: Optional[int] = None) -> torch.cuda.Stream:
-        if device_id is None:
-            device_id = self.current_device()
-        return torch.cuda.current_stream(device_id)
+    def current_stream(self, device: Optional[DeviceLike] = None) -> torch.cuda.Stream:
+        return torch.cuda.current_stream(self._parse(device))
 
     def create_event(self, **kwargs: Any) -> torch.cuda.Event:
         return torch.cuda.Event(**kwargs)
 
     def synchronize(self, device: Optional[DeviceLike] = None) -> None:
-        if device is None:
-            torch.cuda.synchronize()
-            return
         torch.cuda.synchronize(self._parse(device))
 
     # --- 随机数状态 ---

@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from typing import List, Optional
+from lightllm.platform import get_device
 from lightllm.server.embed_cache.utils import read_shm, get_shm_name_data
 from io import BytesIO
 import torch.nn as nn
@@ -285,24 +286,25 @@ class Qwen2_5_VisionTransformerPretrainedModel(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         hidden_states = self.patch_embed(hidden_states)
+        device: torch.device = hidden_states.device
         rotary_cos, rotary_sin = self.rot_pos_emb(grid_thw)
-        rotary_cos = rotary_cos.to("cuda", non_blocking=True)
-        rotary_sin = rotary_sin.to("cuda", non_blocking=True)
+        rotary_cos = rotary_cos.to(device=device, non_blocking=True)
+        rotary_sin = rotary_sin.to(device=device, non_blocking=True)
 
         cu_seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(
             dim=0, dtype=torch.int32
         )
-        cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0).to("cuda", non_blocking=True)
+        cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0).to(device=device, non_blocking=True)
         max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
 
         window_index, cu_window_seqlens = self.get_window_index(grid_thw)
 
         cu_window_seqlens = torch.tensor(
             cu_window_seqlens,
-            device=hidden_states.device,
+            device=device,
             dtype=grid_thw.dtype if torch.jit.is_tracing() else torch.int32,
         )
-        cu_window_seqlens = torch.unique_consecutive(cu_window_seqlens).to("cuda", non_blocking=True)
+        cu_window_seqlens = torch.unique_consecutive(cu_window_seqlens).to(device=device, non_blocking=True)
         max_window_seqlen = (cu_window_seqlens[1:] - cu_window_seqlens[:-1]).max().item()
 
         seq_len, _ = hidden_states.size()
@@ -401,8 +403,9 @@ class Qwen2_5_VisionTransformerPretrainedModel(nn.Module):
         imgs = torch.cat(img_tensors, dim=0)
         grid_thw = torch.cat(img_grids, dim=0)
 
-        pixel_values = imgs.to("cuda", dtype=self.data_type, non_blocking=True)
-        image_grid_thw = grid_thw.to("cuda", non_blocking=True)
+        device: torch.device = get_device()
+        pixel_values = imgs.to(device=device, dtype=self.data_type, non_blocking=True)
+        image_grid_thw = grid_thw.to(device=device, non_blocking=True)
 
         all_img_embeds = self.forward(pixel_values, grid_thw=image_grid_thw)
 

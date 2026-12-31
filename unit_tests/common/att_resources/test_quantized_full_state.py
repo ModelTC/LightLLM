@@ -168,7 +168,7 @@ def test_quantized_cpu_pd_dp_and_token_copy_include_every_field(
     layout = transfer_layout(source)
     cpu = torch.zeros((2, layout.byte_end), dtype=torch.uint8, pin_memory=device == "cuda")
     if device == "cpu":
-        with pytest.raises(AssertionError, match="CUDA State storage"):
+        with pytest.raises(AssertionError, match=r"^kv?_storage must be on \w+, got cpu$"):
             source.write_to_cpu(
                 token_indices=torch.tensor([0, 1, 2, 3, 4], device=device),
                 cpu_page_buffers=cpu,
@@ -198,14 +198,14 @@ def test_quantized_cpu_pd_dp_and_token_copy_include_every_field(
         )
     page = torch.empty(layout.byte_end, dtype=torch.uint8, device=device)
     if device == "cpu":
-        with pytest.raises(AssertionError, match="PD pages must reside on CUDA"):
+        with pytest.raises(AssertionError, match=r"^pd_page_buffers must be on \w+, got cpu$"):
             source.write_to_pd_page(
                 token_indices=torch.tensor([0, 3], dtype=torch.long, device=device),
                 pd_page_buffers=page.unsqueeze(0),
                 pd_page_index=0,
                 layout=layout,
             )
-        with pytest.raises(AssertionError, match="PD pages must reside on CUDA"):
+        with pytest.raises(AssertionError, match=r"^pd_page_buffers must be on \w+, got cpu$"):
             target.read_from_pd_page(
                 pd_page_buffers=page.unsqueeze(0),
                 token_indices=torch.tensor([6, 7], dtype=torch.long, device=device),
@@ -248,7 +248,7 @@ def test_quantized_cpu_pd_dp_and_token_copy_include_every_field(
         patch.setattr(torch.Tensor, "tolist", reject_host_list)
         patch.setattr(torch.Tensor, "to", reject_index_conversion)
         if device == "cpu":
-            with pytest.raises(AssertionError, match="DP token indices must reside on CUDA"):
+            with pytest.raises(AssertionError, match=r"^src_token_indices must be on \w+, got cpu$"):
                 target.copy_tokens_from_dp(
                     src_token_indices=src_indices,
                     dst_token_indices=dst_indices,

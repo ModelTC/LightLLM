@@ -5,6 +5,7 @@ import torch
 
 from lightllm.common.basemodel.triton_kernel.gen_sampling_params import token_id_counter
 from lightllm.common.basemodel.triton_kernel.gen_sampling_params import update_req_to_token_id_counter
+from lightllm.platform import HardwareBackendRuntime, get_device, get_runtime, is_on_device, to_device
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from lightllm.utils.config_utils import get_vocab_size
 from lightllm.utils.envs_utils import get_env_start_args, enable_thinking_budget
@@ -28,14 +29,15 @@ class ReqSamplingParamsManager:
         self.penalty_counter_mode = get_env_start_args().penalty_counter_mode
         self.vocab_size = get_vocab_size(get_env_start_args().model_dir)
         self.mtp_verify_width = get_env_start_args().mtp_step + 1
-        self.req_to_presence_penalty = torch.zeros(max_request_num + 1, dtype=torch.float32, device="cuda")
-        self.req_to_frequency_penalty = torch.zeros(max_request_num + 1, dtype=torch.float32, device="cuda")
-        self.req_to_repetition_penalty = torch.zeros(max_request_num + 1, dtype=torch.float32, device="cuda")
+        device: torch.device = get_device()
+        self.req_to_presence_penalty = torch.zeros(max_request_num + 1, dtype=torch.float32, device=device)
+        self.req_to_frequency_penalty = torch.zeros(max_request_num + 1, dtype=torch.float32, device=device)
+        self.req_to_repetition_penalty = torch.zeros(max_request_num + 1, dtype=torch.float32, device=device)
         # GPU 主表供 scatter、gather 和 MTP verify 使用。
         self.req_to_next_token_ids = torch.zeros(
             (max_request_num + 1, self.mtp_verify_width),
             dtype=torch.int64,
-            device="cuda",
+            device=device,
         )
         # 常驻 CPU 快照，由 MTP scatter 后的异步拷贝更新；读取前复用已有 CUDA event 等待完成。
         self.req_to_next_token_ids_cpu = torch.zeros(
@@ -45,7 +47,7 @@ class ReqSamplingParamsManager:
             pin_memory=True,
         )
         self.req_to_next_token_scores = (
-            torch.zeros_like(self.req_to_next_token_ids, dtype=torch.float32, device="cuda")
+            torch.zeros_like(self.req_to_next_token_ids, dtype=torch.float32, device=device)
             if get_env_start_args().mtp_dynamic_verify
             else None
         )
@@ -66,12 +68,12 @@ class ReqSamplingParamsManager:
             )
 
         self.req_to_exponential_decay_length_penalty = torch.zeros(
-            max_request_num + 1, dtype=torch.float32, device="cuda"
+            max_request_num + 1, dtype=torch.float32, device=device
         )
 
         if self.penalty_counter_mode == "gpu_counter":
             self.req_to_out_token_id_counter = torch.zeros(
-                (max_request_num + 1, self.vocab_size), dtype=torch.int32, device="cuda"
+                (max_request_num + 1, self.vocab_size), dtype=torch.int32, device=device
             )
         elif self.penalty_counter_mode == "pin_mem_counter":
             self.req_to_out_token_id_counter = torch.zeros(
@@ -109,7 +111,7 @@ class ReqSamplingParamsManager:
                 prompt_ids = torch.empty(len(prompt_tokens), dtype=torch.int32, device="cpu", pin_memory=True)
                 prompt_ids.numpy()[:] = prompt_tokens
                 token_id_counter(
-                    prompt_ids=prompt_ids.cuda(non_blocking=True),
+                    prompt_ids=to_device(tensor=prompt_ids, non_blocking=True),
                     out_token_id_counter=self.req_to_out_token_id_counter[req.req_idx],
                 )
 
@@ -121,7 +123,9 @@ class ReqSamplingParamsManager:
         if self.penalty_counter_mode not in ["gpu_counter", "pin_mem_counter"]:
             return
 
-        assert b_req_idx.is_cuda and next_token_ids.is_cuda and b_req_idx.shape[0] == next_token_ids.shape[0]
+        assert (
+            is_on_device(b_req_idx) and is_on_device(next_token_ids) and b_req_idx.shape[0] == next_token_ids.shape[0]
+        )
 
         update_req_to_token_id_counter(
             b_req_idx=b_req_idx,
@@ -166,8 +170,9 @@ class ReqSamplingParamsManager:
             key="p_cumsum_seq_len", data=p_cumsum_seq_len, dtype=torch.int32
         )
 
+        runtime: HardwareBackendRuntime = get_runtime()
         return (
-            p_token_ids_tensor.cuda(non_blocking=True),
-            p_token_counts_tensor.cuda(non_blocking=True),
-            p_cumsum_seq_len_tensor.cuda(non_blocking=True),
+            runtime.to_device(tensor=p_token_ids_tensor, non_blocking=True),
+            runtime.to_device(tensor=p_token_counts_tensor, non_blocking=True),
+            runtime.to_device(tensor=p_cumsum_seq_len_tensor, non_blocking=True),
         )

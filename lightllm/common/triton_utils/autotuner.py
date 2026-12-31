@@ -279,8 +279,8 @@ class Autotuner:
             device_name = get_current_device_name()
             if device_name is None:
                 raise RuntimeError(
-                    f"Autotuner for kernel {self.kernel_name} requires a visible CUDA/MUSA device "
-                    f"to resolve its cache directory, but torch.cuda.is_available() is False."
+                    f"Autotuner for kernel {self.kernel_name} requires a visible accelerator device "
+                    f"to resolve its cache directory, but runtime.is_available() is False."
                 )
             self._cache_dir = os.path.join(
                 Path(__file__).parent,
@@ -344,27 +344,35 @@ class Autotuner:
             finally:
                 self._recover_mutated_args(origin_list=origin_list, new_list=new_list)
 
+        from lightllm.platform import DeviceEvent, DeviceGraph, HardwareBackend, get_hardware_backend
+
+        backend: HardwareBackend = get_hardware_backend()
+        assert backend.capabilities.supports_graph, (
+            f"Autotuner for kernel {self.kernel_name} requires device graph support "
+            f"on hardware platform {backend.name!r}."
+        )
+
         try:
             # warmup
             kernel_call()
 
-            torch.cuda.current_stream().synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, stream=torch.cuda.Stream()):
+            backend.runtime.current_stream().synchronize()
+            graph_obj: DeviceGraph = backend.graph.create_graph()
+            with backend.graph.graph(graph_obj=graph_obj, stream=backend.runtime.create_stream()):
                 for _ in range(n_repeat):
                     kernel_call()
-            torch.cuda.current_stream().synchronize()
+            backend.runtime.current_stream().synchronize()
 
             state = _BenchmarkState()
             for i in range(n_retries):
-                start_event = torch.cuda.Event(enable_timing=True)
-                end_event = torch.cuda.Event(enable_timing=True)
+                start_event: DeviceEvent = backend.runtime.create_event(enable_timing=True)
+                end_event: DeviceEvent = backend.runtime.create_event(enable_timing=True)
                 start_event.record()
-                g.replay()
+                backend.graph.replay_graph(graph_obj=graph_obj)
                 end_event.record()
                 end_event.synchronize()
                 state.update(start_event.elapsed_time(end_event) / n_repeat)
-            del g
+            del graph_obj
             return state.avg
         except (OutOfResources, PTXASError, CompileTimeAssertionFailure, RuntimeError, Exception):
             return float("inf")

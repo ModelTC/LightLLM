@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
 from .config import RopeConfig, RopeTableKey
 
+if TYPE_CHECKING:
+    from lightllm.platform import DeviceLike
+
 
 class _RopeBase:
     """Share cos/sin tables across Rope and MRope instances."""
 
-    _tables: dict[tuple[RopeTableKey, torch.dtype, str | torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+    _tables: dict[tuple[RopeTableKey, torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
 
-    def __init__(self, config: RopeConfig, dtype: torch.dtype, device: str | torch.device = "cuda") -> None:
+    def __init__(self, config: RopeConfig, dtype: torch.dtype, device: Optional[DeviceLike] = None) -> None:
         self.config = config
-        key = (config.table_key(), dtype, device)
+        from lightllm.platform import get_device
+
+        target_device: torch.device = get_device(device=device)
+        key = (config.table_key(), dtype, target_device)
         if key not in self._tables:
             cos, sin = config.build_cos_sin()
-            self._tables[key] = cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype)
+            self._tables[key] = cos.to(device=target_device, dtype=dtype), sin.to(device=target_device, dtype=dtype)
         self.cos_cached, self.sin_cached = self._tables[key]
 
     @classmethod
@@ -52,7 +58,7 @@ class Rope(_RopeBase):
 class MRope(_RopeBase):
     """Three-axis multimodal RoPE."""
 
-    def __init__(self, config: RopeConfig, dtype: torch.dtype, device: str | torch.device = "cuda") -> None:
+    def __init__(self, config: RopeConfig, dtype: torch.dtype, device: Optional[DeviceLike] = None) -> None:
         section = config.mrope_section
         assert section is not None and len(section) == 3, f"mrope_section must have three values, got {section}"
         assert min(section) >= 0, f"mrope_section values must be non-negative, got {section}"
@@ -99,7 +105,7 @@ class MultiAxisRope:
 def get_rope(
     config: RopeConfig,
     dtype: torch.dtype,
-    device: str | torch.device = "cuda",
+    device: Optional[DeviceLike] = None,
     rope_cls: type[Rope] | type[MRope] = Rope,
 ) -> Rope | MRope:
     # A multimodal target (MRope) and its text-only draft (Rope) can share the same config.

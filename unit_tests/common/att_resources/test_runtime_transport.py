@@ -67,7 +67,7 @@ def test_cpu_pd_and_dp_model_layouts_cover_quantized_fields(
     monkeypatch.setattr(torch.Tensor, "tolist", reject_host_list)
     page = allocate_transfer_buffer(managers[0], 1, device=device)
     if device == "cpu":
-        with pytest.raises(AssertionError, match="PD pages must reside on CUDA"):
+        with pytest.raises(AssertionError, match=r"^pd_page_buffers must be on \w+, got cpu$"):
             copy_page(
                 node_att_managers=[managers[0]],
                 pd_page_buffers=page,
@@ -107,7 +107,7 @@ def test_cpu_pd_and_dp_model_layouts_cover_quantized_fields(
         (1, managers[0].get_cpu_cache_operator().get_page_bytes()), dtype=torch.uint8, pin_memory=device == "cuda"
     )
     if device == "cpu":
-        with pytest.raises(AssertionError, match="CUDA State storage"):
+        with pytest.raises(AssertionError, match=r"^kv?_storage must be on \w+, got cpu$"):
             managers[0].get_cpu_cache_operator().write_req(
                 token_indices=source_indices,
                 cpu_page_buffers=cpu_pages,
@@ -137,7 +137,7 @@ def test_cpu_pd_and_dp_model_layouts_cover_quantized_fields(
         )
 
     if device == "cpu":
-        with pytest.raises(AssertionError, match="DP token indices must reside on CUDA"):
+        with pytest.raises(AssertionError, match=r"^src_token_indices must be on \w+, got cpu$"):
             managers[1].get_dp_shared_operator().copy_from_dp(
                 remote_att_manager=managers[0],
                 src_token_indices=source_indices,

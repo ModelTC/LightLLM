@@ -1,12 +1,14 @@
 import torch
 from .api_cli import add_cli_args
 from lightllm.server.core.objs.start_args_type import StartArgs
+from lightllm.utils.envs_utils import set_env_hardware_platform
 from lightllm.utils.log_utils import init_logger, set_log_node_role
 
 logger = init_logger(__name__)
 
 
 def launch_server(args: StartArgs):
+    set_env_hardware_platform(platform_name=args.hardware_platform)
     _configure_httpserver_workers(args=args)
     configure_detokenization_workers(args=args)
     if args.use_dp_split_mode_connect_pd_master and args.run_mode != "prefill":

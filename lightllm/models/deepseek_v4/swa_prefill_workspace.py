@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 import torch
 import triton
 
+from lightllm.platform import get_device
 from lightllm.utils.dist_utils import get_current_device_id
 
 if TYPE_CHECKING:
@@ -85,7 +86,7 @@ class SwaPrefillBuffer:
         self.kv_buffer = torch.empty(
             (len(model.layers_infer), token_num, slot_bytes),
             dtype=torch.uint8,
-            device=get_current_device_id(),
+            device=get_device(device=get_current_device_id()),
         )
 
     def prepare(self, infer_state: "DeepseekV4InferStateInfo") -> SwaPrefillWorkspace:

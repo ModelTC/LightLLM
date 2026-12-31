@@ -2,12 +2,14 @@
 
 import torch
 
+from lightllm.platform import to_device
+
 
 def _dequant_fp8_block_to_bf16(weight_e4m3: torch.Tensor, scale_e8m0: torch.Tensor, block_size: int = 128):
     """De-quantize an FP8 e4m3 weight [out, in] with block-[bs,bs] ue8m0 scale to bf16."""
     from lightllm.common.basemodel.triton_kernel.weight_dequant import weight_dequant
 
-    w = weight_e4m3.cuda().contiguous()
+    w = to_device(tensor=weight_e4m3).contiguous()
     s = scale_e8m0.to(dtype=torch.float32, device=w.device).contiguous()
     return weight_dequant(w, s, block_size)
 

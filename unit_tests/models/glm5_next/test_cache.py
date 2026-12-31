@@ -98,6 +98,7 @@ def test_hybrid_checkpoint_restore_and_packed_kv_copy(
             )
         ),
         page_size=args.page_size,
+        device="cuda",
     )
     full.allocate_storage(16)
     req = ReqManager(3, 16)

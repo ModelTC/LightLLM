@@ -783,3 +783,39 @@ if need_quant:
     quant_mode = "nvfp4" if isinstance(state, NVFP4State) else "fp8"
 _pack_kernel[(n,)](..., QUANT_MODE=quant_mode)
 ```
+
+## D-22. Avoid bare `*` keyword-only separators in function declarations
+
+- **Source.** Review-specific rule.
+- **Scope.** Newly added or modified function and method declarations in the diff (leave untouched legacy signatures alone).
+- **Checks**
+  - **Avoid bare `*,` in parameter lists.** Do not insert a standalone `*` separator (such as `def fn(a, b=0, *, c, d=1):` or `def fn(*, a, b):`) just to force keyword-only calls or to place a required parameter after optional defaulted ones. Such signatures hurt readability and look awkward.
+  - **Put required parameters first and rely on `D-02`.** Order all required parameters before optional parameters with default values. LightLLM already enforces named-argument calls (`param=value`) via `D-02` rather than relying on syntactic `*,` barriers.
+  - **Reasonable boundaries.**
+    - Keyword parameters that follow a genuine variadic `*args` (such as `def wrapper(*args, flag: bool = False):`) are standard Python syntax, not a bare `*` separator.
+    - Subclass overrides or callbacks that must match an untouched base-class, standard-library, or third-party signature already containing `*,` are exempt.
+    - Do not reorder parameters of existing public or cross-module APIs without checking callers; in automatic-edit mode, confirm with the user before changing public or external signatures.
+
+```python
+# Avoid: inserting a bare `*,` separator mid-signature (especially to put a required param after defaults).
+def create_gdn_state(
+    config: ConvSSMStateConfig,
+    request_capacity: int,
+    mtp_step: int = 0,
+    *,
+    device: str | torch.device,
+    ssm_state_mode: str = "native",
+) -> GDNState:
+    ...
+
+
+# Prefer: declare required parameters before optional defaults and rely on D-02 named arguments at call sites.
+def create_gdn_state(
+    config: ConvSSMStateConfig,
+    request_capacity: int,
+    device: str | torch.device,
+    mtp_step: int = 0,
+    ssm_state_mode: str = "native",
+) -> GDNState:
+    ...
+```

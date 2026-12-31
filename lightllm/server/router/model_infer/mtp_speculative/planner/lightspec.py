@@ -6,6 +6,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from lightllm.platform import HardwareBackendRuntime, get_runtime
 from lightllm.server.router.model_infer.mtp_speculative.planner.base import (
     BaseMtpPlanner,
     SpecDecodePlan,
@@ -75,12 +76,13 @@ class LightSpecPlanner(BaseMtpPlanner):
         self._draft_step_tensor = None
         self._draft_step_stream = None
         if backend.args.dp > 1 and len(self.draft_steps) > 1:
+            runtime: HardwareBackendRuntime = get_runtime()
             self._draft_step_group = dist.new_group(
                 ranks=list(range(get_global_world_size())),
-                backend="nccl",
+                backend=runtime.dist_backend,
             )
-            self._draft_step_tensor = torch.zeros((1,), dtype=torch.int32, device="cuda")
-            self._draft_step_stream = torch.cuda.Stream()
+            self._draft_step_tensor = torch.zeros((1,), dtype=torch.int32, device=runtime.target_device())
+            self._draft_step_stream = runtime.create_stream()
 
     def plan(self, decode_reqs: List, origin_batch_size: int) -> SpecDecodePlan:
         req_num = len(decode_reqs)
@@ -147,7 +149,7 @@ class LightSpecPlanner(BaseMtpPlanner):
         draft_step = int(plan.draft_step)
         if self._draft_step_group is not None:
             assert self._draft_step_stream is not None
-            with torch.cuda.stream(self._draft_step_stream):
+            with get_runtime().stream(self._draft_step_stream):
                 self._draft_step_tensor.fill_(draft_step)
                 dist.all_reduce(
                     self._draft_step_tensor,

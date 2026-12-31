@@ -9,6 +9,8 @@ over the replayed window. MTP verify then trims the rejected tail.
 import triton
 import triton.language as tl
 
+from lightllm.platform import assert_on_device
+
 
 @triton.jit(do_not_specialize=["N"])
 def _advance_cursor(
@@ -38,7 +40,8 @@ def advance_cursor(state, reqs, cu_seqlens) -> None:
 
     if reqs.numel() == 0:
         return
-    assert reqs.is_cuda and cu_seqlens.is_cuda, "advance_cursor requires CUDA inputs"
+    assert_on_device(tensor=reqs, name="reqs")
+    assert_on_device(tensor=cu_seqlens, name="cu_seqlens")
     assert cu_seqlens.numel() == reqs.numel() + 1, "cu_seqlens must cover every request"
     _advance_cursor[(triton.cdiv(reqs.numel(), 256),)](
         state.cursors,
