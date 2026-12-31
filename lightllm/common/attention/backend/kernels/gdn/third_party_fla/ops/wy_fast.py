@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .index import prepare_chunk_indices
+from .index import prepare_chunk_indices, validate_cu_seqlens
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
@@ -116,13 +116,28 @@ def recompute_w_u_fwd(
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]
+    assert v.shape[:2] == (B, T), f"v shape {tuple(v.shape)} must have leading dims {(B, T)}"
+    assert beta.shape == (B, T, H), f"beta shape {tuple(beta.shape)} must be {(B, T, H)}"
+    assert g_cumsum.shape == (B, T, H), f"g_cumsum shape {tuple(g_cumsum.shape)} must be {(B, T, H)}"
+    assert A.shape[:3] == (B, T, H), f"A shape {tuple(A.shape)} must have leading dims {(B, T, H)}"
+    if cu_seqlens is not None:
+        cu_seqlens = validate_cu_seqlens(cu_seqlens, T, batch_size=B)
+
+    k = k.contiguous()
+    v = v.contiguous()
+    beta = beta.contiguous()
+    g_cumsum = g_cumsum.contiguous()
+    A = A.contiguous()
+
+    u = torch.empty_like(v, memory_format=torch.contiguous_format)
+    w = k.new_empty(B, T, H, K)
+    if B == 0 or T == 0 or H == 0:
+        return w, u
 
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     BK = 64
     BV = 64
-    u = torch.empty_like(v)
-    w = k.new_empty(B, T, H, K)
     recompute_w_u_fwd_kernel[(NT, B * H)](
         k=k,
         v=v,

@@ -17,7 +17,6 @@ import triton.language as tl
 from typing import Optional
 from lightllm.common.triton_utils.autotuner import autotune, AutotuneKernelType
 
-
 # ---------------------------------------------------------------------------
 # Triton kernel
 # ---------------------------------------------------------------------------
@@ -53,9 +52,15 @@ def _fused_recurrent_gated_delta_rule_fwd_kernel(
     stride_a_tok: tl.constexpr,
     stride_b_tok: tl.constexpr,
     stride_o_tok: tl.constexpr,  # token stride in output ([HV, V] contiguous → HV*V)
+    stride_cu: tl.constexpr,
+    stride_acc: tl.constexpr,
+    stride_A_log: tl.constexpr,
+    stride_dt_bias: tl.constexpr,
     stride_init_state_token: tl.constexpr,  # stride per slot in initial/final state
     stride_final_state_token: tl.constexpr,
-    stride_state_hv: tl.constexpr,  # stride per HV-head inside a state slot (K*V)
+    stride_state_hv: tl.constexpr,
+    stride_state_k: tl.constexpr,
+    stride_state_v: tl.constexpr,
     stride_indices_seq: tl.constexpr,
     stride_indices_tok: tl.constexpr,
     stride_write_indices_seq: tl.constexpr,
@@ -66,12 +71,12 @@ def _fused_recurrent_gated_delta_rule_fwd_kernel(
     i_v, i_n, i_hv = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_h = i_hv // (HV // H)
     bos, eos = (
-        tl.load(cu_seqlens + i_n).to(tl.int64),
-        tl.load(cu_seqlens + i_n + 1).to(tl.int64),
+        tl.load(cu_seqlens + i_n * stride_cu).to(tl.int64),
+        tl.load(cu_seqlens + (i_n + 1) * stride_cu).to(tl.int64),
     )
     T = eos - bos
 
-    if T == 0:
+    if T <= 0:
         return
 
     o_k = tl.arange(0, BK)
@@ -80,8 +85,8 @@ def _fused_recurrent_gated_delta_rule_fwd_kernel(
     p_q = q + bos * stride_q_tok + i_h * K + o_k
     p_k = k + bos * stride_k_tok + i_h * K + o_k
     p_v = v + bos * stride_v_tok + i_hv * V + o_v
-    b_A_log = tl.load(A_log + i_hv).to(tl.float32)
-    b_dt_bias = tl.load(dt_bias + i_hv).to(tl.float32)
+    b_A_log = tl.load(A_log + i_hv * stride_A_log).to(tl.float32)
+    b_dt_bias = tl.load(dt_bias + i_hv * stride_dt_bias).to(tl.float32)
     p_a_raw = a_raw + bos * stride_a_tok + i_hv
     p_b_raw = b_raw + bos * stride_b_tok + i_hv
 
@@ -90,11 +95,25 @@ def _fused_recurrent_gated_delta_rule_fwd_kernel(
     mask_k = o_k < K
     mask_v = o_v < V
     mask_h = mask_k[:, None] & mask_v[None, :]
+    IS_CONTIGUOUS_INNER_STATE: tl.constexpr = stride_state_hv == K * V and stride_state_k == V and stride_state_v == 1
+    if not IS_CONTIGUOUS_INNER_STATE:
+        state_inner_offsets = (
+            i_hv.to(tl.int64) * stride_state_hv
+            + o_k[:, None].to(tl.int64) * stride_state_k
+            + o_v[None, :].to(tl.int64) * stride_state_v
+        )
 
     b_h = tl.zeros([BK, BV], dtype=tl.float32)
-    i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
-    p_h0 = h0 + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(tl.int64) * stride_init_state_token
-    p_h0 = p_h0 + i_hv * stride_state_hv + o_k[:, None] * V + o_v[None, :]
+    i_t = tl.load(num_accepted_tokens + i_n * stride_acc).to(tl.int64) - 1
+    p_h0 = (
+        h0
+        + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok).to(tl.int64)
+        * stride_init_state_token
+    )
+    if IS_CONTIGUOUS_INNER_STATE:
+        p_h0 = p_h0 + i_hv * stride_state_hv + o_k[:, None] * V + o_v[None, :]
+    else:
+        p_h0 = p_h0 + state_inner_offsets
     b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     for i_t in tl.range(0, T, num_stages=NUM_STAGES):
@@ -122,9 +141,14 @@ def _fused_recurrent_gated_delta_rule_fwd_kernel(
         b_o = tl.sum(b_h * b_q[:, None], 0)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-        write_idx = tl.load(ssm_state_write_indices + i_n * stride_write_indices_seq + i_t).to(tl.int64)
+        write_idx = tl.load(
+            ssm_state_write_indices + i_n * stride_write_indices_seq + i_t * stride_write_indices_tok
+        ).to(tl.int64)
         p_ht = ht + write_idx * stride_final_state_token
-        p_ht = p_ht + i_hv * stride_state_hv + o_k[:, None] * V + o_v[None, :]
+        if IS_CONTIGUOUS_INNER_STATE:
+            p_ht = p_ht + i_hv * stride_state_hv + o_k[:, None] * V + o_v[None, :]
+        else:
+            p_ht = p_ht + state_inner_offsets
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
         # Match the dtype of the persistent per-token state before continuing.
         b_h = b_h.to(p_ht.dtype.element_ty).to(tl.float32)
@@ -302,17 +326,31 @@ def mtp_fused_recurrent_gated_delta_rule(
     scale = k.shape[-1] ** -0.5
 
     assert q.dim() == 4 and q.shape[0] == 1, "q must be [1, T, H, K]"
-    assert k.dim() == 4 and k.shape[0] == 1, "k must be [1, T, H, K]"
-    assert v.dim() == 4 and v.shape[0] == 1, "v must be [1, T, HV, V]"
-    _, H, K = k.shape[1], k.shape[2], k.shape[3]
+    assert k.dim() == 4 and k.shape == q.shape, "k must match q shape [1, T, H, K]"
+    assert v.dim() == 4 and v.shape[:2] == q.shape[:2], "v must be [1, T, HV, V]"
+    T_total, H, K = k.shape[1], k.shape[2], k.shape[3]
     V = v.shape[-1]
     HV = v.shape[2]
+    assert H > 0 and HV > 0 and HV % H == 0, f"HV={HV} must be a positive multiple of H={H}"
+    assert a_raw.dim() == 2 and a_raw.shape == (T_total, HV), f"a_raw must have shape {(T_total, HV)}"
+    assert b_raw.dim() == 2 and b_raw.shape == (T_total, HV), f"b_raw must have shape {(T_total, HV)}"
+    assert A_log.dim() == 1 and A_log.shape == (HV,), f"A_log must have shape {(HV,)}"
+    assert dt_bias.dim() == 1 and dt_bias.shape == (HV,), f"dt_bias must have shape {(HV,)}"
+    assert initial_state.dim() == 4 and initial_state.shape[1:] == (
+        HV,
+        K,
+        V,
+    ), f"initial_state must have shape [num_slots, {HV}, {K}, {V}]"
+    assert cu_seqlens.dim() == 1 and cu_seqlens.numel() >= 1, "cu_seqlens must be a non-empty 1D tensor"
     N = len(cu_seqlens) - 1
-    q, stride_q_tok = _ensure_qkv_token_strided(q)
-    k, stride_k_tok = _ensure_qkv_token_strided(k)
-    v, stride_v_tok = _ensure_qkv_token_strided(v)
-    a_raw, stride_a_tok = _ensure_gate_token_strided(a_raw)
-    b_raw, stride_b_tok = _ensure_gate_token_strided(b_raw)
+    assert ssm_state_indices.dim() == 2 and ssm_state_indices.shape[0] >= N, "ssm_state_indices must be [>=N, S+1]"
+    assert (
+        ssm_state_write_indices.dim() == 2 and ssm_state_write_indices.shape == ssm_state_indices.shape
+    ), "ssm_state_write_indices must match ssm_state_indices shape"
+    assert (
+        num_accepted_tokens.dim() == 1 and num_accepted_tokens.shape[0] >= N
+    ), "num_accepted_tokens must have length >= N"
+
     BK = triton.next_power_of_2(K)
     assert K == BK, f"K={K} must be a power of 2"
     if run_config is None:
@@ -331,16 +369,21 @@ def mtp_fused_recurrent_gated_delta_rule(
         o = out
     final_state = initial_state
 
-    stride_init_state_token = initial_state.stride(0)
-    stride_final_state_token = final_state.stride(0)
+    if N == 0 or T_total == 0 or V == 0:
+        return o, final_state
+
+    q, stride_q_tok = _ensure_qkv_token_strided(q)
+    k, stride_k_tok = _ensure_qkv_token_strided(k)
+    v, stride_v_tok = _ensure_qkv_token_strided(v)
+    a_raw, stride_a_tok = _ensure_gate_token_strided(a_raw)
+    b_raw, stride_b_tok = _ensure_gate_token_strided(b_raw)
+
     stride_o_tok = o.stride(1)
     assert stride_o_tok == HV * V, f"stride_o_tok={stride_o_tok} must be HV*V"
-    stride_state_hv = K * V
 
-    assert ssm_state_indices.stride(-1) == 1, "2D ssm_state_indices must have contiguous rows"
+    stride_init_state_token, stride_state_hv, stride_state_k, stride_state_v = initial_state.stride()
+    stride_final_state_token = final_state.stride(0)
     stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
-
-    assert ssm_state_write_indices.stride(-1) == 1, "2D ssm_state_write_indices must have contiguous rows"
     stride_write_indices_seq, stride_write_indices_tok = ssm_state_write_indices.stride()
 
     grid = (NV, N, HV)
@@ -373,9 +416,15 @@ def mtp_fused_recurrent_gated_delta_rule(
         stride_a_tok=stride_a_tok,
         stride_b_tok=stride_b_tok,
         stride_o_tok=stride_o_tok,
+        stride_cu=cu_seqlens.stride(0),
+        stride_acc=num_accepted_tokens.stride(0),
+        stride_A_log=A_log.stride(0),
+        stride_dt_bias=dt_bias.stride(0),
         stride_init_state_token=stride_init_state_token,
         stride_final_state_token=stride_final_state_token,
         stride_state_hv=stride_state_hv,
+        stride_state_k=stride_state_k,
+        stride_state_v=stride_state_v,
         stride_indices_seq=stride_indices_seq,
         stride_indices_tok=stride_indices_tok,
         stride_write_indices_seq=stride_write_indices_seq,
@@ -393,7 +442,7 @@ def mtp_fused_recurrent_gated_delta_rule(
 
 
 def _ensure_qkv_token_strided(x: torch.Tensor):
-    if x.stride()[-2:] != (x.shape[-1], 1):
+    if x.stride(-1) != 1 or (x.shape[-2] > 1 and x.stride(-2) != x.shape[-1]):
         x = x.contiguous()
     return x, x.stride(1)
 
