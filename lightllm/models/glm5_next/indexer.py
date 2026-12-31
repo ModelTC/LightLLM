@@ -2,6 +2,7 @@ import torch
 import triton
 
 from lightllm.common.attention.backend.backends.sparse_mla.nope.utils import PrefillQueryRows
+from lightllm.common.attention.paged_mqa import guarded_paged_mqa_lengths
 from lightllm.common.attention.state.full_att import FullAttentionState
 from lightllm.common.basemodel.infer_struct import InferStateInfo
 
@@ -166,7 +167,7 @@ class Glm5NextNsaInfer:
     def _get_decode_indices(self, q_fp8, weights, indexer_k, infer_state, max_pools):
         import deep_gemm
 
-        q_pool_seq_len = (infer_state.b_seq_len // 4).view(-1, 1)
+        q_pool_seq_len = guarded_paged_mqa_lengths(infer_state.b_seq_len // 4, minimum=0)
         indexer_k_pages, block_table = gather_paged_pools(
             indexer_k,
             infer_state.req_manager.req_to_token_indexs,
