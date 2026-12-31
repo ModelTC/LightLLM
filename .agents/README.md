@@ -13,7 +13,7 @@ Invoke a skill by name or follow an entry below. Run commands from the repositor
 
 ## Code review
 
-The [six-step workflow](skills/ai-code-review/SKILL.md) includes a report template and a final checklist. Open the [simplification rules](skills/ai-code-review/references/simplification-rules.md) for Step 2, [bug ignore rules](skills/ai-code-review/references/bug-ignore-rules.md) for Step 3 and [implementation rules](skills/ai-code-review/references/code-detail-rules.md) for Step 4.
+The [seven-step workflow](skills/ai-code-review/SKILL.md) includes a report template and a final checklist. Open the [simplification rules](skills/ai-code-review/references/simplification-rules.md) for Step 2, [bug ignore rules](skills/ai-code-review/references/bug-ignore-rules.md) for Step 3 and [implementation rules](skills/ai-code-review/references/code-detail-rules.md) for Step 4.
 
 - Working tree — `$ai-code-review Review the uncommitted changes.`
 - Branch or PR — `$ai-code-review Review main..HEAD.`

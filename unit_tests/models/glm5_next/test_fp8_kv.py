@@ -328,6 +328,7 @@ def test_main_and_native_mtp_sparse_attention_selection(monkeypatch, draft, kv_t
     # Full-attention overrides do not change the sparse attention defaults.
     model.args = SimpleNamespace(
         llm_kv_type=kv_type,
+        hardware_platform="cuda",
         att_backend={
             "gqa.prefill": "fa3",
             "gqa.decode": "triton",
@@ -1275,7 +1276,7 @@ def test_fp8_state_preserves_kv_and_indexer_across_cpu_and_pd(monkeypatch):
         latent_dim=512,
         format="packed_group64_e8m0",
     )
-    state = create_packed_mla_state(config=config, page_size=4)
+    state = create_packed_mla_state(config=config, page_size=4, device="cuda")
     state.allocate_storage(token_capacity=16)
     state.storage.zero_()
     manager = AttentionStateManager(request_capacity=1)

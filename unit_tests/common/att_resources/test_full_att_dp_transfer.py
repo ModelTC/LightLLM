@@ -161,8 +161,8 @@ def test_dp_copy_uses_real_storage_strides(column_stride: int, offset: int) -> N
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two CUDA devices required")
-def test_dp_copy_through_production_peer_ipc(monkeypatch: pytest.MonkeyPatch) -> None:
-    from lightllm.server.router.model_infer.mode_backend.pd.p2p_fix import reduce_tensor
+def test_dp_copy_through_production_peer_ipc() -> None:
+    from lightllm.server.router.model_infer.mode_backend.pd.p2p_fix import install_p2p_tensor_reducer
 
     if not torch.cuda.can_device_access_peer(0, 1):
         pytest.skip("CUDA peer access required")
@@ -172,8 +172,13 @@ def test_dp_copy_through_production_peer_ipc(monkeypatch: pytest.MonkeyPatch) ->
             tensor.view(torch.uint8).random_(0, 256)
     source_ids = torch.tensor([3, 99, 1, 99, 3], dtype=torch.int32, device="cuda:1")[::2]
     torch.cuda.synchronize(device=1)
-    monkeypatch.setattr(mp.reductions.reduce_tensor, "__code__", reduce_tensor.__code__)
-    payload = bytes(ForkingPickler.dumps((states, source_ids)))
+    orig_reducers = dict(ForkingPickler._extra_reducers)
+    try:
+        install_p2p_tensor_reducer()
+        payload = bytes(ForkingPickler.dumps((states, source_ids)))
+    finally:
+        ForkingPickler._extra_reducers.clear()
+        ForkingPickler._extra_reducers.update(orig_reducers)
     context = mp.get_context("spawn")
     parent, child = context.Pipe()
     process = context.Process(target=_ipc_copy_worker, args=(child, payload))

@@ -1,7 +1,17 @@
 import torch
+from lightllm.platform import (
+    DeviceStream,
+    HardwareBackendRuntime,
+    get_hardware_backend,
+    get_runtime,
+)
 from lightllm.common.basemodel import TransformerLayerInferTpl
 from lightllm.common.attention.backend.manager import LayerAttentionConfig
-from lightllm.common.attention.backend.backends.cx_swa import CxSWAAttConfig, CxSWAAttInputs
+from lightllm.common.attention.backend.backends.cx_swa import (
+    CxSWAAttConfig,
+    CxSWAAttInputs,
+    NVFP4CxSWAAttConfig,
+)
 from lightllm.common.basemodel.triton_kernel.mhc import hc_post, hc_post_pre_norm, hc_pre_norm
 from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_fused_moe_ep import use_sm100_mega_moe
 from lightllm.common.basemodel.triton_kernel.fused_moe.moe_silu_and_mul import (
@@ -13,9 +23,10 @@ from lightllm.common.rope import RopeConfig, get_rope
 from lightllm.models.deepseek_v4.layer_weights.transformer_layer_weight import DeepseekV4TransformerLayerWeight
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.common.basemodel.prefill_cuda_graph import eager_on_prefill_graph
+from lightllm.common.attention.state.bounded_att import NVFP4SlidingWindowState
 from .compressor import CompressorInfer
 from .indexer import DeepseekV4IndexInfer
-from ..config import select_rope_params
+from ..config import attention_query_heads, select_rope_params
 from ..triton_kernel.rotary_emb import inverse_rotary_emb
 from ..infer_struct import DeepseekV4InferStateInfo
 from lightllm.models.deepseek_v4.triton_kernel.topk_softplus_sqrt import topk_softplus_sqrt
@@ -23,11 +34,11 @@ from lightllm.models.deepseek_v4.triton_kernel.topk_softplus_sqrt import topk_so
 
 class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
     @classmethod
-    def get_prefill_aux_stream(cls: type["DeepseekV4TransformerLayerInfer"]) -> torch.cuda.Stream:
+    def get_prefill_aux_stream(cls: type["DeepseekV4TransformerLayerInfer"]) -> DeviceStream:
         """Return the single C4 prefill auxiliary stream shared by every layer in this process."""
-        stream: torch.cuda.Stream | None = getattr(cls, "_prefill_aux_stream", None)
+        stream: DeviceStream | None = getattr(cls, "_prefill_aux_stream", None)
         if stream is None:
-            stream = torch.cuda.Stream()
+            stream = get_runtime().create_stream()
             setattr(cls, "_prefill_aux_stream", stream)
         return stream
 
@@ -56,23 +67,32 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         self.swiglu_limit = float(network_config["swiglu_limit"])
         self.softmax_scale = (self.qk_nope_head_dim + self.qk_rope_head_dim) ** (-0.5)
         self.tp_q_head_num_ = self.num_heads // self.tp_world_size_
-        # 与 prefill Q 缓冲同一条 64 头分块规则，见 DeepseekV4Workspace.init_flashmla_prefill_q。
-        self.flashmla_q_head_num_ = ((self.tp_q_head_num_ + 63) // 64) * 64
+        # 与 prefill Q 缓冲保持一致的头数规则（FlashMLA 按 64 头分块，NVFP4 使用实际头数），见 DeepseekV4Workspace.init_flashmla_prefill_q。
+        self.flashmla_q_head_num_ = attention_query_heads(
+            local_heads=self.tp_q_head_num_, kv_type=get_env_start_args().llm_kv_type
+        )
         self.tp_groups = self.o_groups // self.tp_world_size_
         self.enable_ep_moe = get_env_start_args().enable_ep_moe
         self.init_rope()
         self._init_compress_and_index()
 
     def attention_config(self, model) -> LayerAttentionConfig:
-        config = CxSWAAttConfig(
+        common = dict(
             num_heads=self.flashmla_q_head_num_,
             v_head_dim=self.v_head_dim,
             softmax_scale=self.softmax_scale,
             dtype=model.data_type,
             compress_ratio=self.compress_ratio,
+            index_topk=self.index_infer.index_topk if self.compress_ratio else None,
             has_sinks=True,
         )
-        return LayerAttentionConfig(config, config)
+        if model.args.llm_kv_type == "nvfp4kv":
+            config = NVFP4CxSWAAttConfig(**common, rope_dim=self.qk_rope_head_dim)
+        elif model.args.llm_kv_type in ("None", "fp8kv_dsa"):
+            config = CxSWAAttConfig(**common)
+        else:
+            raise ValueError(f"unsupported V4 KV encoding: {model.args.llm_kv_type}")
+        return LayerAttentionConfig(prefill=config, decode=config)
 
     def init_rope(self):
         config = self.network_config_
@@ -180,7 +200,8 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
 
         state = infer_state.swa_state
         swa, _ = infer_state.get_att_kv(self.layer_num_)
-        # 一次完成 RMSNorm、RoPE、FP8 打包和 SWA 写入。
+        kv_quant_mode = "nvfp4" if isinstance(state, NVFP4SlidingWindowState) else "fp8"
+        # 一次完成 RMSNorm、RoPE、KV 打包和 SWA 写入。
         fused_kv_norm_rope_to_swa(
             kv,
             layer_weight.kv_norm_.weight,
@@ -192,6 +213,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             swa_runtime_write_slots=infer_state.dsv4_swa_runtime_write_slots,
             swa_kv_buffer=swa,
             swa_page_token_num=state.config.page_token_size,
+            kv_quant_mode=kv_quant_mode,
             req_to_swa=state.get_layer_view(logical_layer_id=self.layer_num_),
         )
 
@@ -275,12 +297,13 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             infer_state.is_prefill
             and self.compress_ratio == 4
             and c4_aux is not None
-            and not torch.cuda.is_current_stream_capturing()
+            and not get_hardware_backend().graph.is_capturing()
         ):
-            aux_stream = self.get_prefill_aux_stream()
-            main_stream = torch.cuda.current_stream()
+            runtime: HardwareBackendRuntime = get_runtime()
+            aux_stream: DeviceStream = self.get_prefill_aux_stream()
+            main_stream: DeviceStream = runtime.current_stream()
             aux_stream.wait_stream(main_stream)  # aux waits for x / q_lora produced on main
-            with torch.cuda.stream(aux_stream):
+            with runtime.stream(stream=aux_stream):
                 # x / q_lora are main-allocated and read here -> record so the allocator won't reuse them.
                 x.record_stream(aux_stream)
                 q_lora.record_stream(aux_stream)
@@ -375,7 +398,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
         return out[:, : self.tp_q_head_num_]
 
     def _sparse_att_inputs(self, q, meta, infer_state: DeepseekV4InferStateInfo, layer_weight):
-        """FlashMLA views of the layer's packed caches, with the indexer's selection and the layer's sink."""
+        """The layer's packed cache views, with the indexer's selection and the layer's sink."""
         swa_packed, compressed_packed = infer_state.get_att_kv(self.layer_num_)
         compressed_cache = None
         if compressed_packed is not None:
@@ -390,7 +413,7 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             compressed_cache=compressed_cache,
             compressed_indices=meta.get("extra_indices"),
             compressed_lengths=meta.get("extra_lengths"),
-            sink_logits=layer_weight.attn_sink_.weight,
+            sink_logits=layer_weight.attn_sink_.weight[: q.shape[1]],
         )
 
     # ------------------------------------------------------------------ moe

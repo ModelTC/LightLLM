@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 import triton
 
+from lightllm.platform import get_device
 from lightllm.common.basemodel import TpPartBaseModel
 from lightllm.models.glm5_next.config import Glm5NextResourceConfig
 from lightllm.distributed.communication_op import dist_group_manager
@@ -186,7 +187,7 @@ class Glm5NextTpPartModel(TpPartBaseModel):
         self.head_dim_ = self.kv_lora_rank + self.qk_rope_head_dim
 
     def _init_custom(self):
-        triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device="cuda", dtype=torch.int8))
+        triton.set_allocator(lambda size, alignment, stream: torch.empty(size, device=get_device(), dtype=torch.int8))
         if self.args.enable_ep_moe:
             dist_group_manager.new_deepep_group(
                 n_routed_experts=self.config["n_routed_experts"],

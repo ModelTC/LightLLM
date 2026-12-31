@@ -16,7 +16,7 @@ def load_methods(path, class_name, method_names, optimize=0):
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
     cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in method_names]
     module = ast.Module(body=[cls], type_ignores=[])
-    namespace = {"logger": Mock()}
+    namespace = {"logger": Mock(), "get_runtime": lambda: SimpleNamespace(device_type="cuda")}
     exec(compile(module, path, "exec", flags=__future__.annotations.compiler_flag, optimize=optimize), namespace)
     return namespace[class_name]
 

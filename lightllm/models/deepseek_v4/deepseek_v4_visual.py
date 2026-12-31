@@ -13,6 +13,8 @@ from PIL import Image
 from safetensors import safe_open
 from torch import nn
 
+from lightllm.platform import is_on_device
+
 from lightllm.models.deepseek_v4.image_processor import (
     IMAGE,
     build_canonical_image_block,
@@ -220,7 +222,7 @@ class DeepseekV4VisionModel(nn.Module):
                     image,
                     self.config,
                     self.get_image_grid,
-                    rgb_lookup=self._rgb_lookup if self._rgb_lookup.is_cuda else None,
+                    rgb_lookup=self._rgb_lookup if is_on_device(tensor=self._rgb_lookup) else None,
                 )
 
             patches = patches.to(device=self.image_start.device, non_blocking=True)

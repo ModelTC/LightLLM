@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 import torch
 import triton
 
+from lightllm.platform import get_device
 from lightllm.utils.dist_utils import get_current_device_id
 
 if TYPE_CHECKING:
@@ -63,16 +64,13 @@ class SwaPrefillBuffer:
     """
 
     def __init__(self, model):
-        from lightllm.common.attention.state.bounded_att.sliding_window.fp8_e8m0_swa_state import (
-            FP8E8M0SlidingWindowConfig,
-        )
+        from .config import create_swa_config
 
-        swa_config = FP8E8M0SlidingWindowConfig(
-            logical_layer_ids=(0,),
-            window_size=int(model.config["sliding_window"]),
-            kv_dim=int(model.config["head_dim"]),
-            rope_dim=int(model.config["qk_rope_head_dim"]),
+        swa_config = create_swa_config(
+            model_config=model.config,
+            model_logical_layer_ids=(0,),
             tp_world_size=model.tp_world_size_,
+            kv_type=model.args.llm_kv_type,
         )
         page_token_num = swa_config.page_token_size
         batch_max_tokens = int(model.batch_max_tokens)
@@ -88,7 +86,7 @@ class SwaPrefillBuffer:
         self.kv_buffer = torch.empty(
             (len(model.layers_infer), token_num, slot_bytes),
             dtype=torch.uint8,
-            device=get_current_device_id(),
+            device=get_device(device=get_current_device_id()),
         )
 
     def prepare(self, infer_state: "DeepseekV4InferStateInfo") -> SwaPrefillWorkspace:

@@ -170,13 +170,12 @@ def test_full_att_pages_copy_all_fields_with_bounded_grid(
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two CUDA devices required")
 def test_all_full_att_schemes_transfer_through_peer_ipc(
     pd_args: EasyDict,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """各编码字段通过生产 IPC peer 映射跨 GPU 搬运，padding 保留目标值。"""
     from multiprocessing.reduction import ForkingPickler
     import torch.multiprocessing as mp
 
-    from lightllm.server.router.model_infer.mode_backend.pd.p2p_fix import reduce_tensor
+    from lightllm.server.router.model_infer.mode_backend.pd.p2p_fix import install_p2p_tensor_reducer
 
     if not torch.cuda.can_device_access_peer(0, 1):
         pytest.skip("CUDA peer access required")
@@ -206,8 +205,13 @@ def test_all_full_att_schemes_transfer_through_peer_ipc(
         states.append(state)
         expected_buffers.append(expected)
     torch.cuda.synchronize(device=1)
-    monkeypatch.setattr(mp.reductions.reduce_tensor, "__code__", reduce_tensor.__code__)
-    payload = bytes(ForkingPickler.dumps(states))
+    orig_reducers = dict(ForkingPickler._extra_reducers)
+    try:
+        install_p2p_tensor_reducer()
+        payload = bytes(ForkingPickler.dumps(states))
+    finally:
+        ForkingPickler._extra_reducers.clear()
+        ForkingPickler._extra_reducers.update(orig_reducers)
     context = mp.get_context("spawn")
     parent, child = context.Pipe()
     process = context.Process(target=_peer_transfer_worker, args=(child, payload, layouts))

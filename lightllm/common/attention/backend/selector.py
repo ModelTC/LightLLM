@@ -7,8 +7,7 @@
 Native 与 Replay 的 GDN、KDA 也是不同的 AttConfig，各自有一份登记。
 """
 
-from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Optional, Sequence
 
 import torch.distributed as dist
 
@@ -20,316 +19,11 @@ from .backend import (
     DecodeAttentionBackend,
     PrefillAttentionBackend,
 )
-from .backends.gqa.gqa_noquant import GQAAttConfig
-from .backends.gqa.gqa_noquant.fa3_decode import FA3GQADecodeBackend
-from .backends.gqa.gqa_noquant.fa3_prefill import FA3GQAPrefillBackend
-from .backends.gqa.gqa_noquant.flashinfer_decode import FlashInferGQADecodeBackend
-from .backends.gqa.gqa_noquant.flashinfer_prefill import FlashInferGQAPrefillBackend
-from .backends.gqa.gqa_noquant.triton_decode import TritonGQADecodeBackend
-from .backends.gqa.gqa_noquant.triton_prefill import TritonGQAPrefillBackend
-from .backends.gqa.gqa_nvfp4 import NVFP4AttConfig
-from .backends.gqa.gqa_nvfp4.fa3_prefill import NVFP4FA3PrefillBackend
-from .backends.gqa.gqa_nvfp4.flashinfer_decode import NVFP4FlashInferDecodeBackend
-from .backends.gqa.gqa_nvfp4.flashinfer_prefill import NVFP4FlashInferPrefillBackend
-from .backends.gqa.gqa_nvfp4.triton_decode import NVFP4TritonDecodeBackend
-from .backends.gqa.gqa_nvfp4.triton_prefill import NVFP4TritonPrefillBackend
-from .backends.gqa.gqa_fp8kv import FP8KVAttConfig
-from .backends.gqa.gqa_intxkv import IntXKVAttConfig
-from .backends.gqa.gqa_fp8kv.fa3_decode import FP8FA3GQADecodeBackend
-from .backends.gqa.gqa_fp8kv.fa3_prefill import FP8FA3GQAPrefillBackend
-from .backends.gqa.gqa_fp8kv.flashinfer_decode import FP8FlashInferGQADecodeBackend
-from .backends.gqa.gqa_fp8kv.flashinfer_prefill import FP8FlashInferGQAPrefillBackend
-from .backends.gqa.gqa_intxkv.triton_decode import TritonQuantGQADecodeBackend
-from .backends.gqa.gqa_intxkv.triton_prefill import TritonQuantGQAPrefillBackend
-from .backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
-from .backends.mla.fa3_decode import FA3MLADecodeBackend
-from .backends.mla.fa3_prefill import FA3MLAPrefillBackend
-from .backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
-from .backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
-from .backends.mla.triton_decode import TritonMLADecodeBackend
-from .backends.mla.triton_prefill import TritonMLAPrefillBackend
-from .backends.sparse_mla.nope import NopeSparseMLAAttConfig
-from .backends.sparse_mla.nope.fa3_decode import NopeFA3SparseMLADecodeBackend
-from .backends.sparse_mla.nope.fa3_prefill import NopeFA3SparseMLAPrefillBackend
-from .backends.sparse_mla.nope.flashmla_decode import NopeFP8SparseMLADecodeBackend
-from .backends.sparse_mla.nope.flashmla_prefill import NopeFlashMLASparsePrefillBackend
-from .backends.sparse_mla.rope import RopeSparseMLAAttConfig
-from .backends.sparse_mla.rope.fa3_decode import RopeFA3SparseMLADecodeBackend
-from .backends.sparse_mla.rope.flashmla_decode import RopeFP8SparseMLADecodeBackend
-from .backends.sparse_mla.rope.flashmla_prefill import RopeFlashMLASparsePrefillBackend
-from .backends.cx_swa import CxSWAAttConfig
-from .backends.cx_swa.flashmla_decode import FlashMLACxSWADecodeBackend
-from .backends.cx_swa.flashmla_prefill import FlashMLACxSWAPrefillBackend
-from .backends.gdn import NativeGDNAttConfig, ReplayGDNAttConfig
-from .backends.gdn.native.flashqla_prefill import FlashQLAGDNPrefillBackend
-from .backends.gdn.native.triton_decode import TritonGDNDecodeBackend
-from .backends.gdn.native.triton_prefill import TritonGDNPrefillBackend
-from .backends.gdn.replay.flashqla_prefill import ReplayFlashQLAGDNPrefillBackend
-from .backends.gdn.replay.triton_decode import ReplayGDNDecodeBackend
-from .backends.gdn.replay.triton_prefill import ReplayGDNPrefillBackend
-from .backends.kda import NativeKDAAttConfig, ReplayKDAAttConfig
-from .backends.kda.native.flashkda_prefill import FlashKDAPrefillBackend
-from .backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
-from .backends.kda.native.triton_prefill import KDAPrefillBackend
-from .backends.kda.native.triton_decode import TritonKDADecodeBackend
-from .backends.kda.replay.triton_decode import ReplayKDADecodeBackend
-from .backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
-from .backends.qsa.qsa_noquant import QSAAttConfig
-from .backends.qsa.qsa_noquant.fa3_decode import FA3QSADecodeBackend
-from .backends.qsa.qsa_noquant.fa3_prefill import FA3QSAPrefillBackend
-from .backends.qsa.qsa_fp8_per_tensor import FP8PerTensorQSAAttConfig
-from .backends.qsa.qsa_fp8_per_tensor.fa3_decode import FP8PerTensorFA3QSADecodeBackend
-from .backends.qsa.qsa_fp8_per_tensor.fa3_prefill import FP8PerTensorFA3QSAPrefillBackend
-from .backends.qsa.qsa_fp8_per_head import FP8PerHeadQSAAttConfig
-from .backends.qsa.qsa_fp8_per_head.fa3_decode import FP8PerHeadFA3QSADecodeBackend
-from .backends.qsa.qsa_fp8_per_head.fa3_prefill import FP8PerHeadFA3QSAPrefillBackend
+from .registries import Family, get_platform_registry
 
 logger = init_logger(__name__)
 
 PHASES = ("prefill", "decode")
-
-
-# 一项 auto 顺序：固定元组，或按这份 config 算出元组的函数。
-AutoPriority = Union[tuple[str, ...], Callable[[Any], tuple[str, ...]]]
-
-
-@dataclass(frozen=True)
-class Family:
-    """一种 AttConfig 登记的实现。"""
-
-    # --att_backend 里的家族名，例如 gqa.prefill=fa3 中的 gqa。
-    # 同一算法的多份配置共用这个名字。未量化、intx、FP8 都叫 gqa；MLA 的 prefill 和 decode 都叫 mla。
-    name: str
-    # 阶段 → 实现名 → 实现类。一个名字下的类按顺序试。算子在这些类的函数里导入。
-    backend_paths: dict[str, dict[str, tuple[type, ...]]]
-    # 靠前的优先。没实现的阶段是空元组。只有顺序要看 config 时才写成函数。
-    prefill_auto_priority: AutoPriority
-    decode_auto_priority: AutoPriority
-    # mtp_step > 0 时替换 decode 顺序。None 表示仍用 decode_auto_priority。
-    mtp_decode_auto_priority: Optional[AutoPriority] = None
-
-
-_REGISTRY: dict[type, Family] = {
-    # 未量化、分组整数、FP8 的命令行都是 gqa.prefill / gqa.decode。
-    GQAAttConfig: Family(
-        "gqa",
-        {
-            "prefill": {
-                "triton": (TritonGQAPrefillBackend,),
-                "fa3": (FA3GQAPrefillBackend,),
-                "flashinfer": (FlashInferGQAPrefillBackend,),
-            },
-            "decode": {
-                "triton": (TritonGQADecodeBackend,),
-                "fa3": (FA3GQADecodeBackend,),
-                "flashinfer": (FlashInferGQADecodeBackend,),
-            },
-        },
-        prefill_auto_priority=GQAAttConfig.prefill_auto_priority,
-        decode_auto_priority=("flashinfer", "fa3", "triton"),
-        mtp_decode_auto_priority=("fa3", "flashinfer", "triton"),
-    ),
-    IntXKVAttConfig: Family(
-        "gqa",
-        {
-            "prefill": {"triton": (TritonQuantGQAPrefillBackend,)},
-            "decode": {"triton": (TritonQuantGQADecodeBackend,)},
-        },
-        prefill_auto_priority=("triton",),
-        decode_auto_priority=("triton",),
-    ),
-    NVFP4AttConfig: Family(
-        "gqa",
-        {
-            "prefill": {
-                "triton": (NVFP4TritonPrefillBackend,),
-                "fa3": (NVFP4FA3PrefillBackend,),
-                "flashinfer": (NVFP4FlashInferPrefillBackend,),
-            },
-            "decode": {
-                "triton": (NVFP4TritonDecodeBackend,),
-                "flashinfer": (NVFP4FlashInferDecodeBackend,),
-            },
-        },
-        prefill_auto_priority=("fa3", "flashinfer", "triton"),
-        decode_auto_priority=("flashinfer", "triton"),
-        mtp_decode_auto_priority=("triton",),
-    ),
-    FP8KVAttConfig: Family(
-        "gqa",
-        {
-            "prefill": {
-                "fa3": (FP8FA3GQAPrefillBackend,),
-                "flashinfer": (FP8FlashInferGQAPrefillBackend,),
-            },
-            "decode": {
-                "fa3": (FP8FA3GQADecodeBackend,),
-                "flashinfer": (FP8FlashInferGQADecodeBackend,),
-            },
-        },
-        prefill_auto_priority=("fa3", "flashinfer"),
-        decode_auto_priority=("flashinfer", "fa3"),
-        mtp_decode_auto_priority=("fa3", "flashinfer"),
-    ),
-    MLAPrefillAttConfig: Family(
-        "mla",
-        {
-            "prefill": {
-                "triton": (TritonMLAPrefillBackend,),
-                "fa3": (FA3MLAPrefillBackend,),
-                "flashinfer": (FlashInferMLAPrefillBackend,),
-            }
-        },
-        prefill_auto_priority=("fa3", "flashinfer", "triton"),
-        decode_auto_priority=(),
-    ),
-    MLADecodeAttConfig: Family(
-        "mla",
-        {
-            "decode": {
-                "triton": (TritonMLADecodeBackend,),
-                "fa3": (FA3MLADecodeBackend,),
-                "flashinfer": (FlashInferMLADecodeBackend,),
-            }
-        },
-        prefill_auto_priority=(),
-        decode_auto_priority=("flashinfer", "fa3", "triton"),
-        mtp_decode_auto_priority=("fa3", "flashinfer", "triton"),
-    ),
-    RopeSparseMLAAttConfig: Family(
-        "sparse_mla",
-        {
-            "prefill": {
-                "flashmla": (RopeFlashMLASparsePrefillBackend,),
-                "flashmla_sparse": (RopeFlashMLASparsePrefillBackend,),
-            },
-            "decode": {
-                "flashmla": (RopeFP8SparseMLADecodeBackend,),
-                "fa3": (RopeFA3SparseMLADecodeBackend,),
-                "flashmla_sparse": (RopeFA3SparseMLADecodeBackend, RopeFP8SparseMLADecodeBackend),
-            },
-        },
-        # origin/main 只选 flashmla_sparse，所以这个名字排在最前。
-        prefill_auto_priority=("flashmla_sparse", "flashmla"),
-        decode_auto_priority=("flashmla_sparse", "fa3", "flashmla"),
-    ),
-    NopeSparseMLAAttConfig: Family(
-        "sparse_mla",
-        {
-            "prefill": {
-                "flashmla": (NopeFlashMLASparsePrefillBackend,),
-                "fa3": (NopeFA3SparseMLAPrefillBackend,),
-                "flashmla_sparse": (NopeFlashMLASparsePrefillBackend, NopeFA3SparseMLAPrefillBackend),
-            },
-            "decode": {
-                "flashmla": (NopeFP8SparseMLADecodeBackend,),
-                "fa3": (NopeFA3SparseMLADecodeBackend,),
-                "flashmla_sparse": (NopeFA3SparseMLADecodeBackend, NopeFP8SparseMLADecodeBackend),
-            },
-        },
-        prefill_auto_priority=("flashmla_sparse", "flashmla", "fa3"),
-        decode_auto_priority=("flashmla_sparse", "fa3", "flashmla"),
-    ),
-    # CxSWA：x 是 compress_ratio。命令行用 cx_swa.prefill / cx_swa.decode。
-    CxSWAAttConfig: Family(
-        "cx_swa",
-        {
-            "prefill": {
-                "flashmla": (FlashMLACxSWAPrefillBackend,),
-            },
-            "decode": {
-                "flashmla": (FlashMLACxSWADecodeBackend,),
-            },
-        },
-        prefill_auto_priority=("flashmla",),
-        decode_auto_priority=("flashmla",),
-    ),
-    NativeGDNAttConfig: Family(
-        "gdn",
-        {
-            "prefill": {
-                "flashqla": (FlashQLAGDNPrefillBackend,),
-                "triton": (TritonGDNPrefillBackend,),
-            },
-            "decode": {
-                "triton": (TritonGDNDecodeBackend,),
-            },
-        },
-        prefill_auto_priority=("flashqla", "triton"),
-        decode_auto_priority=("triton",),
-    ),
-    ReplayGDNAttConfig: Family(
-        "gdn",
-        {
-            "prefill": {
-                "flashqla": (ReplayFlashQLAGDNPrefillBackend,),
-                "triton": (ReplayGDNPrefillBackend,),
-            },
-            "decode": {
-                "triton": (ReplayGDNDecodeBackend,),
-            },
-        },
-        prefill_auto_priority=("flashqla", "triton"),
-        decode_auto_priority=("triton",),
-    ),
-    # flashkda 独占自己的 prefill。选中之后每步都走 FlashKDA，triton prefill 不会再加载它。
-    NativeKDAAttConfig: Family(
-        "kda",
-        {
-            "prefill": {
-                "triton": (KDAPrefillBackend,),
-                "flashkda": (FlashKDAPrefillBackend,),
-            },
-            "decode": {
-                "triton": (TritonKDADecodeBackend,),
-            },
-        },
-        prefill_auto_priority=("flashkda", "triton"),
-        decode_auto_priority=("triton",),
-    ),
-    ReplayKDAAttConfig: Family(
-        "kda",
-        {
-            "prefill": {
-                "triton": (ReplayKDAPrefillBackend,),
-                "flashkda": (ReplayFlashKDAPrefillBackend,),
-            },
-            "decode": {
-                "triton": (ReplayKDADecodeBackend,),
-            },
-        },
-        prefill_auto_priority=("flashkda", "triton"),
-        decode_auto_priority=("triton",),
-    ),
-    # 未量化、per-tensor FP8 与 per-head FP8 的命令行都是 qsa.prefill / qsa.decode。
-    QSAAttConfig: Family(
-        "qsa",
-        {
-            "prefill": {"fa3": (FA3QSAPrefillBackend,)},
-            "decode": {"fa3": (FA3QSADecodeBackend,)},
-        },
-        prefill_auto_priority=("fa3",),
-        decode_auto_priority=("fa3",),
-    ),
-    FP8PerTensorQSAAttConfig: Family(
-        "qsa",
-        {
-            "prefill": {"fa3": (FP8PerTensorFA3QSAPrefillBackend,)},
-            "decode": {"fa3": (FP8PerTensorFA3QSADecodeBackend,)},
-        },
-        prefill_auto_priority=("fa3",),
-        decode_auto_priority=("fa3",),
-    ),
-    FP8PerHeadQSAAttConfig: Family(
-        "qsa",
-        {
-            "prefill": {"fa3": (FP8PerHeadFA3QSAPrefillBackend,)},
-            "decode": {"fa3": (FP8PerHeadFA3QSADecodeBackend,)},
-        },
-        prefill_auto_priority=("fa3",),
-        decode_auto_priority=("fa3",),
-    ),
-}
 
 
 class BackendSelector:
@@ -342,6 +36,7 @@ class BackendSelector:
         self.build_info = build_info
         # "main"，或 "draft0" .. "draft35"。
         self.role = role
+        self._registry: dict[type, Family] = get_platform_registry(platform_name=args.hardware_platform)
         if args.enable_ep_moe:
             logger.info("Expert parallelism with MoE enabled, excluding flashinfer from auto-selection")
 
@@ -353,8 +48,11 @@ class BackendSelector:
         """
         # 按配置的精确类型取家族名，读 --att_backend 的 FAMILY.PHASE。没有这项就是 auto。
         # Native 和 Replay 家族名相同，所以命令行键一样，例如都是 gdn.prefill。
-        registered = _REGISTRY.get(type(att_config))
-        assert registered is not None
+        registered: Optional[Family] = self._registry.get(type(att_config))
+        assert registered is not None, (
+            f"No attention backend registered for {type(att_config).__name__} "
+            f"on platform {self.args.hardware_platform!r}"
+        )
         backend_name = self.args.att_backend.get(f"{registered.name}.{phase}", "auto")
         # 显式名字不看 auto 的顺序。mtp_step > 0 且写了 MTP 顺序时用它。元组直接用，函数再看 config。
         # EP MoE 不试 flashinfer。
@@ -372,6 +70,7 @@ class BackendSelector:
             priority = ()
             excluded = ()
         return self._choose(
+            registered=registered,
             att_config=att_config,
             phase=phase,
             backend_name=backend_name,
@@ -385,6 +84,7 @@ class BackendSelector:
     # --- 辅助函数 ---
     @staticmethod
     def _choose(
+        registered: Family,
         att_config: Any,
         phase: str,
         backend_name: str,
@@ -396,9 +96,6 @@ class BackendSelector:
     ) -> AttentionBackend:
         """按已经定好的名字或优先级构造。命令行和 mtp 的调整由调用方做完。"""
         assert phase in PHASES
-        # 按 AttConfig 的精确类型取这张阶段表。基类不会命中 Native 或 Replay。
-        registered = _REGISTRY.get(type(att_config))
-        assert registered is not None
         backend_paths = registered.backend_paths.get(phase)
         assert backend_paths is not None
         if backend_name != "auto":
@@ -559,19 +256,32 @@ class BackendSelector:
         return triton_fallback
 
 
-def validate_backend_overrides(overrides: dict[str, str]) -> None:
-    """拒绝登记表里没有的 --att_backend 键，以及该 FAMILY.PHASE 不能选的实现名。
+def validate_backend_overrides(overrides: dict[str, str], *, platform_name: str = "cuda") -> None:
+    """拒绝目标平台登记表里没有的 ``--att_backend`` 键，以及该 ``FAMILY.PHASE`` 不能选的实现名。
 
-    命令行解析时调用。每个键都接受 auto，其余名字按登记顺序。
+    由 ``StartArgs.__post_init__`` 在跨参数校验阶段调用；每个键均接受 ``auto``，其余名字按登记顺序。
+
+    Args:
+        overrides: 解析后的 ``{"FAMILY.PHASE": "BACKEND"}`` 覆写映射。
+        platform_name: 目标硬件平台名（对应 ``--hardware_platform``）。
+
+    Raises:
+        ValueError: 存在未知 ``FAMILY.PHASE`` 键、平台未登记任何实现，或指定实现名不在候选列表中。
     """
     choices: dict[str, dict[str, None]] = {}
-    for family in _REGISTRY.values():
+    registry: dict[type, Family] = get_platform_registry(platform_name=platform_name)
+    for family in registry.values():
         for phase, implementations in family.backend_paths.items():
             names = choices.setdefault(f"{family.name}.{phase}", {"auto": None})
             names.update(dict.fromkeys(implementations))
     offered = {key: tuple(names) for key, names in sorted(choices.items())}
     for key, name in overrides.items():
         if key not in offered:
+            if not offered:
+                raise ValueError(
+                    f"unknown attention backend key {key!r}; "
+                    f"no attention backends are registered for platform {platform_name!r}"
+                )
             raise ValueError(f"unknown attention backend key {key!r}; choose from {', '.join(offered)}")
         if name not in offered[key]:
             raise ValueError(f"invalid attention backend {name!r} for {key}; choose from {', '.join(offered[key])}")

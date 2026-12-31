@@ -74,7 +74,7 @@ def _patch_fake_cuda_graph(monkeypatch, events):
             events.append(("replay_graph", self.index))
 
     @contextmanager
-    def fake_graph_ctx(graph_obj, pool=None):
+    def fake_graph_ctx(graph_obj, pool=None, stream=None):
         depth[0] += 1
         events.append(("enter", graph_obj.index, pool))
         try:
@@ -281,7 +281,7 @@ def test_capture_breakable_graph_cleans_state_on_enter_and_body_errors(monkeypat
     assert ("exit", 0) in events
 
     @contextmanager
-    def failing_enter(graph_obj, pool=None):
+    def failing_enter(graph_obj, pool=None, stream=None):
         raise RuntimeError("enter failed")
         yield
 

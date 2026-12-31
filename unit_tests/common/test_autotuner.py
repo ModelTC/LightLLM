@@ -1,5 +1,6 @@
 import json
 from contextlib import nullcontext
+from dataclasses import replace
 
 import pytest
 import torch
@@ -7,6 +8,7 @@ from frozendict import frozendict
 
 from lightllm.common.triton_utils import autotuner as autotuner_module
 from lightllm.common.triton_utils.autotuner import AutotuneKernelType, AutotuneLevel, Autotuner, autotune
+from lightllm.platform import get_hardware_backend
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +80,9 @@ def test_short_kernel_benchmark_sampling_options(monkeypatch, repeat_override, r
         def elapsed_time(self, other):
             return 0.032
 
-    monkeypatch.setattr(torch.cuda, "current_stream", Stream)
+    backend = get_hardware_backend()
+    monkeypatch.setattr(backend, "_capabilities", replace(backend.capabilities, supports_graph=True))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: Stream())
     monkeypatch.setattr(torch.cuda, "Stream", Stream)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
     monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: nullcontext())

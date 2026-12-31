@@ -101,7 +101,7 @@ def test_full_attention_write_copy_and_pd(
         state.write_full_att_kv(2, ids, data)
         state.write_full_att_kv(5, ids, data + 100)
     else:
-        with pytest.raises(AssertionError, match="token indices must reside on CUDA"):
+        with pytest.raises(AssertionError, match=r"^token_indices must be on \w+, got cpu$"):
             state.write_full_att_kv(2, ids, data)
         # CPU 仅构造复制和传输测试的数据，不执行推理 KV 写入。
         for layer, values in ((0, data), (1, data + 100)):
@@ -120,7 +120,7 @@ def test_full_attention_write_copy_and_pd(
             state.copy_full_att_tokens(ids, torch.tensor([8, 9], dtype=torch.int32, device=device))
         assert torch.equal(read_kv_storage(state)[:, [1, 3]], read_kv_storage(state)[:, [8, 9]])
     else:
-        with pytest.raises(AssertionError, match="token indices must reside on CUDA"):
+        with pytest.raises(AssertionError, match=r"^src_indices must be on \w+, got cpu$"):
             state.copy_full_att_tokens(ids, torch.tensor([8, 9], dtype=torch.int32, device=device))
     layout = layout_for(state)
     pages = torch.full(
@@ -130,14 +130,14 @@ def test_full_attention_write_copy_and_pd(
         device=device,
     )
     if device == "cpu":
-        with pytest.raises(AssertionError, match="PD pages must reside on CUDA"):
+        with pytest.raises(AssertionError, match=r"^pd_page_buffers must be on \w+, got cpu$"):
             state.write_to_pd_page(
                 token_indices=ids,
                 pd_page_buffers=pages,
                 pd_page_index=1,
                 layout=layout,
             )
-        with pytest.raises(AssertionError, match="PD pages must reside on CUDA"):
+        with pytest.raises(AssertionError, match=r"^pd_page_buffers must be on \w+, got cpu$"):
             state.read_from_pd_page(
                 pd_page_buffers=pages,
                 token_indices=ids,
@@ -251,7 +251,7 @@ def test_dp_copies_all_layers_in_storage_order(device: str | torch.device | int)
     for storage_buffer in full_state_test_buffers(target).values():
         storage_buffer.fill_(-1)
     if device == "cpu":
-        with pytest.raises(AssertionError, match="DP token indices must reside on CUDA"):
+        with pytest.raises(AssertionError, match=r"^src_token_indices must be on \w+, got cpu$"):
             target.copy_tokens_from_dp(
                 src_token_indices=torch.tensor([2, 0]),
                 dst_token_indices=torch.tensor([6, 7]),

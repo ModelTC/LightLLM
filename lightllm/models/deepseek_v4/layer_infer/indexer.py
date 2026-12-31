@@ -21,7 +21,7 @@ class DeepseekV4IndexInfer(BaseLayerInfer):
         ratios = network_config["compress_ratios"]
         # 额外的 MTP 执行层只使用 SWA，checkpoint 可只记录一个共享的 MTP 权重层。
         self.compress_ratio = ratios[layer_idx] if layer_idx < len(ratios) else 0
-        self.index_topk = network_config["index_topk"]
+        self.index_topk = network_config["index_topk"] if self.compress_ratio == 4 else None
         self.index_head_dim = network_config["index_head_dim"]
         self.index_n_heads = network_config["index_n_heads"]
         self.tp_world_size_ = tp_world_size

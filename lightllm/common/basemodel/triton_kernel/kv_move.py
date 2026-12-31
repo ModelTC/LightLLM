@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.platform import assert_on_device
+
 
 @triton.jit
 def _copy_kv_buffer_to_kv_buffer(
@@ -48,7 +50,9 @@ def copy_kv_buffer_to_kv_buffer(
     kv_buffer: torch.Tensor,
 ):
     assert len(src_mem_index) == len(dst_mem_index)
-    assert src_mem_index.is_cuda and dst_mem_index.is_cuda and kv_buffer.is_cuda
+    assert_on_device(tensor=src_mem_index, name="src_mem_index")
+    assert_on_device(tensor=dst_mem_index, name="dst_mem_index")
+    assert_on_device(tensor=kv_buffer, name="kv_buffer")
     kv_buffer = kv_buffer.view(kv_buffer.shape[0], kv_buffer.shape[1], -1).view(dtype=torch.uint8)
     BLOCK = 4096
     layer_num = kv_buffer.shape[0]

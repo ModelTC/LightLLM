@@ -6,6 +6,7 @@ import torch
 from typing import List
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.dist_utils import get_dp_rank_in_node
+from lightllm.platform import to_device
 from lightllm.server.core.objs.shm_array import ShmArray
 from ...infer_batch import InferReq
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
@@ -155,7 +156,7 @@ class DPKVSharedMoudle:
             else:
                 src_token_indices = torch.cat([task.src_token_indices for task in tasks])
                 dst_token_indices = torch.cat([task.dst_token_indices for task in tasks])
-            dst_token_indices = dst_token_indices.to(device="cuda", non_blocking=True)
+            dst_token_indices = to_device(tensor=dst_token_indices, non_blocking=True)
             target.get_dp_shared_operator().copy_from_dp(
                 remote_att_manager=self.backend.dp_att_state_managers[src_dp_rank],
                 src_token_indices=src_token_indices,

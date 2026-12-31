@@ -8,6 +8,8 @@ from typing import Any, List
 
 import torch
 
+from lightllm.platform import DeviceLike
+
 from ..utils import deepcopy_result
 from lightllm.common.attention.state.types import PageKind, StateTransferLayout, TransferRegion
 
@@ -42,7 +44,7 @@ class CoreInterface(ABC):
         self,
         big_page_capacity: int,
         small_page_capacity: int = 0,
-        device: str | torch.device | int = "cpu",
+        device: DeviceLike = "cpu",
         pin_memory: bool = True,
     ) -> None:
         """容量规划完成后创建大小页池；容量为零表示不启用该页池。"""
@@ -104,7 +106,7 @@ class CoreInterface(ABC):
         accepted_steps: torch.Tensor,
         req_verify_width: torch.Tensor,
     ) -> None:
-        """两个输入均为 CUDA Tensor；int32 接受步数包含基准输入步，候选区与游标由实现管理。
+        """三个输入张量均须在当前硬件平台上。int32 接受步数包含基准输入步，候选区与游标由实现管理。
 
         req_verify_width 与请求逐行对齐，是每个请求这次送去验证的 token 数。Replay 用它从全接受后的 cursor 上剪掉未接受尾部。
         """

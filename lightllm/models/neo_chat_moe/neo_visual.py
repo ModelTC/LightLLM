@@ -7,6 +7,7 @@ from io import BytesIO
 import torch.nn as nn
 from transformers.activations import ACT2FN
 from safetensors import safe_open
+from lightllm.platform import get_device
 from lightllm.server.multimodal_params import ImageItem
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.modeling_utils import PreTrainedModel
@@ -273,8 +274,9 @@ class NeoVisionTransformerPretrainedModel(nn.Module):
         imgs = torch.cat(img_tensors, dim=0)
         grid_hw = torch.cat(img_grids, dim=0)
 
-        pixel_values = imgs.to("cuda", dtype=self.data_type, non_blocking=True)
-        image_grid_hw = grid_hw.to("cuda", non_blocking=True)
+        device: torch.device = get_device()
+        pixel_values = imgs.to(device=device, dtype=self.data_type, non_blocking=True)
+        image_grid_hw = grid_hw.to(device=device, non_blocking=True)
 
         all_img_embeds = self.forward(pixel_values, grid_hw=image_grid_hw)
 

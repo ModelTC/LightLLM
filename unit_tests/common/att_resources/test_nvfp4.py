@@ -359,11 +359,11 @@ def test_gqa5_mtp_graph_replay_updates_queries_lengths_and_request_slots():
 def test_nvfp4_selects_registered_gqa_backends():
     from lightllm.common.attention.backend.backends.gqa import gqa_att_config
     from lightllm.common.attention.backend.backends.gqa.gqa_nvfp4 import NVFP4AttConfig
-    from lightllm.common.attention.backend.selector import _REGISTRY
+    from lightllm.common.attention.backend.selector import get_platform_registry
 
     config = gqa_att_config(8, 2, 128, torch.bfloat16, "nvfp4kv")
     assert isinstance(config, NVFP4AttConfig)
-    family = _REGISTRY[type(config)]
+    family = get_platform_registry()[type(config)]
     assert family.name == "gqa"
     assert "triton" in family.backend_paths["prefill"]
     assert "triton" in family.backend_paths["decode"]

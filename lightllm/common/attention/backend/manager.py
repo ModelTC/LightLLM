@@ -10,6 +10,7 @@ import torch
 
 from lightllm.common.attention.backend import selector
 from lightllm.common.attention.backend.backend import AttentionBackend, AttentionBuildInfo
+from lightllm.platform import get_device
 from lightllm.utils.dist_utils import get_current_device_id
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
@@ -207,7 +208,7 @@ class AttentionBackendManager:
             raise RuntimeError("shared workspace is already initialized")
         scratch_size = self._max_backend_scratch_bytes()
         reused_size = self._max_role_phase_reused_bytes()
-        device = get_current_device_id()
+        device: torch.device = get_device(device=get_current_device_id())
         self._scratch = torch.empty(scratch_size, dtype=torch.int8, device=device) if scratch_size else None
         self._reused = torch.empty(reused_size, dtype=torch.int8, device=device) if reused_size else None
         self._workspace_initialized = True

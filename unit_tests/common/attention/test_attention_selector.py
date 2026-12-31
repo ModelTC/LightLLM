@@ -63,6 +63,7 @@ def test_selector_builds_a_new_instance_on_every_call():
         att_backend={"gqa.prefill": "triton", "gqa.decode": "triton"},
         mtp_step=0,
         enable_ep_moe=False,
+        hardware_platform="cuda",
     )
     selection = selector.BackendSelector(args, build_info=build_info())
     config = gqa()
@@ -91,6 +92,7 @@ def test_selector_applies_model_policy_to_auto(monkeypatch, mtp_step, ep, expect
         att_backend={},
         mtp_step=mtp_step,
         enable_ep_moe=ep,
+        hardware_platform="cuda",
     )
     validated = record_runtime(monkeypatch)
     selection = selector.BackendSelector(args, build_info=build_info())
@@ -297,7 +299,7 @@ def test_auto_falls_back_to_triton_without_validation(monkeypatch):
 
 def test_decode_priority_puts_fa3_first_with_mtp():
     config = gqa()
-    family = selector._REGISTRY[type(config)]
+    family = selector.get_platform_registry()[type(config)]
     assert family.decode_auto_priority == ("flashinfer", "fa3", "triton")
     assert family.mtp_decode_auto_priority == ("fa3", "flashinfer", "triton")
     assert family.prefill_auto_priority(config) == ("fa3", "flashinfer", "triton")
@@ -363,7 +365,7 @@ def test_every_rank_handles_missing_flashqla(tmp_path, backend):
 
 
 def test_every_registered_backend_runs_in_the_phase_it_is_registered_for():
-    for family in selector._REGISTRY.values():
+    for family in selector.get_platform_registry().values():
         for phase, implementations in family.backend_paths.items():
             for backend_classes in implementations.values():
                 for backend_cls in backend_classes:
@@ -372,9 +374,9 @@ def test_every_registered_backend_runs_in_the_phase_it_is_registered_for():
 
 
 def test_a_backend_registered_for_the_other_phase_is_rejected(monkeypatch):
-    family = selector._REGISTRY[GQAAttConfig]
+    family = selector.get_platform_registry()[GQAAttConfig]
     swapped = dataclasses.replace(family, backend_paths={"decode": family.backend_paths["prefill"]})
-    monkeypatch.setitem(selector._REGISTRY, GQAAttConfig, swapped)
+    monkeypatch.setitem(selector.get_platform_registry(), GQAAttConfig, swapped)
     with pytest.raises(
         TypeError,
         match="TritonGQAPrefillBackend is a prefill backend, registered for decode",
@@ -415,10 +417,10 @@ def test_mla_phases_have_their_own_att_config_types():
     triton = select_backend(decode, "decode", "triton", build_info=build_info(), microbatch_index=0)
     assert type(triton).__name__ == "TritonMLADecodeBackend"
     assert triton.att_config is decode
-    decode_family = selector._REGISTRY[type(decode)]
+    decode_family = selector.get_platform_registry()[type(decode)]
     assert decode_family.mtp_decode_auto_priority == ("fa3", "flashinfer", "triton")
-    assert selector._REGISTRY[type(prefill)].decode_auto_priority == ()
-    assert selector._REGISTRY[type(prefill)].mtp_decode_auto_priority is None
+    assert selector.get_platform_registry()[type(prefill)].decode_auto_priority == ()
+    assert selector.get_platform_registry()[type(prefill)].mtp_decode_auto_priority is None
     with pytest.raises(AssertionError):
         select_backend(prefill, "decode", "triton", build_info=build_info(), microbatch_index=0)
 
@@ -478,7 +480,7 @@ def test_sparse_mla_runs_flashmla_where_it_supports_the_cache_and_fa3_elsewhere(
         for phase in selector.PHASES
     )
     assert names == expected
-    sparse = selector._REGISTRY[type(config)]
+    sparse = selector.get_platform_registry()[type(config)]
     if rope:
         assert sparse.prefill_auto_priority == ("flashmla_sparse", "flashmla")
     else:
@@ -520,7 +522,7 @@ def test_att_backend_names_each_family_and_phase():
     )
 
     def chosen(phase, att_config):
-        family = selector._REGISTRY[type(att_config)]
+        family = selector.get_platform_registry()[type(att_config)]
         return args.att_backend.get(f"{family.name}.{phase}", "auto")
 
     assert chosen("prefill", gqa()) == "flashinfer"
@@ -576,7 +578,7 @@ def test_gqa_configs_share_the_family_name():
         gqa(kv_quant="int8_group", kv_quant_group_size=32),
         gqa(kv_quant="fp8_per_tensor"),
     )
-    assert {selector._REGISTRY[type(config)].name for config in configs} == {"gqa"}
+    assert {selector.get_platform_registry()[type(config)].name for config in configs} == {"gqa"}
     selector.validate_backend_overrides({"gqa.prefill": "fa3", "gqa.decode": "triton"})
     intx = configs[1]
     with pytest.raises(ValueError, match="not available"):
@@ -587,6 +589,7 @@ def test_gqa_configs_share_the_family_name():
 
 def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
     from lightllm.server.api_cli import make_argument_parser
+    from lightllm.server.core.objs.start_args_type import StartArgs
 
     parser = make_argument_parser()
     args = parser.parse_args(
@@ -598,7 +601,8 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
             "kda.prefill=flashkda",
         ]
     )
-    assert args.att_backend == {
+    start_args = StartArgs(**vars(args))
+    assert start_args.att_backend == {
         "gqa.prefill": "fa3",
         "gdn.prefill": "flashqla",
         "kda.prefill": "flashkda",
@@ -610,11 +614,74 @@ def test_att_backend_cli_collects_entries_and_rejects_bad_ones():
     assert "--llm_decode_att_backend" not in help_text
     for bad in (
         ["gqa.prefill"],
-        ["gqa.prefill=flashqla"],
         ["gqa.prefill=fa3", "gqa.prefill=triton"],
     ):
         with pytest.raises(SystemExit):
             parser.parse_args(["--att_backend", *bad])
+    invalid_backend = parser.parse_args(["--att_backend", "gqa.prefill=flashqla"])
+    with pytest.raises(ValueError, match="invalid attention backend 'flashqla' for gqa.prefill"):
+        StartArgs(**vars(invalid_backend))
+
+
+def test_platform_registry_mapping_is_decoupled_and_cli_order_independent(monkeypatch):
+    from lightllm.server.api_cli import make_argument_parser
+    from lightllm.server.core.objs.start_args_type import StartArgs
+
+    cuda_registry = selector.get_platform_registry(platform_name="cuda")
+    musa_registry = selector.get_platform_registry(platform_name="musa")
+    ascend_registry = selector.get_platform_registry(platform_name="ascend")
+    assert musa_registry is cuda_registry
+    assert ascend_registry is not cuda_registry
+
+    with pytest.raises(ValueError, match="Unsupported hardware platform"):
+        selector.get_platform_registry(platform_name="missing_hw")
+
+    # 1. 空 Ascend 静态表时，选择与校验均明确拒绝且不影响 CUDA 表
+    with pytest.raises(AssertionError, match="No attention backend registered for GQAAttConfig on platform 'ascend'"):
+        select_backend(gqa(), "prefill", "auto", build_info=build_info(), hardware_platform="ascend")
+    with pytest.raises(
+        ValueError,
+        match="unknown attention backend key 'gqa.prefill'; no attention backends are registered for platform 'ascend'",
+    ):
+        selector.validate_backend_overrides({"gqa.prefill": "fa3"}, platform_name="ascend")
+
+    # 2. 在 Ascend 静态表中登记独立实现，验证解耦选择与 CLI 参数顺序无关
+    class _FakeAscendPrefillBackend(PrefillAttentionBackend):
+        def create_att_metadata(self, infer_state):
+            return None
+
+        def forward(self, infer_state, att_metadata, att_inputs, out, alloc_func=torch.empty):
+            return out
+
+    ascend_family = selector.Family(
+        name="gqa",
+        backend_paths={"prefill": {"ascend_fa": (_FakeAscendPrefillBackend,)}},
+        prefill_auto_priority=("ascend_fa",),
+        decode_auto_priority=(),
+    )
+    monkeypatch.setitem(ascend_registry, GQAAttConfig, ascend_family)
+
+    chosen = select_backend(gqa(), "prefill", "auto", build_info=build_info(), hardware_platform="ascend")
+    assert isinstance(chosen, _FakeAscendPrefillBackend)
+
+    # --att_backend 与 --hardware_platform 无论先后顺序，构造 StartArgs 时均按 ascend 静态表校验
+    parser = make_argument_parser()
+    parsed_a = StartArgs(
+        **vars(parser.parse_args(["--hardware_platform", "ascend", "--att_backend", "gqa.prefill=ascend_fa"]))
+    )
+    parsed_b = StartArgs(
+        **vars(parser.parse_args(["--att_backend", "gqa.prefill=ascend_fa", "--hardware_platform", "ascend"]))
+    )
+    assert parsed_a.att_backend == {"gqa.prefill": "ascend_fa"}
+    assert parsed_b.att_backend == {"gqa.prefill": "ascend_fa"}
+
+    # CUDA 专属实现名在 ascend 平台上无论顺序均在 StartArgs 构造期被拒绝
+    bad_a = parser.parse_args(["--att_backend", "gqa.prefill=fa3", "--hardware_platform", "ascend"])
+    bad_b = parser.parse_args(["--hardware_platform", "ascend", "--att_backend", "gqa.prefill=fa3"])
+    with pytest.raises(ValueError, match="invalid attention backend 'fa3' for gqa.prefill"):
+        StartArgs(**vars(bad_a))
+    with pytest.raises(ValueError, match="invalid attention backend 'fa3' for gqa.prefill"):
+        StartArgs(**vars(bad_b))
 
 
 @pytest.mark.parametrize(
@@ -640,7 +707,7 @@ def test_linear_attention_takes_triton_without_validation_and_follows_the_state_
         dtype=torch.bfloat16,
     )
     args = SimpleNamespace(att_backend={"gdn.prefill": "triton"})
-    family = selector._REGISTRY[type(config)]
+    family = selector.get_platform_registry()[type(config)]
     assert args.att_backend.get(f"{family.name}.prefill", "auto") == "triton"
     assert args.att_backend.get(f"{family.name}.decode", "auto") == "auto"
     validated = record_runtime(monkeypatch, passing=())
@@ -684,7 +751,14 @@ def test_importing_the_selector_does_not_import_optional_operators():
     root = Path(__file__).resolve().parents[3]
     script = """
 import sys
-import lightllm.common.attention.backend.selector
+import lightllm.common.attention.backend.selector as selector
+# 仅导入 selector 或查询非 CUDA 平台表时，不得提前导入 CUDA 登记表
+selector.get_platform_registry(platform_name="ascend")
+assert "lightllm.common.attention.backend.registries.cuda" not in sys.modules
+assert "lightllm.common.attention.backend.backends.gqa.gqa_noquant.fa3_prefill" not in sys.modules
+
+# 按需加载 CUDA 登记表后，直接引用 backend 类但仍不得提前导入可选算子库
+selector.get_platform_registry(platform_name="cuda")
 optional = [
     name
     for name in ("flashinfer", "flash_attn", "flash_mla", "flash_qla", "flash_kda", "sgl_kernel")

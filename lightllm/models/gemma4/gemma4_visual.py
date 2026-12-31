@@ -8,6 +8,7 @@ from PIL import Image
 from safetensors import safe_open
 from transformers import AutoConfig, AutoProcessor
 
+from lightllm.platform import get_device
 from lightllm.server.embed_cache.utils import get_shm_name_data, read_shm
 from lightllm.server.multimodal_params import ImageItem
 from lightllm.utils.log_utils import init_logger
@@ -70,12 +71,11 @@ class Gemma4VisionModel:
         if missing or unexpected:
             raise RuntimeError(f"Gemma-4 embed_vision weight mismatch: missing={missing}, unexpected={unexpected}")
 
-        return self
+        target_device: torch.device = get_device()
+        self.device = target_device
+        self.vision_tower = self.vision_tower.to(device=target_device)
+        self.embed_vision = self.embed_vision.to(device=target_device)
 
-    def cuda(self):
-        self.device = torch.device("cuda")
-        self.vision_tower = self.vision_tower.cuda()
-        self.embed_vision = self.embed_vision.cuda()
         return self
 
     def forward(self, pixel_values, image_position_ids):

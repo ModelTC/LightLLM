@@ -33,7 +33,9 @@ class VerifyInputs:
   - **普通新函数调用**：实参数量 `>= 3` 时，**必须**显式写成 `param_name=value` 形式；实参数量 `< 3` 时不强制命名。
   - **Triton 算子调用**：保持**全量命名**。`kernel[grid](...)` 中的张量、标量、`tl.constexpr` 参数（包括 `TOPK`、`BLOCK` 等）以及 `num_warps` 等启动参数都须写成 `param_name=value`。
   - **避免隐式展开传参**：如非必要，不要用 `*args`、`*activations`、`**kwargs` 把一组参数展开传进去，避免隐藏真实参数列表。
-  - **类型标注**：新写的函数参数必须带类型标注。
+  - **参数与返回值类型标注**：新写的函数与方法（尤其是主框架流程、抽象基类、公共接口与被多处复用的工具函数）的参数和**返回值**都必须带完整类型标注（无返回值显式标注 `-> None`）。
+  - **避免泛滥使用 `Any`**：返回值类型应尽量准确，不要用 `-> Any` 敷衍具有明确结构或方法契约的对象；多硬件/多态抽象接口优先使用具体类型、`Protocol`、`TypedDict` 或 `TypeVar`/`ParamSpec` 泛型表达调用方实际依赖的契约，方便阅读与 IDE 补全跳转。
+  - **主框架链路类型连贯**：当主框架复用流程调用尚未标注返回类型的既有工具函数时，优先在安全范围内为被调复用函数补全返回类型（或在主流程关键接收变量上标明类型），避免类型链在主流程中断裂。
   - **豁免范围**：Python 内置函数（如 `len`、`min`、`isinstance`、`str`）、C/第三方库的 positional-only 参数，以及不涉及歧义的单参惯用方法调用（如 `.append(x)`）豁免命名参数检查。
 
 ```python
@@ -88,10 +90,10 @@ def build_batch(req_ids: list[int]) -> Batch:
 - **适用范围**：模块顶层（除非用户明确要求）。
 - **检查要点**：
   - 不要随意在模块顶层定义全局变量（如模块级可变状态、全局字典/列表/缓存单例）或全局常数（如顶层配置常量、魔法数字别名）。
-  - 配置、阈值、分块大小或状态优先通过参数显式传递，或放在类/配置对象/局部作用域内部定义。
+  - 配置、阈值、分块大小或状态优先通过参数显式传递，或放在类/配置对象/局部作用域内部定义；特别是描述模块行为、数据布局或资源预算的默认常数，应归属到对应的配置类（如 `*Config` / `*AttConfig`）作为带默认值字段并在构造期校验，既避免散落为模块顶层全局常量，也天然保留外部调用方按需传入覆盖的能力。
   - 不要为了复用顺手把局部值抽成模块顶层的全大写常数，也不要自行引入隐藏的模块级可变全局状态。
   - 如确有必要新增模块级全局变量或全局常数，须先得到用户明确同意或指令。
-  - **核查方式与豁免**：审查时须逐文件扫描本次 diff 新增/修改的模块顶层赋值（`Assign`/`AnnAssign`），不要仅靠肉眼跳过；`logger`、`__all__` 及类型别名（如 `TypeAlias`）豁免。
+  - **核查方式与豁免**：审查时须逐文件扫描本次 diff 新增/修改的模块顶层赋值（`Assign`/`AnnAssign`），不要仅靠肉眼跳过；`logger`、`__all__` 及类型定义（如 `TypeAlias`、`TypeVar`、`ParamSpec`）豁免。
   - **自动化处置边界**（允许自动修改时）：
     - **直接自动修改**：仅在本文件、本类或本模块默认参数内使用的阈值、重试次数、默认配置常量，直接内联为参数默认值、局部变量或类属性（同步更新本次 diff 内的测试引用）；
     - **留待用户确认**：确实需要跨对象/跨模块共享的可变进程级全局状态（如全局锁、限频时间戳、缓存单例），或涉及对外公开契约/需与相邻模块既有公开常量对齐的顶层常量。
@@ -99,10 +101,17 @@ def build_batch(req_ids: list[int]) -> Batch:
 ```python
 # 避免：模块顶层新增未要求的全局常数或可变缓存
 _DEFAULT_BLOCK_SIZE = 128
+DEFAULT_STAGED_BYTES = 64 * 1024 * 1024
 _TEMP_CACHE: dict[str, object] = {}
 
 
-# 推荐：在局部作用域或配置/类属性中持有，并显式传参
+# 推荐：归属到对应配置类字段或函数参数默认值，既无全局常量又允许外部传入覆盖
+@dataclass(frozen=True)
+class MyBackendConfig:
+    # 临时缓冲区大小（字节），支持调用方按显存预算覆盖。
+    staged_bytes: int = 64 * 1024 * 1024
+
+
 def process_items(items: list[int], block_size: int = 128) -> None:
     ...
 ```
@@ -575,4 +584,240 @@ with BreakableCudaGraph(mem_pool=self.mempool) as graph:
     graph_input_tensors = [torch.empty_like(e) for e in input_tensors]
     graph_out_tensors = prefill_func(graph_input_tensors, infer_state)
     graph_out_tensors = _map_tensors(value=graph_out_tensors, fn=lambda tensor: tensor.contiguous())
+```
+
+## D-18：类变量仅用于类级永久不可变契约，禁止存放可变状态或将局部单用常量提成类变量
+
+- **来源**：[开发约定 D-18](../../contribute-code/SKILL_ZH.md)（与 `D-04` 互补）
+- **适用范围**：本次改动中新增或修改的类定义及其类属性（不对未改动的老代码执行检查）。
+- **检查要点**：
+  - **定义后永久不变**：类似 `HardwareBackend.platform_name` 这样的类变量，在类定义完成后应当是永久不变的类级元信息或契约常量，不得在运行期对类变量重新赋值或就地修改。
+  - **不把局部单用常量/标志位提成类变量**：类变量仅用于承载类级身份标识、对外契约标记或供子类覆写的模板类属性（如 `platform_name`、`runtime_cls`、`graph_cls`、`ALL_PLATFORMS`）。仅在单个方法内部使用一次的常量、驱动位掩码或标志位（如 `_CUDA_HOST_REGISTER_PORTABLE = 1`、`_CUDA_HOST_REGISTER_MAPPED = 2`），直接内联写在调用代码处并配简短注释即可，不要提升到类变量污染类命名空间。
+  - **禁止以类变量充当变相全局变量**：不要把运行期可变的字典、列表、集合、计数器、缓存或开关挂在类变量上（例如 `class Foo: _cache = {}`）。这类可变类变量本质上与模块级全局变量无异（违反 `D-04` 精神），还会造成跨实例/跨子类状态串扰、多线程竞态与单测污染；所有运行时可变状态都应归属到实例（在 `__init__` 中初始化为 `self._xxx`）。
+  - **推荐用 `ClassVar` 与不可变类型表达意图**：只读类常量建议显式标注 `typing.ClassVar[...]` 并采用不可变类型（`str`、`int`、`float`、`bool`、`tuple`、`frozenset` 等）；若需要跨实例共享进程级注册表或服务状态，优先封装为独立可实例化类再按需持有或通过 `@lru_cache(maxsize=1)` 获取，而非挂在类变量上。
+  - **合理边界与豁免**：`@dataclass`、`NamedTuple`、`TypedDict`、`Enum` 中的字段或枚举成员声明不视为可变类变量（但 `@dataclass` 的可变默认容器仍须使用 `field(default_factory=...)`，禁止共享默认对象）；若确有必要引入运行时可变的类级状态，按 `D-04` 留待用户明确确认。
+
+```python
+# 避免：在类变量上存放运行时可变状态，或将单处使用的标志位/魔数提升为类变量
+class PlatformOpRegistry:
+    _dispatchers: dict[str, object] = {}  # 所有实例与子类共享同一可变字典，等同全局变量
+    active_platform: Optional[str] = None
+
+
+class CudaRuntime:
+    _CUDA_HOST_REGISTER_PORTABLE: ClassVar[int] = 1  # 仅在单个方法使用一次，不要提成类变量
+    _CUDA_HOST_REGISTER_MAPPED: ClassVar[int] = 2
+
+
+# 推荐：类变量仅保留类级契约常量（标注 ClassVar），可变状态放实例属性，局部单用标志直接内联写死并注释
+class HardwareBackend:
+    platform_name: ClassVar[str]
+
+
+class CudaBackend(HardwareBackend):
+    platform_name: ClassVar[str] = "cuda"
+
+
+class CudaRuntime:
+    def register_host_memory(self, address: int, size_bytes: int) -> None:
+        # cudaHostRegister 标志位：1 (PORTABLE) | 2 (MAPPED)
+        torch.cuda.check_error(torch.cuda.cudart().cudaHostRegister(address, size_bytes, 1 | 2))
+
+
+class OpRegistry:
+    def __init__(self) -> None:
+        self._dispatchers: dict[str, OpDispatcher] = {}
+        self._active_platform: Optional[str] = None
+```
+
+## D-19：主框架与复用流程中接收函数调用返回值的关键变量建议显式标注类型（`a: Type = b()`）
+
+- **来源**：[开发约定 D-19](../../contribute-code/SKILL_ZH.md)（配合 `D-02` 使用）
+- **约束级别**：**建议（非强制，但尽量遵循）**——仅审查模式下作为提升可读性的建议，不单独作为阻断合并的硬性条件；**在用户允许自动修改/优化时，只要类型明确且不破坏分层边界，应直接顺手补全**。
+- **适用范围**：本次改动中新增或修改的主框架编排流程、公共接口实现与高频复用代码（不对未改动的老代码执行检查）。
+- **检查要点**：
+  - **调用返回值尽量显式标类型**：当通过函数/方法调用接收返回值，且从右侧调用表达式本身无法一眼看出具体类型时（例如工厂函数、注册表查询、动态加载、跨模块 helper 调用），**建议尽量**写成 `var: Type = call(...)`，让读者在纯文本 diff 审查或快速通读主流程时无需跳转定义即可看清类型流转。
+  - **合理边界（避免无意义噪声）**：右侧本身已直接给出明确类型的简单字面量或直接类构造（如 `registry = PlatformRegistry()`、`count = len(items)`、`flag = False`）无需重复标注；空容器无法推断元素类型时（如 `modules: list[str] = []`）建议标明。
+  - **尊重分层边界**：不得为了给局部变量写类型注解而引入跨层/循环导入（例如 Layer-0 基础设施不得为了标注而导入上层 `lightllm.server` 或 `lightllm.models`）；此类场景应由被调复用函数自身维护返回类型标注。
+
+```python
+# 避免：主流程连续调用多个工厂/注册表函数却不标注接收变量类型，阅读 diff 时必须反复跳转定义
+def get_hardware_backend() -> HardwareBackend:
+    platform_registry = get_platform_registry()
+    op_registry = get_op_registry()
+    spec = platform_registry.get(name=platform_name)
+    backend_cls = spec.load_backend_cls()
+    backend = backend_cls()
+    return backend
+
+
+# 推荐：关键调用返回值显式写成 a: Type = b()，主流程类型脉络一目了然
+def get_hardware_backend() -> HardwareBackend:
+    platform_registry: PlatformRegistry = get_platform_registry()
+    op_registry: OpRegistry = get_op_registry()
+    spec: PlatformSpec = platform_registry.get(name=platform_name)
+    backend_cls: type[HardwareBackend] = spec.load_backend_cls()
+    backend: HardwareBackend = backend_cls()
+    return backend
+```
+
+## D-20：新增或修改的重要及语义不明确函数，补充中文注释（Google 风格参数说明 + 简洁要点）
+
+- **来源**：[开发约定 D-20](../../contribute-code/SKILL_ZH.md)
+- **约束级别**：**缺失注释为建议（按重要性与清晰度自行判断，严格仅限增量）；过时/误导注释为必改**——**所有规则只对本次新添加或修改的函数生效，暂时不对未改动的老代码施加**。
+- **适用范围**：本次改动中新增或修改的函数、方法、`@platform_op` / Triton kernel 包装函数、抽象基类接口与主框架编排入口。
+- **检查要点**：
+  - **按重要性与清晰度分级，够用即止**：结合接口重要程度以及仅看函数名和 `D-02` 类型标注能否直接看懂输入/输出含义来决定注释详略，避免把普通中等函数过度展开成冗长文档：
+    - **直接省略**：一眼自明的简短私有 helper、简单 `@property`，以及完全遵循基类契约、无额外差异的子类覆写（如 `AscendRuntime.empty_cache`；仅在子类有专属差异或限制时说明差异）；
+    - **1~2 行摘要**：一般函数用 1~2 行中文概括职责即可（专有名词、标识符、公式保留英文与反引号），无需展开参数列表；
+    - **完整 docstring**：重要边界接口、多参数算子，或输入/输出、shape、原地语义、副作用、同步/CUDA Graph 约束、自定义数学定义不一眼明了的函数。
+  - **参数输入/输出采用 Google 规范，补充说明采用简洁要点列表**：首行一句话概括核心职责（不要同义复述函数名），随后只补充签名和类型标注表达不了的关键信息：
+    - **参数、返回值与异常（Google 风格，`Args:` 要么整块省、写了就列齐）**：使用 `Args:` / `Returns:`（存在非显而易见的异常契约时补 `Raises:`）清晰说明参数与返回值的业务含义、张量 `shape` / `dtype` / 连续性 / 单位、合法边界、`None` 语义以及原地修改（如 `out is x`）。能用 1~2 行摘要讲清时整块省略 `Args:`/`Returns:`；一旦展开 `Args:`，建议把该函数的参数列齐（直白参数一句话带过即可，避免只列一半显得残缺），且不在 `Args:` 中重复抄写 `D-02` 已有类型标注（除非补充具体 shape/dtype 细节）。
+    - **补充说明（简洁要点列表）**：使用简短的 `- ` 要点列表按需说明跨参数约束与行为——副作用、状态/锁归属、是否触发 GPU-CPU 同步、CUDA Graph 兼容性、回退条件；对于不常见、自定义或融合变体算子（如 `gated_rms_norm`、变体归一化、自定义激活或量化算子），建议在注释中写出对应的**数学描述/公式**（含计算顺序与关键舍入精度语义），让读者和各硬件后端实现者无需通读代码即可对齐语义；涉及复杂索引映射、对齐/padding 或分块逻辑时，可附 3~5 行简短具体示例。
+  - **“设计初衷”按需克制书写**：**仅在重要函数（如顶层入口、核心编排/抽象基类、关键公共算子）或用户明确要求时**写“设计初衷”；普通业务函数与辅助函数不要强行堆砌“设计初衷”。
+  - **区分“缺失”与“过时”，拒绝无信息量灌水**：
+    - 不要复述函数名、重复 `D-02` 已有类型标注或写零信息量条目（避免 `device: 设备编号`、`Returns: 返回结果`）；
+    - 函数体内的行内注释只解释“为什么”（不变量、硬件限制、锁/同步顺序、公式由来），不逐行翻译代码；
+    - Review 时对**缺失注释**仅在重要接口或契约明显不自明时补充/提示，不对普通函数强行刷屏；但修改函数参数、行为、副作用或异常契约导致**已有注释过时或与实现矛盾时，必须同步修正**。
+
+```python
+# 避免：多参数算子缺少关键契约说明，或给简单辅助函数强行堆砌零信息量 Args/Returns 与“设计初衷”
+@platform_op(register_as_all=True)
+def gated_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    eps: float,
+    z: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    group_size: Optional[int] = None,
+    norm_before_gate: bool = True,
+    gate_type: str = "silu",
+    round_before_gate: bool = False,
+) -> torch.Tensor:
+    """执行 gated_rms_norm。"""
+    ...
+
+
+def _normalize_device_id(device: int) -> int:
+    """归一化设备编号。
+
+    Args:
+        device: 设备编号。
+
+    Returns:
+        设备编号。
+
+    设计初衷：
+    - 为了统一设备编号格式...  # 简单私有函数不要强加“设计初衷”或零信息量复述
+    """
+    return device
+
+
+# 推荐：一句话职责 + 简洁要点数学定义 + Google 风格 Args/Returns；无差异子类覆写直接省略重复注释
+@platform_op(register_as_all=True)
+def gated_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    eps: float,
+    z: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    group_size: Optional[int] = None,
+    norm_before_gate: bool = True,
+    gate_type: str = "silu",
+    round_before_gate: bool = False,
+) -> torch.Tensor:
+    """执行带门控与可选分组的 RMSNorm。
+
+    数学定义（按组大小 ``G = group_size or N`` 在 FP32 下计算
+    ``RMSNorm_G(u) = u / sqrt(mean(u^2) + eps)``，门控 ``g = silu(z)`` 或 ``sigmoid(z)``）：
+    - ``norm_before_gate=True``：``y = (RMSNorm_G(x) * weight + bias) * g``；
+    - ``norm_before_gate=False``：``y = RMSNorm_G(x * g) * weight + bias``；
+    - ``round_before_gate=True``：在乘 ``weight`` 前（以及 ``norm_before_gate=True`` 时乘 ``g`` 前）
+      按 ``x.dtype`` 舍入以对齐 Triton 实现。
+
+    Args:
+        x: 输入张量，末维为 ``N``（支持 2D/3D 与非连续切片）。
+        weight: 缩放权重，形状 ``(N,)``。
+        bias: 可选偏置，非 ``None`` 时形状为 ``(N,)``。
+        eps: 方差数值稳定项。
+        z: 门控张量，与 ``x`` 元素总数一致且末维为 ``N``（支持 2D/3D 与非连续切片）。
+        out: 可选输出缓冲区，形状须与 ``x`` 一致（支持原地 ``out is x``）；
+            非 ``None`` 时写入并返回 ``out``（输出 dtype 取 ``out.dtype``）。
+        group_size: 分组归一化大小，须整除 ``N``；为 ``None`` 时按整维 ``N`` 归一化。
+        norm_before_gate: ``True`` 表示先归一化再乘门控，``False`` 表示先乘门控再归一化。
+        gate_type: 门控激活类型，仅支持 ``"silu"`` 或 ``"sigmoid"``。
+        round_before_gate: 是否按 ``x.dtype`` 执行中间舍入（对齐 Qwen4 Triton 语义）。
+
+    Returns:
+        与 ``x`` 同形状的归一化结果张量；若传入 ``out`` 则直接返回 ``out``，空张量直接返回空输出。
+    """
+    ...
+
+
+class AscendRuntime(HardwareBackendRuntime):
+    # 与基类契约完全一致的简单覆写直接省略重复 docstring
+    def empty_cache(self) -> None:
+        torch.npu.empty_cache()
+```
+
+## D-21：多选一策略禁止以单一具体方案命名布尔开关，须使用表达维度的可扩展模式参数
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的函数参数、局部变量以及 `@triton.jit` kernel 编译期开关的命名与类型设计。
+- **检查要点**：
+  - **区分“二元开关”与“多选一维度”**：布尔变量只应用于天然只有真/假语义的开关；当变量或参数实际表达的是“在多种实现/量化/算法方案中择一”时，**禁止**拿某一种具体方案名做成 `bool`（如 `nvfp4 = False`、`use_v2 = False`），应改为表达**抽象维度本身**的模式/枚举参数（如 `quant_mode`、`layout_mode`、`QUANT_MODE: tl.constexpr`），取值为语义自解释的字面量或枚举（如 `"none"` / `"fp8"` / `"nvfp4"`）。
+  - **原因**：以单一具体方案名作布尔值时，`False` 的真实含义是不透明的（可能是旧默认方案，也可能根本不适用该处理，极易误导读者），且一旦接入第三种方案就必须破坏接口签名；按维度命名模式参数能让每条路径语义清晰、自然可扩展。
+  - **合理边界**：本身就是天然二元语义的开关（如 `causal: bool`、`is_prefill: bool`、`has_sinks: bool`、`write: bool`）仍应保持 `bool`，不要过度包装成字符串。
+
+```python
+# 避免：用单一具体方案名作布尔开关，False 含义模糊（是默认方案还是不量化？）且不可扩展
+nvfp4 = False
+if need_quant:
+    nvfp4 = ...
+_pack_kernel[(n,)](..., NVFP4=nvfp4)
+
+
+# 推荐：按抽象维度命名模式参数，所有取值语义自解释且易于扩展新方案
+quant_mode = "none"
+if need_quant:
+    quant_mode = "nvfp4" if isinstance(state, NVFP4State) else "fp8"
+_pack_kernel[(n,)](..., QUANT_MODE=quant_mode)
+```
+
+## D-22：函数/方法声明中尽量避免使用裸 `*` 强制关键字参数分隔符
+
+- **来源**：Review 自定义规范
+- **适用范围**：本次改动中新增或修改的函数与方法声明（未改动的老函数签名保持不动）。
+- **检查要点**：
+  - **尽量不写裸 `*,`**：不要在参数列表中插入单独的 `*` 分隔符（例如 `def fn(a, b=0, *, c, d=1):` 或 `def fn(*, a, b):`）来强制关键字传参，或把必填参数硬塞在带默认值的可选参数后面；这种写法视觉割裂、可读性差且不美观。
+  - **必填参数前置，靠 `D-02` 约定具名调用**：按自然顺序将必填参数放在带默认值的可选参数之前；仓库已通过 `D-02` 约束调用方显式使用 `param=value` 具名传参，无需靠语法层的裸 `*,` 做隔离。
+  - **合理边界（不误报）**：
+    - 紧跟在真实可变位置参数 `*args` 之后的关键字参数（如 `def wrapper(*args, flag: bool = False):`）属于 Python 语法必然，不属于裸 `*` 分隔符；
+    - 子类覆写或回调接口为匹配未改动父类、标准库或第三方库既有 `*,` 签名而保留的写法予以豁免；
+    - 不得在未同步检查调用方的情况下重排既有公开或跨模块接口的参数顺序；自动化修改模式下，调整对外或既有公共签名须留给用户确认。
+
+```python
+# 避免：在参数列表中插入裸 `*,`（尤其是把必填参数放到默认参数之后）
+def create_gdn_state(
+    config: ConvSSMStateConfig,
+    request_capacity: int,
+    mtp_step: int = 0,
+    *,
+    device: str | torch.device,
+    ssm_state_mode: str = "native",
+) -> GDNState:
+    ...
+
+
+# 推荐：将必填参数放在可选默认参数之前，调用处遵循 D-02 具名传参
+def create_gdn_state(
+    config: ConvSSMStateConfig,
+    request_capacity: int,
+    device: str | torch.device,
+    mtp_step: int = 0,
+    ssm_state_mode: str = "native",
+) -> GDNState:
+    ...
 ```

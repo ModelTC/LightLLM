@@ -4,6 +4,7 @@ from typing import List, Optional
 
 import torch
 
+from lightllm.platform import DeviceEvent, HardwareBackendRuntime, get_runtime
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 
 
@@ -57,27 +58,28 @@ class ModelInput:
 
     def to_cuda(self):
         self.check_input()
+        runtime: HardwareBackendRuntime = get_runtime()
 
         # Prefill 和 decode 都必须提供的公共张量。
-        self.b_req_idx = self.b_req_idx.cuda(non_blocking=True)
-        self.b_seq_len = self.b_seq_len.cuda(non_blocking=True)
-        self.b_mtp_index = self.b_mtp_index.cuda(non_blocking=True)
+        self.b_req_idx = runtime.to_device(tensor=self.b_req_idx, non_blocking=True)
+        self.b_seq_len = runtime.to_device(tensor=self.b_seq_len, non_blocking=True)
+        self.b_mtp_index = runtime.to_device(tensor=self.b_mtp_index, non_blocking=True)
 
         if self.is_prefill:
             # Prefill 必须提供的张量。
-            self.input_ids = self.input_ids.cuda(non_blocking=True)
-            self.b_ready_cache_len = self.b_ready_cache_len.cuda(non_blocking=True)
-            self.b_prefill_start_loc = self.b_prefill_start_loc.cuda(non_blocking=True)
-            self.b_is_decode_req = self.b_is_decode_req.cuda(non_blocking=True)
+            self.input_ids = runtime.to_device(tensor=self.input_ids, non_blocking=True)
+            self.b_ready_cache_len = runtime.to_device(tensor=self.b_ready_cache_len, non_blocking=True)
+            self.b_prefill_start_loc = runtime.to_device(tensor=self.b_prefill_start_loc, non_blocking=True)
+            self.b_is_decode_req = runtime.to_device(tensor=self.b_is_decode_req, non_blocking=True)
         else:
             # Decode 必须提供的张量。
-            self.b_position_delta = self.b_position_delta.cuda(non_blocking=True)
-            self.b_shared_seq_len = self.b_shared_seq_len.cuda(non_blocking=True)
-            self.b_shared_radix_node_id = self.b_shared_radix_node_id.cuda(non_blocking=True)
+            self.b_position_delta = runtime.to_device(tensor=self.b_position_delta, non_blocking=True)
+            self.b_shared_seq_len = runtime.to_device(tensor=self.b_shared_seq_len, non_blocking=True)
+            self.b_shared_radix_node_id = runtime.to_device(tensor=self.b_shared_radix_node_id, non_blocking=True)
 
             # Decode 可以显式提供 input_ids；未提供时会在模型内部按请求索引收集。
             if self.input_ids is not None:
-                self.input_ids = self.input_ids.cuda(non_blocking=True)
+                self.input_ids = runtime.to_device(tensor=self.input_ids, non_blocking=True)
 
     def __post_init__(self):
         self.check_input()
@@ -193,7 +195,7 @@ class ModelOutput:
     # of the mutable collector used while the forward is still running.
     mtp_collector: Optional[ModelMtpOutputCollector] = None
     # 用于判断 mem_indexes 是否成功写入 req manager 中的事件对象。
-    prefill_mem_indexes_ready_event: torch.Event = None
+    prefill_mem_indexes_ready_event: Optional[DeviceEvent] = None
 
     # prompt_logics 用于在开启 return_all_prompt_logics 模式（如 enable_prompt_logprobs）时，
     # 保存整个 prefill 阶段每一个 token 位置对应的 logits（而非仅最后一个位置的 logits）。

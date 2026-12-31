@@ -54,7 +54,7 @@ def test_empty_batch_and_fallback_do_not_create_release_pool(monkeypatch):
     copier = cuda_wrapper.PinnedH2DBatchCopier
     monkeypatch.setattr(copier, "_release_pool", None)
     monkeypatch.setattr(copier, "_native_batch_available", False)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=0))
 
     def unexpected_pool(*args, **kwargs):
         pytest.fail("Empty batches and copy_ fallback must not create the source release pool")

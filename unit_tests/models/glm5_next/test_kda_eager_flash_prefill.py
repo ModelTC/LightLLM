@@ -100,7 +100,9 @@ def _prefill(layer, requested, hidden, layer_weight, conv0, ssm0, *, graph=False
     from lightllm.common.basemodel.infer_struct import InferStateInfo
     from unit_tests.models.glm5_next.kda_test_utils import prepare_prefill_infer
 
-    state = create_kda_state(ConvSSMStateConfig((LAYER,), H, H, D, D, 3, torch.bfloat16, torch.bfloat16), 4)
+    state = create_kda_state(
+        ConvSSMStateConfig((LAYER,), H, H, D, D, 3, torch.bfloat16, torch.bfloat16), 4, device="cuda"
+    )
     conv, ssm = state.get_layer_view(logical_layer_id=LAYER)
     conv.copy_(conv0)
     ssm.copy_(ssm0)

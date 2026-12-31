@@ -80,6 +80,7 @@ def make_mems(monkeypatch, request):
                     )
                 ),
                 page_size=args.page_size,
+                device="cuda",
             )
             full.allocate_storage(32)
             main, draft = create_full_attention_roles(full, config.all_layer_num)

@@ -12,6 +12,7 @@ from transformers.image_processing_utils_fast import (
     reorder_images,
 )
 from torchvision.transforms import InterpolationMode
+from lightllm.platform import get_device, get_runtime, to_device
 
 from transformers.image_utils import (
     OPENAI_CLIP_MEAN,
@@ -177,19 +178,24 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
     @torch.inference_mode()
     def preprocess(self, image) -> Tuple[torch.Tensor, torch.Tensor]:
         try:
-            return self._preprocess_bydevice(image, device="cuda")
+            return self._preprocess_bydevice(image, device=get_device())
         except Exception as e:
-            logger.warning(f"Exception during image preprocessing on CUDA: {str(e)}")
-            torch.cuda.current_stream().synchronize()
-            return self._preprocess_bydevice(image, device="cpu")
+            logger.warning(f"Exception during image preprocessing on device: {str(e)}")
+            get_runtime().current_stream().synchronize()
 
-    def _preprocess_bydevice(self, image, device="cuda") -> Tuple[torch.Tensor, torch.Tensor]:
+        # 退出 except 后再回退，避免异常栈持有设备上的中间张量。
+        pixel_values, image_grid_thw = self._preprocess_bydevice(image, device="cpu")
+        # 确保回退结果能和正常路径的像素张量直接拼接。
+        return to_device(tensor=pixel_values, non_blocking=True), image_grid_thw
+
+    def _preprocess_bydevice(self, image, device=None) -> Tuple[torch.Tensor, torch.Tensor]:
+        target_device: torch.device = get_device(device=device)
         if image.mode != "RGB":
             image = image.convert("RGB")
         image_arr = np.asarray(image, dtype=np.uint8)
         # Copy to ensure writable array (avoids PyTorch warning for read-only NumPy arrays)
         image_data = (
-            torch.from_numpy(image_arr.copy()).permute(2, 0, 1).contiguous().to(device=device, non_blocking=True)
+            torch.from_numpy(image_arr.copy()).permute(2, 0, 1).contiguous().to(device=target_device, non_blocking=True)
         )
 
         grouped_images, grouped_images_index = group_images_by_shape(
@@ -226,7 +232,8 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
         processed_grids = {}
 
         for shape, stacked_images in grouped_images.items():
-            stacked_images = stacked_images.to("cuda", non_blocking=True)
+            # CPU 回退只负责缩放，归一化和分块仍在当前加速设备上执行。
+            stacked_images = to_device(tensor=stacked_images, non_blocking=True)
 
             resized_height, resized_width = stacked_images.shape[-2:]
 

@@ -257,7 +257,7 @@ def test_replay_state_selects_the_state_kind(monkeypatch, replay, prefill, decod
 
 def test_linear_layers_read_their_family_backend():
     args = SimpleNamespace(att_backend={"gdn.prefill": "triton", "gdn.decode": "triton"})
-    family = selector._REGISTRY[type(gdn_config())]
+    family = selector.get_platform_registry()[type(gdn_config())]
     for phase in ("prefill", "decode"):
         assert args.att_backend.get(f"{family.name}.{phase}", "auto") == "triton"
     args.att_backend = {}
