@@ -42,11 +42,13 @@ from ..backends.kda.native.triton_prefill import KDAPrefillBackend
 from ..backends.kda.replay.flashkda_prefill import ReplayFlashKDAPrefillBackend
 from ..backends.kda.replay.triton_decode import ReplayKDADecodeBackend
 from ..backends.kda.replay.triton_prefill import ReplayKDAPrefillBackend
-from ..backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig
+from ..backends.mla import MLADecodeAttConfig, MLAPrefillAttConfig, NVFP4MLAAttConfig
 from ..backends.mla.fa3_decode import FA3MLADecodeBackend
 from ..backends.mla.fa3_prefill import FA3MLAPrefillBackend
 from ..backends.mla.flashinfer_decode import FlashInferMLADecodeBackend
 from ..backends.mla.flashinfer_prefill import FlashInferMLAPrefillBackend
+from ..backends.mla.nvfp4_triton_decode import NVFP4MLADecodeBackend
+from ..backends.mla.nvfp4_triton_prefill import NVFP4MLAPrefillBackend
 from ..backends.mla.triton_decode import TritonMLADecodeBackend
 from ..backends.mla.triton_prefill import TritonMLAPrefillBackend
 from ..backends.qsa.qsa_fp8_per_head import FP8PerHeadQSAAttConfig
@@ -142,6 +144,15 @@ REGISTRY: dict[type, Family] = {
         },
         prefill_auto_priority=("fa3", "flashinfer", "triton"),
         decode_auto_priority=(),
+    ),
+    NVFP4MLAAttConfig: Family(
+        "mla",
+        {
+            "prefill": {"triton": (NVFP4MLAPrefillBackend,)},
+            "decode": {"triton": (NVFP4MLADecodeBackend,)},
+        },
+        prefill_auto_priority=("triton",),
+        decode_auto_priority=("triton",),
     ),
     MLADecodeAttConfig: Family(
         "mla",

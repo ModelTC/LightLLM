@@ -17,6 +17,7 @@ from lightllm.common.attention.state.full_att import (
     GroupQuantizedFullAttentionState,
     StaticFP8FullAttentionState,
     MLAFullAttentionState,
+    NVFP4MLAState,
     PackedMLAFullAttentionState,
     PackedMLALogicalConfig,
     create_gqa_state,
@@ -229,6 +230,7 @@ def test_create_rejects_encoding_from_another_logical_family():
         GroupQuantizedFullAttentionState,
         StaticFP8FullAttentionState,
         MLAFullAttentionState,
+        NVFP4MLAState,
         PackedMLAFullAttentionState,
     ],
 )

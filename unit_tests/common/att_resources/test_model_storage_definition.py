@@ -57,12 +57,12 @@ def args(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 @pytest.mark.parametrize("model", [Deepseek2TpPartModel, Deepseek3_2TpPartModel])
-@pytest.mark.parametrize("kv_type", ["None", "fp8kv_dsa", "int8kv", "int4kv", "fp8kv_sph", "fp8kv_spt"])
+@pytest.mark.parametrize("kv_type", ["None", "fp8kv_dsa", "int8kv", "int4kv", "fp8kv_sph", "fp8kv_spt", "nvfp4kv"])
 def test_deepseek_mla_kv_type_is_resolved_before_allocation(model, kv_type):
     args = StartArgs(llm_kv_type=kv_type, page_size=1, data_type="bfloat16")
     config = dict(num_attention_heads=64, num_hidden_layers=1, hidden_size=8192, kv_lora_rank=512, qk_rope_head_dim=64)
     allowed = (
-        {"None": "mla_bf16"}
+        {"None": "mla_bf16", "nvfp4kv": "mla_nvfp4_block16_rope_bf16"}
         if model is Deepseek2TpPartModel
         else {"None": "mla_packed_bf16", "fp8kv_dsa": "mla_packed_fp8_group128"}
     )

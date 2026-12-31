@@ -224,8 +224,11 @@ class BackendSelector:
             reasons.extend(failures)
             if backend is None:
                 continue
-            # triton 即使机器检查没过也留着，作为最后的退路。它在候选里会先按候选检查一次。
-            if name == "triton":
+            # 未定义机器检查的 triton 留作最后退路；自定义了机器检查且未通过的 triton（如 SM89+ NVFP4）不可退回。
+            if (
+                name == "triton"
+                and type(backend).check_runtime_available.__func__ is AttentionBackend.check_runtime_available.__func__
+            ):
                 triton_fallback = backend
             if runtime_is_available(
                 backend_cls=type(backend),
