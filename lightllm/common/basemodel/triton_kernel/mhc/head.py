@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from lightllm.common.triton_utils.autotuner import autotune
-from .configs import head_configs, head_key
+from .configs import head_configs, head_key, sync_mhc_async_proj
 
 
 @triton.jit
@@ -78,6 +78,7 @@ def hc_head(
     fn: fp32 [S, S * H], scale: fp32 [1], base: fp32 [S]. Unlike
     hc_contract's mean reduction, gates depend on the RMS-normalized residual.
     """
+    sync_mhc_async_proj(x.device, disarm=True)
     assert streams == 4, "the fused mHC head is specialized for four streams"
     tokens, flattened_hidden = x.shape
     hidden = flattened_hidden // streams

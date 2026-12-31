@@ -890,6 +890,16 @@ DeepSeek Redundant Expert Parameters
 
     Whether to update redundant experts for deepseekv3 models through online expert usage counters.
 
+DeepSeek-V4 Environment Variables
+---------------------------------
+
+* ``LIGHTLLM_MHC_ASYNC_PROJ``: Enables side-stream asynchronous projection overlap inside Decode CUDA Graph capture
+  for DeepSeek-V4.1 shifted mHC paths (following ``envs_utils.enable_env_vars``: set to ``ON``, ``TRUE``, or ``1``
+  to enable; disabled by default; requires a service restart). When enabled for ``32 <= tokens <= 256`` and
+  ``hidden >= 4096`` (automatically disabled inside Prefill breakable graphs and microbatch overlap), the main
+  stream fuses ``hc_post + pre-mix + RMSNorm`` and launches the next sublayer while DeepGEMM projection and
+  Sinkhorn weights overlap on a side stream (~``0.30–0.38 ms/round`` saved on 8×H100 Decode).
+
 Monitoring and Logging Parameters
 ---------------------------------
 
