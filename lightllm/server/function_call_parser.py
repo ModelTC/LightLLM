@@ -13,6 +13,7 @@
 
 import ast
 import json
+import math
 import os
 import orjson
 import logging
@@ -378,6 +379,10 @@ class BaseFormatDetector(ABC):
         except Exception as e:
             logger.error(f"Error in parse_streaming_increment: {e}")
             return StreamingParseResult()
+
+    def flush(self, tools: List[Tool], allow_unclosed: bool = True) -> StreamingParseResult:
+        """流结束时刷出解析器残留状态，默认无操作。"""
+        return StreamingParseResult()
 
 
 class Qwen25Detector(BaseFormatDetector):
@@ -2007,6 +2012,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
         self.bot_token = f"<{self.dsml_token}calls>"
         self.eot_token = f"</{self.dsml_token}calls>"
         self.current_tool_id = 0
+        self._pending_unclosed_calls: List[Tuple[int, str]] = []
 
     def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
         # Buffer each invoke until its arguments can be emitted as complete JSON.
@@ -2048,6 +2054,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
 
             if block_end != -1:
                 if self.current_tool_name_sent:
+                    self._pending_unclosed_calls.append((self.current_tool_id, self._buffer[:block_end]))
                     self.current_tool_id += 1
                 self.current_tool_name_sent = False
                 self._in_function_calls = False
@@ -2062,6 +2069,64 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
             break
 
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+
+    def flush(self, tools: List[Tool], allow_unclosed: bool = True) -> StreamingParseResult:
+        """流结束时收尾未闭合的 V4.1 工具调用，并按需刷出非 DSML 残留正文。"""
+        buf, in_calls, name_sent = self._buffer, self._in_function_calls, self.current_tool_name_sent
+        pending = self._pending_unclosed_calls
+        self._buffer = ""
+        self._in_function_calls = self.current_tool_name_sent = False
+        self._pending_unclosed_calls = []
+
+        calls: List[ToolCallItem] = []
+        if allow_unclosed:
+            if name_sent:
+                pending.append((self.current_tool_id, buf))
+                self.current_tool_id += 1
+            for tool_index, body in pending:
+                args_json: str = self._dsml_params_to_json(self.param_regex.findall(body))
+                calls.append(ToolCallItem(tool_index=tool_index, name=None, parameters=args_json))
+
+        normal_text = ""
+        if not name_sent and not in_calls and buf:
+            marker = self.dsml_token.strip()
+            normal_text = buf.split(f"</{marker}", 1)[0].split(f"<{marker}", 1)[0].split(marker, 1)[0]
+            for token in (self.bot_token, self.invoke_start_prefix, self.eot_token):
+                partial = self._ends_with_partial_token(normal_text, token)
+                if partial >= 2 and "｜" in normal_text[-partial:]:
+                    normal_text = normal_text[:-partial]
+                    break
+        return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+    def _dsml_params_to_json(self, params: List[tuple]) -> str:
+        """以严格有限数值与 UTF-8 安全格式序列化 DSML 参数。"""
+
+        def parse_finite_float(token: str) -> float:
+            parsed = float(token)
+            if not math.isfinite(parsed):
+                raise ValueError(f"Non-finite JSON float: {token}")
+            return parsed
+
+        args: Dict[str, Any] = {}
+        for name, is_str, value in params:
+            if is_str == "true":
+                args[name] = value
+                continue
+            try:
+                args[name] = json.loads(s=value, parse_float=parse_finite_float, parse_constant=parse_finite_float)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                args[name] = value
+
+        try:
+            dumped = json.dumps(obj=args, ensure_ascii=False, allow_nan=False)
+        except RecursionError:
+            args = {name: value for name, _, value in params}
+            dumped = json.dumps(obj=args, ensure_ascii=False, allow_nan=False)
+        try:
+            dumped.encode("utf-8")
+        except UnicodeEncodeError:
+            return json.dumps(obj=args, ensure_ascii=True, allow_nan=False)
+        return dumped
 
 
 class FunctionCallParser:
@@ -2157,6 +2222,13 @@ class FunctionCallParser:
             final_normal_text = sp_result.normal_text
 
         return final_normal_text, final_calls
+
+    def flush(self, allow_unclosed: bool = True) -> Tuple[str, list[ToolCallItem]]:
+        """流结束时刷出底层 detector 的剩余文本与待补全工具调用。"""
+        if not self.tools:
+            return "", []
+        sp_result: StreamingParseResult = self.detector.flush(tools=self.tools, allow_unclosed=allow_unclosed)
+        return sp_result.normal_text, list(sp_result.calls)
 
 
 # --- Qwen3-Coder 参数里 null 文本是否保留 ---
