@@ -182,7 +182,11 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
         except Exception as e:
             logger.warning(f"Exception during image preprocessing on device: {str(e)}")
             get_runtime().current_stream().synchronize()
-            return self._preprocess_bydevice(image, device="cpu")
+
+        # 退出 except 后再回退，避免异常栈持有设备上的中间张量。
+        pixel_values, image_grid_thw = self._preprocess_bydevice(image, device="cpu")
+        # 确保回退结果能和正常路径的像素张量直接拼接。
+        return to_device(tensor=pixel_values, non_blocking=True), image_grid_thw
 
     def _preprocess_bydevice(self, image, device=None) -> Tuple[torch.Tensor, torch.Tensor]:
         target_device: torch.device = get_device(device=device)
@@ -228,7 +232,8 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
         processed_grids = {}
 
         for shape, stacked_images in grouped_images.items():
-            stacked_images = stacked_images.to(device=target_device, non_blocking=True)
+            # CPU 回退只负责缩放，归一化和分块仍在当前加速设备上执行。
+            stacked_images = to_device(tensor=stacked_images, non_blocking=True)
 
             resized_height, resized_width = stacked_images.shape[-2:]
 
