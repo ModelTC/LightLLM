@@ -532,8 +532,9 @@ def _make_decode_model_input(
     radix_base: int = 2 ** 44,
     req_dtype: torch.dtype = torch.int32,
     radix_dtype: torch.dtype = torch.int64,
+    offset: int = 0,
 ) -> ModelInput:
-    idx = torch.arange(batch_size, device=device, dtype=torch.int32)
+    idx = torch.arange(batch_size + offset, device=device, dtype=torch.int32)[offset : offset + batch_size]
     hiddens = None
     if with_draft_hidden:
         hiddens = torch.arange(batch_size * 8, device=device, dtype=torch.bfloat16).reshape(batch_size, 8)
@@ -542,13 +543,17 @@ def _make_decode_model_input(
         total_token_num=batch_size * 64,
         max_q_seq_len=1,
         max_kv_seq_len=64 if batch_size > 0 else 0,
-        input_ids=idx.to(torch.int64) + 5,
+        input_ids=(torch.arange(batch_size + offset, device=device, dtype=torch.int64) + 5)[
+            offset : offset + batch_size
+        ],
         b_req_idx=idx.to(req_dtype) + 3,
         b_mtp_index=idx % 3,
         b_seq_len=idx + 4,
         b_position_delta=-idx,
         b_shared_seq_len=idx + 1,
-        b_shared_radix_node_id=idx.to(radix_dtype) + radix_base,
+        b_shared_radix_node_id=(torch.arange(batch_size + offset, device=device, dtype=radix_dtype) + radix_base)[
+            offset : offset + batch_size
+        ],
         is_prefill=False,
         multimodal_params=[{"images": [], "audios": []} for _ in range(batch_size)],
         mtp_draft_input_hiddens=hiddens,
@@ -628,7 +633,7 @@ def test_padded_decode_fused_matches_reference(old_batch: int, new_batch: int, w
         assert actual is model_input
 
 
-def test_padded_decode_int64_req_id_and_radix_id():
+def test_padded_decode_int64_req_id_and_radix_id(monkeypatch):
     from types import SimpleNamespace
     from lightllm.common.basemodel.basemodel import TpPartBaseModel
 
@@ -640,9 +645,12 @@ def test_padded_decode_int64_req_id_and_radix_id():
         req_dtype=torch.int64,
         radix_dtype=torch.int64,
     )
+    fused_launches = _track_fused_pad_launches(monkeypatch)
     expected = _reference_padded_decode_model_input(model_input, 20, hold_req_id)
     actual = TpPartBaseModel._create_padded_decode_model_input(model, model_input, 20)
+    assert fused_launches[0] == 1
     _assert_model_input_equal(actual, expected)
+    assert torch.equal(actual.b_req_idx[13:], torch.full((7,), hold_req_id, dtype=torch.int64, device="cuda"))
 
 
 def test_padded_decode_noncontiguous_and_dtype_fallback(monkeypatch):
@@ -776,33 +784,11 @@ def test_padded_decode_non_current_cuda_device_fuses_and_restores(offset: int, m
     fused_launches = _track_fused_pad_launches(monkeypatch)
 
     with torch.cuda.device(0):
-        idx = torch.arange(old_batch + offset + 1, device="cuda:1", dtype=torch.int32)[offset : offset + old_batch]
-        model_input = ModelInput(
+        model_input = _make_decode_model_input(
             batch_size=old_batch,
-            total_token_num=old_batch * 64,
-            max_q_seq_len=1,
-            max_kv_seq_len=64,
-            input_ids=(torch.arange(old_batch + offset + 1, device="cuda:1", dtype=torch.int64) + 5)[
-                offset : offset + old_batch
-            ],
-            b_req_idx=idx,
-            b_mtp_index=(torch.arange(old_batch + offset + 1, device="cuda:1", dtype=torch.int32) % 3)[
-                offset : offset + old_batch
-            ],
-            b_seq_len=(torch.arange(old_batch + offset + 1, device="cuda:1", dtype=torch.int32) + 4)[
-                offset : offset + old_batch
-            ],
-            b_position_delta=(-torch.arange(old_batch + offset + 1, device="cuda:1", dtype=torch.int32))[
-                offset : offset + old_batch
-            ],
-            b_shared_seq_len=(torch.arange(old_batch + offset + 1, device="cuda:1", dtype=torch.int32) + 1)[
-                offset : offset + old_batch
-            ],
-            b_shared_radix_node_id=(
-                torch.arange(old_batch + offset + 1, device="cuda:1", dtype=torch.int64) + (1 << 44)
-            )[offset : offset + old_batch],
-            is_prefill=False,
-            multimodal_params=[{"images": [], "audios": []} for _ in range(old_batch)],
+            device="cuda:1",
+            radix_base=(1 << 44),
+            offset=offset,
         )
         assert torch.cuda.current_device() == 0
         expected = _reference_padded_decode_model_input(model_input, new_batch, hold_req_id)
@@ -908,6 +894,144 @@ def test_pad_decode_model_input_meta_empty_zero_batch():
     for t in out:
         assert t.shape == (0,)
         assert t.is_cuda
+
+
+@pytest.mark.parametrize(
+    argnames="req_dtype,hold_req_id",
+    argvalues=[
+        (torch.int32, 1 << 31),
+        (torch.int32, -(1 << 31) - 1),
+        (torch.int32, (1 << 33) + 17),
+        (torch.int64, (1 << 53) + 1),
+        (torch.int64, -(1 << 53) - 1),
+        (torch.int64, (1 << 63) - 1),
+    ],
+)
+def test_padded_decode_hold_req_id_out_of_range_fallback(req_dtype: torch.dtype, hold_req_id: int, monkeypatch):
+    from types import SimpleNamespace
+    from lightllm.common.basemodel.basemodel import TpPartBaseModel
+
+    model = SimpleNamespace(req_manager=SimpleNamespace(HOLD_REQUEST_ID=hold_req_id))
+    model_input = _make_decode_model_input(batch_size=8, req_dtype=req_dtype)
+    fused_launches = _track_fused_pad_launches(monkeypatch)
+
+    assert (
+        dynamic_mtp_utils.pad_decode_model_input_meta(
+            input_ids=model_input.input_ids,
+            b_req_idx=model_input.b_req_idx,
+            b_mtp_index=model_input.b_mtp_index,
+            b_seq_len=model_input.b_seq_len,
+            b_position_delta=model_input.b_position_delta,
+            b_shared_seq_len=model_input.b_shared_seq_len,
+            b_shared_radix_node_id=model_input.b_shared_radix_node_id,
+            old_batch_size=8,
+            new_batch_size=12,
+            hold_req_id=hold_req_id,
+        )
+        is None
+    )
+
+    try:
+        expected = _reference_padded_decode_model_input(model_input, 12, hold_req_id)
+    except Exception as exp_exc:
+        with pytest.raises(type(exp_exc)):
+            TpPartBaseModel._create_padded_decode_model_input(model, model_input, 12)
+    else:
+        actual = TpPartBaseModel._create_padded_decode_model_input(model, model_input, 12)
+        _assert_model_input_equal(actual, expected)
+    assert fused_launches[0] == 0
+
+
+def test_padded_decode_neg_view_fallback(monkeypatch):
+    import copy
+    from types import SimpleNamespace
+    from lightllm.common.basemodel.basemodel import TpPartBaseModel
+
+    hold_req_id = 64
+    model = SimpleNamespace(req_manager=SimpleNamespace(HOLD_REQUEST_ID=hold_req_id))
+    base_input = _make_decode_model_input(batch_size=12)
+    fused_launches = _track_fused_pad_launches(monkeypatch)
+
+    for key in (
+        "input_ids",
+        "b_req_idx",
+        "b_mtp_index",
+        "b_seq_len",
+        "b_position_delta",
+        "b_shared_seq_len",
+        "b_shared_radix_node_id",
+    ):
+        neg_input = copy.copy(base_input)
+        neg_tensor = torch._neg_view(getattr(neg_input, key))
+        assert neg_tensor.is_neg()
+        assert neg_tensor.is_contiguous()
+        setattr(neg_input, key, neg_tensor)
+        expected = _reference_padded_decode_model_input(neg_input, 16, hold_req_id)
+        actual = TpPartBaseModel._create_padded_decode_model_input(model, neg_input, 16)
+        _assert_model_input_equal(actual, expected)
+    assert fused_launches[0] == 0
+
+
+@pytest.mark.parametrize("new_batch_size", [1 << 31, (1 << 31) + 1])
+def test_pad_decode_model_input_meta_rejects_oversized_new_batch(new_batch_size: int, monkeypatch):
+    model_input = _make_decode_model_input(batch_size=8)
+    fused_launches = _track_fused_pad_launches(monkeypatch)
+
+    out = dynamic_mtp_utils.pad_decode_model_input_meta(
+        input_ids=model_input.input_ids,
+        b_req_idx=model_input.b_req_idx,
+        b_mtp_index=model_input.b_mtp_index,
+        b_seq_len=model_input.b_seq_len,
+        b_position_delta=model_input.b_position_delta,
+        b_shared_seq_len=model_input.b_shared_seq_len,
+        b_shared_radix_node_id=model_input.b_shared_radix_node_id,
+        old_batch_size=8,
+        new_batch_size=new_batch_size,
+        hold_req_id=88,
+    )
+    assert out is None
+    assert fused_launches[0] == 0
+
+
+def test_warmup_pad_decode_model_input_meta_caches_and_skips_non_cuda():
+    from types import SimpleNamespace
+    from lightllm.common.basemodel.basemodel import TpPartBaseModel
+
+    kernel = dynamic_mtp_utils._pad_decode_model_input_meta_kernel
+
+    def _cache_count() -> int:
+        if hasattr(kernel, "device_caches"):
+            total = 0
+            for tup in kernel.device_caches.values():
+                cache_dict = tup[0] if isinstance(tup, tuple) else tup
+                if isinstance(cache_dict, dict):
+                    total += len(cache_dict)
+            return total
+        return sum(len(entries) for entries in getattr(kernel, "cache", {}).values())
+
+    if hasattr(kernel, "device_caches"):
+        kernel.device_caches.clear()
+    elif hasattr(kernel, "cache"):
+        kernel.cache.clear()
+
+    # Non-CUDA device skips silently without compiling.
+    dynamic_mtp_utils.warmup_pad_decode_model_input_meta(device=torch.device("cpu"), hold_req_id=88)
+    assert _cache_count() == 0
+
+    # CUDA 1->2 warmup compiles the kernel before the first real expansion batch.
+    dynamic_mtp_utils.warmup_pad_decode_model_input_meta(device=torch.device("cuda:0"), hold_req_id=88)
+    torch.cuda.synchronize()
+    warmed_variants = _cache_count()
+    assert warmed_variants >= 1
+
+    # Subsequent real 33->48 padding reuses the warmed binary without recompiling.
+    model = SimpleNamespace(req_manager=SimpleNamespace(HOLD_REQUEST_ID=88))
+    model_input = _make_decode_model_input(batch_size=33, device="cuda:0")
+    expected = _reference_padded_decode_model_input(model_input, 48, 88)
+    actual = TpPartBaseModel._create_padded_decode_model_input(model, model_input, 48)
+    torch.cuda.synchronize()
+    _assert_model_input_equal(actual, expected)
+    assert _cache_count() == warmed_variants
 
 
 if __name__ == "__main__":

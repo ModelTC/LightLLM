@@ -23,7 +23,10 @@ from lightllm.common.basemodel.layer_infer.cache_tensor_manager import g_cache_m
 from lightllm.common.basemodel.cuda_graph import CudaGraph
 from lightllm.common.basemodel.prefill_cuda_graph import PrefillCudaGraph
 from lightllm.common.quantization import Quantcfg
-from lightllm.common.basemodel.triton_kernel.dynamic_mtp_utils import pad_decode_model_input_meta
+from lightllm.common.basemodel.triton_kernel.dynamic_mtp_utils import (
+    pad_decode_model_input_meta,
+    warmup_pad_decode_model_input_meta,
+)
 from lightllm.common.basemodel.triton_kernel.gather_token_id import gather_token, gather_token_prefill_decode_mixed
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.dist_utils import get_dp_world_size, get_current_rank_in_dp
@@ -369,6 +372,11 @@ class TpPartBaseModel:
                 self.graph.warmup_overlap(self)
             else:
                 self.graph.warmup(self)
+        # 图预热按精确 bucket 尺寸输入走等长直返，在此补一次 1->2 预热以消除首个真实扩批冷编译毛刺。
+        warmup_pad_decode_model_input_meta(
+            device=self.req_manager.req_to_token_indexs.device,
+            hold_req_id=self.req_manager.HOLD_REQUEST_ID,
+        )
 
     def _init_prefill_cuda_graph(self):
         self.prefill_graph = (

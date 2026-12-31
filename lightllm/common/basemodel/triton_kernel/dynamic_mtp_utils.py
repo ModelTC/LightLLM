@@ -471,17 +471,20 @@ def pad_decode_model_input_meta(
     """在单次 Triton launch 中将 7 个连续 1D decode 元数据张量填充到 new_batch_size。
 
     若任一张量不满足融合前提（非空、同一 CUDA 设备、形状严格匹配 (old_batch_size,)、
-    连续存储且 dtype 为 int32/int64），返回 None 由调用方回退到 F.pad，避免越界读或隐式转换。
+    连续存储、非惰性负号视图且 dtype 为 int32/int64），或 `new_batch_size`/`hold_req_id`
+    超出安全等价范围，返回 None 由调用方回退到 F.pad，避免越界读、隐式截断或索引溢出。
     """
     old_batch_size = int(old_batch_size)
     new_batch_size = int(new_batch_size)
     hold_req_id = int(hold_req_id)
     assert new_batch_size >= old_batch_size >= 0
+    if new_batch_size >= (1 << 31):
+        return None
 
     if input_ids is None or not input_ids.is_cuda:
         return None
     device = input_ids.device
-    expected_shape = (old_batch_size,)
+    expected_meta = (device, (old_batch_size,))
     for tensor in (
         input_ids,
         b_req_idx,
@@ -493,12 +496,19 @@ def pad_decode_model_input_meta(
     ):
         if (
             tensor is None
-            or tensor.device != device
-            or tensor.shape != expected_shape
+            or (tensor.device, tensor.shape) != expected_meta
             or not tensor.is_contiguous()
+            or tensor.is_neg()
             or tensor.dtype not in (torch.int32, torch.int64)
         ):
             return None
+
+    hold_min, hold_max = {
+        torch.int32: (-(1 << 31), (1 << 31) - 1),
+        torch.int64: (-(1 << 53), 1 << 53),
+    }[b_req_idx.dtype]
+    if not (hold_min <= hold_req_id <= hold_max):
+        return None
 
     out_input_ids = torch.empty(size=(new_batch_size,), dtype=input_ids.dtype, device=device)
     out_req_idx = torch.empty(size=(new_batch_size,), dtype=b_req_idx.dtype, device=device)
@@ -546,26 +556,58 @@ def pad_decode_model_input_meta(
     return outputs
 
 
+def warmup_pad_decode_model_input_meta(
+    device: Optional[torch.device] = None,
+    hold_req_id: int = 0,
+) -> None:
+    """在 CUDA 设备上执行一次 1->2 预热以提前编译融合 padding 内核，消除首个扩批请求冷启动毛刺。
+
+    非 CUDA 设备（CPU/Ascend NPU/MUSA）或当前流处于 CUDA Graph 捕获中时静默跳过。
+    """
+    if not torch.cuda.is_available():
+        return
+    target_device = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    if target_device.type != "cuda":
+        return
+    with torch.cuda.device(target_device):
+        if torch.cuda.is_current_stream_capturing():
+            return
+        one_i64 = torch.ones(size=(1,), dtype=torch.int64, device=target_device)
+        one_i32 = torch.ones(size=(1,), dtype=torch.int32, device=target_device)
+        pad_decode_model_input_meta(
+            input_ids=one_i64,
+            b_req_idx=one_i32,
+            b_mtp_index=one_i32,
+            b_seq_len=one_i32,
+            b_position_delta=one_i32,
+            b_shared_seq_len=one_i32,
+            b_shared_radix_node_id=one_i64,
+            old_batch_size=1,
+            new_batch_size=2,
+            hold_req_id=hold_req_id,
+        )
+
+
 # 忽略 batch size 与 hold_req_id 的特化，避免 decode 步间动态 batch 尺寸触发重复编译。
 @triton.jit(do_not_specialize=["old_batch_size", "new_batch_size", "hold_req_id"])
 def _pad_decode_model_input_meta_kernel(
-    in_input_ids,
-    out_input_ids,
-    in_req_idx,
-    out_req_idx,
-    in_mtp_index,
-    out_mtp_index,
-    in_seq_len,
-    out_seq_len,
-    in_position_delta,
-    out_position_delta,
-    in_shared_seq_len,
-    out_shared_seq_len,
-    in_shared_radix_node_id,
-    out_shared_radix_node_id,
-    old_batch_size,
-    new_batch_size,
-    hold_req_id,
+    in_input_ids: tl.tensor,
+    out_input_ids: tl.tensor,
+    in_req_idx: tl.tensor,
+    out_req_idx: tl.tensor,
+    in_mtp_index: tl.tensor,
+    out_mtp_index: tl.tensor,
+    in_seq_len: tl.tensor,
+    out_seq_len: tl.tensor,
+    in_position_delta: tl.tensor,
+    out_position_delta: tl.tensor,
+    in_shared_seq_len: tl.tensor,
+    out_shared_seq_len: tl.tensor,
+    in_shared_radix_node_id: tl.tensor,
+    out_shared_radix_node_id: tl.tensor,
+    old_batch_size: int,
+    new_batch_size: int,
+    hold_req_id: tl.int64,
     BLOCK_SIZE: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
