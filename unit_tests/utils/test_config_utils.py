@@ -67,3 +67,63 @@ def test_get_keyvalue_returns_none_when_key_missing_everywhere(fake_config):
     model_path = fake_config({"model_type": "llama", "hidden_size": 4096})
 
     assert config_utils._get_config_llm_keyvalue(model_path, ["head_dim"]) is None
+
+
+def test_get_keyvalue_handles_none_text_config(fake_config):
+    model_path = fake_config({"model_type": "llama", "text_config": None})
+
+    assert config_utils._get_config_llm_keyvalue(model_path, ["head_dim"]) is None
+
+
+def test_get_keyvalue_falls_back_to_nested_when_top_level_is_none(fake_config):
+    model_path = fake_config({"hidden_size": None, "text_config": {"hidden_size": 4096}})
+    assert config_utils._get_config_llm_keyvalue(model_path, ["hidden_size"]) == 4096
+
+    model_path = fake_config({"hidden_size": None, "llm_config": {"hidden_size": 2048}})
+    assert config_utils._get_config_llm_keyvalue(model_path, ["hidden_size"]) == 2048
+
+
+def test_get_keyvalue_does_not_overwrite_with_none_from_thinker_text_config(fake_config):
+    cfg = {
+        "model_type": "qwen3_omni_moe",
+        "hidden_size": 4096,
+        "thinker_config": {"text_config": {"hidden_size": None}},
+    }
+    model_path = fake_config(cfg)
+
+    assert config_utils._get_config_llm_keyvalue(model_path, ["hidden_size"]) == 4096
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        {"vocab_size": 152064, "text_config": None},
+        {"vocab_size": 152064, "text_config": {"model_type": "text"}},
+        {"vocab_size": 152064, "llm_config": {"model_type": "text"}},
+        {"vocab_size": 152064, "thinker_config": None},
+        {"vocab_size": 152064, "thinker_config": {"text_config": {"model_type": "text"}}},
+    ],
+)
+def test_get_vocab_size_falls_back_when_nested_config_is_none_or_missing_key(fake_config, cfg):
+    model_path = fake_config(cfg)
+
+    assert config_utils.get_vocab_size(model_path) == 152064
+
+
+def test_get_vocab_size_prefers_nested_configs_when_present(fake_config):
+    assert config_utils.get_vocab_size(fake_config({"vocab_size": 100, "text_config": {"vocab_size": 200}})) == 200
+    assert (
+        config_utils.get_vocab_size(
+            fake_config({"vocab_size": 100, "thinker_config": {"text_config": {"vocab_size": 300}}})
+        )
+        == 300
+    )
+
+
+def test_get_model_type_handles_none_text_config(fake_config, monkeypatch):
+    errors = []
+    monkeypatch.setattr(config_utils.logger, "error", lambda msg: errors.append(msg))
+    model_path = fake_config({"text_config": None})
+
+    assert config_utils.get_model_type(model_path) is None
+    assert errors == []
