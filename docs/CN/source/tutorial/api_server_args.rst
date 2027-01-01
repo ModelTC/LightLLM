@@ -776,6 +776,11 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
     实测约 ``1.76x~2.55x`` 加速）；其余场景自动回退旧路径。因 FlashInfer ``OnlineSoftmax`` Path A 存在极小
     FMA 残差，强要求严格 ``logprob <= 0`` 的场景请保持默认关闭。
 
+    可通过环境变量 ``LIGHTLLM_DISABLE_FLASHINFER_SEEDED_SAMPLING`` 控制是否关闭 ``flashinfer`` 后端的
+    per-row ``seed`` / ``offset`` 采样透传（遵循 ``envs_utils.enable_env_vars`` 约定，取值 ``ON`` / ``TRUE`` / ``1``
+    关闭该快路径，大小写不敏感，默认 ``False`` 即启用透传，修改后需重启服务生效）。启用透传可避免带随机种子的请求
+    在混合 batch 中退化至慢路径；仅在 ``--sampling_backend flashinfer`` 下生效。
+
 .. option:: --enable_prompt_logprobs
 
     启用 prompt top-k logprobs 捕获
