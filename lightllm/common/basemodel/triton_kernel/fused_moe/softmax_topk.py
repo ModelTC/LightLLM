@@ -9,6 +9,7 @@ def softmax_topk_kernel(
     topk_indices_ptr,
     gating_output_ptr,
     input_row_stride,
+    input_col_stride,
     output_weights_row_stride,
     output_indices_row_stride,
     n_rows,
@@ -28,9 +29,9 @@ def softmax_topk_kernel(
     offsets = tl.arange(0, BLOCK_SIZE)
     if NEED_MASK:
         mask = offsets < n_cols
-        values = tl.load(row_input_ptr + offsets, mask=mask, other=-float("inf"))
+        values = tl.load(row_input_ptr + offsets * input_col_stride, mask=mask, other=-float("inf"))
     else:
-        values = tl.load(row_input_ptr + offsets)
+        values = tl.load(row_input_ptr + offsets * input_col_stride)
 
     current_max = tl.max(values, axis=0)
     values = values - current_max
@@ -85,6 +86,7 @@ def softmax_topk(gating_output: torch.Tensor, topk: int, renorm: bool = False):
         topk_idxs,
         gating_output,
         gating_output.stride(0),
+        gating_output.stride(1),
         topk_vals.stride(0),
         topk_idxs.stride(0),
         num_tokens,
