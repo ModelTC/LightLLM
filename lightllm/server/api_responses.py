@@ -75,8 +75,11 @@ def _input_items_to_messages(items: List[Any]) -> List[Dict[str, Any]]:
             if item.get("namespace"):
                 raise ValueError("namespaced tool calls are not supported")
             if assistant_message is None:
-                assistant_message = {"role": "assistant", "content": ""}
-                messages.append(assistant_message)
+                if messages and messages[-1]["role"] == "assistant":
+                    assistant_message = messages[-1]
+                else:
+                    assistant_message = {"role": "assistant", "content": ""}
+                    messages.append(assistant_message)
             if itype == "custom_tool_call":
                 raw_input = item.get("input")
                 arguments = json.dumps(
