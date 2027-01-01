@@ -114,5 +114,41 @@ def test_softmax_topk():
     benchmark(M, 127, 5, True, 10)
 
 
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,topk,dtype,renorm",
+    [
+        (0, 8, 2, torch.bfloat16, True),
+        (1, 1, 1, torch.float32, True),
+        (1, 8, 2, torch.bfloat16, True),
+        (7, 13, 3, torch.float16, False),
+        (16, 384, 8, torch.bfloat16, True),
+        (64, 256, 8, torch.bfloat16, False),
+        (129, 127, 5, torch.float32, True),
+        (512, 64, 4, torch.bfloat16, True),
+        (1024, 128, 8, torch.bfloat16, True),
+        (4096, 384, 8, torch.bfloat16, True),
+        (8192, 1024, 8, torch.float32, False),
+    ],
+)
+def test_softmax_topk_matches_torch(num_tokens, num_experts, topk, dtype, renorm):
+    torch.manual_seed(0)
+    gating = torch.randn((num_tokens, num_experts), device="cuda", dtype=dtype)
+    vals, idxs = softmax_topk(gating, topk, renorm=renorm)
+    assert vals.shape == (num_tokens, topk) and vals.dtype == torch.float32
+    assert idxs.shape == (num_tokens, topk) and idxs.dtype == torch.int32
+    if num_tokens == 0:
+        return
+    probs = torch.softmax(gating.float(), dim=-1)
+    ref_vals, _ = torch.topk(probs, topk, dim=-1)
+    if renorm:
+        ref_vals = ref_vals / ref_vals.sum(-1, keepdim=True).clamp_min(1e-8)
+    torch.testing.assert_close(vals, ref_vals, atol=1e-5, rtol=1e-5)
+    # Check selected values match even if low-precision ties exist
+    gathered = torch.gather(probs, -1, idxs.long())
+    if renorm:
+        gathered = gathered / gathered.sum(-1, keepdim=True).clamp_min(1e-8)
+    torch.testing.assert_close(gathered, ref_vals, atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     pytest.main()
