@@ -108,8 +108,8 @@ def _transpose_vocab_logits_kernel(
     # B 使用运行时参数，避免请求批量变化时为每个 token 行数单独编译 kernel。
     # 每个 program 搬运一个二维 tile：输入按 token 方向连续，输出按词表方向连续。
     # tile 内的布局重排兼顾两侧的合并访存，避免逐列拷贝时的大步长读取。
-    vocab_indexes = tl.program_id(0) * BLOCK_VOCAB + tl.arange(0, BLOCK_VOCAB)
-    token_indexes = tl.program_id(1) * BLOCK_TOKEN + tl.arange(0, BLOCK_TOKEN)
+    vocab_indexes = tl.program_id(0).to(tl.int64) * BLOCK_VOCAB + tl.arange(0, BLOCK_VOCAB)
+    token_indexes = tl.program_id(1).to(tl.int64) * BLOCK_TOKEN + tl.arange(0, BLOCK_TOKEN)
     # 词表大小和 token 行数不必是 tile 的整数倍，边界只读写有效位置。
     valid = (vocab_indexes[:, None] < local_vocab_size) & (token_indexes[None, :] < token_num)
 
