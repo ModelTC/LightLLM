@@ -119,7 +119,9 @@ def act_quant(
     s_flat = s.view(-1, N // block_size)
 
     # Launch kernel
-    BLOCK_M = 32
+    # Indexer Q and K each have one 128-value group per head. Smaller tiles
+    # expose more independent heads at decode and small prefill sizes.
+    BLOCK_M = 8 if N == block_size == 128 and M <= 4096 and x.dtype in (torch.bfloat16, torch.float16) else 32
     BLOCK_N = block_size
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, block_size))
     round_scale = scale_fmt is not None
