@@ -124,10 +124,10 @@ class CacheAwarePolicy:
 
         Args:
             workers: 当前可用的 prefill worker 列表。
-            request_text: 原始 prompt 文本，长度必须大于 1。
+            request_text: 原始 prompt 文本，不能为空。
 
         Raises:
-            ValueError: request_text 长度不大于 1 时抛出。
+            ValueError: request_text 为空时抛出。
 
         决策顺序：
           1) workers 为空 -> 返回 None；
@@ -141,8 +141,8 @@ class CacheAwarePolicy:
         """
         if not workers:
             return None, PDSelectionExtraInfo()
-        if len(request_text) <= 1:
-            raise ValueError(f"request_text length must be > 1, got {len(request_text)}")
+        if not request_text:
+            raise ValueError("request_text must be non-empty")
 
         cache_worker, cache_match = await self._get_cache_worker(workers, request_text)
         request_load = len(request_text)
