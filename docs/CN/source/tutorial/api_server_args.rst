@@ -744,6 +744,13 @@ token，减少高并发下的 WebSocket 小包。取值为非负整数，设为 
     * ``fp4``，仅支持 SM100 GPU
     * ``None`` (默认)
 
+    在 SM100/SM103 GPU 上，还可通过以下环境变量控制量化与路由快路径（均遵循 ``envs_utils.enable_env_vars`` 约定，
+    取值 ``ON`` / ``TRUE`` / ``1`` 启用，大小写不敏感，修改后需重启服务生效）：
+
+    * ``LIGHTLLM_DISABLE_DEEPGEMM_PDL``（默认 ``False``）：关闭 SM100+ 上的 DeepGEMM PDL 重叠发射；默认开启。
+    * ``LIGHTLLM_CUDNN_ROUTER``（默认 ``False``）：在 DeepSeek-V4 decode 阶段使用 FlashInfer cuDNN BF16->FP32 GEMM
+      执行 MoE gate 路由投影，低 batch 下可降低 router 延迟；其余场景自动回退默认实现。
+
 .. option:: --vit_quant_type
 
     ViT 量化方法，可选值：

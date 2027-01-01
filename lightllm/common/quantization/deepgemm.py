@@ -9,10 +9,23 @@ from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
+from lightllm.utils.envs_utils import enable_env_vars
+
 try:
     import deep_gemm
 
     HAS_DEEPGEMM = True
+    # 环境变量 LIGHTLLM_DISABLE_DEEPGEMM_PDL（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1）：
+    # 作用：关闭 SM100+ (Blackwell) 上的 DeepGEMM Programmatic Dependent Launch (PDL) 重叠发射；默认开启。
+    # 价值：允许相邻 DeepGEMM 算子在 GPU 端提前预取权重并重叠尾部写回，降低 B300 端到端单步延迟。
+    # 约束：仅在 deep_gemm 提供 set_pdl 且当前 CUDA 设备计算能力 >= SM100 时生效；置为 1/TRUE/ON 时禁用。
+    if (
+        hasattr(deep_gemm, "set_pdl")
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 10
+        and not enable_env_vars("LIGHTLLM_DISABLE_DEEPGEMM_PDL")
+    ):
+        deep_gemm.set_pdl(True)
 except ImportError:
     HAS_DEEPGEMM = False
 
