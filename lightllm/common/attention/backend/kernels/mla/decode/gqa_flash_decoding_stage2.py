@@ -36,21 +36,24 @@ def _fwd_kernel_flash_decode_stage2(
     max_logic = -float("inf")
     acc = tl.zeros([BLOCK_DMODEL], dtype=tl.float32)
 
-    offs_v = cur_head * stride_mid_oh + cur_batch_start_index * stride_mid_os + offs_d
-    offs_logic = cur_head * stride_mid_o_eh + cur_batch_start_index
+    offs_v = cur_head * stride_mid_oh + cur_batch_start_index * stride_mid_os + offs_d * stride_mid_od
+    offs_logic = cur_head * stride_mid_o_eh + cur_batch_start_index * stride_mid_o_es
     for block_seq_n in tl.range(0, block_n_size, 1, num_stages=NUM_STAGES):
         tv = tl.load(Mid_O + offs_v + block_seq_n * stride_mid_os)
-        tlogic = tl.load(Mid_O_LogExpSum + offs_logic + block_seq_n)
+        tlogic = tl.load(Mid_O_LogExpSum + offs_logic + block_seq_n * stride_mid_o_es)
         new_max_logic = tl.maximum(tlogic, max_logic)
 
-        old_scale = tl.exp(max_logic - new_max_logic)
+        # An empty prefix has two -inf scores. Use a finite shift so both weights are zero.
+        shift = tl.where(new_max_logic == -float("inf"), 0.0, new_max_logic)
+        old_scale = tl.exp(max_logic - shift)
         acc *= old_scale
-        exp_logic = tl.exp(tlogic - new_max_logic)
-        acc += exp_logic * tv
+        exp_logic = tl.exp(tlogic - shift)
+        acc += exp_logic * tl.where(tlogic == -float("inf"), 0.0, tv)
         sum_exp = sum_exp * old_scale + exp_logic
         max_logic = new_max_logic
 
-    tl.store(Out + cur_batch * stride_obs + cur_head * stride_oh + offs_d, acc / sum_exp)
+    sum_exp = tl.where(sum_exp == 0.0, 1.0, sum_exp)
+    tl.store(Out + cur_batch * stride_obs + cur_head * stride_oh + offs_d * stride_od, acc / sum_exp)
     return
 
 
@@ -64,9 +67,8 @@ def flash_decode_stage2(
     Out,
     **run_config,
 ):
-    if run_config:
-        num_warps = run_config["stage2_num_warps"]
-        num_stages = run_config["stage2_num_stages"]
+    num_warps = run_config.get("stage2_num_warps", 4)
+    num_stages = run_config.get("stage2_num_stages", 2)
 
     Lk = mid_out.shape[-1]
     assert Lk in {16, 32, 64, 128, 256, 512}
