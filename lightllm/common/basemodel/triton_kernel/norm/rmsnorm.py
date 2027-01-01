@@ -65,6 +65,31 @@ def rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, eps: float, out=None)
     # print("BLOCK_SIZE:", BLOCK_SIZE)
     if N > BLOCK_SIZE:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
+    # Head normalization in long prefills has many short rows. Keep each tile
+    # in registers and share the scale vector across those rows.
+    if (
+        M >= 2048
+        and 32 <= N <= 512
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and x_arg.stride(1) == 1
+        and y_arg.stride(1) == 1
+        and (weight is None or weight.is_contiguous())
+    ):
+        block_rows = min(16, max(4, 1024 // BLOCK_SIZE))
+        _rms_norm_short_rows[(triton.cdiv(M, block_rows),)](
+            x=x_arg,
+            x_stride_m=x_arg.stride(0),
+            y=y_arg,
+            y_stride_m=y_arg.stride(0),
+            weight=weight,
+            m=M,
+            n=N,
+            eps=eps,
+            BLOCK_M=block_rows,
+            BLOCK_N=BLOCK_SIZE,
+            num_warps=rmsnorm_num_warps,
+        )
+        return y
     # heuristics for number of warps
     if BLOCK_SIZE > 16384:
         BLOCK_SIZE = 16384
@@ -84,6 +109,33 @@ def rmsnorm_forward(x: torch.Tensor, weight: torch.Tensor, eps: float, out=None)
         num_warps=rmsnorm_num_warps,
     )
     return y
+
+
+@triton.jit
+def _rms_norm_short_rows(
+    x,
+    x_stride_m,
+    y,
+    y_stride_m,
+    weight,
+    m,
+    n,
+    eps,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, BLOCK_N)
+    mask = (rows[:, None] < m) & (cols[None, :] < n)
+    offsets = rows[:, None] * x_stride_m.to(tl.int64) + cols[None, :]
+    values = tl.load(x + offsets, mask=mask, other=0.0).to(tl.float32)
+    inv = 1.0 / tl.sqrt(tl.sum(values * values, axis=1) / n + eps)
+    result = values * inv[:, None]
+    if weight is not None:
+        scale = tl.load(weight + cols, mask=cols < n, other=0.0).to(tl.float32)
+        result *= scale[None, :]
+    out_offsets = rows[:, None] * y_stride_m.to(tl.int64) + cols[None, :]
+    tl.store(y + out_offsets, result, mask=mask)
 
 
 @triton.jit
