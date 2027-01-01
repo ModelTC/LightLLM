@@ -216,7 +216,7 @@ def _fwd_kernel_mtp_diverse_stage1_single_token(
     max_logic = tl.full([BLOCK_BATCH * BLOCK_HEAD], float("-inf"), dtype=tl.float32)
     acc = tl.zeros([BLOCK_BATCH * BLOCK_HEAD, BLOCK_HEADDIM], dtype=tl.float32)
 
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
 
     for iter_block_index in tl.range(block_index, block_num, grid_block_num, warp_specialize=warp_specialize):
         offs_n_new = iter_block_index * BLOCK_N + tl.arange(0, BLOCK_N)

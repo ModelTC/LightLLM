@@ -38,7 +38,7 @@ def _fwd_kernel_token_att1(
     offs_d = tl.arange(0, BLOCK_DMODEL)
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
     cur_batch_in_all_start_index = tl.load(B_Start_Loc + cur_batch)
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
 
     cur_batch_start_index = 0
     cur_batch_end_index = cur_batch_seq_len
@@ -152,7 +152,7 @@ def _fwd_kernel_token_att1_int8(
     offs_d = tl.arange(0, BLOCK_DMODEL)
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
     cur_batch_in_all_start_index = tl.load(B_Start_Loc + cur_batch)
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
 
     cur_batch_start_index = 0
     cur_batch_end_index = cur_batch_seq_len

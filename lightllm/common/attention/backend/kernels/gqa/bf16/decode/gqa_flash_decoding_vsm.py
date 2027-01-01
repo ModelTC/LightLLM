@@ -160,7 +160,7 @@ def _kernel_gqa_token_decode_attention_flash_decoding_vsm_stage1(
     d_off = tl.arange(0, BLOCK_DMODEL)
 
     for cur_batch in range(0, batch_size):
-        cur_req_idx = tl.load(b_req_idx + cur_batch)
+        cur_req_idx = tl.load(b_req_idx + cur_batch).to(tl.int64)
         cur_seq_len = tl.load(b_seq_len + cur_batch)
 
         cur_num_of_blocks = tl.cdiv(cur_seq_len, block_size)

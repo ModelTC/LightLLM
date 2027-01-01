@@ -258,7 +258,7 @@ def _gather_pools(
     batch_row = tl.program_id(1)
     pool_indices = tl.program_id(0) * POOLS_PER_BLOCK + tl.arange(0, POOLS_PER_BLOCK)
     sequence_length = tl.load(b_seq_len + batch_row)
-    cur_req_idx = tl.load(b_req_idx + batch_row)
+    cur_req_idx = tl.load(b_req_idx + batch_row).to(tl.int64)
     valid_pools = (pool_indices < max_pools) & (pool_indices < sequence_length // 4)
     # Four tokens form one pool; its key is stored at the last token.
     token_slots = tl.load(
@@ -324,7 +324,7 @@ def _gather_paged_pools(
     batch_row = tl.program_id(1)
     # Avoid compiling a separate kernel for each batch size.
     num_batch_rows = tl.num_programs(1)
-    cur_req_idx = tl.load(b_req_idx + batch_row)
+    cur_req_idx = tl.load(b_req_idx + batch_row).to(tl.int64)
     gather_pool_count = tl.load(q_pool_seq_len + batch_row)
     # The first row copies shared pages; other rows only update the page table.
     owner_row = batch_row

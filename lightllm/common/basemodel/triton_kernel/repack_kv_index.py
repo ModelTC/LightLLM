@@ -20,7 +20,7 @@ def _fwd_kernel_repack_kv_index(
 
     # token 长度向上取整为页数，后续输出偏移以页为单位。
     cur_page_len = tl.cdiv(tl.load(b_token_len + cur_batch), PAGE_SIZE)
-    cur_batch_req_idx = tl.load(b_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(b_req_idx + cur_batch).to(tl.int64)
     cur_page_start = tl.load(b_page_start_loc + cur_batch)
 
     page_offsets = page_block_idx * PAGE_BLOCK + tl.arange(0, PAGE_BLOCK)

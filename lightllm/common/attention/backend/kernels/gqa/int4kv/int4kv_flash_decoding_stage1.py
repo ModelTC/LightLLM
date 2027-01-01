@@ -72,7 +72,7 @@ def _fwd_kernel_flash_decode_stage1(
     if block_index >= req_total_block_num:
         return
 
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
     off_head = cur_kv_head * gqa_group_size + tl.arange(0, BLOCK_HEAD)
     off_head = tl.where(tl.arange(0, BLOCK_HEAD) < gqa_group_size, off_head, cur_kv_head * gqa_group_size)
     offs_d = tl.arange(0, BLOCK_DMODEL)

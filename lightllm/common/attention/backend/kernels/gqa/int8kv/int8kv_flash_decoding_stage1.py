@@ -60,7 +60,7 @@ def _fwd_kernel_flash_decode_normal_stage1(
 
     offs_d = tl.arange(0, BLOCK_HEADDIM)
     offs_d_scale = tl.arange(0, NUM_GROUPS)
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
     off_q = cur_batch * stride_qbs + cur_q_head_range[:, None] * stride_qh + offs_d[None, :]
     q = tl.load(Q + off_q)  # (BLOCK_HEAD, BLOCK_HEADDIM)
 

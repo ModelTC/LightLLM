@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.triton_kernel.copy_kv_index_to_req import (
+    copy_kv_index_to_req,
+    copy_kv_index_to_req_prefill,
     select_kv_index_from_req,
     select_kv_index_from_req_prefill,
 )
@@ -52,6 +54,38 @@ def test_select_kv_index_from_req_for_prefill():
     )
 
     assert mem_indexes.cpu().tolist() == [22, 23, 13, 14, 15, 16]
+
+
+@pytest.mark.parametrize("count", [1, 257], ids=["decode", "prefill"])
+def test_kv_index_at_int32_row_offset_limit(count):
+    if torch.cuda.mem_get_info()[0] < 18 * 1024 ** 3:
+        pytest.skip("The request table and its guard need 18 GiB of free GPU memory")
+
+    # Row 2048 starts at element 2**31. Keep the wrapped offset (-2**31) inside
+    # the allocation so a regression hits the guard instead of unrelated memory.
+    storage = torch.empty((4097, 1 << 20), dtype=torch.int32, device="cuda")
+    table = storage[2048:]
+    guard = storage[0, : count + 2].fill_(-1)
+    row = table[2048, : count + 2].fill_(-2)
+    expected = torch.arange(count, dtype=torch.int32, device="cuda")
+    row[1:-1] = expected
+    req_idx = torch.tensor([2048], dtype=torch.int32, device="cuda")
+    seq_len = torch.tensor([count + 1], dtype=torch.int32, device="cuda")
+
+    # Seed the read independently so matching bugs in copy and select cannot cancel out.
+    if count == 1:
+        selected = select_kv_index_from_req(table, req_idx, seq_len)
+        copy_kv_index_to_req(table, req_idx, seq_len, expected + 1)
+    else:
+        ready = torch.ones_like(req_idx)
+        start = torch.zeros_like(req_idx)
+        selected = select_kv_index_from_req_prefill(table, req_idx, seq_len, ready, start, count, count)
+        copy_kv_index_to_req_prefill(table, req_idx, seq_len, ready, start, expected + 1, count)
+
+    assert torch.equal(selected, expected)
+    assert torch.equal(row[1:-1], expected + 1)
+    assert row[0].item() == row[-1].item() == -2
+    assert torch.all(guard == -1)
 
 
 def test_model_selects_reserved_indexes_when_execution_starts():

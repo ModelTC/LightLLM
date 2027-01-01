@@ -80,7 +80,7 @@ def _fwd_kernel(
     prompt_cache_len = tl.load(b_prompt_cache_len + cur_batch)
     total_len = tl.load(B_Seqlen + cur_batch)
     cur_batch_seq_len = total_len - prompt_cache_len  # new tokens this step
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
 
     block_start_loc = BLOCK_M * start_m
     if block_start_loc >= cur_batch_seq_len:

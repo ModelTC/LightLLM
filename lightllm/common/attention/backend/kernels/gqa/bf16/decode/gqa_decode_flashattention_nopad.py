@@ -40,7 +40,7 @@ def _fwd_kernel(
 
     cur_q_head_offs = tl.arange(0, Q_HEAD_NUM)
 
-    cur_batch_req_idx = tl.load(B_req_idx + cur_batch)
+    cur_batch_req_idx = tl.load(B_req_idx + cur_batch).to(tl.int64)
     cur_batch_seq_len = tl.load(B_seqlen + cur_batch)
 
     # initialize offsets
