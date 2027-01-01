@@ -23,6 +23,7 @@ def gated_rmsnorm_forward_kernel(
     M,  # number of rows in X
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero
+    BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     NORM_BEFORE_GATE: tl.constexpr,
@@ -30,28 +31,28 @@ def gated_rmsnorm_forward_kernel(
     Z_HEADS: tl.constexpr,
     ROUND_BEFORE_GATE: tl.constexpr,
 ):
-    # Map the program id to the row of X and Y it should compute.
-    row = tl.program_id(0)
+    # Map each row independently, including tiles that cross a token boundary.
+    row = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M))[:, None].to(tl.int64)
     group = tl.program_id(1)
-    X += row * stride_x_row + group * N
-    Y += row * stride_y_row + group * N
+    X = X + row * stride_x_row + group * N
+    Y = Y + row * stride_y_row + group * N
     # X is flattened to [tokens * heads, N], while GDN can keep Z as a
     # zero-copy [tokens, heads, N] slice of its packed projection output.
     z_token = row // Z_HEADS
     z_head = row % Z_HEADS
-    Z += z_token * stride_z_token + z_head * stride_z_head + group * N
+    Z = Z + z_token * stride_z_token + z_head * stride_z_head + group * N
     W += group * N
     if HAS_BIAS:
         B += group * N
     # Compute variance (RMS norm doesn't use mean)
     cols = tl.arange(0, BLOCK_N)
-    x = tl.load(X + cols, mask=cols < N, other=0.0).to(tl.float32)
+    valid = (row < M) & (cols[None, :] < N)
+    x = tl.load(X + cols[None, :], mask=valid, other=0.0).to(tl.float32)
     if not NORM_BEFORE_GATE:
-        z = tl.load(Z + cols, mask=cols < N).to(tl.float32)
+        z = tl.load(Z + cols[None, :], mask=valid, other=0.0).to(tl.float32)
         x *= tl.sigmoid(z) if SIGMOID_GATE else z * tl.sigmoid(z)
     # RMS norm: compute variance directly without mean subtraction
-    xbar = tl.where(cols < N, x, 0.0)
-    var = tl.sum(xbar * xbar, axis=0) / N
+    var = tl.sum(x * x, axis=1) / N
     rstd = tl.rsqrt(var + eps) if ROUND_BEFORE_GATE else 1 / tl.sqrt(var + eps)
     # Normalize and apply linear transformation
     mask = cols < N
@@ -59,7 +60,7 @@ def gated_rmsnorm_forward_kernel(
     if HAS_BIAS:
         b = tl.load(B + cols, mask=mask).to(tl.float32)
     # RMS norm: normalize without mean subtraction
-    x_hat = x * rstd
+    x_hat = x * rstd[:, None]
     if ROUND_BEFORE_GATE:
         # Qwen4 rounds the normalized value and its weighting before applying the gate.
         x_hat = x_hat.to(X.dtype.element_ty).to(tl.float32)
@@ -67,10 +68,10 @@ def gated_rmsnorm_forward_kernel(
     if NORM_BEFORE_GATE:
         if ROUND_BEFORE_GATE:
             y = y.to(X.dtype.element_ty).to(tl.float32)
-        z = tl.load(Z + cols, mask=mask).to(tl.float32)
+        z = tl.load(Z + cols[None, :], mask=valid, other=0.0).to(tl.float32)
         y *= tl.sigmoid(z) if SIGMOID_GATE else z * tl.sigmoid(z)
     # Write output
-    tl.store(Y + cols, y, mask=mask)
+    tl.store(Y + cols[None, :], y, mask=valid)
 
 
 def _get_gated_rmsnorm_configs():
@@ -159,7 +160,8 @@ def gated_rmsnorm_forward(
         out = torch.empty_like(x)
     assert out.stride(-1) == 1
     # Default heuristic when autotune is disabled or no config provided
-    if not run_config:
+    use_default = not run_config
+    if use_default:
         # Less than 64KB per feature: enqueue fused kernel
         MAX_FUSED_SIZE = 65536 // x.element_size()
         BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
@@ -180,7 +182,10 @@ def gated_rmsnorm_forward(
         if group_size > BLOCK_N:
             raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
 
-    grid = (M, ngroups)
+    # Only change the heuristic launch. A tuned configuration owns its warp count.
+    pack = use_default and M >= 2048 and 32 <= group_size <= 256 and x.dtype in (torch.float16, torch.bfloat16)
+    block_m = min(16, 1024 // BLOCK_N) if pack else 1
+    grid = (triton.cdiv(M, block_m), ngroups)
     gated_rmsnorm_forward_kernel[grid](
         x,
         out,
@@ -194,11 +199,12 @@ def gated_rmsnorm_forward(
         M,
         group_size,
         eps,
+        BLOCK_M=block_m,
         BLOCK_N=BLOCK_N,
         NORM_BEFORE_GATE=norm_before_gate,
         SIGMOID_GATE=gate_type == "sigmoid",
         Z_HEADS=z_heads,
         ROUND_BEFORE_GATE=round_before_gate,
-        num_warps=num_warps,
+        num_warps=4 if block_m > 1 else num_warps,
     )
     return out
