@@ -62,3 +62,40 @@ def test_qk_rmsnorm_fused_matches_reference():
 
     assert q_max_diff < 1e-5, f"Q max diff too large: {q_max_diff}"
     assert k_max_diff < 1e-5, f"K max diff too large: {k_max_diff}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("fp32_multiply", [True, False])
+@pytest.mark.parametrize(
+    "tokens,q_heads,k_heads,dim,stride", [(257, 13, 5, 128, 2), (513, 16, 4, 64, 1), (13, 16, 4, 128, 1)]
+)
+def test_qk_rmsnorm_head_tiles(dtype, fp32_multiply, tokens, q_heads, k_heads, dim, stride):
+    torch.manual_seed(42)
+    width = (q_heads + k_heads) * dim
+    storage = torch.randn((tokens, width * stride + 11), dtype=dtype, device="cuda")
+    original = storage.clone()
+    q = storage[:, : q_heads * dim * stride : stride]
+    k = storage[:, q_heads * dim * stride : width * stride : stride]
+    wq = torch.randn(dim, dtype=dtype, device="cuda")
+    wk = torch.randn(dim, dtype=dtype, device="cuda")
+
+    def reference(x, w, multiply_in_fp32):
+        z = x.float().reshape(tokens, -1, dim)
+        z = z * torch.rsqrt(z.square().mean(-1, keepdim=True) + 1e-6)
+        if not multiply_in_fp32:
+            z = z.to(dtype)
+        return (z * w).reshape_as(x).to(dtype)
+
+    q_ref, k_ref = reference(q, wq, fp32_multiply), reference(k, wk, fp32_multiply)
+    single = q.clone()
+    single_ref = reference(single, wq, True)
+    q_out, k_out = qk_rmsnorm_fused_forward(q, k, wq, wk, fp32_multiply=fp32_multiply)
+    assert q_out.data_ptr() == q.data_ptr()
+    assert k_out.data_ptr() == k.data_ptr()
+    assert qk_rmsnorm_forward(single, wq, 1e-6).data_ptr() == single.data_ptr()
+    # Normalization and the optional pre-multiply cast can each round once.
+    for actual, expected in ((q, q_ref), (k, k_ref), (single, single_ref)):
+        torch.testing.assert_close(actual, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-5)
+    assert torch.equal(storage[:, width * stride :], original[:, width * stride :])
+    if stride == 2:
+        assert torch.equal(storage[:, 1 : width * stride : 2], original[:, 1 : width * stride : 2])
