@@ -61,7 +61,7 @@ def inverse_rotary_emb(
 ) -> None:
     """Apply inverse interleaved RoPE in place using each token's absolute position."""
     tokens, heads, dim = x.shape
-    if not tokens or not heads:
+    if x.numel() == 0 or cos_table.numel() == 0 or sin_table.numel() == 0 or position_ids.numel() == 0:
         return
     packed = x.dtype == torch.bfloat16 and dim == 64 and x.stride(-1) == 1
     block_heads = min(triton.next_power_of_2(heads), 16 if packed else 4)

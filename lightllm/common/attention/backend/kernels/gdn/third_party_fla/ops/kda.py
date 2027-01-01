@@ -34,7 +34,6 @@ from .l2norm import l2norm_fwd
 from triton.language import exp2, log
 from .solve_tril import solve_tril
 
-
 FLA_CHUNK_SIZE = 64
 RCP_LN2 = 1.4426950216293335
 
@@ -1034,10 +1033,20 @@ def fused_kda_gate_chunk_cumsum(
     """
     assert raw_g.ndim == 3, "raw_g must have packed shape [total_tokens, head_num, head_dim]"
     assert cu_seqlens is not None, "cu_seqlens is required for packed KDA prefill"
+    if (
+        raw_g.numel() == 0
+        or A_log.numel() == 0
+        or cu_seqlens.numel() <= 1
+        or (g_bias is not None and g_bias.numel() == 0)
+        or (chunk_indices is not None and chunk_indices.numel() == 0)
+    ):
+        return torch.zeros_like(raw_g, dtype=output_dtype or raw_g.dtype)
     head_num, head_dim = raw_g.shape[1:]
     if chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     chunk_num = len(chunk_indices)
+    if chunk_num == 0:
+        return torch.zeros_like(raw_g, dtype=output_dtype or raw_g.dtype)
 
     A_log = A_log.reshape(-1)
     if g_bias is not None:
@@ -1293,7 +1302,7 @@ def chunk_kda(
     assert cu_seqlens is not None, "cu_seqlens is required for packed KDA prefill"
     if scale is None:
         head_dim = k.shape[-1]
-        scale = head_dim ** -0.5
+        scale = head_dim**-0.5
 
     if use_qk_l2norm_in_kernel:
         q = l2norm_fwd(q.contiguous())
@@ -1408,7 +1417,7 @@ def chunk_kda_with_fused_gate(
         assert out.shape == v.shape and out.dtype == v.dtype and out.device == v.device and out.is_contiguous()
     if scale is None:
         head_dim = k.shape[-1]
-        scale = head_dim ** -0.5
+        scale = head_dim**-0.5
 
     if use_qk_l2norm_in_kernel:
         q = l2norm_fwd(q.contiguous())

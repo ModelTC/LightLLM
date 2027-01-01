@@ -97,6 +97,20 @@ def gen_nsa_ks_ke(
     hold_req_idx 这是一个特殊req idx，主要是用于padding 请求数量时使用，所以其处理存在特殊性。
     """
     batch_size = b_seq_len.shape[0]
+    if (
+        q_token_num <= 0
+        or batch_size == 0
+        or b_seq_len.numel() == 0
+        or b_q_seq_len.numel() == 0
+        or b_req_idx.numel() == 0
+        or req_to_token_index.numel() == 0
+        or ragged_mem_index.numel() == 0
+    ):
+        out_len = max(0, q_token_num)
+        ks = torch.zeros((out_len,), dtype=torch.int32, device=b_seq_len.device)
+        ke = torch.zeros((out_len,), dtype=torch.int32, device=b_seq_len.device)
+        lengths = torch.zeros((out_len,), dtype=torch.int32, device=b_seq_len.device)
+        return ks, ke, lengths
     ks = torch.empty((q_token_num,), dtype=torch.int32, device=b_seq_len.device)
     ke = torch.empty((q_token_num,), dtype=torch.int32, device=b_seq_len.device)
     lengths = torch.empty((q_token_num,), dtype=torch.int32, device=b_seq_len.device)
@@ -155,8 +169,9 @@ def gen_same_req_mark(b_req_idx: torch.Tensor, hold_req_idx: int = -1):
     out = [0, 2, 1, 0, 0, 3]
     """
     batch_size = b_req_idx.shape[0]
-    b_same_req_mark = torch.empty((batch_size,), dtype=torch.int32, device=b_req_idx.device)
-    b_same_req_mark.fill_(0)
+    b_same_req_mark = torch.zeros((batch_size,), dtype=torch.int32, device=b_req_idx.device)
+    if batch_size == 0 or b_req_idx.numel() == 0:
+        return b_same_req_mark
     _gen_same_req_mark[(batch_size,)](
         b_req_idx=b_req_idx,
         b_same_req_mark=b_same_req_mark,

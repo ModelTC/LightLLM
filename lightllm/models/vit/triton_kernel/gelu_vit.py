@@ -32,6 +32,8 @@ def gelu_fwd(input, use_custom_tensor_mananger=False):
         output = torch.empty_like(input)
     assert input.is_contiguous(), "Input tensor must be contiguous"
     n_elements = input.numel()
+    if n_elements == 0:
+        return output
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     gelu_kernel[grid](output, input, n_elements, BLOCK_SIZE=1024)
     return output
