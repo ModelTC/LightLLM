@@ -45,6 +45,64 @@ def test_moe_align():
     assert torch.equal(out, true)
 
 
+def test_moe_align_ignores_invalid_topk_ids():
+    expert_num = 4
+    topk_ids = torch.tensor([[0, -1], [1, -1], [2, 3], [-1, 4]], dtype=torch.int32, device="cuda")
+    backing = torch.full((expert_num + 2, topk_ids.numel()), 99, dtype=torch.int32, device="cuda")
+    out = backing[1:-1]
+
+    moe_align(topk_ids, out)
+    torch.cuda.synchronize()
+
+    assert torch.all(backing[0] == 99)
+    assert torch.all(backing[-1] == 99)
+    expected = torch.tensor(
+        [
+            [1, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 1, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 1, 0, 0, 0],
+            [0, 0, 0, 0, 0, 1, 0, 0],
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    assert torch.equal(out, expected)
+
+
+def test_moe_align_fused_ignores_invalid_topk_ids():
+    expert_num = 4
+    for token_num in (16, 130):
+        total = token_num * 2
+        idx_back = torch.full((expert_num + 2, total), 99, dtype=torch.int32, device="cuda")
+        w_back = torch.full((expert_num + 2, total), 99.0, dtype=torch.float32, device="cuda")
+        cnt_back = torch.full((expert_num + 2,), 99, dtype=torch.int32, device="cuda")
+
+        topk_ids = torch.empty((token_num, 2), dtype=torch.int32, device="cuda")
+        topk_ids[:, 0] = torch.arange(token_num, dtype=torch.int32, device="cuda") % expert_num
+        topk_ids[:, 1] = -1
+        topk_ids[0, 1] = expert_num
+        topk_weights = torch.full((token_num, 2), 0.5, dtype=torch.float32, device="cuda")
+
+        moe_align_fused(idx_back[1:-1], w_back[1:-1], cnt_back[1:-1], topk_ids, topk_weights)
+        torch.cuda.synchronize()
+
+        assert torch.all(cnt_back[0] == 99) and torch.all(cnt_back[-1] == 99)
+        assert torch.all(idx_back[0] == 99) and torch.all(idx_back[-1] == 99)
+        assert torch.all(w_back[0] == 99.0) and torch.all(w_back[-1] == 99.0)
+
+        flat_ids = topk_ids.flatten()
+        flat_w = topk_weights.flatten()
+        for eid in range(expert_num):
+            expected_idx = torch.nonzero(flat_ids == eid, as_tuple=False).flatten().to(torch.int32)
+            count = int(cnt_back[1 + eid].item())
+            assert count == expected_idx.numel()
+            got_idx = idx_back[1 + eid, :count]
+            got_w = w_back[1 + eid, :count]
+            order = torch.argsort(got_idx)
+            assert torch.equal(got_idx[order], expected_idx)
+            assert torch.allclose(got_w[order], flat_w[expected_idx])
+
+
 def test_moe_align1():
     experts_info = torch.tensor(
         [[1, 0, 0, 0], [0, 1, 1, 0], [0, 0, 0, 1], [0, 0, 0, 0]],

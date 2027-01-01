@@ -41,6 +41,7 @@ def moe_align_kernel(
     topk_ids_ptr,
     topk_m,
     topk_n,
+    expert_num,
     out_ptr,
     out_stride_m,
     out_stride_n,
@@ -49,15 +50,17 @@ def moe_align_kernel(
     pid = tl.program_id(axis=0)
 
     m_range = pid * TOPK_BLOCK_M + tl.arange(0, TOPK_BLOCK_M)
+    in_bounds = m_range < topk_m * topk_n
 
     topk_ptr = topk_ids_ptr + m_range
-    topk_datas = tl.load(topk_ptr, mask=m_range < topk_m * topk_n, other=-1)
-    write_datas = tl.where(topk_datas != -1, 1, 0)
+    topk_datas = tl.load(topk_ptr, mask=in_bounds, other=-1)
+    valid = in_bounds & (topk_datas >= 0) & (topk_datas < expert_num)
+    write_datas = tl.where(valid, 1, 0)
 
     tl.store(
-        out_ptr + topk_datas * out_stride_m + m_range,
+        out_ptr + topk_datas * out_stride_m + m_range * out_stride_n,
         write_datas,
-        mask=m_range < topk_m * topk_n,
+        mask=valid,
     )
 
 
@@ -81,6 +84,7 @@ def moe_align(topk_ids: torch.Tensor, out: torch.Tensor):
     TOPK_BLOCK_M = 256
 
     token_num, topk = topk_ids.shape
+    expert_num = out.shape[0]
     assert out.shape[1] == token_num * topk, f"out shape {out.shape} topk_ids shape {topk_ids.shape} "
     assert topk_ids.is_contiguous()
     out.fill_(0)
@@ -89,6 +93,7 @@ def moe_align(topk_ids: torch.Tensor, out: torch.Tensor):
         topk_ids,
         token_num,
         topk,
+        expert_num,
         out,
         out.stride(0),
         out.stride(1),
@@ -332,13 +337,15 @@ def moe_align_fused_atomic_kernel(
     expert_to_weight_ptr,  # [expert_num, token_num * topk]
     expert_token_num_ptr,  # [expert_num]
     token_num_mul_topk,
+    expert_num,
     BLOCK_SIZE: tl.constexpr,
 ):
     block_id = tl.program_id(0)
     offs = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    valid = offs < token_num_mul_topk
-    expert_id = tl.load(topk_ids_ptr + offs, mask=valid, other=0)
-    weight = tl.load(topk_weights_ptr + offs, mask=valid, other=0.0)
+    in_bounds = offs < token_num_mul_topk
+    expert_id = tl.load(topk_ids_ptr + offs, mask=in_bounds, other=-1)
+    weight = tl.load(topk_weights_ptr + offs, mask=in_bounds, other=0.0)
+    valid = in_bounds & (expert_id >= 0) & (expert_id < expert_num)
     write_pos = tl.atomic_add(expert_token_num_ptr + expert_id, 1, mask=valid)
     tl.store(expert_to_token_index_ptr + expert_id * token_num_mul_topk + write_pos, offs, mask=valid)
     tl.store(expert_to_weight_ptr + expert_id * token_num_mul_topk + write_pos, weight, mask=valid)
@@ -370,6 +377,7 @@ def _moe_align_fused_atomic_token(
         run_config = {"BLOCK_SIZE": 128, "num_warps": 4}
 
     token_num_mul_topk = topk_ids.numel()
+    expert_num = expert_token_num.shape[0]
     expert_token_num.zero_()
     moe_align_fused_atomic_kernel[(triton.cdiv(token_num_mul_topk, run_config["BLOCK_SIZE"]),)](
         topk_ids,
@@ -378,6 +386,7 @@ def _moe_align_fused_atomic_token(
         expert_to_weight,
         expert_token_num,
         token_num_mul_topk,
+        expert_num,
         BLOCK_SIZE=run_config["BLOCK_SIZE"],
         num_warps=run_config["num_warps"],
     )
