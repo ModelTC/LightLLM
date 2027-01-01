@@ -83,76 +83,115 @@ class MultiLevelKvCacheModule(object):
             # 计算在 overlap 流上，拷贝前先等已经提交的计算结束。
             load_stream.wait_stream(g_infer_context.get_overlap_stream())
         is_master_in_dp = self.backend.is_master_in_dp
-        for req in reqs:
-            page_list = req.shm_req.cpu_cache_match_page_indexes.get_all()
-            # 需要返回 prompt logprobs 的请求不应加载 cpu cache：
-            # 命中后会复用缓存 kv、跳过推理，拿不到对应 logprobs。
-            # match 侧通常已跳过；这里仍要 deref 已 match 的 page，避免引用泄漏。
-            if req.sampling_param.shm_param.prompt_logprobs >= 0:
+        last_processed_idx = -1
+        current_req_committed = True
+        current_page_list = None
+        try:
+            if reqs and self.backend.dp_world_size > 1:
+                # 各 DP rank 的可用显存预算可能不一致，先取最小值再决定加载哪些请求，避免集合通信死锁。
+                sync_device = (
+                    self.load_sync_tensor.device
+                    if isinstance(self.load_sync_tensor, torch.Tensor)
+                    else torch.device("cpu")
+                )
+                idle_tensor = torch.tensor([idle_token_num], dtype=torch.int64, device=sync_device)
+                dist.all_reduce(idle_tensor, op=dist.ReduceOp.MIN, group=self.init_sync_group)
+                idle_token_num = int(idle_tensor.item())
+
+            for idx, req in enumerate(reqs):
+                last_processed_idx = idx
+                current_req_committed = False
+                current_page_list = None
+                page_list = req.shm_req.cpu_cache_match_page_indexes.get_all()
+                current_page_list = page_list
+                # 需要返回 prompt logprobs 的请求不应加载 cpu cache：
+                # 命中后会复用缓存 kv、跳过推理，拿不到对应 logprobs。
+                # match 侧通常已跳过；这里仍要 deref 已 match 的 page，避免引用泄漏。
+                if req.sampling_param.shm_param.prompt_logprobs >= 0:
+                    if is_master_in_dp:
+                        req.shm_req.cpu_prompt_cache_len = 0
+                    direct_releases.append((req, page_list))
+                    current_req_committed = True
+                    continue
+
+                page_len_list = req.shm_req.token_hash_page_len_list.get_all()
+                assert len(page_list) <= len(page_len_list)
+
+                matched_page_num = len(page_list)
+                original_match_tokens = page_len_list[matched_page_num - 1] if matched_page_num else 0
+                # CPU 和 disk 命中统一在恢复前裁剪；图片内部的 KV 可以保留，但不能作为恢复终点。
+                while matched_page_num:
+                    match_tokens = page_len_list[matched_page_num - 1]
+                    cache_len = clamp_mm_cache_len(match_tokens, req.mm_input_spans)
+                    if cache_len == match_tokens:
+                        break
+                    matched_page_num = bisect.bisect_right(page_len_list, cache_len, hi=matched_page_num)
+                match_tokens = page_len_list[matched_page_num - 1] if matched_page_num else 0
+
+                # TODO: 单独修复命中统计：只计实际提交加载的新增区间，并扣除磁盘命中与 GPU 前缀的重叠，
+                # 避免跳过加载仍计数或 GPU / disk 重复计数；本次 Decode CPU cache 保留原统计口径。
+                # 更新命中的 cpu kv cache 长度, 减去radix cache和disk cache的部分.
                 if is_master_in_dp:
-                    req.shm_req.cpu_prompt_cache_len = 0
-                direct_releases.append((req, page_list))
-                continue
-
-            page_len_list = req.shm_req.token_hash_page_len_list.get_all()
-            assert len(page_list) <= len(page_len_list)
-
-            matched_page_num = len(page_list)
-            original_match_tokens = page_len_list[matched_page_num - 1] if matched_page_num else 0
-            # CPU 和 disk 命中统一在恢复前裁剪；图片内部的 KV 可以保留，但不能作为恢复终点。
-            while matched_page_num:
-                match_tokens = page_len_list[matched_page_num - 1]
-                cache_len = clamp_mm_cache_len(match_tokens, req.mm_input_spans)
-                if cache_len == match_tokens:
-                    break
-                matched_page_num = bisect.bisect_right(page_len_list, cache_len, hi=matched_page_num)
-            match_tokens = page_len_list[matched_page_num - 1] if matched_page_num else 0
-
-            # TODO: 单独修复命中统计：只计实际提交加载的新增区间，并扣除磁盘命中与 GPU 前缀的重叠，
-            # 避免跳过加载仍计数或 GPU / disk 重复计数；本次 Decode CPU cache 保留原统计口径。
-            # 更新命中的 cpu kv cache 长度, 减去radix cache和disk cache的部分.
-            if is_master_in_dp:
-                req.shm_req.disk_prompt_cache_len = max(
-                    0, req.shm_req.disk_prompt_cache_len - (original_match_tokens - match_tokens)
-                )
-                req.shm_req.cpu_prompt_cache_len = max(
-                    0, match_tokens - req.cur_kv_len - req.shm_req.disk_prompt_cache_len
-                )
-
-            need_token_num = match_tokens - req.cur_kv_len
-            # 命中够长、请求够长、剩余显存放得下，才进行复制，不然代价过高。
-            min_load_tokens = get_cpu_cache_min_load_tokens(self.args.run_mode)
-            if need_token_num >= min_load_tokens and req.shm_req.input_len >= 256 and need_token_num <= idle_token_num:
-                assert req.cur_kv_len % self.args.page_size == 0
-                assert match_tokens % self.args.page_size == 0
-                assert req.hold_kv_len == req.cur_kv_len
-                # 计算需要加载的页面（只加载未匹配的部分）
-                ready_page_num = bisect.bisect_right(page_len_list, req.cur_kv_len)
-                assert ready_page_num <= matched_page_num
-                need_pages = page_list[ready_page_num:matched_page_num]
-
-                start_token_len = page_len_list[ready_page_num - 1] if ready_page_num else 0
-                with runtime.stream(load_stream):
-                    self.read_req_from_cpu(
-                        req=req,
-                        cpu_page_indices=need_pages,
-                        page_lengths=page_len_list[ready_page_num:matched_page_num],
-                        start_token_len=start_token_len,
+                    req.shm_req.disk_prompt_cache_len = max(
+                        0, req.shm_req.disk_prompt_cache_len - (original_match_tokens - match_tokens)
                     )
-                    # 等所有 DP rank 的这次拷贝都提交后，再记录完成事件。
-                    if self.backend.dp_world_size > 1:
-                        dist.all_reduce(self.load_sync_tensor, group=self.init_sync_group)
-                    event = runtime.create_event()
-                    event.record()
-                self.load_tasks.append(LoadTask(req_obj=req, pages=page_list, event=event))
-                req.cpu_cache_load_task_status = InferReq._CpuCacheTaskStatus.RUNNING
-                idle_token_num -= need_token_num
-                if is_master_in_dp:
-                    req.shm_req.shm_cur_kv_len = req.cur_kv_len
-            else:
-                direct_releases.append((req, page_list))
+                    req.shm_req.cpu_prompt_cache_len = max(
+                        0, match_tokens - req.cur_kv_len - req.shm_req.disk_prompt_cache_len
+                    )
 
-        LoadTaskHelper(self).release_uncopied_pages(direct_releases)
+                need_token_num = match_tokens - req.cur_kv_len
+                # 命中够长、请求够长、剩余显存放得下，才进行复制，不然代价过高。
+                min_load_tokens = get_cpu_cache_min_load_tokens(self.args.run_mode)
+                if (
+                    need_token_num >= min_load_tokens
+                    and req.shm_req.input_len >= 256
+                    and need_token_num <= idle_token_num
+                ):
+                    assert req.cur_kv_len % self.args.page_size == 0
+                    assert match_tokens % self.args.page_size == 0
+                    assert req.hold_kv_len == req.cur_kv_len
+                    # 计算需要加载的页面（只加载未匹配的部分）
+                    ready_page_num = bisect.bisect_right(page_len_list, req.cur_kv_len)
+                    assert ready_page_num <= matched_page_num
+                    need_pages = page_list[ready_page_num:matched_page_num]
+
+                    start_token_len = page_len_list[ready_page_num - 1] if ready_page_num else 0
+                    with runtime.stream(load_stream):
+                        self.read_req_from_cpu(
+                            req=req,
+                            cpu_page_indices=need_pages,
+                            page_lengths=page_len_list[ready_page_num:matched_page_num],
+                            start_token_len=start_token_len,
+                        )
+                        # 等所有 DP rank 的这次拷贝都提交后，再记录完成事件。
+                        if self.backend.dp_world_size > 1:
+                            dist.all_reduce(self.load_sync_tensor, group=self.init_sync_group)
+                        event = runtime.create_event()
+                        event.record()
+                    self.load_tasks.append(LoadTask(req_obj=req, pages=page_list, event=event))
+                    current_req_committed = True
+                    req.cpu_cache_load_task_status = InferReq._CpuCacheTaskStatus.RUNNING
+                    idle_token_num -= need_token_num
+                    if is_master_in_dp:
+                        req.shm_req.shm_cur_kv_len = req.cur_kv_len
+                else:
+                    direct_releases.append((req, page_list))
+                    current_req_committed = True
+        except BaseException:
+            if last_processed_idx >= 0 and not current_req_committed:
+                failing_req = reqs[last_processed_idx]
+                failing_pages = (
+                    current_page_list
+                    if current_page_list is not None
+                    else failing_req.shm_req.cpu_cache_match_page_indexes.get_all()
+                )
+                direct_releases.append((failing_req, failing_pages))
+            for rem_req in reqs[last_processed_idx + 1 :]:
+                direct_releases.append((rem_req, rem_req.shm_req.cpu_cache_match_page_indexes.get_all()))
+            raise
+        finally:
+            LoadTaskHelper(self).release_uncopied_pages(direct_releases)
+
         if self.need_sync_compute_stream():
             # 后续推理排在 overlap 流上，等到这次拉取结束再读 KV。CPU 不在这里阻塞。
             g_infer_context.get_overlap_stream().wait_stream(load_stream)

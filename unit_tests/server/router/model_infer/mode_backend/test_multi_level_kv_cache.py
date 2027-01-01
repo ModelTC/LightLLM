@@ -570,7 +570,7 @@ def test_async_load_notifies_every_rank_before_deref(monkeypatch, master):
     monkeypatch.setattr(
         multi_level_kv_cache_impl.dist,
         "all_reduce",
-        lambda tensor, group: collectives.append(("all_reduce", group)),
+        lambda tensor, group, op=None: collectives.append(("all_reduce", op, group)),
     )
 
     def broadcast(data, group, group_src):
@@ -579,14 +579,178 @@ def test_async_load_notifies_every_rank_before_deref(monkeypatch, master):
 
     monkeypatch.setattr(multi_level_kv_cache_impl.dist, "broadcast_object_list", broadcast)
     module.load_cpu_cache_to_reqs([req])
-    assert collectives == [("all_reduce", module.init_sync_group)] and not any(
-        isinstance(item, tuple) and item[0] == "deref" for item in events
+    assert (
+        collectives
+        == [
+            ("all_reduce", multi_level_kv_cache_impl.dist.ReduceOp.MIN, module.init_sync_group),
+            ("all_reduce", None, module.init_sync_group),
+        ]
+        and not any(isinstance(item, tuple) and item[0] == "deref" for item in events)
     )
     module.update_cpu_cache_load_task_states()
-    assert collectives[1][0] == "broadcast" and collectives[1][1] == 1
+    assert collectives[2][0] == "broadcast" and collectives[2][1] == 1
     assert (("deref", [3, 4]) in events) == master
     assert events[-1] == "callback"
     assert req.cpu_cache_load_finished_callback is None
+
+
+def test_load_cpu_cache_synchronizes_idle_tokens_across_ranks(monkeypatch):
+    class FakeStream:
+        def wait_stream(self, stream):
+            return None
+
+    class FakeStreamCtx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+    monkeypatch.setattr(multi_level_kv_cache_impl.torch.cuda, "Stream", FakeStream)
+    monkeypatch.setattr(
+        multi_level_kv_cache_impl.torch.cuda, "current_stream", lambda _device=None: FakeStream()
+    )
+    monkeypatch.setattr(multi_level_kv_cache_impl.torch.cuda, "stream", lambda stream: FakeStreamCtx())
+    monkeypatch.setattr(
+        multi_level_kv_cache_impl.torch.cuda,
+        "Event",
+        lambda **_kwargs: SimpleNamespace(record=lambda: None, query=lambda: True),
+    )
+
+    def make_rank_state(master, idle_tokens):
+        module, req, events = _load_module(monkeypatch, sync=False, world=2, master=master)
+        module.get_cpu_load_stream = lambda: FakeStream()
+        req.shm_req.cpu_cache_match_page_indexes = SimpleNamespace(get_all=lambda: [10, 11])
+        return module, req, events, idle_tokens
+
+    r0_mod, r0_req, r0_events, r0_idle = make_rank_state(master=True, idle_tokens=512)
+    r1_mod, r1_req, r1_events, r1_idle = make_rank_state(master=False, idle_tokens=64)
+
+    all_reduce_calls = []
+
+    def fake_all_reduce(tensor, group, op=None):
+        all_reduce_calls.append((op, int(tensor.item())))
+        if op == multi_level_kv_cache_impl.dist.ReduceOp.MIN:
+            tensor.fill_(min(r0_idle, r1_idle))
+
+    broadcast_calls = []
+    monkeypatch.setattr(multi_level_kv_cache_impl.dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(
+        multi_level_kv_cache_impl.dist,
+        "broadcast_object_list",
+        lambda data, group, group_src: broadcast_calls.append(data),
+    )
+
+    monkeypatch.setattr(multi_level_kv_cache_impl.g_infer_context, "get_can_alloc_token_num", lambda: r0_idle)
+    r0_mod.load_cpu_cache_to_reqs([r0_req])
+    monkeypatch.setattr(multi_level_kv_cache_impl.g_infer_context, "get_can_alloc_token_num", lambda: r1_idle)
+    r1_mod.load_cpu_cache_to_reqs([r1_req])
+
+    assert all_reduce_calls == [
+        (multi_level_kv_cache_impl.dist.ReduceOp.MIN, 512),
+        (multi_level_kv_cache_impl.dist.ReduceOp.MIN, 64),
+    ]
+    assert not r0_mod.load_tasks and not r1_mod.load_tasks
+    assert ("deref", [10, 11]) in r0_events
+    assert r0_req.cpu_cache_load_task_status.is_finished()
+    assert r1_req.cpu_cache_load_task_status.is_finished()
+    r0_mod.update_cpu_cache_load_task_states()
+    r1_mod.update_cpu_cache_load_task_states()
+    assert broadcast_calls == []
+
+
+def test_load_cpu_cache_releases_uncopied_and_remaining_pages_on_exception(monkeypatch):
+    class FakeStream:
+        def wait_stream(self, stream):
+            return None
+
+    class FakeStreamCtx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+    monkeypatch.setattr(multi_level_kv_cache_impl.torch.cuda, "Stream", FakeStream)
+    monkeypatch.setattr(
+        multi_level_kv_cache_impl.torch.cuda, "current_stream", lambda _device=None: FakeStream()
+    )
+    monkeypatch.setattr(multi_level_kv_cache_impl.torch.cuda, "stream", lambda stream: FakeStreamCtx())
+    monkeypatch.setattr(
+        multi_level_kv_cache_impl.torch.cuda,
+        "Event",
+        lambda **_kwargs: SimpleNamespace(record=lambda: None, query=lambda: True),
+    )
+
+    module, committed_req, events = _load_module(monkeypatch, sync=False, world=1, master=True)
+    module.get_cpu_load_stream = lambda: FakeStream()
+    committed_req.shm_req.cpu_cache_match_page_indexes = SimpleNamespace(get_all=lambda: [1, 2])
+
+    skipped_req = SimpleNamespace(
+        cur_kv_len=0,
+        hold_kv_len=0,
+        mm_input_spans=[],
+        sampling_param=SimpleNamespace(shm_param=SimpleNamespace(prompt_logprobs=0)),
+        shm_req=SimpleNamespace(
+            input_len=257,
+            disk_prompt_cache_len=0,
+            cpu_prompt_cache_len=0,
+            cpu_cache_match_page_indexes=SimpleNamespace(get_all=lambda: [3]),
+            token_hash_page_len_list=SimpleNamespace(get_all=lambda: [128]),
+        ),
+    )
+    failing_req = SimpleNamespace(
+        req_idx=1,
+        cur_kv_len=0,
+        hold_kv_len=0,
+        mm_input_spans=[],
+        sampling_param=SimpleNamespace(shm_param=SimpleNamespace(prompt_logprobs=-1)),
+        shm_req=SimpleNamespace(
+            input_len=257,
+            disk_prompt_cache_len=0,
+            cpu_prompt_cache_len=0,
+            shm_cur_kv_len=0,
+            cpu_cache_match_page_indexes=SimpleNamespace(get_all=lambda: [4, 5]),
+            token_hash_page_len_list=SimpleNamespace(get_all=lambda: [128, 256]),
+        ),
+        args=SimpleNamespace(page_size=4),
+    )
+    remaining_req = SimpleNamespace(
+        req_idx=2,
+        cur_kv_len=0,
+        hold_kv_len=0,
+        mm_input_spans=[],
+        sampling_param=SimpleNamespace(shm_param=SimpleNamespace(prompt_logprobs=-1)),
+        shm_req=SimpleNamespace(
+            input_len=257,
+            disk_prompt_cache_len=0,
+            cpu_prompt_cache_len=0,
+            shm_cur_kv_len=0,
+            cpu_cache_match_page_indexes=SimpleNamespace(get_all=lambda: [6, 7]),
+            token_hash_page_len_list=SimpleNamespace(get_all=lambda: [128, 256]),
+        ),
+        args=SimpleNamespace(page_size=4),
+    )
+
+    read_calls = []
+
+    def fail_on_second_load(*, req, **kwargs):
+        read_calls.append(req)
+        if req is failing_req:
+            raise RuntimeError("simulated copy failure")
+
+    module.read_req_from_cpu = fail_on_second_load
+
+    with pytest.raises(RuntimeError, match="simulated copy failure"):
+        module.load_cpu_cache_to_reqs([committed_req, skipped_req, failing_req, remaining_req])
+
+    assert [task.req_obj for task in module.load_tasks] == [committed_req]
+    assert [task.pages for task in module.load_tasks] == [[1, 2]]
+    derefs = [item[1] for item in events if isinstance(item, tuple) and item[0] == "deref"]
+    assert derefs == [[3], [4, 5], [6, 7]]
+    assert skipped_req.cpu_cache_load_task_status.is_finished()
+    assert failing_req.cpu_cache_load_task_status.is_finished()
+    assert remaining_req.cpu_cache_load_task_status.is_finished()
 
 
 def test_fa3_cpu_cache_sync_defaults_off():
