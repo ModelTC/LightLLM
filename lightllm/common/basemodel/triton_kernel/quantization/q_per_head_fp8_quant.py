@@ -81,6 +81,35 @@ def q_per_head_fp8_quant(q, seq_lens, b1_start_loc, scale_out=None, token_batch_
     q_out = torch.empty_like(q, dtype=torch.float8_e4m3fn)
     if scale_out is None:
         scale_out = torch.empty((B, H), dtype=torch.float32, device=q.device)
+    # 短批次中每个请求最多有 T 个 token，一次读入即可同时计算缩放因子并量化。
+    if (
+        token_batch_ids is None
+        and 0 < T <= 32
+        and 64 <= D <= 1024
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and q.stride(1) == D
+        and q.stride(2) == 1
+        and scale_out.dtype == torch.float32
+    ):
+        _quant_short_queries_kernel[(B, H)](
+            q=q,
+            q_stride_t=q.stride(0),
+            q_stride_h=q.stride(1),
+            out=q_out,
+            out_stride_t=q_out.stride(0),
+            out_stride_h=q_out.stride(1),
+            scales=scale_out,
+            scales_stride_b=scale_out.stride(0),
+            scales_stride_h=scale_out.stride(1),
+            starts=b1_start_loc,
+            starts_stride=b1_start_loc.stride(0),
+            dim=D,
+            FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
+            BLOCK_T=triton.next_power_of_2(T),
+            BLOCK_D=BLOCK_D,
+            num_warps=4,
+        )
+        return q_out, scale_out
     if token_batch_ids is None:
         # 输出 token 数已知，避免读取 GPU 上的长度总和，允许在 CUDA Graph 中调用。
         token_batch_ids = torch.repeat_interleave(torch.arange(B, device=q.device), seq_lens, output_size=T)
@@ -116,6 +145,42 @@ def q_per_head_fp8_quant(q, seq_lens, b1_start_loc, scale_out=None, token_batch_
         num_stages=num_stages,
     )
     return q_out, scale_out
+
+
+@triton.jit
+def _quant_short_queries_kernel(
+    q,
+    q_stride_t,
+    q_stride_h,
+    out,
+    out_stride_t,
+    out_stride_h,
+    scales,
+    scales_stride_b,
+    scales_stride_h,
+    starts,
+    starts_stride,
+    dim,
+    FP8_MAX: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+) -> None:
+    """按请求和 KV 头归约绝对值最大值，直接用寄存器中的 Q 完成量化。"""
+    batch = tl.program_id(0)
+    head = tl.program_id(1)
+    start = tl.load(starts + batch * starts_stride)
+    end = tl.load(starts + (batch + 1) * starts_stride)
+    tokens = start + tl.arange(0, BLOCK_T)
+    cols = tl.arange(0, BLOCK_D)
+    mask = (tokens[:, None] < end) & (cols[None, :] < dim)
+    src = q + head * q_stride_h + tokens[:, None] * tl.cast(q_stride_t, tl.int64) + cols[None, :]
+    values = tl.load(src, mask=mask, other=0.0).to(tl.float32)
+    peak = tl.max(tl.abs(values))
+    scale = tl.where(peak > 0, peak / FP8_MAX, 1.0)
+    tl.store(scales + batch * tl.cast(scales_stride_b, tl.int64) + head * tl.cast(scales_stride_h, tl.int64), scale)
+    quant = tl.clamp(values / scale, -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+    dst = out + head * out_stride_h + tokens[:, None] * tl.cast(out_stride_t, tl.int64) + cols[None, :]
+    tl.store(dst, quant, mask=mask)
 
 
 def ref_q_per_head_fp8_quant(q, seq_lens):
