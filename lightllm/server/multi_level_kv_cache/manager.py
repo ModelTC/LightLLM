@@ -80,12 +80,14 @@ class MultiLevelKVCacheManager:
         """
         all_pages = []
         self.cpu_cache_client.lock.acquire_sleep1ms()
-        for token_hash in token_hash_list:
-            page_index, _ = self.cpu_cache_client.query_one_page(token_hash)
-            if page_index is None:
-                break
-            all_pages.append(page_index)
-        self.cpu_cache_client.lock.release()
+        try:
+            for token_hash in token_hash_list:
+                page_index, _ = self.cpu_cache_client.query_one_page(token_hash)
+                if page_index is None:
+                    break
+                all_pages.append(page_index)
+        finally:
+            self.cpu_cache_client.lock.release()
         return all_pages
 
     def _disk_cache_match(self, token_hash_list: List[int], all_pages: List[int]) -> tuple[List[int], int]:
@@ -101,10 +103,12 @@ class MultiLevelKVCacheManager:
 
         missing_hash_keys = token_hash_list[cpu_hit_len : cpu_hit_len + loadable_len]
         self.cpu_cache_client.lock.acquire_sleep1ms()
-        allocated_pages, _ = self.cpu_cache_client.allocate_pages(
-            hash_keys=missing_hash_keys, disk_offload_enable=self.args.enable_disk_cache
-        )
-        self.cpu_cache_client.lock.release()
+        try:
+            allocated_pages, _ = self.cpu_cache_client.allocate_pages(
+                hash_keys=missing_hash_keys, disk_offload_enable=self.args.enable_disk_cache
+            )
+        finally:
+            self.cpu_cache_client.lock.release()
 
         # 收集成功分配的页面,直接append到all_pages
         new_page_indexes = []
@@ -125,17 +129,21 @@ class MultiLevelKVCacheManager:
         hashs = token_hash_list[: cpu_hit_len + len(new_page_indexes)]
         if not self.disk_cache_worker.load_pages(hashs=hashs, page_indexes=all_pages, start_pos=load_start_pos):
             self.cpu_cache_client.lock.acquire_sleep1ms()
-            self.cpu_cache_client.recycle_pages(new_page_indexes)
-            self.cpu_cache_client.lock.release()
+            try:
+                self.cpu_cache_client.recycle_pages(new_page_indexes)
+            finally:
+                self.cpu_cache_client.lock.release()
             return all_pages[:cpu_hit_len], 0
 
         self.cpu_cache_client.lock.acquire_sleep1ms()
-        self.cpu_cache_client.update_pages_status_to_ready(
-            page_list=all_pages,
-            deref=False,
-            disk_offload_enable=False,
-        )
-        self.cpu_cache_client.lock.release()
+        try:
+            self.cpu_cache_client.update_pages_status_to_ready(
+                page_list=all_pages,
+                deref=False,
+                disk_offload_enable=False,
+            )
+        finally:
+            self.cpu_cache_client.lock.release()
         return all_pages, len(new_page_indexes)
 
     def _handle_group_req_multi_cache_match(self, group_req_indexes: GroupReqIndexes, start_time: float):

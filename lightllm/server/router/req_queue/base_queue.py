@@ -26,9 +26,11 @@ class BaseQueue:
     def free_aborted_req_cpu_cache_pages(self, req: Req):
         if self.args.enable_cpu_cache:
             self.router.cpu_cache_client.lock.acquire_sleep1ms()
-            self.router.cpu_cache_client.deref_pages(req.cpu_cache_match_page_indexes.get_all())
-            req.cpu_cache_match_page_indexes.clear()
-            self.router.cpu_cache_client.lock.release()
+            try:
+                self.router.cpu_cache_client.deref_pages(req.cpu_cache_match_page_indexes.get_all())
+                req.cpu_cache_match_page_indexes.clear()
+            finally:
+                self.router.cpu_cache_client.lock.release()
 
     def should_release_aborted_req_in_queue(self, req: Req):
         # 多节点 TP 的 waiting req abort 状态必须先由 rank 0 broadcast 对齐，
