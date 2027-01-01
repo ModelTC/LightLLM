@@ -37,6 +37,8 @@ def _causal_conv1d_update_kernel(
     o_ptr,  # (num_tokens, dim) — overwrites x in-place
     # Matrix dimensions
     batch: int,
+    num_slots: int,
+    num_tokens: int,
     dim: tl.constexpr,
     state_len: tl.constexpr,  # width - 1 + mtp_step
     # Strides
@@ -44,10 +46,13 @@ def _causal_conv1d_update_kernel(
     stride_x_token: tl.constexpr,
     stride_w_dim: tl.constexpr,
     stride_w_width: tl.constexpr,
+    stride_bias: tl.constexpr,
     stride_conv_state_seq: tl.constexpr,
     stride_conv_state_dim: tl.constexpr,
     stride_conv_state_tok: tl.constexpr,
     stride_state_indices: tl.constexpr,
+    stride_num_accepted: tl.constexpr,
+    stride_query_start_loc: tl.constexpr,
     stride_o_dim: tl.constexpr,
     stride_o_token: tl.constexpr,
     # others
@@ -75,16 +80,16 @@ def _causal_conv1d_update_kernel(
         tl.int64
     )
 
-    if conv_states_input_coord == pad_slot_id:
-        # padded entry — nothing to do
+    if conv_states_input_coord == pad_slot_id or conv_states_input_coord < 0 or conv_states_input_coord >= num_slots:
+        # padded or out-of-range entry — nothing to do
         return
 
-    query_start_index = tl.load(query_start_loc_ptr + idx_seq).to(tl.int64)
-    query_end_index = tl.load(query_start_loc_ptr + (idx_seq + 1)).to(tl.int64)
+    query_start_index = tl.load(query_start_loc_ptr + idx_seq * stride_query_start_loc).to(tl.int64)
+    query_end_index = tl.load(query_start_loc_ptr + (idx_seq + 1) * stride_query_start_loc).to(tl.int64)
+    if query_start_index < 0 or query_end_index <= query_start_index or query_start_index >= num_tokens:
+        return
+    query_end_index = tl.minimum(query_end_index, num_tokens)
     seqlen = query_end_index - query_start_index
-
-    if query_start_index == query_end_index:
-        return
 
     # The rolling of conv state:
     #
@@ -99,7 +104,7 @@ def _causal_conv1d_update_kernel(
     # - accept 1 tokens: [history2, ..., historyM, draft1]
     # - accept 2 tokens: [history3, ..., historyM, draft1, draft2]
     # - and so on.
-    conv_state_token_offset = tl.load(num_accepted_tokens_ptr + idx_seq).to(tl.int64) - 1
+    conv_state_token_offset = tl.load(num_accepted_tokens_ptr + idx_seq * stride_num_accepted).to(tl.int64) - 1
     mask_w = idx_feats < dim
 
     # STEP 1: load initial history columns from conv_state
@@ -111,19 +116,24 @@ def _causal_conv1d_update_kernel(
     prior_tokens = conv_states_base + conv_state_token_offset * stride_conv_state_tok
     if KERNEL_WIDTH >= 2:
         conv_states_ptrs = prior_tokens  # [BLOCK_N]
-        col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        valid_col0 = (conv_state_token_offset >= 0) & (conv_state_token_offset < state_len)
+        col0 = tl.load(conv_states_ptrs, mask_w & valid_col0, 0.0)
     if KERNEL_WIDTH >= 3:
         conv_states_ptrs = prior_tokens + 1 * stride_conv_state_tok  # [BLOCK_N]
-        col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        valid_col1 = ((conv_state_token_offset + 1) >= 0) & ((conv_state_token_offset + 1) < state_len)
+        col1 = tl.load(conv_states_ptrs, mask_w & valid_col1, 0.0)
     if KERNEL_WIDTH >= 4:
         conv_states_ptrs = prior_tokens + 2 * stride_conv_state_tok  # [BLOCK_N]
-        col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        valid_col2 = ((conv_state_token_offset + 2) >= 0) & ((conv_state_token_offset + 2) < state_len)
+        col2 = tl.load(conv_states_ptrs, mask_w & valid_col2, 0.0)
     if KERNEL_WIDTH >= 5:
         conv_states_ptrs = prior_tokens + 3 * stride_conv_state_tok  # [BLOCK_N]
-        col3 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        valid_col3 = ((conv_state_token_offset + 3) >= 0) & ((conv_state_token_offset + 3) < state_len)
+        col3 = tl.load(conv_states_ptrs, mask_w & valid_col3, 0.0)
     if KERNEL_WIDTH >= 6:
         conv_states_ptrs = prior_tokens + 4 * stride_conv_state_tok  # [BLOCK_N]
-        col4 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        valid_col4 = ((conv_state_token_offset + 4) >= 0) & ((conv_state_token_offset + 4) < state_len)
+        col4 = tl.load(conv_states_ptrs, mask_w & valid_col4, 0.0)
 
     # STEP 2: update conv_state with a sliding window
     #
@@ -134,6 +144,7 @@ def _causal_conv1d_update_kernel(
     # For KERNEL_WIDTH=2, restore_conv_state_len = 0 so the mask is
     # always false — the state is fully overwritten by loaded_x.
     idx_tokens = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
+    src_state_tok = conv_state_token_offset + idx_tokens + 1
 
     # read from conv_state at (offset + 1 + idx_tokens); the +1 accounts
     # for the fact that the next call will slide offset by num_accepted.
@@ -141,13 +152,14 @@ def _causal_conv1d_update_kernel(
         conv_state_ptr
         + (conv_states_input_coord * stride_conv_state_seq)
         + (idx_feats * stride_conv_state_dim)[None, :]
-        + ((conv_state_token_offset + idx_tokens + 1) * stride_conv_state_tok)[:, None]
+        + (src_state_tok * stride_conv_state_tok)[:, None]
     )  # [BLOCK_M, BLOCK_N]
 
     # preserve KERNEL_WIDTH-2 history tokens from the old state
     restore_conv_state_len = KERNEL_WIDTH - 1 - 1
     mask = (idx_tokens < restore_conv_state_len)[:, None] & (idx_feats < dim)[None, :]
-    conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
+    mask_src = mask & ((src_state_tok >= 0) & (src_state_tok < state_len))[:, None]
+    conv_state = tl.load(conv_state_ptrs_source, mask_src, other=0.0)
     x_base = x_ptr + query_start_index * stride_x_token + (idx_feats * stride_x_dim)  # [BLOCK_N]
 
     # move_idx_tokens = idx_tokens - restore_conv_state_len offsets the
@@ -176,7 +188,7 @@ def _causal_conv1d_update_kernel(
 
     # STEP 3: init accumulator
     if HAS_BIAS:
-        bias = bias_ptr + idx_feats
+        bias = bias_ptr + idx_feats * stride_bias
         mask_bias = idx_feats < dim
         acc_preload = tl.load(bias, mask=mask_bias, other=0.0).to(tl.float32)  # [BLOCK_N]
     else:
@@ -348,22 +360,37 @@ def causal_conv1d_update(
     """
     if activation is not None:
         assert activation in ["silu", "swish"]
+    assert mtp_step >= 0, f"mtp_step must be non-negative, got {mtp_step}"
+    assert x.ndim == 2 and conv_state.ndim == 3 and weight.ndim == 2
 
     original_x_dtype = x.dtype
     x = x.to(conv_state.dtype)
     # x shape is (num_tokens, dim)
-    assert conv_state_indices is not None
+    assert conv_state_indices is not None and conv_state_indices.ndim == 1
+    assert num_accepted_tokens is not None and num_accepted_tokens.ndim == 1
+    assert query_start_loc is not None and query_start_loc.ndim == 1
     batch = conv_state_indices.size(0)  # number of requests
-    dim = x.size(1)
-    _, width = weight.shape
-    # conv_state: (num_slots, dim, state_len) with state_len == width - 1 + mtp_step
-    _, _, state_len = conv_state.size()
+    assert num_accepted_tokens.size(0) >= batch
+    assert query_start_loc.size(0) >= batch + 1
 
+    num_tokens, dim = x.shape
+    weight_dim, width = weight.shape
+    assert weight_dim == dim, f"weight dim mismatch: {weight_dim} != {dim}"
+    assert 2 <= width <= 6, f"unsupported causal_conv1d kernel width: {width}"
+    # conv_state: (num_slots, dim, state_len) with state_len == width - 1 + mtp_step
+    num_slots, state_dim, state_len = conv_state.size()
+    assert state_dim == dim, f"conv_state dim mismatch: {state_dim} != {dim}"
     assert state_len == width - 1 + mtp_step
+    if bias is not None:
+        assert bias.ndim == 1 and bias.size(0) == dim, f"bias shape mismatch: {tuple(bias.shape)} != {(dim,)}"
 
     # adopt the strategy in vLLM that overwrites 'x' directly, rather than creating a new tensor 'o'
     out = x
+    if batch == 0 or dim == 0:
+        return out.to(original_x_dtype)
+
     stride_w_dim, stride_w_width = weight.stride()
+    stride_bias = bias.stride(0) if bias is not None else 0
 
     # X (num_tokens, dim)
     stride_x_token, stride_x_dim = x.stride()
@@ -371,6 +398,8 @@ def causal_conv1d_update(
 
     stride_istate_seq, stride_istate_dim, stride_istate_token = conv_state.stride()
     stride_state_indices = conv_state_indices.stride(0)
+    stride_num_accepted = num_accepted_tokens.stride(0)
+    stride_query_start_loc = query_start_loc.stride(0)
 
     np2_statelen = triton.next_power_of_2(state_len)
 
@@ -392,6 +421,8 @@ def causal_conv1d_update(
         out,
         # Matrix dimensions
         batch,
+        num_slots,
+        num_tokens,
         dim,
         state_len,
         # stride
@@ -399,10 +430,13 @@ def causal_conv1d_update(
         stride_x_token,
         stride_w_dim,
         stride_w_width,
+        stride_bias,
         stride_istate_seq,
         stride_istate_dim,
         stride_istate_token,
         stride_state_indices,
+        stride_num_accepted,
+        stride_query_start_loc,
         stride_o_dim,
         stride_o_token,
         # others
