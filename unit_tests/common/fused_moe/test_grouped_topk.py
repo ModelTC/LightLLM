@@ -175,5 +175,64 @@ def test_single_group_padding_cannot_outrank_negative_bias(rows):
     torch.testing.assert_close(weights, torch.full_like(weights, 0.5))
 
 
+
+@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("scoring_func", ["sigmoid", "softmax"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "expert_num, group_num, topk_group, topk_num, g_topk",
+    [(256, 8, 4, 8, 2), (160, 8, 3, 6, 1)],
+)
+def test_multi_group_register_matches_legacy_kernel(
+    expert_num, group_num, topk_group, topk_num, g_topk, scoring_func, renormalize, dtype
+):
+    import triton
+    from lightllm.common.basemodel.triton_kernel.fused_moe.grouped_topk import grouped_topk_kernel
+
+    rows = 32
+    logits = torch.randn((rows, expert_num), device="cuda", dtype=dtype)
+    bias = torch.randn(expert_num, device="cuda", dtype=torch.float32) * 0.05
+    # Exercise exact ties, zeros, NaN, and +inf alongside ordinary rows.
+    logits[0, :4] = 10.0
+    bias[:4] = 0.0
+    logits[1, 0] = float("nan")
+    logits[2].zero_()
+    logits[3, :3] = float("inf")
+
+    scores_buffer = torch.empty((rows, expert_num), dtype=torch.float32, device="cuda")
+    ref_weights = torch.empty((rows, topk_num), dtype=torch.float32, device="cuda")
+    ref_ids = torch.empty((rows, topk_num), dtype=torch.long, device="cuda")
+    grouped_topk_kernel[(rows,)](
+        logits,
+        *logits.stride(),
+        bias,
+        scores_buffer,
+        *scores_buffer.stride(),
+        *scores_buffer.view(rows, group_num, -1).stride(),
+        ref_weights,
+        *ref_weights.stride(),
+        ref_ids,
+        *ref_ids.stride(),
+        group_num=group_num,
+        group_expert_num=expert_num // group_num,
+        total_expert_num=expert_num,
+        topk_num=topk_num,
+        group_topk_num=topk_group,
+        IS_SIGMOID=scoring_func == "sigmoid",
+        HAS_CORRECTION_BIAS=True,
+        EXPERT_BLOCK_SIZE=triton.next_power_of_2(expert_num),
+        EXPERT_GROUP_NUM=triton.next_power_of_2(group_num),
+        EXPERT_GROUP_SIZE=triton.next_power_of_2(expert_num // group_num),
+        RENORMALIZE=renormalize,
+        GROUP_SCORE_USED_TOPK_NUM=g_topk,
+        num_warps=1,
+        num_stages=1,
+    )
+    weights, ids = triton_grouped_topk(
+        None, logits, bias, topk_num, renormalize, group_num, topk_group, scoring_func, g_topk
+    )
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(weights, ref_weights, rtol=1e-5, atol=1e-5, equal_nan=True)
+
 if __name__ == "__main__":
     pytest.main()

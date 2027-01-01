@@ -150,6 +150,168 @@ def single_group_topk_kernel(
     tl.store(out_topk_ids + token_index * out_topk_ids_stride_m + offs_n, indexes, mask=offs_n < TOPK)
 
 
+
+@triton.jit
+def _grouped_topk_register_kernel(
+    gating_output_ptr,
+    gating_stride_m,
+    gating_stride_n,
+    correction_bias_ptr,
+    out_weights_ptr,
+    out_weights_stride_m,
+    out_ids_ptr,
+    out_ids_stride_m,
+    group_num,
+    group_expert_num,
+    total_expert_num,
+    group_topk_num,
+    IS_SIGMOID: tl.constexpr,
+    HAS_CORRECTION_BIAS: tl.constexpr,
+    EXPERT_BLOCK_SIZE: tl.constexpr,
+    EXPERT_GROUP_NUM: tl.constexpr,
+    EXPERT_GROUP_SIZE: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+    GROUP_SCORE_USED_TOPK_NUM: tl.constexpr,
+    TOPK: tl.constexpr,
+    TOPK_BLOCK: tl.constexpr,
+    PACKED_GROUPS: tl.constexpr,
+):
+    token_idx = tl.program_id(0).to(tl.int64)
+    offs_g = tl.arange(0, EXPERT_GROUP_NUM)
+    offs_e = tl.arange(0, EXPERT_GROUP_SIZE)
+    valid = (offs_g[:, None] < group_num) & (offs_e[None, :] < group_expert_num)
+    expert_ids_2d = offs_g[:, None] * group_expert_num + offs_e[None, :]
+
+    h = tl.load(
+        gating_output_ptr + token_idx * gating_stride_m + expert_ids_2d * gating_stride_n,
+        mask=valid,
+        other=-float("inf"),
+    ).to(tl.float32)
+
+    if IS_SIGMOID:
+        old_scores = tl.sigmoid(h)
+    else:
+        h_max = tl.max(h)
+        exp_h = tl.where(valid, tl.exp(h - h_max), 0.0)
+        old_scores = exp_h / tl.sum(exp_h)
+
+    if HAS_CORRECTION_BIAS:
+        bias = tl.load(correction_bias_ptr + expert_ids_2d, mask=valid, other=0.0)
+        scores = (old_scores + bias).to(tl.float32)
+    else:
+        scores = old_scores
+
+    EXPERT_FLAT: tl.constexpr = EXPERT_GROUP_NUM * EXPERT_GROUP_SIZE
+    flat_offs = tl.arange(0, EXPERT_FLAT)
+    flat_scores = tl.reshape(scores, (EXPERT_FLAT,))
+    flat_all_valid = tl.reshape(valid, (EXPERT_FLAT,))
+    fallback = tl.min((~flat_all_valid | (tl.abs(flat_scores) < float("inf"))).to(tl.int32), axis=0) == 0
+
+    g_scores = tl.where(valid, scores, -float("inf"))
+    if fallback:
+        g_scores_fb = tl.where(valid, scores, -10000000.0)
+        group_val = tl.sum(
+            tl.where(
+                (offs_g < group_num)[:, None] & (offs_e < GROUP_SCORE_USED_TOPK_NUM)[None, :],
+                tl.sort(g_scores_fb, dim=1, descending=True),
+                0.0,
+            ),
+            axis=1,
+        )
+    elif GROUP_SCORE_USED_TOPK_NUM == 1:
+        group_val = tl.where(offs_g < group_num, tl.max(g_scores, axis=1), -float("inf"))
+    else:
+        group_val = tl.zeros((EXPERT_GROUP_NUM,), dtype=tl.float32)
+        rem_g = g_scores
+        for _g in tl.static_range(GROUP_SCORE_USED_TOPK_NUM):
+            mv, mi = tl.max(rem_g, axis=1, return_indices=True)
+            group_val += mv
+            rem_g = tl.where(offs_e[None, :] == mi[:, None], -float("inf"), rem_g)
+        group_val = tl.where(offs_g < group_num, group_val, -float("inf"))
+
+    if EXPERT_GROUP_NUM > 1:
+        sorted_gv = tl.sort(group_val, descending=True)
+    else:
+        sorted_gv = group_val
+    g_thresh = tl.sum(tl.where(offs_g == (group_topk_num - 1), sorted_gv, 0.0))
+    keep_group = (group_val >= g_thresh) & (offs_g < group_num)
+    keep_mask = keep_group[:, None] & valid
+    masked_2d = tl.where(keep_mask, scores, -float("inf"))
+
+    rem = tl.reshape(masked_2d, (EXPERT_FLAT,))
+    flat_old = tl.reshape(old_scores, (EXPERT_FLAT,))
+    flat_valid = tl.reshape(keep_mask, (EXPERT_FLAT,))
+    if not PACKED_GROUPS:
+        flat_expert_ids = tl.reshape(expert_ids_2d, (EXPERT_FLAT,))
+
+    offs_k = tl.arange(0, TOPK_BLOCK)
+    out_w = tl.zeros((TOPK_BLOCK,), dtype=tl.float32)
+    out_i = tl.zeros((TOPK_BLOCK,), dtype=tl.int32)
+    w_sum = 0.0
+
+    # Stop on the first tie; a non-finite input bypasses partial selection entirely.
+    j = 0
+    while (j < TOPK) & ~fallback:
+        match = rem == tl.max(rem, axis=0)
+        code = tl.sum(tl.where(match, flat_offs + EXPERT_FLAT, 0), axis=0)
+        fallback = code >= 2 * EXPERT_FLAT
+        w_k = tl.sum(tl.where(match, flat_old, 0.0), axis=0)
+        if PACKED_GROUPS:
+            id_k = code - EXPERT_FLAT
+        else:
+            id_k = tl.sum(tl.where(match, flat_expert_ids, 0), axis=0)
+        out_w = tl.where(offs_k == j, w_k, out_w)
+        out_i = tl.where(offs_k == j, id_k, out_i)
+        w_sum += w_k
+        rem = tl.where(match, -float("inf"), rem)
+        j += 1
+
+    if fallback:
+        if PACKED_GROUPS:
+            sort_scores = tl.where(flat_valid, flat_scores, -10000000.0).to(tl.float32)
+            _s, sorted_w, sorted_i = argsort(sort_scores, flat_old, flat_offs, descending=True)
+            if RENORMALIZE:
+                sorted_w = sorted_w / tl.sum(tl.where(flat_offs < TOPK, sorted_w, 0.0))
+            tl.store(out_weights_ptr + token_idx * out_weights_stride_m + flat_offs, sorted_w, mask=flat_offs < TOPK)
+            tl.store(out_ids_ptr + token_idx * out_ids_stride_m + flat_offs, sorted_i, mask=flat_offs < TOPK)
+        else:
+            # Reload in flat [0..total_expert_num) order so bitonic tie order matches grouped_topk_kernel.
+            offs_n = tl.arange(0, EXPERT_BLOCK_SIZE)
+            valid_n = offs_n < total_expert_num
+            h_f = tl.load(
+                gating_output_ptr + token_idx * gating_stride_m + offs_n * gating_stride_n,
+                mask=valid_n,
+                other=-10000000.0,
+            ).to(tl.float32)
+            if IS_SIGMOID:
+                old_f = tl.sigmoid(h_f)
+            else:
+                old_f = tl.softmax(h_f)
+            if HAS_CORRECTION_BIAS:
+                b_f = tl.load(correction_bias_ptr + offs_n, mask=valid_n, other=-10000000.0)
+                sc_f = (old_f + b_f).to(tl.float32)
+            else:
+                sc_f = old_f
+            g_id = offs_n // group_expert_num
+            in_kept = (
+                tl.sum(
+                    tl.where(offs_g[:, None] == g_id[None, :], keep_group[:, None].to(tl.int32), 0),
+                    axis=0,
+                )
+                > 0
+            )
+            sort_scores = tl.where(valid_n & in_kept, sc_f, -10000000.0).to(tl.float32)
+            _s, sorted_w, sorted_i = argsort(sort_scores, old_f, offs_n, descending=True)
+            if RENORMALIZE:
+                sorted_w = sorted_w / tl.sum(tl.where(offs_n < TOPK, sorted_w, 0.0))
+            tl.store(out_weights_ptr + token_idx * out_weights_stride_m + offs_n, sorted_w, mask=offs_n < TOPK)
+            tl.store(out_ids_ptr + token_idx * out_ids_stride_m + offs_n, sorted_i, mask=offs_n < TOPK)
+    else:
+        if RENORMALIZE:
+            out_w = out_w / w_sum
+        tl.store(out_weights_ptr + token_idx * out_weights_stride_m + offs_k, out_w, mask=offs_k < TOPK)
+        tl.store(out_ids_ptr + token_idx * out_ids_stride_m + offs_k, out_i, mask=offs_k < TOPK)
+
 @triton.jit
 def grouped_topk_kernel(
     gating_output_ptr,
@@ -305,9 +467,53 @@ def triton_grouped_topk(
             EXPERT_BLOCK_SIZE=expert_block_size,
             RENORMALIZE=renormalize,
             TOPK=topk,
-            num_warps=4,
+            num_warps=1 if token_num > 256 else 4,
             num_stages=1,
         )
+        return out_topk_weights, out_topk_ids
+
+    assert total_expert_num % num_expert_group == 0
+    group_expert_num = total_expert_num // num_expert_group
+    eg_num = triton.next_power_of_2(num_expert_group)
+    eg_size = triton.next_power_of_2(group_expert_num)
+    if (
+        num_expert_group > 1
+        and 0 < topk <= total_expert_num
+        and 0 < topk_group <= num_expert_group
+        and 0 < group_score_used_topk_num <= group_expert_num
+        and eg_num * eg_size <= 1024
+        and gating_output.dtype != torch.float64
+        and (not has_correction_bias or correction_bias.is_contiguous())
+    ):
+        out_topk_weights = torch.empty((token_num, topk), dtype=torch.float32, device=gating_output.device)
+        out_topk_ids = torch.empty((token_num, topk), dtype=torch.long, device=gating_output.device)
+        if token_num > 0:
+            _grouped_topk_register_kernel[(token_num,)](
+                gating_output,
+                gating_output.stride(0),
+                gating_output.stride(1),
+                correction_bias,
+                out_topk_weights,
+                out_topk_weights.stride(0),
+                out_topk_ids,
+                out_topk_ids.stride(0),
+                group_num=num_expert_group,
+                group_expert_num=group_expert_num,
+                total_expert_num=total_expert_num,
+                group_topk_num=topk_group,
+                IS_SIGMOID=scoring_func == "sigmoid",
+                HAS_CORRECTION_BIAS=has_correction_bias,
+                EXPERT_BLOCK_SIZE=expert_block_size,
+                EXPERT_GROUP_NUM=eg_num,
+                EXPERT_GROUP_SIZE=eg_size,
+                RENORMALIZE=renormalize,
+                GROUP_SCORE_USED_TOPK_NUM=group_score_used_topk_num,
+                TOPK=topk,
+                TOPK_BLOCK=triton.next_power_of_2(topk),
+                PACKED_GROUPS=(group_expert_num == eg_size),
+                num_warps=1,
+                num_stages=1,
+            )
         return out_topk_weights, out_topk_ids
 
     if gating_output.dtype == torch.float64:
