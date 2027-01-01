@@ -161,8 +161,12 @@ class CompletionRequest(BaseModel):
     return_tokens_as_token_ids: bool = False
     echo: Optional[bool] = False
     stop: Optional[Union[str, List[str]]] = None
-    # Completion 将每个 ID 作为独立的停止条件，与字符串 stop 同时生效。
-    stop_token_ids: Optional[List[StrictInt]] = None
+    # 与 vLLM 一致，只接受一维整数列表。[100, 200] 表示生成 100 或 200 时停止，不匹配连续 ID。
+    stop_token_ids: Optional[List[StrictInt]] = Field(
+        default=None,
+        description="Stop when any one of the listed token IDs is generated. Nested lists are not supported.",
+        examples=[[100, 200]],
+    )
     include_stop_str_in_output: bool = False
     presence_penalty: Optional[float] = 0.0
     frequency_penalty: Optional[float] = 0.0

@@ -493,7 +493,7 @@ def test_completion_stop_token_ids_preserve_sampled_token(
         prompt: list[int], sampling_params: SamplingParams, multimodal_params: object, request: object
     ) -> AsyncIterator[tuple[int, str, dict, FinishStatus]]:
         assert sampling_params.stop_sequences.to_stop_str_list() == ["END"]
-        assert sampling_params.stop_sequences.to_token_ids_list() == [[7], [0]]
+        assert sorted(sampling_params.stop_sequences.to_token_ids_list()) == [[0], [7]]
         for token_id, text in [(1, "a"), (0, "!"), (2, "late")]:
             yield 80, text, {"id": token_id, "prompt_tokens": 1, "logprob": -0.5}, FinishStatus()
 

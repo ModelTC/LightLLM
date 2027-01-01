@@ -201,12 +201,14 @@ def _build_completion_sampling_params(
         sampling_params_dict["prompt_logprobs"] = 0
         sampling_params_dict["disable_prompt_cache"] = True
     if request.stop or request.stop_token_ids:
-        # 引擎将一组 ID 视为连续序列，因此每个停止 ID 单独成组。
         stop_strings = [request.stop] if isinstance(request.stop, str) else request.stop or []
-        stop_sequences: list[str | list[int]] = [*stop_strings]
-        stop_sequences.extend([token_id] for token_id in dict.fromkeys(request.stop_token_ids or ()))
-        if len(stop_sequences) > MAX_STOP_SEQUENCES:
+        # 与 vLLM 一致，任一 ID 命中即停，顺序无关。重复 ID 只占用一组停止条件。
+        stop_token_ids: set[int] = set(request.stop_token_ids or ())
+        if len(stop_strings) + len(stop_token_ids) > MAX_STOP_SEQUENCES:
             raise ValueError(f"stop and stop_token_ids support at most {MAX_STOP_SEQUENCES} stop sequences in total")
+        # 引擎按组匹配连续 ID，因此每个停止 ID 单独成组。
+        stop_sequences: list[str | list[int]] = [*stop_strings]
+        stop_sequences.extend([token_id] for token_id in stop_token_ids)
         sampling_params_dict["stop_sequences"] = stop_sequences
 
     response_format = request.response_format
