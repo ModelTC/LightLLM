@@ -715,8 +715,8 @@ class BaseReasoningFormatDetector:
         # Always stream reasoning content immediately.
         # stream_reasoning flag is ignored for streaming responses.
         if self._in_reasoning:
-            self._buffer = ""
-            return StreamingParseResult(reasoning_text=current_text)
+            reasoning_text, self._buffer = prefix_hold(current_text, [self.think_end_token])
+            return StreamingParseResult(reasoning_text=reasoning_text)
 
         # If we're not in a reasoning block return as normal text
         if not self._in_reasoning:
