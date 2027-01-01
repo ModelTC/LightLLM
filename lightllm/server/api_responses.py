@@ -208,6 +208,8 @@ def _responses_to_chat_request(body: Dict[str, Any]) -> Dict[str, Any]:
         "stream": bool(body.get("stream")),
         "n": 1,
     }
+    if chat["stream"]:
+        chat["stream_options"] = {"include_usage": True}
     for src, dst in (
         ("temperature", "temperature"),
         ("top_p", "top_p"),

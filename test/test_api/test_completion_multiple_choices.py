@@ -312,6 +312,8 @@ def test_openai_maps_backend_abort_to_stop(monkeypatch, api, stream):
 
     async def run():
         kwargs = dict(model="test-model", stop="END", stream=stream)
+        if stream:
+            kwargs["stream_options"] = {"include_usage": True}
         if api == "chat":
             request = ChatCompletionRequest(messages=[{"role": "user", "content": "Hello"}], **kwargs)
             response = await api_openai.chat_completions_impl(request, SimpleNamespace())
