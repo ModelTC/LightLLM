@@ -267,8 +267,8 @@ def test_pdf_document_block_becomes_text_not_pdf_image_url(monkeypatch):
     chat_dict, _ = _anthropic_to_chat_request(body)
 
     content = chat_dict["messages"][0]["content"]
-    assert content[0]["type"] == "text"
-    assert "PDF_SENTINEL_DIRECT" in content[0]["text"]
+    assert isinstance(content, str)
+    assert "PDF_SENTINEL_DIRECT" in content
     assert "data:application/pdf" not in json.dumps(chat_dict)
 
 
@@ -748,6 +748,70 @@ def test_tool_result_textual_image_data_url_stays_text():
 
     assert chat_dict["messages"][2]["role"] == "tool"
     assert chat_dict["messages"][2]["content"] == data_url
+
+
+def test_text_only_content_reaches_the_chat_template_as_strings():
+    # Text-only chat templates (Qwen3, DeepSeek-V3, Qwen3-Coder) concatenate content as a string.
+    body = _tool_result_body([{"type": "text", "text": "line 1"}, {"type": "text", "text": "line 2"}])
+    body["system"] = [
+        {"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "Be brief."},
+    ]
+    body["messages"][0]["content"] = [{"type": "text", "text": "read a file"}]
+
+    chat_dict, _ = _anthropic_to_chat_request(body)
+
+    messages = chat_dict["messages"]
+    assert messages[0] == {"role": "system", "content": "You are a coding agent.\nBe brief."}
+    assert messages[1] == {"role": "user", "content": "read a file"}
+    assert messages[3] == {"role": "tool", "tool_call_id": "call_read", "content": "line 1\nline 2"}
+    ChatCompletionRequest(**chat_dict)
+
+
+def test_stop_sequences_become_chat_request_stop():
+    body = _base_body()
+    body["stop_sequences"] = ["END", "\n\nHuman:"]
+
+    chat_dict, _ = _anthropic_to_chat_request(body)
+
+    assert "stop_sequences" not in chat_dict
+    assert ChatCompletionRequest(**chat_dict).stop == ["END", "\n\nHuman:"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"type": "text", "media_type": "text/plain", "data": "Revenue rose 8%."},
+        {"type": "content", "content": "Revenue rose 8%."},
+        {"type": "content", "content": [{"type": "text", "text": "Revenue rose 8%."}]},
+    ],
+)
+def test_text_documents_reach_the_model_as_text(source):
+    body = _base_body()
+    body["messages"][0]["content"] = [
+        {"type": "document", "source": source, "title": "Q3 report"},
+        {"type": "text", "text": "Summarize it."},
+    ]
+
+    chat_dict, _ = _anthropic_to_chat_request(body)
+
+    assert chat_dict["messages"][0]["content"] == "Q3 report\nRevenue rose 8%.\nSummarize it."
+
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        ([], ""),
+        (
+            [{"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "file body"}}],
+            "file body",
+        ),
+    ],
+)
+def test_tool_result_keeps_its_tool_message(content, expected):
+    chat_dict, _ = _anthropic_to_chat_request(_tool_result_body(content))
+
+    assert chat_dict["messages"][2] == {"role": "tool", "tool_call_id": "call_read", "content": expected}
 
 
 def test_pdf_shaped_tool_schema_example_is_not_rewritten(monkeypatch):
