@@ -157,7 +157,7 @@ def render_message(index, messages, thinking_mode):
     tools = msg.get("tools")
     response_format = msg.get("response_format")
     tool_calls = msg.get("tool_calls")
-    reasoning = msg.get("reasoning")
+    reasoning = msg.get("reasoning") or msg.get("reasoning_content")
     is_prefix = msg.get("prefix", False)
 
     if tools:
@@ -279,6 +279,7 @@ def drop_thinking_messages(messages, last_user_idx=None):
         elif role == "assistant":
             msg_wo_thinking = copy.copy(msg)
             msg_wo_thinking.pop("reasoning", None)
+            msg_wo_thinking.pop("reasoning_content", None)
             messages_wo_thinking.append(msg_wo_thinking)
 
     return messages_wo_thinking
