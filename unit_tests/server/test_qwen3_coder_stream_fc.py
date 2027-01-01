@@ -1,7 +1,6 @@
 """Coverage for buffered Qwen3-Coder streaming keepalive deltas."""
 
 import json
-from types import SimpleNamespace
 
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.api_models import Function, Tool
@@ -96,24 +95,34 @@ def test_qwen3_coder_rejects_an_undefined_tool_when_name_check_is_enabled(monkey
     assert calls == []
 
 
-def test_api_tool_parser_keeps_its_two_item_return_contract():
-    from lightllm.server.api_openai import _process_tools_stream
+def test_tool_call_stream_stage_emits_head_and_keepalive_events():
+    from lightllm.server.chat_completion_handler import ToolCallDeltaEvent, ToolCallStreamStage
 
-    request = SimpleNamespace(tools=[_tool()])
-    parser_dict = {0: FunctionCallParser(request.tools, "qwen3_coder")}
+    stage = ToolCallStreamStage(choice_index=0, tools=[_tool()], tool_call_parser="qwen3_coder")
 
-    result = _process_tools_stream(
-        0,
-        "<tool_call>\n<function=write_file>\n<parameter=content>\n",
-        parser_dict,
-        request,
+    head_events = stage.process(
+        text="<tool_call>\n<function=write_file>\n<parameter=content>\n",
+        finish_reason=None,
+        aborted=False,
+        logprob_buffer=None,
     )
+    assert len(head_events) == 1
+    assert isinstance(head_events[0], ToolCallDeltaEvent)
+    assert head_events[0].is_head is True
+    assert head_events[0].name == "write_file"
+    assert head_events[0].arguments == ""
 
-    assert len(result) == 2
-    normal_text, calls = result
-    assert normal_text == ""
-    assert len(calls) == 1
-    assert calls[0].name == "write_file"
+    keepalive_events = stage.process(
+        text="partial content",
+        finish_reason=None,
+        aborted=False,
+        logprob_buffer=None,
+    )
+    assert len(keepalive_events) == 1
+    assert isinstance(keepalive_events[0], ToolCallDeltaEvent)
+    assert keepalive_events[0].is_head is False
+    assert keepalive_events[0].name is None
+    assert keepalive_events[0].arguments == ""
 
 
 def test_empty_arguments_are_preserved_in_the_sse_payload():

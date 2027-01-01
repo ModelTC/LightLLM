@@ -24,7 +24,7 @@ Confirm both settings before starting. Honor any choices the user has already gi
    - **No, review only.** In Steps 2–5, describe simpler solutions, report `P0`/`P1` bugs, list violations in the diff and assess multi-hardware platform support. Leave the code unchanged.
    - **Yes, automatic edits.** Apply simpler designs in Step 2, fix confirmed `P0`/`P1` bugs in Step 3, correct incremental violations in Step 4 and optimize multi-hardware platform support in Step 5. **A Step 1 `REJECT` still forbids all edits.**
 2. **Run final tests on a real model in Step 6.3?** (`yes` / `no`)
-   - **Yes.** After the three passes in Step 6.1 converge and the required checks in Step 6.2 pass, run Step 6.3 on a real small model with 200+ boundary cases.
+   - **Yes.** After the three passes in Step 6.1 converge and the required checks in Step 6.2 pass, run Step 6.3 on a real small model with 200+ boundary cases (plus the 5+ CLI-tool harness verification if the diff touches reasoning or tool parsers).
    - **No.** Skip Step 6.3. Still complete Step 6.1 and, **whenever the reviewer edited code**, the unit tests and basic checks in Step 6.2. Record “Final model tests disabled at the user's request” in Step 7.
 
 If a choice is missing, wait for the user to confirm before changing code or starting a model service.
@@ -178,6 +178,18 @@ Complete the review passes first. Start a real service for broad boundary testin
   - Report the findings and convergence status of each pass, the model and launch arguments, categories of boundary cases and pass/fail counts. Include a minimal reproduction and log summary for each failure.
   - If a GPU, model weights or deployment prerequisites are missing, state the limitation and verification gap. Never report unexecuted tests as passed.
 
+##### Additional rule: changes involving reasoning parser or tool parser
+
+Whenever the diff modifies or affects a **reasoning parser** or **tool parser** (such as `lightllm/server/reasoning_parser.py`, `lightllm/server/function_call_parser.py`, or closely related parsing, streaming, or protocol adaptation in `chat_completion_handler.py`, `api_openai.py`, `api_anthropic.py`, or `api_responses.py`), run the following end-to-end harness verification in addition to the 200+ boundary cases:
+
+- **Find 5+ CLI-tool harnesses.** Search online and select **at least 5 distinct agent/coding harnesses that support command-line (CLI/shell) tool execution** and can target custom model endpoints.
+- **Construct 30+ distinct tasks.** Build and run **at least 30 distinct CLI-tool tasks** (e.g., file inspection and editing, multi-step shell commands, search and refactoring, build/test/debug loops, multi-turn and parallel tool calls, and reasoning-plus-tool interleaving; do not pad with duplicate tasks).
+- **Connect both OpenAI and Anthropic interfaces.** Launch a real LightLLM model service with the relevant `--reasoning-parser` and `--tool-call-parser` arguments, wire the harnesses to **both OpenAI (`/v1/chat/completions`, and `/v1/responses` where applicable) and Anthropic (`/v1/messages`) interfaces**, and verify normal end-to-end task completion.
+- **Simulate in-list and out-of-list tool names for error recovery.** Explicitly test and simulate **both** cases of model-emitted tool names:
+  1. **Tool name in the request `tools` list** — verify normal parsing, argument integrity, reasoning/content separation, and task completion.
+  2. **Tool name not in the request `tools` list** (simulated/injected unknown or mismatched tool names, covering the relevant `LIGHTLLM_ENABLE_TOOL_NAME_CHECK` modes as applicable) — verify that the emitted OpenAI and Anthropic responses properly drive each harness's error-feedback and self-correction loop so the model recovers and continues completing tasks instead of hanging, crashing, silently stalling, or breaking SSE/message framing.
+- **Report by harness and interface.** In Step 7, report a structured completion matrix broken down by **harness** and **API interface (OpenAI vs. Anthropic)** for both in-list tool calls and out-of-list tool-name recovery (including harness versions/configurations, pass/fail counts, recovery outcomes, and minimal reproductions for failures). Clean up all temporary harness installations, workspaces, processes, and logs after testing; if network, GPU, or model prerequisites block any part, document the exact limitation without reporting unexecuted items as passed.
+
 ---
 
 ### Step 7. Deliver a final Markdown report
@@ -192,7 +204,7 @@ After the preceding steps or an immediate Step 1 rejection, summarize the review
   - Bugs (Step 3). List `P0` and `P1` findings with location, real trigger, impact and fix status. Include `P2` only on explicit request.
   - Incremental details and naming (Step 4). List corrected violations and renames with rule IDs and identify decisions left to the user.
   - Multi-hardware platform support (Step 5). Summarize multi-hardware impact, applied or suggested optimizations and remaining adaptation gaps.
-- **Review and verification (Step 6).** Summarize all three passes, unit tests and static checks for reviewer edits, real-model results for 200+ boundary cases and outstanding gaps.
+- **Review and verification (Step 6).** Summarize all three passes, unit tests and static checks for reviewer edits, real-model results for 200+ boundary cases (plus the per-harness × per-interface completion matrix when reasoning/tool parsers are modified) and outstanding gaps.
 
 #### Suggested report template
 
@@ -219,6 +231,7 @@ Describe the problem, benefit to the system and whether the PR has one clear pur
 - **Three passes**  Summarize the findings in passes 1, 2 and 3 and whether they converged.
 - **Unit tests and basic checks (required after edits)**  List actual `unit_tests/`, syntax checks and read-only `black` and `flake8` commands and results. Identify cases with no edits or environmental limitations.
 - **Real small model and 200+ boundary cases**  Give the model, key launch arguments, counts by category and in total, pass/fail counts and failure reproductions. If disabled, write “Final model tests disabled at the user's request.” If blocked, explain why.
+- **Reasoning/tool parser harness verification (when triggered)**  When the diff touches reasoning or tool parsers, include a harness × API interface (OpenAI vs. Anthropic) matrix covering the 5+ CLI-tool harnesses, 30+ tasks, and completion results for both in-list and out-of-list tool-name error recovery (or explain why it was disabled/blocked). Otherwise write “Not applicable.”
 
 ### Outstanding issues and recommendations
 - List decisions, verification gaps, proposed splits or alternatives. Write “None” if complete.
@@ -234,6 +247,6 @@ Before delivering the report, verify each item.
 - [ ] Every reported `P0`/`P1` passed the [bug ignore rules](./references/bug-ignore-rules.md) and is reachable in the real service. `P2` was excluded by default.
 - [ ] Step 4 checks and edits covered only added or changed code and left legacy code untouched.
 - [ ] Step 5 evaluated and, when authorized, optimized multi-hardware platform support, and recorded the results in Step 7.
-- [ ] Step 6 accurately reports all three passes, the unit tests and static checks required after edits, and either the 200+ case results, “Final model tests disabled at the user's request” or the environmental limitations.
+- [ ] Step 6 accurately reports all three passes, the unit tests and static checks required after edits, and either the 200+ case results (plus the 5+ CLI-tool harness × 30+ task × OpenAI/Anthropic × in-list/out-of-list tool-name recovery matrix when reasoning/tool parsers are modified), “Final model tests disabled at the user's request” or the environmental limitations.
 - [ ] The Step 7 Markdown report includes the verdict, PR purpose, PR changes and reviewer changes.
 - [ ] Local untracked temporary files were excluded from findings.

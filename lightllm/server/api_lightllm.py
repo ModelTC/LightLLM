@@ -171,9 +171,13 @@ async def lightllm_generate_stream(request: Request, httpserver_manager: HttpSer
 
             yield ("data:" + json.dumps(ret, ensure_ascii=False) + "\n\n").encode("utf-8")
 
-    from .api_openai import _safe_stream_wrapper
+    from .api_errors import safe_sse_stream_wrapper
 
     background_tasks = BackgroundTasks()
+    stream = stream_results()
+    wrapped_stream = safe_sse_stream_wrapper(stream_generator=stream)
     return CustomStreamingResponse(
-        _safe_stream_wrapper(stream_results()), media_type="text/event-stream", background=background_tasks
+        content=wrapped_stream,
+        media_type="text/event-stream",
+        background=background_tasks,
     )

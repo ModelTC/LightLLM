@@ -14,24 +14,30 @@
 import ast
 import json
 import math
-import os
 import orjson
 import logging
 import re
+import uuid
 from abc import ABC, abstractmethod
 from json import JSONDecodeError, JSONDecoder
 from json.decoder import WHITESPACE
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 
 import partial_json_parser
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 from pydantic import BaseModel, Field
 
+from lightllm.utils.envs_utils import enable_env_vars
+
 from .api_models import Tool
 
 logger = logging.getLogger(__name__)
-ENABLE_TOOL_NAME_CHECK = os.getenv("LIGHTLLM_ENABLE_TOOL_NAME_CHECK", "False").upper() in ["ON", "TRUE", "1"]
+# 环境变量 LIGHTLLM_ENABLE_TOOL_NAME_CHECK（默认 False，重启生效，取值遵循 enable_env_vars: ON/TRUE/1）：
+# 作用：统一控制全部 11 个流式与非流式工具调用解析器是否校验工具名必须存在于请求 `tools` 列表中。
+# 价值：消除各解析器对未定义工具名处理不一致的问题；开启时记录 warning 并丢弃未定义调用（不消耗 tool_index），
+# 关闭时透传非空工具名交由客户端处理。
+ENABLE_TOOL_NAME_CHECK: bool = enable_env_vars("LIGHTLLM_ENABLE_TOOL_NAME_CHECK")
 
 TOOLS_TAG_LIST = [
     "<|plugin|>",
@@ -115,7 +121,9 @@ def _is_complete_json(input_str: str) -> bool:
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
 
-    def __init__(self):
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        # 基类默认忽略对话历史，避免长期持有请求消息引用；需要历史上下文的子类（如 KimiK2Detector）在 __init__ 中按需消费
+        _ = messages
         # Streaming state management
         # Buffer for accumulating incomplete patterns that arrive across multiple streaming chunks
         self._buffer = ""
@@ -155,18 +163,26 @@ class BaseFormatDetector(ABC):
         """
         return {tool.function.name: i for i, tool in enumerate(tools) if tool.function.name}
 
-    def parse_base_json(self, action: Any, tools: List[Tool]) -> List[ToolCallItem]:
+    def _is_valid_tool_name(self, name: Any, tool_indices: Dict[str, int]) -> bool:
+        """校验工具名是否合法：要求非空白字符串，开启 ENABLE_TOOL_NAME_CHECK 时还必须在 tool_indices 中。"""
+        if not isinstance(name, str) or not name.strip():
+            return False
+        return not ENABLE_TOOL_NAME_CHECK or name in tool_indices
+
+    def parse_base_json(self, action: Any, tools: List[Tool], start_index: int = 0) -> List[ToolCallItem]:
         tool_indices = self._get_tool_indices(tools)
         if not isinstance(action, list):
             action = [action]
 
-        results = []
+        results: List[ToolCallItem] = []
         for act in action:
+            if not isinstance(act, dict):
+                continue
             name = act.get("name")
-            if name and (not ENABLE_TOOL_NAME_CHECK or name in tool_indices):
+            if self._is_valid_tool_name(name=name, tool_indices=tool_indices):
                 results.append(
                     ToolCallItem(
-                        tool_index=-1,  # Caller should update this based on the actual tools array called
+                        tool_index=start_index + len(results),
                         name=name,
                         parameters=json.dumps(
                             act.get("parameters") or act.get("arguments", {}),
@@ -262,7 +278,7 @@ class BaseFormatDetector(ABC):
                 is_current_complete = _is_complete_json(current_text[start_idx : start_idx + end_idx])
 
                 # Validate tool name if present
-                if "name" in obj and obj["name"] not in self._tool_indices:
+                if "name" in obj and not self._is_valid_tool_name(name=obj["name"], tool_indices=self._tool_indices):
                     # Invalid tool name - reset state
                     self._buffer = ""
                     self.current_tool_id = -1
@@ -290,7 +306,7 @@ class BaseFormatDetector(ABC):
             if not self.current_tool_name_sent:
                 function_name = current_tool_call.get("name")
 
-                if function_name and function_name in self._tool_indices:
+                if self._is_valid_tool_name(name=function_name, tool_indices=self._tool_indices):
                     # If this is a new tool (current_tool_id was -1), initialize it
                     if self.current_tool_id == -1:
                         self.current_tool_id = 0
@@ -380,9 +396,20 @@ class BaseFormatDetector(ABC):
             logger.error(f"Error in parse_streaming_increment: {e}")
             return StreamingParseResult()
 
+    @property
+    def active_streaming_tool_index(self) -> Optional[int]:
+        """当前已发出工具头且尚未闭合的工具调用下标；无活跃未闭调用时返回 None。"""
+        if self.current_tool_name_sent and self.current_tool_id >= 0:
+            return self.current_tool_id
+        return None
+
     def flush(self, tools: List[Tool], allow_unclosed: bool = True) -> StreamingParseResult:
         """流结束时刷出解析器残留状态，默认无操作。"""
         return StreamingParseResult()
+
+    def generate_tool_call_id(self, call_item: ToolCallItem) -> str:
+        """为单条工具调用生成唯一 tool_call_id，默认使用随机 call_<24位hex>。"""
+        return f"call_{uuid.uuid4().hex[:24]}"
 
 
 class Qwen25Detector(BaseFormatDetector):
@@ -402,11 +429,11 @@ class Qwen25Detector(BaseFormatDetector):
     Reference: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct?chat_template=default
     """
 
-    def __init__(self):
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
         """
         Initializes the detector with necessary state variables.
         """
-        super().__init__()
+        super().__init__(messages=messages)
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
         self.tool_call_separator = "\n"
@@ -436,7 +463,7 @@ class Qwen25Detector(BaseFormatDetector):
         for match_result in match_result_list:
             try:
                 parsed_call = json.loads(match_result.strip())
-                calls.extend(self.parse_base_json(parsed_call, tools))
+                calls.extend(self.parse_base_json(action=parsed_call, tools=tools, start_index=len(calls)))
             except json.JSONDecodeError as e:
                 logger.warning(f"Failed to parse JSON part: {match_result}, JSON parse error: {str(e)}")
                 continue
@@ -490,11 +517,11 @@ class MistralDetector(BaseFormatDetector):
     Reference: https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3?chat_template=default
     """
 
-    def __init__(self):
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
         """
         Initializes the detector with necessary state variables.
         """
-        super().__init__()
+        super().__init__(messages=messages)
         self.bot_token = "[TOOL_CALLS] ["
         self.eot_token = "]"
         self.tool_call_regex = re.compile(r"\[{.*}\]", re.DOTALL)
@@ -589,8 +616,8 @@ class Llama32Detector(BaseFormatDetector):
     ```
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<|python_tag|>"
         # NOTE: technically Llama3.2 doesn't support well with parallel tool calls
         # They need specific prompt engineering to support parallel tool calls
@@ -655,8 +682,8 @@ class KimiK2Detector(BaseFormatDetector):
     Reference: https://huggingface.co/moonshotai/Kimi-K2-Instruct/blob/main/docs/tool_call_guidance.md
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
 
         self.bot_token: str = "<|tool_calls_section_begin|>"
         self.eot_token: str = "<|tool_calls_section_end|>"
@@ -673,9 +700,26 @@ class KimiK2Detector(BaseFormatDetector):
         )
 
         self._last_arguments = ""
+        # 统计历史 assistant 消息中的 tool_calls 总数，作为 Kimi-K2 本轮全局编号偏移量
+        self._history_tool_calls_cnt: int = 0
+        for msg in messages or ():
+            if msg.role == "assistant":
+                tool_calls = getattr(msg, "tool_calls", None)
+                if tool_calls is not None:
+                    self._history_tool_calls_cnt += len(list(tool_calls))
 
         # Robust parser for ids like "functions.search:0" or fallback "search:0"
         self.tool_call_id_regex = re.compile(r"^(?:functions\.)?(?P<name>[\w\.]+):(?P<index>\d+)$")
+
+    def generate_tool_call_id(self, call_item: ToolCallItem) -> str:
+        """按 Kimi-K2 协议生成全局唯一 tool_call_id：functions.<name>:<全局idx>。"""
+        tool_call_id = f"functions.{call_item.name}:{self._history_tool_calls_cnt + call_item.tool_index}"
+        logger.debug(
+            "Process tool call idx, parser: kimi_k2, tool_call_id: %s, history_cnt: %d",
+            tool_call_id,
+            self._history_tool_calls_cnt,
+        )
+        return tool_call_id
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a KimiK2 format tool call."""
@@ -700,6 +744,7 @@ class KimiK2Detector(BaseFormatDetector):
 
             logger.debug("function_call_tuples: %s", function_call_tuples)
 
+            tool_indices = self._get_tool_indices(tools)
             tool_calls = []
             for match in function_call_tuples:
                 function_id, function_args = match
@@ -709,6 +754,10 @@ class KimiK2Detector(BaseFormatDetector):
                     continue
                 function_name = m.group("name")
                 function_idx = int(m.group("index"))
+
+                if not self._is_valid_tool_name(name=function_name, tool_indices=tool_indices):
+                    logger.warning(f"Model attempted to call undefined function: {function_name}")
+                    continue
 
                 logger.info(f"function_name {function_name}")
 
@@ -760,6 +809,16 @@ class KimiK2Detector(BaseFormatDetector):
                     logger.warning("Unexpected tool_call_id format: %s", function_id)
                     return StreamingParseResult(normal_text="", calls=calls)
                 function_name = m.group("name")
+                if not self._is_valid_tool_name(name=function_name, tool_indices=self._tool_indices):
+                    end_match = re.search(
+                        pattern=r"<\|tool_call_begin\|>.*?<\|tool_call_end\|>",
+                        string=current_text,
+                        flags=re.DOTALL,
+                    )
+                    if end_match:
+                        logger.warning(f"Model attempted to call undefined function: {function_name}")
+                        self._buffer = current_text[end_match.end() :]
+                    return StreamingParseResult(normal_text="", calls=calls)
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -867,8 +926,8 @@ class DeepSeekV31Detector(BaseFormatDetector):
     Reference: https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V3.1
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<｜tool▁calls▁begin｜>"
         self.eot_token = "<｜tool▁calls▁end｜>"
         self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
@@ -903,7 +962,7 @@ class DeepSeekV31Detector(BaseFormatDetector):
                 func_args = json.loads(func_args)
                 # construct match_result for parse_base_json
                 match_result = {"name": func_name, "parameters": func_args}
-                calls.extend(self.parse_base_json(match_result, tools))
+                calls.extend(self.parse_base_json(action=match_result, tools=tools, start_index=len(calls)))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
@@ -943,6 +1002,15 @@ class DeepSeekV31Detector(BaseFormatDetector):
             if partial_match:
                 func_name = partial_match.group(1).strip()
                 func_args_raw = partial_match.group(2).strip()
+                if not self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
+                    end_match = re.search(
+                        pattern=r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>",
+                        string=current_text,
+                        flags=re.DOTALL,
+                    )
+                    logger.warning(f"Model attempted to call undefined function: {func_name}")
+                    self._buffer = current_text[end_match.end() :] if end_match else ""
+                    return StreamingParseResult(normal_text="", calls=calls)
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -1048,8 +1116,8 @@ class DeepSeekV3Detector(BaseFormatDetector):
     Reference: https://huggingface.co/deepseek-ai/DeepSeek-V3-0324?chat_template=default
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<｜tool▁calls▁begin｜>"
         self.eot_token = "<｜tool▁calls▁end｜>"
         self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
@@ -1084,7 +1152,7 @@ class DeepSeekV3Detector(BaseFormatDetector):
                 func_args = json.loads(func_args)
                 # construct match_result for parse_base_json
                 match_result = {"name": func_name, "parameters": func_args}
-                calls.extend(self.parse_base_json(match_result, tools))
+                calls.extend(self.parse_base_json(action=match_result, tools=tools, start_index=len(calls)))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
@@ -1126,6 +1194,16 @@ class DeepSeekV3Detector(BaseFormatDetector):
             if partial_match:
                 func_name = partial_match.group(2).strip()
                 func_args_raw = partial_match.group(3).strip()
+                if not self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
+                    end_match = re.search(
+                        pattern=r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>",
+                        string=current_text,
+                        flags=re.DOTALL,
+                    )
+                    if end_match:
+                        logger.warning(f"Model attempted to call undefined function: {func_name}")
+                        self._buffer = current_text[end_match.end() :]
+                    return StreamingParseResult(normal_text="", calls=calls)
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -1236,8 +1314,8 @@ class Glm47Detector(BaseFormatDetector):
     Reference: https://github.com/vllm-project/vllm/blob/main/vllm/tool_parsers/glm4_moe_tool_parser.py
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
         self.tool_call_separator = "\n"
@@ -1259,11 +1337,17 @@ class Glm47Detector(BaseFormatDetector):
         # Extract arg_key/arg_value pairs
         self.func_arg_regex = re.compile(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.DOTALL)
 
+    @property
+    def active_streaming_tool_index(self) -> Optional[int]:
+        if self._streaming_tool_name is not None and self.current_tool_id >= 0:
+            return self.current_tool_id
+        return None
+
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a GLM-4.7 format tool call."""
         return self.bot_token in text
 
-    def _parse_xml_arguments(self, arg_text: str, tool: Tool) -> dict:
+    def _parse_xml_arguments(self, arg_text: str, tool: Optional[Tool]) -> dict:
         """
         Parse XML-style arguments into a dictionary.
 
@@ -1277,7 +1361,7 @@ class Glm47Detector(BaseFormatDetector):
             return {}
 
         args = {}
-        properties = (tool.function.parameters or {}).get("properties", {})
+        properties = (tool.function.parameters or {}).get("properties", {}) if tool is not None else {}
         matches = self.func_arg_regex.findall(arg_text)
         for key, value in matches:
             key = key.strip()
@@ -1327,12 +1411,13 @@ class Glm47Detector(BaseFormatDetector):
                 arg_text = func_detail.group(2) if func_detail.group(2) else ""
 
                 # Validate function name
-                if func_name not in tool_indices:
+                if not self._is_valid_tool_name(name=func_name, tool_indices=tool_indices):
                     logger.warning(f"Model attempted to call undefined function: {func_name}")
                     continue
 
                 # Parse XML arguments to JSON
-                func_args = self._parse_xml_arguments(arg_text, tools[tool_indices[func_name]])
+                matched_tool = tools[tool_indices[func_name]] if func_name in tool_indices else None
+                func_args = self._parse_xml_arguments(arg_text, matched_tool)
 
                 calls.append(
                     ToolCallItem(
@@ -1381,10 +1466,12 @@ class Glm47Detector(BaseFormatDetector):
                 if not self._streaming_tool_name_checked and ("\n" in search_text or "<arg_key>" in search_text):
                     self._streaming_tool_name_checked = True
                     match = self.func_name_regex.match("".join(self._streaming_tool_chunks))
-                    if match and match.group(1).strip() in self._get_tool_indices(tools):
-                        name = match.group(1).strip()
-                        self._streaming_tool_name = name
-                        self.current_tool_id += 1
+                    if match:
+                        candidate_name = match.group(1).strip()
+                        if self._is_valid_tool_name(name=candidate_name, tool_indices=self._get_tool_indices(tools)):
+                            name = candidate_name
+                            self._streaming_tool_name = name
+                            self.current_tool_id += 1
                 self._streaming_tool_tail = search_text[-(len(self.eot_token) - 1) :]
                 if self._streaming_tool_name is not None:
                     calls.append(ToolCallItem(tool_index=self.current_tool_id, name=name, parameters=""))
@@ -1439,8 +1526,8 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
     dsml_token = "｜DSML｜"
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = f"<{self.dsml_token}function_calls>"
         self.eot_token = f"</{self.dsml_token}function_calls>"
         self.invoke_start_prefix = f"<{self.dsml_token}invoke"
@@ -1496,7 +1583,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
         invoke_matches = self.invoke_regex.findall(text)
         for func_name, invoke_body in invoke_matches:
-            if func_name not in tool_indices:
+            if not self._is_valid_tool_name(name=func_name, tool_indices=tool_indices):
                 logger.warning(f"Model attempted to call undefined function: {func_name}")
                 continue
 
@@ -1505,7 +1592,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
             calls.append(
                 ToolCallItem(
-                    tool_index=tool_indices[func_name],
+                    tool_index=len(calls),
                     name=func_name,
                     parameters=args_json,
                 )
@@ -1554,6 +1641,18 @@ class DeepSeekV32Detector(BaseFormatDetector):
             if complete_invoke_match:
                 func_name = complete_invoke_match.group(1)
                 invoke_body = complete_invoke_match.group(2)
+                if not self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
+                    logger.warning(f"Model attempted to call undefined function: {func_name}")
+                    invoke_end_pos = current_text.find(self.invoke_end_token, complete_invoke_match.start())
+                    self._buffer = (
+                        current_text[invoke_end_pos + len(self.invoke_end_token) :]
+                        if invoke_end_pos != -1
+                        else current_text[complete_invoke_match.end() :]
+                    )
+                    self._last_arguments = ""
+                    self.current_tool_name_sent = False
+                    self._accumulated_params = []
+                    return StreamingParseResult(normal_text="", calls=calls)
 
                 if self.current_tool_id == -1:
                     self.current_tool_id = 0
@@ -1636,7 +1735,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
                     self.streamed_args_for_tool.append("")
 
                 if not self.current_tool_name_sent:
-                    if func_name in self._tool_indices:
+                    if self._is_valid_tool_name(name=func_name, tool_indices=self._tool_indices):
                         calls.append(
                             ToolCallItem(
                                 tool_index=self.current_tool_id,
@@ -1711,8 +1810,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
     Reference: https://docs.vllm.ai/projects/recipes/en/latest/Qwen/Qwen3-Coder-480B-A35B.html
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
         self.tool_call_separator = "\n"
@@ -1795,7 +1894,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         func_name = function_str[:end_index].strip()
         tool_indices = self._get_tool_indices(tools)
-        if not func_name or (ENABLE_TOOL_NAME_CHECK and func_name not in tool_indices):
+        if not self._is_valid_tool_name(name=func_name, tool_indices=tool_indices):
             logger.warning(f"Model attempted to call undefined function: {func_name}")
             return None
 
@@ -1822,7 +1921,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
             )
 
         return ToolCallItem(
-            tool_index=tool_indices.get(func_name, -1),
+            tool_index=0,
             name=func_name,
             parameters=json.dumps(param_dict, ensure_ascii=False),
         )
@@ -1839,7 +1938,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
             return None
 
         function_name = text[name_start:name_end].strip()
-        if not function_name or (ENABLE_TOOL_NAME_CHECK and function_name not in self._tool_indices):
+        if not self._is_valid_tool_name(name=function_name, tool_indices=self._tool_indices):
             return None
         return function_name
 
@@ -1996,8 +2095,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
 class DeepSeekV4Detector(DeepSeekV32Detector):
     """DeepSeek-V4 uses the V3.2 DSML payload with a tool_calls wrapper."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = f"<{self.dsml_token}tool_calls>"
         self.eot_token = f"</{self.dsml_token}tool_calls>"
 
@@ -2007,8 +2106,8 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
 
     dsml_token = "｜DSML｜ "
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, messages: Optional[Sequence[Any]] = None) -> None:
+        super().__init__(messages=messages)
         self.bot_token = f"<{self.dsml_token}calls>"
         self.eot_token = f"</{self.dsml_token}calls>"
         self.current_tool_id = 0
@@ -2037,7 +2136,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
                 invoke = self.invoke_regex.search(self._buffer, 0, body_end)
             if invoke is not None:
                 name, body = invoke.groups()
-                if name in self._get_tool_indices(tools):
+                if self._is_valid_tool_name(name=name, tool_indices=self._get_tool_indices(tools)):
                     calls.append(
                         ToolCallItem(
                             tool_index=self.current_tool_id,
@@ -2063,7 +2162,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
 
             if not self.current_tool_name_sent:
                 match = self.partial_invoke_regex.search(self._buffer)
-                if match and match.group(1) in self._get_tool_indices(tools):
+                if match and self._is_valid_tool_name(name=match.group(1), tool_indices=self._get_tool_indices(tools)):
                     calls.append(ToolCallItem(tool_index=self.current_tool_id, name=match.group(1), parameters=""))
                     self.current_tool_name_sent = True
             break
@@ -2153,12 +2252,17 @@ class FunctionCallParser:
         "qwen3_coder": Qwen3CoderDetector,
     }
 
-    def __init__(self, tools: List[Tool], tool_call_parser: str):
+    def __init__(
+        self,
+        tools: List[Tool],
+        tool_call_parser: str,
+        messages: Optional[Sequence[Any]] = None,
+    ) -> None:
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class is None:
             raise ValueError(f"Unsupported tool_call_parser: {tool_call_parser}")
 
-        self.detector = detector_class()
+        self.detector = detector_class(messages=messages)
         self.tools = tools
 
     def has_tool_call(self, text: str) -> bool:
@@ -2223,12 +2327,21 @@ class FunctionCallParser:
 
         return final_normal_text, final_calls
 
+    @property
+    def active_streaming_tool_index(self) -> Optional[int]:
+        """委托底层 detector 返回当前活跃未闭合的工具调用下标，无活跃调用时返回 None。"""
+        return self.detector.active_streaming_tool_index
+
     def flush(self, allow_unclosed: bool = True) -> Tuple[str, list[ToolCallItem]]:
         """流结束时刷出底层 detector 的剩余文本与待补全工具调用。"""
         if not self.tools:
             return "", []
         sp_result: StreamingParseResult = self.detector.flush(tools=self.tools, allow_unclosed=allow_unclosed)
         return sp_result.normal_text, list(sp_result.calls)
+
+    def generate_tool_call_id(self, call_item: ToolCallItem) -> str:
+        """委托底层 detector 按对应模型协议生成唯一 tool_call_id。"""
+        return self.detector.generate_tool_call_id(call_item=call_item)
 
 
 # --- Qwen3-Coder 参数里 null 文本是否保留 ---
