@@ -1,13 +1,13 @@
 import base64
 import pickle
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.shm_utils import create_or_link_shm
 
-from .logprob_utils import logprob_info
+from .logprob_utils import PositionLogprobs, PromptLogprobs, logprob_info
 
 logger = init_logger(__name__)
 
@@ -87,10 +87,10 @@ class ReqFinalTokenMetadata:
 
     def _build_prompt_logprobs_response(
         self,
-        tokenizer,
+        tokenizer: Any,
         packed_prompt_ids: Optional[np.ndarray],
         packed_prompt_logprobs: Optional[np.ndarray],
-    ) -> List[Any]:
+    ) -> PromptLogprobs:
         """组装 OpenAI 风格的 prompt_logprobs 列表。
 
         场景说明：
@@ -105,13 +105,13 @@ class ReqFinalTokenMetadata:
         """
         req = self.req
         topk = req.sample_params.prompt_logprobs
+        prompt_logprobs: PromptLogprobs = [None]
         if req.input_len <= 1:
-            return [None]
+            return prompt_logprobs
 
         if topk == 0:
             # prompt_logprobs=0 返回每个位置真实命中的 prompt token，
             # logprob/rank 存在逐 token 元信息里。
-            prompt_logprobs = [None]
             for token_index in range(1, req.input_len):
                 token_id = int(req.shm_prompt_ids.arr[token_index])
                 rank = int(req.shm_logprobs.arr["rank"][token_index])
@@ -129,7 +129,6 @@ class ReqFinalTokenMetadata:
             return prompt_logprobs
 
         if topk > 0:
-            prompt_logprobs = [None]
             if packed_prompt_ids is None or packed_prompt_logprobs is None:
                 prompt_logprobs.extend({} for _ in range(req.input_len - 1))
                 return prompt_logprobs
@@ -137,7 +136,7 @@ class ReqFinalTokenMetadata:
             rows = min(req.input_len - 1, packed_prompt_ids.shape[0])
             use_topk = min(topk, packed_prompt_ids.shape[1])
             for row_index in range(rows):
-                position_logprobs = {}
+                position_logprobs: PositionLogprobs = {}
                 for index in range(use_topk):
                     top_token_id = int(packed_prompt_ids[row_index, index])
                     if top_token_id >= 0:
@@ -153,7 +152,7 @@ class ReqFinalTokenMetadata:
             return prompt_logprobs
 
         # prompt_logprobs < 0：请求未开启该字段，仍给最小占位，避免调用方 KeyError。
-        return [None]
+        return prompt_logprobs
 
     def _build_routed_experts_response(self, packed_routed: Optional[np.ndarray]) -> Optional[Dict[str, Any]]:
         """组装 HTTP 响应中的 routed_experts 字段。

@@ -100,7 +100,7 @@ def test_prompt_logprobs_survive_backend_stop(server_url, baseline, stream):
 def test_openai_multiple_choices_stop_independently(server_url, stream, api):
     payload = {"model": "default_model_name", "temperature": 0, "max_tokens": 30, "n": 3, "stream": stream}
     if api == "completions":
-        payload.update(prompt="Count from one to ten: 1, 2,", stop="4,", best_of=3)
+        payload.update(prompt="Count from one to ten: 1, 2,", stop="4,", temperature=1, top_k=1, best_of=3)
     else:
         payload.update(
             messages=[{"role": "user", "content": "Repeat exactly: START END AFTER"}],
@@ -143,7 +143,8 @@ def test_openai_batch_prompts_keep_stop_and_choice_ids_independent(server_url):
         json={
             "model": "default_model_name",
             "prompt": ["Count from one to ten: 1, 2,", "Count from one to ten: 2, 3,"],
-            "temperature": 0,
+            "temperature": 1,
+            "top_k": 1,
             "max_tokens": 30,
             "n": 2,
             "best_of": 2,
@@ -156,6 +157,30 @@ def test_openai_batch_prompts_keep_stop_and_choice_ids_independent(server_url):
     assert {choice["index"] for choice in choices} == {0, 1, 2, 3}
     assert all(choice["finish_reason"] == "stop" and "6," not in choice["text"] for choice in choices)
     assert choices[0]["text"] != choices[2]["text"]
+
+
+def test_openai_batch_echo_only_counts_each_prompt_once(server_url: str) -> None:
+    response = requests.post(
+        server_url + "/v1/completions",
+        json={
+            "model": "default_model_name",
+            "prompt": ["a", "a b"],
+            "temperature": 1,
+            "top_k": 1,
+            "n": 2,
+            "max_tokens": 0,
+            "echo": True,
+            "return_token_ids": True,
+        },
+        timeout=60,
+    )
+    response.raise_for_status()
+    result = response.json()
+    assert len(result["choices"]) == 4
+    assert all(choice["token_ids"] == [] for choice in result["choices"])
+    prompt_tokens = sum(len(choice["prompt_token_ids"]) for choice in result["choices"][::2])
+    assert result["usage"]["prompt_tokens"] == result["usage"]["total_tokens"] == prompt_tokens
+    assert result["usage"]["completion_tokens"] == 0
 
 
 @pytest.mark.parametrize(

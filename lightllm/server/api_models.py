@@ -2,7 +2,7 @@ import time
 from typing_extensions import deprecated
 import uuid
 
-from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
+from pydantic import BaseModel, Field, JsonValue, StrictInt, field_validator, model_validator
 from typing import Annotated, Any, Dict, List, Optional, Union, Literal, ClassVar
 
 from lightllm.utils.config_utils import get_generation_config_dict
@@ -155,12 +155,19 @@ class CompletionRequest(BaseModel):
     stream: Optional[bool] = False
     stream_options: Optional[StreamOptions] = None
     logprobs: Optional[int] = None
+    # 在每个 choice 中返回输入和生成的 token ID，流式输入 ID 只随首帧发送。
+    return_token_ids: bool = False
+    # 将 logprobs 的 token 和候选键表示为 token_id:<id>，避免不同 ID 解码成相同文本。
+    return_tokens_as_token_ids: bool = False
     echo: Optional[bool] = False
     stop: Optional[Union[str, List[str]]] = None
+    # Completion 将每个 ID 作为独立的停止条件，与字符串 stop 同时生效。
+    stop_token_ids: Optional[List[StrictInt]] = None
     include_stop_str_in_output: bool = False
     presence_penalty: Optional[float] = 0.0
     frequency_penalty: Optional[float] = 0.0
-    best_of: Optional[int] = 1
+    # 未指定候选数时按 n 生成，当前引擎要求 best_of 与 n 相等。
+    best_of: Optional[int] = None
     logit_bias: Optional[Dict[str, float]] = None
     user: Optional[str] = None
     response_format: Optional[ResponseFormat] = Field(
@@ -443,12 +450,22 @@ class CompletionChoice(BaseModel):
     finish_reason: Optional[Literal["stop", "length"]] = None
 
 
+class CompletionChoiceWithTokenIds(CompletionChoice):
+    """仅在请求 return_token_ids 时使用，默认响应不增加空字段。"""
+
+    # 原始输入 ID，流式输出同一 choice 的后续帧为 None。
+    prompt_token_ids: Optional[List[int]] = None
+    # 实际生成的 ID，流式输出仅包含当前分片的增量。
+    token_ids: List[int]
+
+
 class CompletionResponse(BaseModel):
     id: str = Field(default_factory=lambda: f"cmpl-{uuid.uuid4().hex}")
     object: str = "text_completion"
     created: int = Field(default_factory=lambda: int(time.time()))
     model: str
-    choices: List[CompletionChoice]
+    # 每个 choice 按请求选择是否携带 token ID。
+    choices: List[Union[CompletionChoice, CompletionChoiceWithTokenIds]]
     usage: UsageInfo
 
     @field_validator("id", mode="before")
@@ -468,7 +485,8 @@ class CompletionStreamResponse(BaseModel):
     object: str = "text_completion"
     created: int = Field(default_factory=lambda: int(time.time()))
     model: str
-    choices: List[CompletionStreamChoice]
+    # 流式分片与非流式结果共用带 token ID 的响应结构。
+    choices: List[Union[CompletionStreamChoice, CompletionChoiceWithTokenIds]]
     usage: Optional[UsageInfo] = None
 
     @field_validator("id", mode="before")
