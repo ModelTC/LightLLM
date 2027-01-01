@@ -50,6 +50,18 @@ from lightllm.server.function_call_parser import FunctionCallParser
         ({"const": None}, "null", None),
         ({}, "null", None),
         (None, "null", None),
+        # Non-null values of nullable, union and enum schemas convert by type.
+        ({"type": ["integer", "null"]}, "42", 42),
+        ({"type": ["number", "null"]}, "1.5", 1.5),
+        ({"type": ["boolean", "null"]}, "true", True),
+        ({"type": ["object", "null"]}, '{"x":1}', {"x": 1}),
+        ({"type": ["array", "null"]}, "[1,2]", [1, 2]),
+        ({"type": ["string", "null"]}, "42", "42"),
+        ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "42", 42),
+        ({"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]}, '["a"]', ["a"]),
+        ({"type": "integer", "nullable": True}, "7", 7),
+        ({"enum": [1, 2, 3]}, "2", 2),
+        ({"oneOf": [{"type": "integer"}, {"type": "string"}]}, "42", "42"),
     ],
 )
 def test_qwen3_coder_parameter_schema_values(schema, value, expected, chunk_size):
@@ -92,6 +104,8 @@ def test_qwen3_coder_parameter_schema_values(schema, value, expected, chunk_size
         ({"$ref": "#/$defs/Value"}, {"type": "string"}, "null", "null"),
         ({"$ref": "#/$defs/Value"}, {"type": "integer"}, "None", None),
         ({"$ref": "#/$defs/Value", "nullable": True}, {"type": "string"}, "NONE", None),
+        ({"$ref": "#/$defs/Value"}, {"type": "integer"}, "42", 42),
+        ({"$ref": "#/$defs/Value"}, {"type": "object"}, '{"x":1}', {"x": 1}),
     ],
 )
 def test_qwen3_coder_ref_schema_null_text(property_schema, definition, value, expected):
