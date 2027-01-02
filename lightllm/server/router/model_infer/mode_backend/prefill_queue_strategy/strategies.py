@@ -4,6 +4,7 @@ from .base import PrefillQueueStrategy
 
 if TYPE_CHECKING:
     from lightllm.server.router.model_infer.infer_batch import InferReq
+    from ..base_backend import ModeBackend
 
 
 def remaining_prefill_tokens(req: "InferReq") -> int:
@@ -28,15 +29,40 @@ class PromoteShortestPrefillStrategy(PrefillQueueStrategy):
     负优先级请求按原始相对顺序排在前面，非负优先级请求视为普通请求。
     除被提升的最短请求外，其他普通请求保持原始相对顺序。
     prompt 已处理完成的请求按零个剩余 token 计算。
+
+    PD Prefill 中，同一普通队首没有 KV 进展时，允许已提升的请求继续分块。
+    只有普通队列严格缩短，才能改为提升另一个请求，避免持续到达的请求反复插队。
     """
+
+    def __init__(self, backend: "ModeBackend") -> None:
+        super().__init__(backend)
+        self._normal_head_state: tuple[int, int] | None = None
+        self._promoted_req_id: int | None = None
+        self._bypass_queue_size: int | None = None
 
     def reorder_prefill(self, prefill_reqs: List["InferReq"]) -> List["InferReq"]:
         high_priority_reqs = [req for req in prefill_reqs if infer_priority(req) < 0]
         normal_reqs = [req for req in prefill_reqs if infer_priority(req) >= 0]
         if not normal_reqs:
+            self._normal_head_state = None
             return high_priority_reqs
 
         shortest_req = min(normal_reqs, key=remaining_prefill_tokens)
+        if self.backend.args.run_mode == "prefill":
+            head = normal_reqs[0]
+            head_state = (head.req_id, head.cur_kv_len)
+            if self._normal_head_state != head_state:
+                self._normal_head_state = head_state
+                self._bypass_queue_size = None
+
+            if shortest_req is not head:
+                if self._bypass_queue_size is None or len(normal_reqs) < self._bypass_queue_size:
+                    self._bypass_queue_size = len(normal_reqs)
+                    self._promoted_req_id = shortest_req.req_id
+                elif shortest_req.req_id != self._promoted_req_id:
+                    # 仅排序不消耗保护。队首放不下时仍让最短请求优先使用余量。
+                    high_priority_reqs.append(normal_reqs.pop(0))
+
         normal_reqs.remove(shortest_req)
         high_priority_reqs.append(shortest_req)
         high_priority_reqs.extend(normal_reqs)

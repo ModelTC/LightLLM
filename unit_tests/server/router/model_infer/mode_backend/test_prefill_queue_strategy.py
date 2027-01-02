@@ -1,9 +1,11 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from lightllm.server.api_cli import make_argument_parser
 from lightllm.server.core.objs import FinishStatus
+from lightllm.server.router.model_infer.mode_backend import base_backend
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.infer_batch import InferReq
 from lightllm.server.router.model_infer.mode_backend.prefill_queue_strategy import (
@@ -48,9 +50,9 @@ def req(
     return request
 
 
-def strategy(name="default", processed_prefill_tokens=0):
+def strategy(name="default", processed_prefill_tokens=0, run_mode="normal"):
     backend = ModeBackend.__new__(ModeBackend)
-    backend.args = SimpleNamespace(prefill_queue_strategy=name)
+    backend.args = SimpleNamespace(prefill_queue_strategy=name, run_mode=run_mode)
     backend.processed_prefill_tokens = processed_prefill_tokens
     return create_prefill_queue_strategy(backend)
 
@@ -277,6 +279,145 @@ def test_promote_shortest_moves_only_one_normal_request_and_preserves_other_orde
         third_normal,
         fourth_normal,
     ]
+
+
+@pytest.mark.parametrize("overlap, disabled", [(False, False), (True, False), (False, True)])
+def test_promote_shortest_keeps_pd_head_protected_until_it_runs(monkeypatch, overlap, disabled):
+    policy = strategy("promote_shortest", run_mode="prefill")
+    backend = policy.backend
+    backend.prefill_queue_strategy = policy
+    backend.args.enable_cpu_cache = backend.args.enable_prefill_decode_mixed = False
+    backend.support_overlap = overlap
+    backend.disable_chunked_prefill = disabled
+    backend.batch_max_tokens = 8
+    backend.is_master_in_dp = True
+    backend._timer_merge_radix_tree = Mock()
+    backend._filter_not_ready_reqs = lambda req_ids: req_ids
+    backend._copy_req_token_indexes_to_gpu = Mock()
+    context = Mock()
+    context.get_can_alloc_token_num.return_value = 64
+    monkeypatch.setattr(base_backend, "g_infer_context", context)
+
+    def ready(group_id, length, priority=0):
+        request = req(group_id, length, priority=priority)
+        request.args = SimpleNamespace(chunked_prefill_size=8, page_size=1)
+        request.shm_req.sample_params.pd_prefill_first = False
+        request.mm_input_spans = []
+        request.hold_kv_len = 0
+        request.is_slave_req = lambda: False
+        request.alloc_kv_mem = Mock()
+        return request
+
+    head = ready(1, 7 if disabled else 32)
+    short = ready(2, 2)
+    urgent = ready(3, 8, priority=-1)
+    medium = ready(4, 4)
+    assert backend._get_classed_reqs([head, short], no_decode=True)[0] == [short]
+    assert backend._get_classed_reqs([head, urgent, medium], no_decode=True)[0] == [urgent]
+
+    # 队首放不下时，后续仍提升最短请求，让两个 3 token 的请求用完剩余预算。
+    priority = ready(5, 2, priority=-1)
+    first = ready(6, 3)
+    second = ready(7, 3)
+    queue = [head, medium, first, second, priority]
+    assert backend._get_classed_reqs(queue, no_decode=True) == ([priority, first, second], [], 8)
+    head.alloc_kv_mem.assert_not_called()
+    selected, _, tokens = backend._get_classed_reqs([head, medium, ready(8, 2)], no_decode=True)
+    assert selected == [head]
+    backend._pre_post_handle(selected, is_chuncked_mode=not disabled)
+    assert head.cur_kv_len == tokens == (7 if disabled else 8)
+
+
+def test_promote_shortest_pd_allows_a_burst_to_drain_but_bounds_repeated_bypasses():
+    policy = strategy("promote_shortest", run_mode="prefill")
+    head = req(1, 100)
+    first, second, third = req(2, 1), req(3, 2), req(4, 3)
+    assert policy.reorder([head, first, second, third], no_decode=True) == [first, head, second, third]
+    assert policy.reorder([head, second, third], no_decode=True) == [second, head, third]
+
+    # 又补入短请求时不能越过队首。先增加、再减少到上次插队时的长度也不算排空。
+    later, extra = req(5, 1), req(6, 4)
+    assert policy.reorder([head, third, later, extra], no_decode=True) == [head, later, third, extra]
+    assert policy.reorder([head, third, later], no_decode=True) == [head, later, third]
+    assert policy.reorder([head, third], no_decode=True) == [third, head]
+    assert policy.reorder([head, extra], no_decode=True) == [head, extra]
+
+
+def test_promote_shortest_pd_allows_a_running_short_prompt_to_finish_its_chunks():
+    policy = strategy("promote_shortest", run_mode="prefill")
+    head, shorter = req(1, 5120), req(2, 4096)
+    for kv_len in range(0, 4096, 1024):
+        shorter.cur_kv_len = kv_len
+        assert policy.reorder([head, shorter], no_decode=True) == [shorter, head]
+
+    # 后续到达的请求不能继承刚完成的请求的进展，即使它有更长的缓存前缀。
+    newcomer = req(3, 4608, kv_len=4096)
+    assert policy.reorder([head, newcomer], no_decode=True) == [head, newcomer]
+
+
+def test_promote_shortest_pd_keeps_the_same_short_request_across_arrivals_and_priority_batches():
+    policy = strategy("promote_shortest", run_mode="prefill")
+    head, shorter = req(1, 5120), req(2, 4096)
+    assert policy.reorder([head, shorter], no_decode=True) == [shorter, head]
+    shorter.cur_kv_len = 1024
+    longer, urgent = req(3, 8192), req(4, 1024, priority=-1)
+    assert policy.reorder([head, shorter, longer, urgent], no_decode=True) == [urgent, shorter, head, longer]
+    # 高优先级用完预算，shorter 还没执行。队列增长不能放宽切换到另一个请求的条件。
+    assert policy.reorder([head, shorter, longer], no_decode=True) == [shorter, head, longer]
+    newcomer = req(5, 1)
+    assert policy.reorder([head, newcomer], no_decode=True) == [head, newcomer]
+
+
+def test_promote_shortest_pd_guard_clears_when_head_leaves_ready_queue():
+    policy = strategy("promote_shortest", run_mode="prefill")
+    head = req(1, 100)
+    short = req(2, 1)
+    assert policy.reorder([head, short], no_decode=True) == [short, head]
+    head.paused = True
+    assert policy.reorder([head], no_decode=True) == [head]
+    head.paused = False
+    assert policy.reorder([head, short], no_decode=True) == [short, head]
+
+
+def test_promote_shortest_pd_guard_resets_when_fifo_head_progresses_or_changes():
+    policy = strategy("promote_shortest", run_mode="prefill")
+    head = req(1, 100)
+    policy.reorder([head, req(2, 1)], no_decode=True)
+    head.cur_kv_len = 8
+    progressed_short = req(3, 1)
+    assert policy.reorder([head, progressed_short], no_decode=True) == [progressed_short, head]
+
+    policy = strategy("promote_shortest", run_mode="prefill")
+    policy.reorder([head, req(2, 1)], no_decode=True)
+    changed_head = req(4, 100)
+    changed_short = req(5, 1)
+    assert policy.reorder([changed_head, changed_short], no_decode=True) == [changed_short, changed_head]
+
+
+def test_promote_shortest_pd_guard_keeps_high_priority_order_and_is_pd_prefill_scoped():
+    policy = strategy("promote_shortest", run_mode="prefill")
+    first_high = req(10, 10, priority=-1)
+    second_high = req(11, 10, priority=-2)
+    head = req(1, 100)
+    first_short = req(2, 1)
+    assert policy.reorder([first_high, second_high, head, first_short], no_decode=True) == [
+        first_high,
+        second_high,
+        first_short,
+        head,
+    ]
+    next_short = req(3, 1)
+    assert policy.reorder([first_high, second_high, head, next_short], no_decode=True) == [
+        first_high,
+        second_high,
+        head,
+        next_short,
+    ]
+
+    normal_policy = strategy("promote_shortest", run_mode="normal")
+    assert normal_policy.reorder([head, first_short], no_decode=True) == [first_short, head]
+    normal_next_short = req(3, 1)
+    assert normal_policy.reorder([head, normal_next_short], no_decode=True) == [normal_next_short, head]
 
 
 def test_hrrn_prioritizes_short_work_for_equally_aged_requests():
