@@ -219,7 +219,7 @@ def _greedy_vocab_partial(
 ):
     b = tl.program_id(0)
     v = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    scores = tl.load(logits + b * stride_b + v, v < vocab, -float("inf"))
+    scores = tl.load(logits + b * tl.cast(stride_b, tl.int64) + v, mask=v < vocab, other=-float("inf")).to(tl.float32)
     maximum = tl.reduce(scores, axis=0, combine_fn=_maximum_propagating_nan)
     # Fully masked chunks contribute zero instead of exp(-inf - -inf) = NaN.
     total = tl.sum(tl.exp(scores - maximum), axis=0)
@@ -256,7 +256,7 @@ def _greedy_vocab_finish(maxima, sums, indexes, token_ids, logprobs, chunks: tl.
 
 def local_vocab_greedy_logprob(logits: torch.Tensor, alloc_func=torch.empty, run_config=None):
     """Return greedy IDs and their normalized logprobs without a full probability matrix."""
-    assert logits.ndim == 2 and logits.dtype == torch.float32 and logits.stride(1) == 1
+    assert logits.ndim == 2 and logits.dtype in (torch.float32, torch.bfloat16) and logits.stride(1) == 1
     batch, vocab = logits.shape
     if run_config is None:
         run_config = {"BLOCK": 2048, "num_warps": 4}

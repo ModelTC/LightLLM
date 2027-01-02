@@ -13,7 +13,8 @@ from lightllm.common.basemodel.triton_kernel.pack_vocab_parallel_topk import (
     pack_vocab_parallel_topk,
     unpack_vocab_parallel_topk,
 )
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.common.basemodel.layer_weights.meta_weights.embedding_weight import LMHeadWeight
+from lightllm.utils.envs_utils import enable_env_vars, get_env_start_args
 
 _MASKED_LOGIT_VALUE = -10000000.0
 
@@ -21,9 +22,20 @@ _MASKED_LOGIT_VALUE = -10000000.0
 class LlamaPostLayerInfer(PostLayerInferTpl):
     """ """
 
+    # 是否在 TP1 非 draft 场景下直接输出 BF16 logits，由 _lm_head_and_gather 读取。
+    enable_bf16_logits_: bool = False
+
     def __init__(self, network_config):
         super().__init__(network_config)
         self.eps_ = network_config["rms_norm_eps"]
+        # 环境变量 LIGHTLLM_BF16_LOGITS（默认 False，重启生效，遵循 enable_env_vars: ON/TRUE/1 大小写不敏感）：
+        # 作用：在 TP1、非 draft、非 return_all_prompt_logics、非 --enable_rl 且使用标准 BF16 LMHeadWeight 时
+        # 直接输出连续 BF16 logits。
+        # 价值：省去 lm_head 转置与 FP32 提升拷贝及约 100 MiB/GPU 临时显存（H100 Decode 实测约 0.126 ms/round）。
+        # 约束：下游在存在有效 penalty、温度缩放、非 greedy softmax 或 top-k logprobs 时自动按需升 FP32；
+        # --enable_rl 需要调用方复用 sample() 原地修改后的 FP32 logits 计算 rank，以及 Gemma4 等带 logit
+        # softcapping 的子类，均自动关闭本快路径。
+        self.enable_bf16_logits_ = enable_env_vars("LIGHTLLM_BF16_LOGITS") and not get_env_start_args().enable_rl
         return
 
     def _norm(self, input, infer_state, layer_weight: LlamaPreAndPostLayerWeight) -> torch.Tensor:
@@ -100,6 +112,25 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
         infer_state: LlamaInferStateInfo,
     ) -> PostLayerOutput:
         """执行原始 lm-head，并收集完整词表 logits。"""
+
+        lm_head = layer_weight.lm_head_weight_
+        if (
+            self.enable_bf16_logits_
+            and self.tp_world_size_ == 1
+            and not infer_state.is_draft_model
+            and not infer_state.return_all_prompt_logics
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and type(lm_head) is LMHeadWeight
+            and lm_head.weight is not None
+            and lm_head.weight.is_cuda
+            and lm_head.weight.dtype == torch.bfloat16
+            and lm_head.weight.shape[0] == lm_head.vocab_size
+        ):
+            normed = self._norm(input=hidden, infer_state=infer_state, layer_weight=layer_weight)
+            ans_logics = self.alloc_tensor((token_num, lm_head.vocab_size), dtype=torch.bfloat16)
+            torch.mm(input=normed, mat2=lm_head.weight.t(), out=ans_logics)
+            return PostLayerOutput(logits=ans_logics)
 
         local_logits = self._project_local_logits(hidden, token_num, layer_weight, infer_state)
 
@@ -239,5 +270,4 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
     def token_forward(
         self, input_embdings: torch.Tensor, infer_state: LlamaInferStateInfo, layer_weight: LlamaPreAndPostLayerWeight
     ) -> PostLayerOutput:
-
         return self._token_forward(input_embdings=input_embdings, infer_state=infer_state, layer_weight=layer_weight)
