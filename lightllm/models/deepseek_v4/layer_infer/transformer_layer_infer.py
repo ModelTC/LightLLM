@@ -263,6 +263,18 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
             position_ids=infer_state.position_ids,
         )
         T = o.shape[0]
+        if layer_weight.wo_a_is_fp8_grouped:
+            from lightllm.common.quantization.deepgemm import apply_fp8_b128_wo_a_wo_b
+
+            o = apply_fp8_b128_wo_a_wo_b(
+                o=o,
+                wo_a=layer_weight.wo_a_,
+                wo_b=layer_weight.wo_b_,
+                num_groups=self.tp_groups,
+                alloc_func=self.alloc_tensor,
+                m_indices_cache=layer_weight.wo_a_m_indices_cache,
+            )
+            return self._tpsp_reduce(input=o, infer_state=infer_state)
         if layer_weight.o_proj_use_mm:
             o = layer_weight.wo_a_.mm(o.reshape(T, -1))  # [T, o_lora]
         else:
