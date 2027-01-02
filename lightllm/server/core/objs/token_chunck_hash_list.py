@@ -48,10 +48,15 @@ class TokenHashList(ctypes.Structure):
     def clear(self):
         self.size = 0
 
-    def get_all(self):
-        if self.size == 0:
+    def get_all(self) -> List[int]:
+        return self.get_range(start=0, end=self.size)
+
+    def get_range(self, start: int, end: int) -> List[int]:
+        clamped_start = max(0, start)
+        clamped_end = min(end, self.size)
+        if clamped_start >= clamped_end:
             return []
-        items_array = np.array(self.items[0 : self.size * 2], dtype=np.uint64)
+        items_array = np.array(self.items[clamped_start * 2 : clamped_end * 2], dtype=np.uint64)
         low = items_array[0::2]
         high = items_array[1::2]
         result = (high.astype(object) << 64) | low.astype(object)
